@@ -8,6 +8,13 @@ use crate::rate_limit::RateLimitConfig;
 use crate::ssrf::SsrfConfig;
 use crate::tls::TlsConfig;
 
+/// Load environment variables from .env file if it exists
+/// This should be called early in application startup
+pub fn load_env_file() {
+    // Try to load .env from current directory or parent directories
+    dotenvy::dotenv().ok();
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AgentConfig {
     pub name: String,
@@ -70,13 +77,11 @@ pub struct SnmpConfig {
     pub interval: u64,
 }
 
+/// Telegram notifier configuration (application-level settings)
+/// Credentials (bot_token, chat_id) are read from environment variables via CentralTelegramConfig
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct TelegramConfig {
+pub struct TelegramNotifierConfig {
     pub enabled: bool,
-    #[serde(default)]
-    pub bot_token: String,
-    #[serde(default)]
-    pub chat_id: String,
     #[serde(default = "default_parse_mode")]
     pub parse_mode: String,
     #[serde(default = "default_timeout")]
@@ -101,6 +106,18 @@ fn default_max_retries() -> u32 {
 
 fn default_retry_backoff() -> u64 {
     5
+}
+
+impl Default for TelegramNotifierConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            parse_mode: "HTML".to_string(),
+            timeout_seconds: 10,
+            max_retries: 3,
+            retry_backoff_seconds: 5,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -284,7 +301,7 @@ pub struct Config {
     pub anomaly: AnomalyConfig,
     pub alert: AlertConfig,
     pub synthetic_checks: SyntheticChecksConfig,
-    pub telegram: TelegramConfig,
+    pub telegram: TelegramNotifierConfig,
     pub auth: AuthConfig,
     pub tls: TlsConfig,
     pub ssrf: SsrfConfig,
@@ -333,15 +350,7 @@ impl Default for Config {
                 interval: Some(60),
                 checks: vec![],
             },
-            telegram: TelegramConfig {
-                enabled: false,
-                bot_token: String::new(),
-                chat_id: String::new(),
-                parse_mode: "HTML".to_string(),
-                timeout_seconds: 10,
-                max_retries: 3,
-                retry_backoff_seconds: 5,
-            },
+            telegram: TelegramNotifierConfig::default(),
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
             ssrf: SsrfConfig::default(),
@@ -352,6 +361,9 @@ impl Default for Config {
 
 impl Config {
     pub fn from_path(path: &PathBuf) -> Result<Self> {
+        // Load .env file to make environment variables available for expansion
+        load_env_file();
+
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read config at {}", path.display()))?;
 

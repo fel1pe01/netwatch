@@ -8,6 +8,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::notifications::{IncidentNotification, NotificationManager};
 use crate::topology::TopologyEdgeType;
 use crate::topology_store::TopologyStore;
 
@@ -548,6 +549,7 @@ pub struct IncidentEngine {
     event_bus: broadcast::Receiver<crate::events::Event>,
     cooldown_seconds: u64,
     topology_store: Option<Arc<TopologyStore>>,
+    notification_manager: Option<Arc<NotificationManager>>,
 }
 
 impl IncidentEngine {
@@ -561,7 +563,14 @@ impl IncidentEngine {
             event_bus,
             cooldown_seconds,
             topology_store: None,
+            notification_manager: None,
         }
+    }
+
+    /// Set notification manager for sending Telegram notifications
+    pub fn with_notification_manager(mut self, notification_manager: Arc<NotificationManager>) -> Self {
+        self.notification_manager = Some(notification_manager);
+        self
     }
 
     /// Set topology store for correlation logic
@@ -676,6 +685,14 @@ impl IncidentEngine {
 
         self.store.create(&incident).await?;
 
+        // Send Telegram notification for incident opened
+        if let Some(ref nm) = self.notification_manager {
+            let notification = self.incident_to_notification(&incident);
+            if let Err(e) = nm.notify_incident_opened(&notification).await {
+                tracing::error!("Failed to send Telegram notification for incident opened: {}", e);
+            }
+        }
+
         // If this is a gateway or device failure, suppress downstream dependents
         if entity_type_str == "gateway" || entity_type_str == "device" {
             self.suppress_downstream_incidents(&event.entity_id, &entity_type_str)
@@ -692,9 +709,56 @@ impl IncidentEngine {
             {
                 existing.resolve("auto".to_string(), Some("Condition recovered".to_string()))?;
                 self.store.update(&existing).await?;
+
+                // Send Telegram notification for incident resolved
+                if let Some(ref nm) = self.notification_manager {
+                    let notification = self.incident_to_notification(&existing);
+                    if let Err(e) = nm.notify_incident_resolved(&notification).await {
+                        tracing::error!("Failed to send Telegram notification for incident resolved: {}", e);
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Convert an Incident to an IncidentNotification for Telegram
+    fn incident_to_notification(&self, incident: &Incident) -> IncidentNotification {
+        // Extract protocol from evidence if available
+        let protocol = incident.evidence.first()
+            .and_then(|e| e.get("protocol"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        IncidentNotification {
+            id: incident.id.clone(),
+            title: incident.title.clone(),
+            severity: incident.severity.to_string().to_string(),
+            entity_id: incident.entity_id.clone(),
+            entity_type: incident.entity_type.clone(),
+            protocol,
+            description: incident.description.clone(),
+            timestamp: incident.created_at,
+            acknowledged_by: incident.acknowledged_by.clone(),
+            acknowledged_reason: incident.transitions.iter()
+                .find(|t| t.to == IncidentState::Acknowledged)
+                .map(|t| t.reason.clone())
+                .flatten(),
+            resolved_by: incident.resolved_by.clone(),
+            resolved_reason: incident.transitions.iter()
+                .find(|t| t.to == IncidentState::Resolved)
+                .map(|t| t.reason.clone())
+                .flatten(),
+            closed_by: incident.transitions.iter()
+                .find(|t| t.to == IncidentState::Closed)
+                .map(|t| t.actor.clone())
+                .flatten(),
+            closed_reason: incident.transitions.iter()
+                .find(|t| t.to == IncidentState::Closed)
+                .map(|t| t.reason.clone())
+                .flatten(),
+        }
     }
 
     /// Find all downstream entities that depend on the given entity via topology

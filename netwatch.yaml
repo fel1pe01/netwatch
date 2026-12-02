@@ -154,11 +154,9 @@ synthetic_checks:
 #     priv_protocol: "AES"
 #     priv_password: "${SNMP_PRIV_PASSWORD}"
 
-# Telegram notifications (use environment variables for secrets)
+# Telegram notifications (credentials from environment variables TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 telegram:
   enabled: false
-  bot_token: "${TELEGRAM_BOT_TOKEN}"
-  chat_id: "${TELEGRAM_CHAT_ID}"
   parse_mode: "HTML"
   timeout_seconds: 10
   max_retries: 3

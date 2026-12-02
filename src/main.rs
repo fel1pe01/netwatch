@@ -20,11 +20,13 @@ use netwatch::monitoring::metrics::{
 };
 use netwatch::monitoring::{check_tcp, ping, HealthCheckResult};
 use netwatch::monitoring_jobs::register_monitoring_jobs;
+use netwatch::notifications::NotificationManager;
 use netwatch::rate_limit::RateLimiter;
 use netwatch::scheduler::Scheduler;
 use netwatch::service::ServiceStore;
 use netwatch::snmp::SnmpCollector;
 use netwatch::ssrf::SsrfState;
+use netwatch::telegram_config;
 use netwatch::storage::{
     prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
 };
@@ -203,6 +205,9 @@ async fn run_service_checks(service_store: &ServiceStore, event_bus: &Arc<EventB
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Load .env file early to make environment variables available for config
+    netwatch::config::load_env_file();
+
     // Parse CLI
     let cli = Cli::parse();
 
@@ -362,10 +367,24 @@ async fn main() -> Result<()> {
     // Initialize event bus
     let event_bus = Arc::new(EventBus::new());
 
+    // Initialize Telegram notifier
+    let mut notification_manager = NotificationManager::new();
+    // Initialize centralized Telegram config from environment variables
+    let _ = telegram_config::init_telegram_config();
+    // Initialize notifier if configured and enabled in config
+    if config.telegram.enabled {
+        notification_manager.init_telegram(
+            telegram_config::get_telegram_config().clone(),
+            config.telegram.clone(),
+        );
+    }
+    let notification_manager = Arc::new(notification_manager);
+
     // Initialize incident store and engine
     let incident_store = IncidentStore::new(storage.pool.clone());
     let incident_engine = IncidentEngine::new(incident_store, event_bus.subscribe(), 300)
-        .with_topology_store(topology_store.clone());
+        .with_topology_store(topology_store.clone())
+        .with_notification_manager(notification_manager.clone());
 
     // Initialize service store
     let service_store = Arc::new(ServiceStore::new(storage.pool.clone()));

@@ -8,37 +8,8 @@ use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
-/// Telegram notification configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TelegramConfig {
-    pub enabled: bool,
-    pub bot_token: String,
-    pub chat_id: String,
-    #[serde(default = "default_parse_mode")]
-    pub parse_mode: String,
-    #[serde(default = "default_timeout")]
-    pub timeout_seconds: u64,
-    #[serde(default = "default_max_retries")]
-    pub max_retries: u32,
-    #[serde(default = "default_retry_backoff")]
-    pub retry_backoff_seconds: u64,
-}
-
-fn default_parse_mode() -> String {
-    "HTML".to_string()
-}
-
-fn default_timeout() -> u64 {
-    10
-}
-
-fn default_max_retries() -> u32 {
-    3
-}
-
-fn default_retry_backoff() -> u64 {
-    5
-}
+use crate::config::TelegramNotifierConfig;
+use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
 
 /// Telegram message
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +35,8 @@ struct TelegramResponse {
 
 /// Telegram notifier
 pub struct TelegramNotifier {
-    config: TelegramConfig,
+    central_config: CentralTelegramConfig,
+    notifier_config: TelegramNotifierConfig,
     client: Client,
     /// Rate limiter: max messages per second
     rate_limiter: Arc<Mutex<RateLimiter>>,
@@ -108,10 +80,10 @@ impl RateLimiter {
 }
 
 impl TelegramNotifier {
-    /// Create a new Telegram notifier
-    pub fn new(config: TelegramConfig) -> Self {
+    /// Create a new Telegram notifier using centralized config and notifier-specific settings
+    pub fn new(central_config: CentralTelegramConfig, notifier_config: TelegramNotifierConfig) -> Self {
         let client = Client::builder()
-            .timeout(StdDuration::from_secs(config.timeout_seconds))
+            .timeout(StdDuration::from_secs(notifier_config.timeout_seconds))
             .build()
             .expect("Failed to create HTTP client");
 
@@ -119,33 +91,42 @@ impl TelegramNotifier {
         let rate_limiter = Arc::new(Mutex::new(RateLimiter::new(20.0)));
 
         Self {
-            config,
+            central_config,
+            notifier_config,
             client,
             rate_limiter,
         }
     }
 
+    /// Create a new Telegram notifier from centralized config only (uses defaults for notifier settings)
+    pub fn from_central_config(central_config: CentralTelegramConfig) -> Self {
+        Self::new(central_config, TelegramNotifierConfig::default())
+    }
+
+    /// Create a new Telegram notifier from environment variables
+    /// Returns None if Telegram is not configured
+    pub fn from_env() -> Option<Self> {
+        CentralTelegramConfig::from_env().map(Self::from_central_config)
+    }
+
     /// Send a message with retry logic
     pub async fn send_message(&self, text: &str) -> Result<()> {
-        if !self.config.enabled {
+        if !self.notifier_config.enabled || !self.central_config.enabled {
             return Ok(());
         }
 
         let message = TelegramMessage {
-            chat_id: self.config.chat_id.clone(),
+            chat_id: self.central_config.chat_id.clone(),
             text: text.to_string(),
-            parse_mode: self.config.parse_mode.clone(),
+            parse_mode: self.notifier_config.parse_mode.clone(),
             disable_web_page_preview: Some(true),
             disable_notification: None,
         };
 
-        let url = format!(
-            "https://api.telegram.org/bot{}/sendMessage",
-            self.config.bot_token
-        );
+        let url = self.central_config.api_url();
 
         let mut last_error = None;
-        for attempt in 0..=self.config.max_retries {
+        for attempt in 0..=self.notifier_config.max_retries {
             // Rate limit
             self.rate_limiter.lock().await.acquire().await;
 
@@ -175,12 +156,12 @@ impl TelegramNotifier {
                 }
             }
 
-            if attempt < self.config.max_retries {
-                let backoff = self.config.retry_backoff_seconds * (2_u64.pow(attempt));
+            if attempt < self.notifier_config.max_retries {
+                let backoff = self.notifier_config.retry_backoff_seconds * (2_u64.pow(attempt));
                 warn!(
                     "Telegram send failed (attempt {}/{}): {}. Retrying in {}s...",
                     attempt + 1,
-                    self.config.max_retries + 1,
+                    self.notifier_config.max_retries + 1,
                     last_error.as_ref().unwrap(),
                     backoff
                 );
@@ -190,7 +171,7 @@ impl TelegramNotifier {
 
         error!(
             "Failed to send Telegram message after {} attempts: {}",
-            self.config.max_retries + 1,
+            self.notifier_config.max_retries + 1,
             last_error.as_ref().unwrap()
         );
         Err(last_error.unwrap())
@@ -319,6 +300,22 @@ impl NotificationManager {
         self.telegram = Some(Arc::new(notifier));
     }
 
+    /// Initialize Telegram notifier from centralized config and notifier config
+    pub fn init_telegram(&mut self, central_config: CentralTelegramConfig, notifier_config: TelegramNotifierConfig) {
+        if central_config.is_valid() && notifier_config.enabled {
+            let notifier = TelegramNotifier::new(central_config, notifier_config);
+            self.telegram = Some(Arc::new(notifier));
+        }
+    }
+
+    /// Initialize Telegram notifier from environment variables
+    pub fn init_telegram_from_env(&mut self) {
+        if let Some(central_config) = CentralTelegramConfig::from_env() {
+            let notifier = TelegramNotifier::from_central_config(central_config);
+            self.telegram = Some(Arc::new(notifier));
+        }
+    }
+
     pub async fn notify_incident_opened(&self, incident: &IncidentNotification) -> Result<()> {
         if let Some(telegram) = &self.telegram {
             let message = telegram.format_incident_opened(incident);
@@ -384,6 +381,7 @@ impl Default for NotificationManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
 
     #[test]
     fn test_rate_limiter() {
@@ -415,5 +413,22 @@ mod tests {
         assert!(json.contains("12345"));
         assert!(json.contains("Test message"));
         assert!(json.contains("HTML"));
+    }
+
+    #[test]
+    fn test_telegram_notifier_from_central_config() {
+        let central_config = CentralTelegramConfig::for_testing();
+        let notifier = TelegramNotifier::from_central_config(central_config);
+        assert!(notifier.central_config.is_valid());
+    }
+
+    #[test]
+    fn test_telegram_notifier_config_default() {
+        let config = TelegramNotifierConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.parse_mode, "HTML");
+        assert_eq!(config.timeout_seconds, 10);
+        assert_eq!(config.max_retries, 3);
+        assert_eq!(config.retry_backoff_seconds, 5);
     }
 }

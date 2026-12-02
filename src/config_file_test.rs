@@ -52,8 +52,6 @@ synthetic_checks:
   checks: []
 telegram:
   enabled: false
-  bot_token: ""
-  chat_id: ""
   parse_mode: "HTML"
   timeout_seconds: 10
   max_retries: 3

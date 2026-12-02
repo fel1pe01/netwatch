@@ -1,6 +1,6 @@
 global:
   resolve_timeout: 5m
-  # Telegram configuration (set via environment variables)
+  # Telegram configuration (credentials from environment variables TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
   # telegram_api_url: "https://api.telegram.org"
   # telegram_bot_token: "${TELEGRAM_BOT_TOKEN}"
   # telegram_chat_id: "${TELEGRAM_CHAT_ID}"
@@ -41,8 +41,7 @@ receivers:
         send_resolved: true
     # Telegram integration (uncomment and configure)
     # telegram_configs:
-    #   - bot_token: "${TELEGRAM_BOT_TOKEN}"
-    #     chat_id: "${TELEGRAM_CHAT_ID}"
+    #   - chat_id: "${TELEGRAM_CHAT_ID}"
     #     parse_mode: "HTML"
     #     message: |
     #       <b>🚨 CRITICAL: {{ .GroupLabels.alertname }}</b>
