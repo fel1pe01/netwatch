@@ -8,3 +8,4 @@
 /lib.rs
 /replace.md
 netwatch.sqlite*
+rustup.sh
