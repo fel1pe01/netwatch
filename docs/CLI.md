@@ -1,0 +1,228 @@
+# CLI Reference — All Available Commands
+
+> **Estado**: Generado desde `src/main.rs` (struct `Cli`, `NetwatchCommand`, subcomandos). Como no hay binario release en este entorno, **no se ha ejecutado `netwatch --help`**. Marcas: ✅ = existe en código, ❌ = no verificado en runtime, ⚠️ = placeholder.
+
+---
+
+## Estructura general
+
+```bash
+netwatch [OPCIONES] [SUBCOMANDO]
+```
+
+### Opciones globales
+
+| Flag | Descripción |
+|------|-------------|
+| `--config <PATH>` | Ruta a archivo de configuración YAML (default: `$XDG_CONFIG_HOME/netwatch/netwatch.yaml` o `config.yaml` en cwd) |
+| `--help` | Ayuda general |
+| `--version` | Versión del binario |
+
+---
+
+## Subcomandos
+
+### `netwatch discover`
+
+Descubrimiento pasivo de red local.
+
+#### `netwatch discover local`
+
+Escanea interfaces y rutas del host local (Linux `/sys/class/net`, `/proc/net/route`).
+
+```bash
+netwatch discover local
+```
+
+**Argumentos**: Ninguno.
+
+**Salida esperada (stdout)**:
+```
+Discovered N interfaces:
+  - name: eth0, state: up, ip4: 192.168.1.10, ip6: fe80::..., mac: aa:bb:cc:dd:ee:ff, mtu: 1500
+  ...
+Discovered M routes:
+  - dest: 0.0.0.0/0, via: 192.168.1.1, dev: eth0, metric: 100, mask: 0.0.0.0
+  ...
+```
+
+**Estado**: ✅ Implementado (`main.rs:288-316`), ❌ No verificado en runtime.
+
+**Código**: `discovery::interfaces::discover_interfaces()`, `discovery::routing::discover_routes()`.
+
+---
+
+### `netwatch monitor`
+
+Checks ad-hoc de conectividad.
+
+#### `netwatch monitor ping <TARGET>`
+
+ICMP echo request (requiere binario `ping` en PATH).
+
+```bash
+netwatch monitor ping 1.2.3.4
+```
+
+**Argumentos**:
+- `TARGET` (string, requerido): IP o hostname destino.
+
+**Salida esperada (JSON, stdout)**:
+```json
+{
+  "target": "1.2.3.4",
+  "protocol": "icmp",
+  "timestamp": "2026-12-01T12:00:00Z",
+  "success": true,
+  "latency_ms": 1.23,
+  "error": null,
+  "observed_at": "2026-12-01T12:00:00Z",
+  "timeout_ms": 2000,
+  "evidence": "icmp"
+}
+```
+
+**Timeout**: Hardcoded a 2000ms en CLI (`main.rs:225`).
+
+**Estado**: ✅ Implementado (`main.rs:76, 223-252`), ❌ No verificado.
+
+---
+
+#### `netwatch monitor tcp <HOST> <PORT>`
+
+TCP connection check.
+
+```bash
+netwatch monitor tcp example.com 443
+```
+
+**Argumentos**:
+- `HOST` (string, requerido): Hostname o IP.
+- `PORT` (u16, requerido): Puerto TCP.
+
+**Salida esperada (JSON)**:
+```json
+{
+  "target": "example.com:443",
+  "protocol": "tcp",
+  "timestamp": "2026-12-01T12:00:00Z",
+  "success": true,
+  "latency_ms": 12.5,
+  "error": null,
+  "observed_at": "2026-12-01T12:00:00Z",
+  "timeout_ms": 2000,
+  "evidence": "tcp_probe"
+}
+```
+
+**Timeout**: Hardcoded a 2000ms en CLI (`main.rs:256`).
+
+**Estado**: ✅ Implementado (`main.rs:77, 254-283`), ❌ No verificado.
+
+---
+
+### `netwatch capacity`
+
+Reportes de planificación de capacidad.
+
+#### `netwatch capacity report [--format <FORMAT>]`
+
+Genera reporte de capacity planning (regresión lineal, time-to-saturation).
+
+```bash
+netwatch capacity report                    # markdown (default)
+netwatch capacity report --format markdown  # explícito
+netwatch capacity report --format json      # JSON
+```
+
+**Opciones**:
+- `--format <FORMAT>`: `markdown` (default) o `json`.
+
+**Salida esperada (markdown)**:
+```markdown
+# Capacity Planning Report
+Generated: 2026-12-01T12:00:00Z
+
+## Series Analyzed
+- metric: cpu_usage, entity: server-1, points: 168
+  - Slope: 0.05%/hour
+  - R²: 0.72
+  - Time to saturation (90%): 45 days
+  ...
+```
+
+**Salida esperada (json)**:
+```json
+{
+  "series": [...],
+  "projections": {
+    "cpu_usage": { "time_to_saturation_days": 45, "slope": 0.05, "r2": 0.72 }
+  }
+}
+```
+
+**Estado**: ✅ Implementado (`main.rs:80-86, 320-332`), ❌ No verificado.
+
+**Código**: `capacity_planning::CapacityPlanner::analyze_capacity()`.
+
+---
+
+## Modo Servidor (sin subcomando)
+
+```bash
+netwatch [--config <PATH>]
+```
+
+Inicia el servidor HTTP API + scheduler + background jobs.
+
+- Lee config de `--config` o default.
+- Carga `.env` al inicio (`config::load_env_file()`).
+- Bind por defecto: `127.0.0.1:8080` (config `agent.listen`).
+- Logs via `tracing` (nivel en `logging.level` o `NETWATCH_LOG_LEVEL`).
+- Graceful shutdown en SIGINT/SIGTERM (drena writer actor, cierra pool SQLite, aborta scheduler).
+
+**Estado**: ✅ Implementado (`main.rs:206-693`), ❌ No verificado.
+
+---
+
+## Variables de entorno que afectan al CLI
+
+| Variable | Efecto |
+|----------|--------|
+| `NETWATCH_STORAGE_PATH` | Sobrescribe `storage.path` |
+| `NETWATCH_LOG_LEVEL` | Sobrescribe `logging.level` |
+| `NETWATCH_LISTEN` | Sobrescribe `agent.listen` |
+| `TELEGRAM_BOT_TOKEN` | Usado si `telegram.enabled: true` |
+| `TELEGRAM_CHAT_ID` | Usado si `telegram.enabled: true` |
+
+---
+
+## Códigos de salida
+
+| Código | Significado |
+|--------|-------------|
+| 0 | Éxito |
+| 1 | Error genérico (config, BD, red, etc.) |
+| 130 | SIGINT (Ctrl+C) |
+| 143 | SIGTERM |
+
+---
+
+## Verificaciones
+
+| Test | Estado |
+|------|--------|
+| `cargo test` (incluye `cli_tests.rs`) | ❌ no verificado |
+| `./scripts/e2e_smoke.sh` (5 CLI tests: version, help, monitor ping, monitor tcp, discover local) | ❌ no verificado (requiere binario release) |
+| Ejecución manual de cada subcomando | ❌ no verificado |
+
+---
+
+## Notas y limitaciones conocidas
+
+1. **No hay subcomando `netwatch config validate`** — validación solo al cargar.
+2. **No hay subcomando para gestionar tokens de auth** — solo vía config YAML + reinicio.
+3. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
+4. **No hay output format flag** (JSON only) — salvo `capacity report --format`.
+5. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
+6. **Discovery solo Linux** — `/sys/class/net`, `/proc/net/route`; no funciona en macOS/Windows nativo.

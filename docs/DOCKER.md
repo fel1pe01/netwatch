@@ -1,0 +1,216 @@
+# Docker & Docker Compose — Direct Commands
+
+> **Estado**: Documentación generada desde `Dockerfile`, `compose.yaml`, `config.example.yaml`. **Docker no está disponible en este entorno** — todo marcado ❌ "no verificado". Validación de sintaxis: `docker compose config -q` ❌ no ejecutado.
+
+---
+
+## Imagen Docker
+
+### Dockerfile (multi-stage)
+
+```dockerfile
+# Builder: rust:1.99.0-bookworm
+# Runtime: debian:bookworm-slim
+# Usuario no-root: netwatch (UID 1000)
+# Healthcheck: wget /health
+# Entrypoint: netwatch --config /data/netwatch.yaml
+```
+
+**Dependencias runtime instaladas**:
+- `ca-certificates` (TLS para reqwest)
+- `libsqlite3-0` (SQLite)
+- `iputils-ping` (**requerido para ICMP**)
+- `wget` (healthcheck)
+
+**Permisos ICMP en contenedor**:
+- El binario `ping` usa raw sockets (ICMP).
+- En Docker, requiere `--cap-add=NET_RAW` **o** `--network=host`.
+- El `compose.yaml` actual **no** añade `cap_add: NET_RAW` — **ICMP no funcionará** en contenedor sin privilegios extra.
+- **Solución**: Añadir en `compose.yaml` bajo `netwatch:`:
+  ```yaml
+  cap_add:
+    - NET_RAW
+  ```
+  O usar `network_mode: host` (menos aislamiento).
+
+---
+
+## Docker Compose
+
+### Perfiles disponibles
+
+| Perfil | Servicios | Uso |
+|--------|-----------|-----|
+| `core` | netwatch | Solo agente |
+| `observability` | prometheus, grafana, alertmanager | Métricas + dashboards + alertas |
+| `messaging` | kafka, kafka-ui | Event streaming (opcional) |
+| `full` | Todos los anteriores | Stack completo |
+
+**Activar perfil**:
+```bash
+docker compose --profile core up -d
+docker compose --profile full up -d
+```
+
+### Variables de entorno (`.env` para compose)
+
+Crea `.env` en la raíz del proyecto (mismo que para binario nativo):
+
+```bash
+cp .env.example .env
+# Edita con tus valores
+```
+
+**Variables usadas en `compose.yaml`**:
+| Variable | Default | Descripción |
+|----------|---------|-------------|
+| `NETWATCH_PORT` | 8085 | Puerto host mapeado a 8080 del contenedor |
+| `NETWATCH_LOG_LEVEL` | info | Log level |
+| `TELEGRAM_BOT_TOKEN` | — | **Requerido si `telegram.enabled: true`** |
+| `TELEGRAM_CHAT_ID` | — | **Requerido si `telegram.enabled: true`** |
+| `PROMETHEUS_PORT` | 9090 | Puerto Prometheus |
+| `GRAFANA_PORT` | 3000 | Puerto Grafana |
+| `GRAFANA_ADMIN_USER` | admin | User Grafana |
+| `GRAFANA_ADMIN_PASSWORD` | admin | Pass Grafana |
+| `ALERTMANAGER_PORT` | 9093 | Puerto Alertmanager |
+| `KAFKA_PORT` | 9092 | Puerto Kafka |
+| `KAFKA_UI_PORT` | 8081 | Puerto Kafka UI |
+
+> **Seguridad**: El `compose.yaml` usa `${VAR}` para inyectar secretos (no valores hardcodeados). Ver líneas 16, 22-25, 48, 78, 84-87, 108, 134, 170.
+
+### Volúmenes y persistencia
+
+| Volumen | Servicio | Contenido |
+|---------|----------|-----------|
+| `netwatch-data` | netwatch | `/data/netwatch.sqlite` (BD), `/data/migrations` |
+| `prometheus-data` | prometheus | `/prometheus` (TSDB) |
+| `grafana-data` | grafana | `/var/lib/grafana` (dashboards, users) |
+| `alertmanager-data` | alertmanager | `/alertmanager` (silences, config) |
+| `kafka-data` | kafka | `/var/lib/kafka/data` |
+
+**Configuración netwatch**: Se monta `./config.example.yaml` → `/data/netwatch.yaml:ro` (solo lectura). Para config custom, crea `netwatch.yaml` local y monta:
+```yaml
+volumes:
+  - ./netwatch.yaml:/data/netwatch.yaml:ro
+```
+
+### Red
+
+- Red bridge `netwatch-network` (driver bridge, nombre fijo).
+- Servicios se resuelven por nombre de contenedor (`netwatch`, `prometheus`, `grafana`, `alertmanager`, `kafka`).
+
+---
+
+## Comandos equivalentes CLI → Docker Compose
+
+| Acción | CLI nativo | Docker Compose |
+|--------|------------|----------------|
+| **Compilar imagen** | `cargo build --release` | `docker compose build netwatch` |
+| **Arrancar (core)** | `./target/release/netwatch` | `docker compose --profile core up -d` |
+| **Arrancar (full stack)** | N/A (múltiples procesos) | `docker compose --profile full up -d` |
+| **Ver logs** | `journalctl -u netwatch` / stdout | `docker compose logs -f netwatch` |
+| **Estado contenedor** | `systemctl status netwatch` | `docker compose ps` |
+| **Parar** | `Ctrl+C` / `systemctl stop` | `docker compose --profile core stop` |
+| **Parar y borrar** | N/A | `docker compose --profile core down` |
+| **Actualizar imagen** | `cargo build --release` + restart | `docker compose pull && docker compose --profile core up -d` |
+| **Ejecutar comando ad-hoc** | `netwatch monitor ping 1.2.3.4` | `docker compose run --rm netwatch monitor ping 1.2.3.4` |
+| **Shell en contenedor** | N/A | `docker compose exec netwatch sh` |
+| **Ver config renderizada** | `cat netwatch.yaml` | `docker compose config` (¡muestra secretos interpolados!) |
+| **Validar sintaxis compose** | N/A | `docker compose config -q` |
+
+### Detalles de comandos ad-hoc
+
+```bash
+# Discover local (requiere acceso a /sys, /proc del host — no funciona en contenedor aislado)
+docker compose run --rm --pid=host --net=host netwatch discover local
+
+# Monitor ping (requiere NET_RAW para ICMP)
+docker compose run --rm --cap-add=NET_RAW netwatch monitor ping 1.2.3.4
+
+# Monitor TCP (funciona sin caps extra)
+docker compose run --rm netwatch monitor tcp example.com 443
+
+# Capacity report
+docker compose run --rm netwatch capacity report --format json
+```
+
+> **Nota**: `discover local` en contenedor ve interfaces de red del **contenedor**, no del host, a menos que uses `--net=host --pid=host`.
+
+---
+
+## Configuración recomendada para producción
+
+### 1. Añadir `cap_add: NET_RAW` para ICMP
+
+```yaml
+# compose.yaml - servicio netwatch
+services:
+  netwatch:
+    # ...
+    cap_add:
+      - NET_RAW
+    # O alternativamente (menos seguro):
+    # network_mode: host
+```
+
+### 2. Bind seguro (no 0.0.0.0 expuesto directamente)
+
+El `compose.yaml` usa `0.0.0.0:8080` interno + mapeo `${NETWATCH_PORT:-8085}:8080`.
+- En producción: usa reverse proxy (Traefik, nginx) con TLS termination.
+- No expongas puerto 8080/8085 directamente a Internet sin auth + TLS.
+
+### 3. Secrets management
+
+- **No** uses `.env` en producción con Docker Swarm/K8s — usa `docker secret` o `external: true` en compose.
+- Para compose standalone: `.env` con permisos 600, fuera de repo.
+
+### 4. Resource limits (ya en compose.yaml)
+
+```yaml
+deploy:
+  resources:
+    limits:
+      cpus: '1'
+      memory: 512M
+    reservations:
+      cpus: '0.25'
+      memory: 128M
+```
+
+---
+
+## Validación de sintaxis (no ejecutado)
+
+```bash
+# Valida compose.yaml sin interpolar secretos
+docker compose config -q
+# Exit code 0 = OK, >0 = error
+```
+
+**Estado**: ❌ No verificado (Docker no disponible).
+
+---
+
+## Troubleshooting
+
+| Problema | Causa | Solución |
+|----------|-------|----------|
+| `ping: socket: Operation not permitted` | Falta `CAP_NET_RAW` | Añadir `cap_add: [NET_RAW]` en compose |
+| `netwatch.sqlite: database is locked` | Múltiples instancias mismo vol | Usar un solo replica; WAL mode ayuda pero no elimina |
+| `Connection refused` a prometheus/grafana | Servicio no levantado | `docker compose ps` ver salud; `depends_on` no garantiza readiness |
+| Config no recargada | No hot-reload | Reiniciar contenedor: `docker compose restart netwatch` |
+| Telegram no envía | Vars no inyectadas | Verificar `.env` y `compose.yaml` lines 24-25 |
+
+---
+
+## Resumen de verificaciones
+
+| Check | Estado |
+|-------|--------|
+| `docker compose config -q` | ❌ no verificado |
+| `docker compose build netwatch` | ❌ no verificado |
+| `docker compose --profile core up -d` | ❌ no verificado |
+| Healthcheck `/health` en contenedor | ❌ no verificado |
+| ICMP con `cap_add: NET_RAW` | ❌ no verificado |
+| Persistencia SQLite en volumen | ❌ no verificado |
+| Stack `full` (prometheus+grafana+alertmanager) | ❌ no verificado |
