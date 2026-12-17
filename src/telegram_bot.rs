@@ -18,6 +18,57 @@ use tracing::{debug, error, info, warn};
 
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 
+/// Sanitized error that never contains URLs with tokens
+#[derive(Debug)]
+struct SanitizedError(String);
+
+impl std::fmt::Display for SanitizedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SanitizedError {}
+
+/// Convert a reqwest error to a sanitized error without URL
+fn sanitize_reqwest_error(e: reqwest::Error) -> SanitizedError {
+    SanitizedError(e.without_url().to_string())
+}
+
+/// Convert any error to sanitized form - for non-reqwest errors, just use the message
+fn sanitize_any_error(e: &anyhow::Error) -> SanitizedError {
+    // Check if the error chain contains a reqwest error
+    let mut current: &dyn std::error::Error = e.as_ref();
+    loop {
+        if let Some(reqwest_err) = current.downcast_ref::<reqwest::Error>() {
+            // Use without_url() via owned conversion - we can't call it on a ref,
+            // so we use the string representation and sanitize via string replacement
+            // as a fallback (the token should not be in the error message unless it's in the URL)
+            return SanitizedError(sanitize_error_string(reqwest_err.to_string()));
+        }
+        if let Some(source) = current.source() {
+            current = source;
+        } else {
+            break;
+        }
+    }
+    // No reqwest error in chain, use the display message
+    SanitizedError(sanitize_error_string(e.to_string()))
+}
+
+/// Sanitize a string that might contain a bot token in URLs
+fn sanitize_error_string(s: String) -> String {
+    // Try to get the token from env to sanitize it
+    if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
+        if !token.is_empty() {
+            return s
+                .replace(&format!("bot{}", token), "bot<REDACTED>")
+                .replace(&token, "<REDACTED>");
+        }
+    }
+    s
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TelegramUser {
     id: i64,
@@ -306,7 +357,7 @@ impl TelegramBot {
         if let Err(e) = self.fetch_bot_username().await {
             warn!(
                 "telegram: failed to fetch bot username: {}",
-                sanitize_error(&e)
+                sanitize_any_error(&e)
             );
         }
 
@@ -333,13 +384,13 @@ impl TelegramBot {
                             for update in updates {
                                 offset = Some(update.update_id + 1);
                                 if let Err(e) = self.process_update(update).await {
-                                    error!("telegram: error processing update: {}", e);
+                                    error!("telegram: error processing update: {}", sanitize_any_error(&e));
                                 }
                             }
                         }
                         Err(e) => {
                             consecutive_errors += 1;
-                            let error_msg = sanitize_error(&e);
+                            let error_msg = sanitize_any_error(&e).to_string();
                             if error_msg.contains("409") || error_msg.contains("Conflict") {
                                 if !webhook_logged {
                                     error!("telegram: getUpdates failed with 409 Conflict - another process may be using the same token via webhook or getUpdates. Resolve by: 1) deleting the webhook with deleteWebhook, 2) stopping the other process, or 3) using a different token. Backing off for 60s.");
@@ -362,8 +413,10 @@ impl TelegramBot {
 
     async fn fetch_bot_username(&mut self) -> Result<()> {
         let url = format!("{}/bot{}/getMe", TELEGRAM_API_BASE, self.config.bot_token);
-        let resp = self.client.get(&url).send().await?;
-        let json: serde_json::Value = resp.json().await?;
+        let resp = self.client.get(&url).send().await
+            .map_err(sanitize_reqwest_error)?;
+        let json: serde_json::Value = resp.json().await
+            .map_err(sanitize_reqwest_error)?;
         if let Some(username) = json["result"]["username"].as_str() {
             self.bot_username = Some(username.to_string());
             debug!("telegram: bot username: @{}", username);
@@ -385,20 +438,19 @@ impl TelegramBot {
         }
         let url = reqwest::Url::parse_with_params(&url, &params)?;
 
-        let resp = self.client.get(url).send().await?;
+        let resp = self.client.get(url).send().await
+            .map_err(sanitize_reqwest_error)?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = resp.text().await
+            .map_err(sanitize_reqwest_error)?;
 
         if !status.is_success() {
-            anyhow::bail!("HTTP {}: {}", status, text);
+            return Err(SanitizedError(format!("HTTP {}", status)).into());
         }
 
         let parsed: GetUpdatesResponse = serde_json::from_str(&text)?;
         if !parsed.ok {
-            anyhow::bail!(
-                "Telegram API error: {}",
-                parsed.description.unwrap_or_default()
-            );
+            return Err(SanitizedError(format!("Telegram API error: {}", parsed.description.unwrap_or_default())).into());
         }
         Ok(parsed.result)
     }
@@ -476,19 +528,21 @@ impl TelegramBot {
         )
         .await;
 
+        // Whitelist of known commands for logging/metrics
+        const KNOWN_COMMANDS: &[&str] = &[
+            "start", "help", "status", "hosts", "interfaces", "routes",
+            "checks", "events", "incidents", "metrics",
+        ];
+        let log_cmd = if KNOWN_COMMANDS.contains(&cmd.as_str()) { cmd.as_str() } else { "unknown" };
+
         match result {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                error!("telegram: command /{} failed: {}", cmd, e);
-                let _ = self
-                    .send_message(
-                        chat_id,
-                        &format!("❌ Error: {}", html_escape(&e.to_string())),
-                    )
-                    .await;
+                error!("telegram: command /{} failed: {}", log_cmd, sanitize_any_error(&e));
+                let _ = self.send_message(chat_id, "❌ Error interno, revisa los logs").await;
             }
             Err(_) => {
-                error!("telegram: command /{} timed out", cmd);
+                error!("telegram: command /{} timed out", log_cmd);
                 let _ = self.send_message(chat_id, "⏱️ Command timed out").await;
             }
         }
@@ -525,7 +579,13 @@ impl TelegramBot {
     }
 
     async fn dispatch_command(&self, chat_id: i64, cmd: &str, args: &[String]) -> Result<()> {
-        self.metrics.commands_total.with_label_values(&[cmd]).inc();
+        // Use sanitized command name for metrics (whitelist + unknown)
+        const KNOWN_COMMANDS: &[&str] = &[
+            "start", "help", "status", "hosts", "interfaces", "routes",
+            "checks", "events", "incidents", "metrics",
+        ];
+        let metric_cmd = if KNOWN_COMMANDS.contains(&cmd) { cmd } else { "unknown" };
+        self.metrics.commands_total.with_label_values(&[metric_cmd]).inc();
 
         match cmd {
             "start" | "help" => self.cmd_help(chat_id).await,
@@ -562,11 +622,14 @@ impl TelegramBot {
             "{}/bot{}/sendMessage",
             TELEGRAM_API_BASE, self.config.bot_token
         );
-        let resp = self.client.post(&url).json(&req).send().await?;
+        let resp = self.client.post(&url).json(&req).send().await
+            .map_err(sanitize_reqwest_error)?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let _text = resp.text().await
+            .map_err(sanitize_reqwest_error)?;
         if !status.is_success() {
-            anyhow::bail!("Failed to send message: HTTP {} - {}", status, text);
+            // Don't include the response body which might contain sensitive info
+            return Err(SanitizedError(format!("Failed to send message: HTTP {}", status)).into());
         }
         Ok(())
     }
@@ -927,21 +990,4 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#x27;")
-}
-
-/// Sanitize error messages to avoid leaking tokens in URLs
-fn sanitize_error(e: &anyhow::Error) -> String {
-    let msg = e.to_string();
-    // Replace bot token pattern in URLs
-    msg.replace(
-        &format!(
-            "bot{}",
-            std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default()
-        ),
-        "bot<REDACTED>",
-    )
-    .replace(
-        &std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default(),
-        "<REDACTED>",
-    )
 }

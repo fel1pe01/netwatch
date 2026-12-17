@@ -11,6 +11,23 @@ use tracing::{error, info, warn};
 use crate::config::TelegramNotifierConfig;
 use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
 
+/// Sanitized error that never contains URLs with tokens
+#[derive(Debug)]
+struct SanitizedError(String);
+
+impl std::fmt::Display for SanitizedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SanitizedError {}
+
+/// Convert a reqwest error to a sanitized error without URL
+fn sanitize_reqwest_error(e: reqwest::Error) -> SanitizedError {
+    SanitizedError(e.without_url().to_string())
+}
+
 /// Telegram message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelegramMessage {
@@ -186,9 +203,11 @@ impl TelegramNotifier {
             .post(url)
             .json(message)
             .send()
-            .await?
+            .await
+            .map_err(sanitize_reqwest_error)?
             .json::<TelegramResponse>()
-            .await?;
+            .await
+            .map_err(sanitize_reqwest_error)?;
         Ok(response)
     }
 
