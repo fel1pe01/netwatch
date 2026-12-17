@@ -81,7 +81,10 @@ impl RateLimiter {
 
 impl TelegramNotifier {
     /// Create a new Telegram notifier using centralized config and notifier-specific settings
-    pub fn new(central_config: CentralTelegramConfig, notifier_config: TelegramNotifierConfig) -> Self {
+    pub fn new(
+        central_config: CentralTelegramConfig,
+        notifier_config: TelegramNotifierConfig,
+    ) -> Self {
         let client = Client::builder()
             .timeout(StdDuration::from_secs(notifier_config.timeout_seconds))
             .build()
@@ -300,8 +303,16 @@ impl NotificationManager {
         self.telegram = Some(Arc::new(notifier));
     }
 
+    pub fn telegram_notifier(&self) -> Option<Arc<TelegramNotifier>> {
+        self.telegram.clone()
+    }
+
     /// Initialize Telegram notifier from centralized config and notifier config
-    pub fn init_telegram(&mut self, central_config: CentralTelegramConfig, notifier_config: TelegramNotifierConfig) {
+    pub fn init_telegram(
+        &mut self,
+        central_config: CentralTelegramConfig,
+        notifier_config: TelegramNotifierConfig,
+    ) {
         if central_config.is_valid() && notifier_config.enabled {
             let notifier = TelegramNotifier::new(central_config, notifier_config);
             self.telegram = Some(Arc::new(notifier));

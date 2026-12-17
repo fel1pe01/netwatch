@@ -26,10 +26,11 @@ use netwatch::scheduler::Scheduler;
 use netwatch::service::ServiceStore;
 use netwatch::snmp::SnmpCollector;
 use netwatch::ssrf::SsrfState;
-use netwatch::telegram_config;
 use netwatch::storage::{
     prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
 };
+use netwatch::telegram_bot::TelegramBot;
+use netwatch::telegram_config;
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
 use serde_json::to_string;
@@ -39,6 +40,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 /// Netwatch CLI
 #[derive(Parser)]
@@ -381,8 +384,32 @@ async fn main() -> Result<()> {
     let notification_manager = Arc::new(notification_manager);
 
     // Initialize incident store and engine
-    let incident_store = IncidentStore::new(storage.pool.clone());
-    let incident_engine = IncidentEngine::new(incident_store, event_bus.subscribe(), 300)
+    let incident_store = Arc::new(IncidentStore::new(storage.pool.clone()));
+
+    // Initialize app_metrics early for Telegram bot
+    let app_metrics = Arc::new(AppMetrics::new());
+
+    // Initialize Telegram bot for commands
+    let bot_shutdown = CancellationToken::new();
+    let telegram_bot = if config.telegram_bot.commands_enabled
+        && !config.telegram_bot.bot_token.is_empty()
+        && !config.telegram_bot.chat_id.is_empty()
+    {
+        Some(TelegramBot::new(
+            storage.clone(),
+            incident_store.clone(),
+            app_metrics.clone(),
+            config.telegram_bot.clone(),
+            bot_shutdown.clone(),
+        )?)
+    } else {
+        if config.telegram_bot.commands_enabled {
+            warn!("telegram_bot: commands_enabled=true but TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; bot will not start");
+        }
+        None
+    };
+
+    let incident_engine = IncidentEngine::new(incident_store.clone(), event_bus.subscribe(), 300)
         .with_topology_store(topology_store.clone())
         .with_notification_manager(notification_manager.clone());
 
@@ -615,8 +642,21 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Start Telegram bot in background
+    let telegram_bot_handle = if let Some(mut bot) = telegram_bot {
+        let handle = tokio::spawn(async move {
+            if let Err(e) = bot.run().await {
+                tracing::error!("Telegram bot error: {}", e);
+            }
+        });
+        Some(handle)
+    } else {
+        None
+    };
+
     // Set up graceful shutdown
     let check_result_tx_shutdown = check_result_tx.clone();
+    let bot_shutdown_signal = bot_shutdown.clone();
     let shutdown_signal = async move {
         signal::ctrl_c()
             .await
@@ -626,6 +666,8 @@ async fn main() -> Result<()> {
         let _ = check_result_tx_shutdown
             .send(CheckResultMessage::Shutdown)
             .await;
+        // Cancel Telegram bot
+        bot_shutdown_signal.cancel();
         // Give scheduler time to finish current jobs
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     };
@@ -639,7 +681,6 @@ async fn main() -> Result<()> {
     // Start HTTP server
     let addr: SocketAddr = config.agent.listen.parse()?;
 
-    let app_metrics = AppMetrics::new();
     let uptime = app_metrics.uptime.clone();
     let start_time = app_metrics.start_time;
 
@@ -689,6 +730,10 @@ async fn main() -> Result<()> {
     incident_engine_handle.abort();
     // Wait for check result writer to finish
     let _ = check_result_writer_handle.await;
+    // Wait for Telegram bot to finish (with timeout)
+    if let Some(handle) = telegram_bot_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    }
 
     Ok(())
 }

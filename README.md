@@ -72,7 +72,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for detailed phases, dependencies, and ac
 | Capacity API | ⚠️ Implemented (no tests) | `/api/v1/capacity/report` endpoint (CLI + API); markdown/JSON reports |
 | Synthetic check per-phase metrics | ⚠️ Implemented (no tests) | `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` histograms with `target` label |
 | Scheduler metrics | ⚠️ Implemented (no tests) | `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total` exposed via Prometheus |
-| Test suite | ✅ 196 tests passing | Unit, integration, CLI, HTTP, metrics cardinality, drift, anomaly, capacity, incident, root cause, default config, persistence, inventory endpoints, discovery persist — **re-verified 2026-11-22** |
+| Test suite | ✅ 204 tests passing | Unit, integration, CLI, HTTP, metrics cardinality, drift, anomaly, capacity, incident, root cause, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier — **re-verified 2026-12-17** |
 | E2E smoke test | ✅ 44 passed, 4 not implemented | `scripts/e2e_smoke.sh` — **re-verified 2026-11-22** (placeholder endpoints marked NOT IMPLEMENTED) |
 
 **Key limitations:** TLS NOT implemented (server refuses to start if TLS configured — fail-closed), authentication enabled by default (binds 127.0.0.1:8080 by default — secure by default), Linux-only discovery, ICMP requires `ping` binary, no config hot-reload, SNMP collector placeholder, no detector registry, no false positive tracking, no confidence intervals for capacity projections, no exponential fit for capacity, no symptom grouping for root cause. **Docker/Compose stack validation pending — Docker not available in CI environment.**

@@ -187,8 +187,8 @@ async fn test_incident_deduplication() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     // Emit CheckFailed event
     let event = create_test_event("device-1", EventType::CheckFailed);
@@ -221,8 +221,8 @@ async fn test_incident_auto_resolve() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     // Emit CheckFailed
     let event = create_test_event("device-1", EventType::CheckFailed);
@@ -256,8 +256,8 @@ async fn test_incident_cooldown() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300); // 5 min cooldown
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300); // 5 min cooldown
 
     // First event
     let event = create_test_event("device-1", EventType::CheckFailed);
@@ -278,8 +278,8 @@ async fn test_incident_silence() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     // Create incident
     let event = create_test_event("device-1", EventType::CheckFailed);
@@ -311,8 +311,8 @@ async fn test_multiple_incidents_different_entities() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     // Create incidents for different devices
     for i in 1..=3 {
@@ -338,8 +338,8 @@ async fn test_anomaly_detected_creates_incident() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     // Emit AnomalyDetected event
     let mut event = Event::new(
@@ -485,8 +485,8 @@ async fn test_incident_correlation_id() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     // Emit events with same correlation_id
     let mut event1 = create_test_event("device-1", EventType::CheckFailed);
@@ -515,8 +515,8 @@ async fn test_threshold_breached_creates_incident() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let event_bus = Arc::new(EventBus::new());
     let receiver = event_bus.subscribe();
-    let store = IncidentStore::new(storage.pool.clone());
-    let mut engine = IncidentEngine::new(store, receiver, 300);
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), receiver, 300);
 
     let mut event = Event::new(
         EventType::ThresholdBreached,

@@ -126,7 +126,7 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 196 tests (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist)
+- **Unit/integration**: `cargo test` — 204 tests (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
 - **E2E smoke**: `./scripts/e2e_smoke.sh` — 48 checks against release binary (5 CLI, 13 HTTP, 10 metrics, 4 placeholder endpoints, 1 invalid content-type, 15 metrics); 44 PASS, 0 FAIL, 4 NOT IMPLEMENTED
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync

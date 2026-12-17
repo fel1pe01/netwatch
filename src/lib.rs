@@ -50,6 +50,8 @@ pub mod ssrf;
 pub mod state_tracker;
 #[path = "storage.rs"]
 pub mod storage;
+#[path = "telegram_bot.rs"]
+pub mod telegram_bot;
 #[path = "telegram_config.rs"]
 pub mod telegram_config;
 #[path = "tls.rs"]

@@ -506,6 +506,20 @@ impl IncidentStore {
         rows.into_iter().map(|r| r.to_incident()).collect()
     }
 
+    pub async fn list_all(&self, limit: u32, offset: u32) -> Result<Vec<Incident>, IncidentError> {
+        let limit = limit.clamp(1, 500) as i64;
+        let offset = offset as i64;
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(|r| r.to_incident()).collect()
+    }
+
     pub async fn find_by_hypothesis_id(
         &self,
         hypothesis_id: &str,
@@ -545,7 +559,7 @@ pub async fn confirm_root_cause(
 
 /// Incident Engine - consumes events from EventBus and manages incident lifecycle
 pub struct IncidentEngine {
-    pub store: IncidentStore,
+    pub store: Arc<IncidentStore>,
     event_bus: broadcast::Receiver<crate::events::Event>,
     cooldown_seconds: u64,
     topology_store: Option<Arc<TopologyStore>>,
@@ -554,7 +568,7 @@ pub struct IncidentEngine {
 
 impl IncidentEngine {
     pub fn new(
-        store: IncidentStore,
+        store: Arc<IncidentStore>,
         event_bus: broadcast::Receiver<crate::events::Event>,
         cooldown_seconds: u64,
     ) -> Self {
@@ -568,7 +582,10 @@ impl IncidentEngine {
     }
 
     /// Set notification manager for sending Telegram notifications
-    pub fn with_notification_manager(mut self, notification_manager: Arc<NotificationManager>) -> Self {
+    pub fn with_notification_manager(
+        mut self,
+        notification_manager: Arc<NotificationManager>,
+    ) -> Self {
         self.notification_manager = Some(notification_manager);
         self
     }
@@ -689,7 +706,10 @@ impl IncidentEngine {
         if let Some(ref nm) = self.notification_manager {
             let notification = self.incident_to_notification(&incident);
             if let Err(e) = nm.notify_incident_opened(&notification).await {
-                tracing::error!("Failed to send Telegram notification for incident opened: {}", e);
+                tracing::error!(
+                    "Failed to send Telegram notification for incident opened: {}",
+                    e
+                );
             }
         }
 
@@ -714,7 +734,10 @@ impl IncidentEngine {
                 if let Some(ref nm) = self.notification_manager {
                     let notification = self.incident_to_notification(&existing);
                     if let Err(e) = nm.notify_incident_resolved(&notification).await {
-                        tracing::error!("Failed to send Telegram notification for incident resolved: {}", e);
+                        tracing::error!(
+                            "Failed to send Telegram notification for incident resolved: {}",
+                            e
+                        );
                     }
                 }
             }
@@ -725,7 +748,9 @@ impl IncidentEngine {
     /// Convert an Incident to an IncidentNotification for Telegram
     fn incident_to_notification(&self, incident: &Incident) -> IncidentNotification {
         // Extract protocol from evidence if available
-        let protocol = incident.evidence.first()
+        let protocol = incident
+            .evidence
+            .first()
             .and_then(|e| e.get("protocol"))
             .and_then(|p| p.as_str())
             .unwrap_or("unknown")
@@ -741,23 +766,27 @@ impl IncidentEngine {
             description: incident.description.clone(),
             timestamp: incident.created_at,
             acknowledged_by: incident.acknowledged_by.clone(),
-            acknowledged_reason: incident.transitions.iter()
+            acknowledged_reason: incident
+                .transitions
+                .iter()
                 .find(|t| t.to == IncidentState::Acknowledged)
-                .map(|t| t.reason.clone())
-                .flatten(),
+                .and_then(|t| t.reason.clone()),
             resolved_by: incident.resolved_by.clone(),
-            resolved_reason: incident.transitions.iter()
+            resolved_reason: incident
+                .transitions
+                .iter()
                 .find(|t| t.to == IncidentState::Resolved)
-                .map(|t| t.reason.clone())
-                .flatten(),
-            closed_by: incident.transitions.iter()
+                .and_then(|t| t.reason.clone()),
+            closed_by: incident
+                .transitions
+                .iter()
                 .find(|t| t.to == IncidentState::Closed)
-                .map(|t| t.actor.clone())
-                .flatten(),
-            closed_reason: incident.transitions.iter()
+                .and_then(|t| t.actor.clone()),
+            closed_reason: incident
+                .transitions
+                .iter()
                 .find(|t| t.to == IncidentState::Closed)
-                .map(|t| t.reason.clone())
-                .flatten(),
+                .and_then(|t| t.reason.clone()),
         }
     }
 

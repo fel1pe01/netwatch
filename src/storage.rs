@@ -75,6 +75,12 @@ impl Storage {
         Ok(())
     }
 
+    /// Test database connectivity
+    pub async fn connect_test(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Persist a health check observation
     pub async fn insert_observation(&self, obs: &Observation) -> Result<()> {
         sqlx::query(
@@ -1267,21 +1273,21 @@ pub struct RouteRow {
 }
 
 #[derive(FromRow)]
-struct CheckResultRow {
-    id: String,
-    entity_id: String,
-    entity_type: String,
-    target: String,
-    protocol: String,
-    success: bool,
-    latency_ms: Option<i64>,
-    error: Option<String>,
-    consecutive_failures: i64,
-    consecutive_successes: i64,
-    last_state_change: bool,
-    previous_state: Option<bool>,
-    observed_at: String,
-    created_at: String,
+pub struct CheckResultRow {
+    pub id: String,
+    pub entity_id: String,
+    pub entity_type: String,
+    pub target: String,
+    pub protocol: String,
+    pub success: bool,
+    pub latency_ms: Option<i64>,
+    pub error: Option<String>,
+    pub consecutive_failures: i64,
+    pub consecutive_successes: i64,
+    pub last_state_change: bool,
+    pub previous_state: Option<bool>,
+    pub observed_at: String,
+    pub created_at: String,
 }
 
 impl CheckResultRow {

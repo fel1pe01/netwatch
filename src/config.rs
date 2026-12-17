@@ -120,6 +120,74 @@ impl Default for TelegramNotifierConfig {
     }
 }
 
+/// Telegram bot configuration for command handling (separate from notifier)
+/// Credentials are read from environment variables
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TelegramBotConfig {
+    #[serde(default)]
+    pub commands_enabled: bool,
+    #[serde(default = "default_polling_timeout")]
+    pub polling_timeout_seconds: u64,
+    #[serde(default = "default_per_user_rate_limit")]
+    pub per_user_rate_limit: u32,
+    #[serde(default = "default_per_chat_rate_limit")]
+    pub per_chat_rate_limit: u32,
+    #[serde(default = "default_max_rows")]
+    pub max_rows: u32,
+    #[serde(default = "default_command_timeout")]
+    pub command_timeout_seconds: u64,
+    #[serde(default = "default_max_concurrent_commands")]
+    pub max_concurrent_commands: u32,
+    // Credentials from env
+    #[serde(skip)]
+    pub bot_token: String,
+    #[serde(skip)]
+    pub chat_id: String,
+    #[serde(skip)]
+    pub allowed_user_ids: Option<String>,
+}
+
+fn default_polling_timeout() -> u64 {
+    30
+}
+
+fn default_per_user_rate_limit() -> u32 {
+    20
+}
+
+fn default_per_chat_rate_limit() -> u32 {
+    20
+}
+
+fn default_max_rows() -> u32 {
+    50
+}
+
+fn default_command_timeout() -> u64 {
+    5
+}
+
+fn default_max_concurrent_commands() -> u32 {
+    3
+}
+
+impl Default for TelegramBotConfig {
+    fn default() -> Self {
+        Self {
+            commands_enabled: false,
+            polling_timeout_seconds: 30,
+            per_user_rate_limit: 20,
+            per_chat_rate_limit: 20,
+            max_rows: 50,
+            command_timeout_seconds: 5,
+            max_concurrent_commands: 3,
+            bot_token: String::new(),
+            chat_id: String::new(),
+            allowed_user_ids: None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyntheticChecksConfig {
     pub enabled: Option<bool>,
@@ -302,6 +370,7 @@ pub struct Config {
     pub alert: AlertConfig,
     pub synthetic_checks: SyntheticChecksConfig,
     pub telegram: TelegramNotifierConfig,
+    pub telegram_bot: TelegramBotConfig,
     pub auth: AuthConfig,
     pub tls: TlsConfig,
     pub ssrf: SsrfConfig,
@@ -351,6 +420,7 @@ impl Default for Config {
                 checks: vec![],
             },
             telegram: TelegramNotifierConfig::default(),
+            telegram_bot: TelegramBotConfig::default(),
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
             ssrf: SsrfConfig::default(),
@@ -382,6 +452,17 @@ impl Config {
         }
         if let Ok(listen) = std::env::var("NETWATCH_LISTEN") {
             cfg.agent.listen = listen;
+        }
+
+        // Telegram bot credentials (never from YAML)
+        if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
+            cfg.telegram_bot.bot_token = token;
+        }
+        if let Ok(chat_id) = std::env::var("TELEGRAM_CHAT_ID") {
+            cfg.telegram_bot.chat_id = chat_id;
+        }
+        if let Ok(allowed) = std::env::var("TELEGRAM_ALLOWED_USER_IDS") {
+            cfg.telegram_bot.allowed_user_ids = Some(allowed);
         }
 
         Ok(cfg)
