@@ -91,8 +91,10 @@ Dockerfile             # Multi-stage, non-root, healthcheck
 4. **Add/update tests** with every behavioral change.
 5. **Update docs** (`docs/*.md`, `README.md`, `AUDIT_FINAL_REPORT.md`) if real state changes.
 6. Informe de cierre: debe construirse pegando la salida LITERAL de `git show --stat HEAD`, `ls tests/` y el total de tests medido. Prohibido mencionar archivos, tests o cifras que no aparezcan en esa salida. Si un archivo o endpoint no existe, se dice que no existe.
-7. **Never mark "done"** in docs unless connected, tested, and verified.
-8. **Pre-push**: run `./scripts/check.sh` (or `--skip-docker` on WSL without Docker Desktop).
+7. Informe de cierre: copia la salida literal de los comandos; nunca escribas hashes, totales ni listados de memoria.
+8. No des por cerrado un sub-paso con `git status --short` distinto de vacío.
+9. **Never mark "done"** in docs unless connected, tested, and verified.
+10. **Pre-push**: run `./scripts/check.sh` (or `--skip-docker` on WSL without Docker Desktop).
 
 ---
 

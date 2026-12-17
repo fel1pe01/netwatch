@@ -21,6 +21,8 @@ services:
       - NETWATCH_STORAGE_PATH=/data/netwatch.sqlite
       - NETWATCH_LOG_LEVEL=${NETWATCH_LOG_LEVEL:-info}
       - NETWATCH_LISTEN=0.0.0.0:8080
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
       interval: 30s
