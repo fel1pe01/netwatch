@@ -8,6 +8,7 @@ use crate::storage::{
 };
 use anyhow::{Context, Result};
 use dashmap::DashMap;
+use once_cell::sync::OnceCell;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -16,11 +17,11 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+pub const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 
 /// Sanitized error that never contains URLs with tokens
 #[derive(Debug)]
-struct SanitizedError(String);
+pub struct SanitizedError(pub String);
 
 impl std::fmt::Display for SanitizedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -31,12 +32,12 @@ impl std::fmt::Display for SanitizedError {
 impl std::error::Error for SanitizedError {}
 
 /// Convert a reqwest error to a sanitized error without URL
-fn sanitize_reqwest_error(e: reqwest::Error) -> SanitizedError {
+pub fn sanitize_reqwest_error(e: reqwest::Error) -> SanitizedError {
     SanitizedError(e.without_url().to_string())
 }
 
 /// Convert any error to sanitized form - for non-reqwest errors, just use the message
-fn sanitize_any_error(e: &anyhow::Error) -> SanitizedError {
+pub fn sanitize_any_error(e: &anyhow::Error) -> SanitizedError {
     // Check if the error chain contains a reqwest error
     let mut current: &dyn std::error::Error = e.as_ref();
     loop {
@@ -57,7 +58,7 @@ fn sanitize_any_error(e: &anyhow::Error) -> SanitizedError {
 }
 
 /// Sanitize a string that might contain a bot token in URLs
-fn sanitize_error_string(s: String) -> String {
+pub fn sanitize_error_string(s: String) -> String {
     // Try to get the token from env to sanitize it
     if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
         if !token.is_empty() {
@@ -184,7 +185,7 @@ impl TokenBucket {
     }
 }
 
-struct RateLimiter {
+pub struct RateLimiter {
     per_user: DashMap<i64, TokenBucket>,
     per_chat: TokenBucket,
     max_per_user_per_minute: u32,
@@ -193,7 +194,7 @@ struct RateLimiter {
 }
 
 impl RateLimiter {
-    fn new(max_per_user_per_minute: u32, max_per_chat_per_minute: u32) -> Self {
+    pub fn new(max_per_user_per_minute: u32, max_per_chat_per_minute: u32) -> Self {
         Self {
             per_user: DashMap::new(),
             per_chat: TokenBucket::new(max_per_chat_per_minute, max_per_chat_per_minute),
@@ -202,14 +203,14 @@ impl RateLimiter {
         }
     }
 
-    fn check_user(&self, user_id: i64) -> bool {
+    pub fn check_user(&self, user_id: i64) -> bool {
         let bucket = self.per_user.entry(user_id).or_insert_with(|| {
             TokenBucket::new(self.max_per_user_per_minute, self.max_per_user_per_minute)
         });
         bucket.try_take(1)
     }
 
-    fn check_chat(&self) -> bool {
+    pub fn check_chat(&self) -> bool {
         self.per_chat.try_take(1)
     }
 }
@@ -222,16 +223,27 @@ struct CommandMetrics {
 
 impl CommandMetrics {
     fn new() -> Result<Self> {
-        let auth_denied = prometheus::register_int_counter!(
-            "telegram_auth_denied_total",
-            "Total number of unauthorized command attempts"
-        )?;
+        static AUTH_DENIED: OnceCell<prometheus::IntCounter> = OnceCell::new();
+        static COMMANDS_TOTAL: OnceCell<prometheus::IntCounterVec> = OnceCell::new();
 
-        let commands_total = prometheus::register_int_counter_vec!(
-            "telegram_commands_total",
-            "Total number of commands processed by command name",
-            &["command"]
-        )?;
+        let auth_denied = AUTH_DENIED
+            .get_or_try_init(|| {
+                prometheus::register_int_counter!(
+                    "telegram_auth_denied_total",
+                    "Total number of unauthorized command attempts"
+                )
+            })?
+            .clone();
+
+        let commands_total = COMMANDS_TOTAL
+            .get_or_try_init(|| {
+                prometheus::register_int_counter_vec!(
+                    "telegram_commands_total",
+                    "Total number of commands processed by command name",
+                    &["command"]
+                )
+            })?
+            .clone();
 
         Ok(Self {
             auth_denied,
@@ -253,11 +265,11 @@ pub struct TelegramBot {
     config: TelegramBotConfig,
     client: Client,
     shutdown: CancellationToken,
-    rate_limiter: Arc<RateLimiter>,
+    pub rate_limiter: Arc<RateLimiter>,
     command_semaphore: Arc<Semaphore>,
     metrics: CommandMetrics,
-    allowed_user_ids: Vec<i64>,
-    target_chat_id: i64,
+    pub allowed_user_ids: Vec<i64>,
+    pub target_chat_id: i64,
     bot_username: Option<String>,
 }
 
@@ -413,10 +425,13 @@ impl TelegramBot {
 
     async fn fetch_bot_username(&mut self) -> Result<()> {
         let url = format!("{}/bot{}/getMe", TELEGRAM_API_BASE, self.config.bot_token);
-        let resp = self.client.get(&url).send().await
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
             .map_err(sanitize_reqwest_error)?;
-        let json: serde_json::Value = resp.json().await
-            .map_err(sanitize_reqwest_error)?;
+        let json: serde_json::Value = resp.json().await.map_err(sanitize_reqwest_error)?;
         if let Some(username) = json["result"]["username"].as_str() {
             self.bot_username = Some(username.to_string());
             debug!("telegram: bot username: @{}", username);
@@ -438,11 +453,14 @@ impl TelegramBot {
         }
         let url = reqwest::Url::parse_with_params(&url, &params)?;
 
-        let resp = self.client.get(url).send().await
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
             .map_err(sanitize_reqwest_error)?;
         let status = resp.status();
-        let text = resp.text().await
-            .map_err(sanitize_reqwest_error)?;
+        let text = resp.text().await.map_err(sanitize_reqwest_error)?;
 
         if !status.is_success() {
             return Err(SanitizedError(format!("HTTP {}", status)).into());
@@ -450,7 +468,11 @@ impl TelegramBot {
 
         let parsed: GetUpdatesResponse = serde_json::from_str(&text)?;
         if !parsed.ok {
-            return Err(SanitizedError(format!("Telegram API error: {}", parsed.description.unwrap_or_default())).into());
+            return Err(SanitizedError(format!(
+                "Telegram API error: {}",
+                parsed.description.unwrap_or_default()
+            ))
+            .into());
         }
         Ok(parsed.result)
     }
@@ -530,16 +552,34 @@ impl TelegramBot {
 
         // Whitelist of known commands for logging/metrics
         const KNOWN_COMMANDS: &[&str] = &[
-            "start", "help", "status", "hosts", "interfaces", "routes",
-            "checks", "events", "incidents", "metrics",
+            "start",
+            "help",
+            "status",
+            "hosts",
+            "interfaces",
+            "routes",
+            "checks",
+            "events",
+            "incidents",
+            "metrics",
         ];
-        let log_cmd = if KNOWN_COMMANDS.contains(&cmd.as_str()) { cmd.as_str() } else { "unknown" };
+        let log_cmd = if KNOWN_COMMANDS.contains(&cmd.as_str()) {
+            cmd.as_str()
+        } else {
+            "unknown"
+        };
 
         match result {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                error!("telegram: command /{} failed: {}", log_cmd, sanitize_any_error(&e));
-                let _ = self.send_message(chat_id, "❌ Error interno, revisa los logs").await;
+                error!(
+                    "telegram: command /{} failed: {}",
+                    log_cmd,
+                    sanitize_any_error(&e)
+                );
+                let _ = self
+                    .send_message(chat_id, "❌ Error interno, revisa los logs")
+                    .await;
             }
             Err(_) => {
                 error!("telegram: command /{} timed out", log_cmd);
@@ -550,7 +590,7 @@ impl TelegramBot {
         Ok(())
     }
 
-    fn parse_command(text: &str, bot_username: Option<&str>) -> (Option<String>, Vec<String>) {
+    pub fn parse_command(text: &str, bot_username: Option<&str>) -> (Option<String>, Vec<String>) {
         let text = text.trim();
         if !text.starts_with('/') {
             return (None, Vec::new());
@@ -581,11 +621,26 @@ impl TelegramBot {
     async fn dispatch_command(&self, chat_id: i64, cmd: &str, args: &[String]) -> Result<()> {
         // Use sanitized command name for metrics (whitelist + unknown)
         const KNOWN_COMMANDS: &[&str] = &[
-            "start", "help", "status", "hosts", "interfaces", "routes",
-            "checks", "events", "incidents", "metrics",
+            "start",
+            "help",
+            "status",
+            "hosts",
+            "interfaces",
+            "routes",
+            "checks",
+            "events",
+            "incidents",
+            "metrics",
         ];
-        let metric_cmd = if KNOWN_COMMANDS.contains(&cmd) { cmd } else { "unknown" };
-        self.metrics.commands_total.with_label_values(&[metric_cmd]).inc();
+        let metric_cmd = if KNOWN_COMMANDS.contains(&cmd) {
+            cmd
+        } else {
+            "unknown"
+        };
+        self.metrics
+            .commands_total
+            .with_label_values(&[metric_cmd])
+            .inc();
 
         match cmd {
             "start" | "help" => self.cmd_help(chat_id).await,
@@ -622,11 +677,15 @@ impl TelegramBot {
             "{}/bot{}/sendMessage",
             TELEGRAM_API_BASE, self.config.bot_token
         );
-        let resp = self.client.post(&url).json(&req).send().await
+        let resp = self
+            .client
+            .post(&url)
+            .json(&req)
+            .send()
+            .await
             .map_err(sanitize_reqwest_error)?;
         let status = resp.status();
-        let _text = resp.text().await
-            .map_err(sanitize_reqwest_error)?;
+        let _text = resp.text().await.map_err(sanitize_reqwest_error)?;
         if !status.is_success() {
             // Don't include the response body which might contain sensitive info
             return Err(SanitizedError(format!("Failed to send message: HTTP {}", status)).into());
@@ -634,7 +693,7 @@ impl TelegramBot {
         Ok(())
     }
 
-    fn truncate_html(text: &str, max_len: usize) -> String {
+    pub fn truncate_html(text: &str, max_len: usize) -> String {
         if text.len() <= max_len {
             return text.to_string();
         }
@@ -897,7 +956,7 @@ impl TelegramBot {
 
     // --- Helpers ---
 
-    fn parse_limit(args: &[String], idx: usize, max: u32) -> Result<u32> {
+    pub fn parse_limit(args: &[String], idx: usize, max: u32) -> Result<u32> {
         args.get(idx)
             .and_then(|s| s.parse::<u32>().ok())
             .map(|v| v.clamp(1, max))
@@ -984,7 +1043,7 @@ impl TelegramBot {
     }
 }
 
-fn html_escape(s: &str) -> String {
+pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
