@@ -48,7 +48,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Scheduler persists every check result to `observations` table
 - [x] Availability % matches formula: `successful_checks / total_checks` per window
 - [x] p50/p95/p99 computed via `percentile_cont` or equivalent on raw latency_ms (`Storage::compute_percentile`)
-- [ ] Packet loss & jitter measurement
+- [~] Packet loss & jitter measurement: ad-hoc burst via `netwatch monitor ping --count N` and `POST /api/v1/monitor/ping {"count": N}` (parser unit-tested, loopback verified); **scheduled checks do not persist loss/jitter, so SLO reports do not include them**
 - [x] Error budget: `consumed = (1 - availability) / (1 - target)` (standard SRE form; the older `1 - actual/target` formula was dropped because it is not a budget ratio) — `src/slo.rs`, `GET /api/v1/slo`
 - [x] Burn rate alert fires when budget consumed faster than threshold (`slo.objectives` config, `SloMonitor` emits `ThresholdBreached`/`ThresholdRecovered`; thresholds are fixed at 14.4 / 6)
 - [x] Planned maintenance windows exclude checks from SLO math (`exclude_maintenance`, default true; cancelled silences only count until cancellation)
@@ -85,7 +85,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Diff between snapshots shows added/removed devices and edges
 - [x] Visual state derived from: device check + gateway dependency (if gateway down → dependent devices "degraded" not "offline")
 - [x] Service nodes with DependsOn edges to devices (for service dependency tracking)
-- [ ] Integration test: known topology fixture → export matches expected Mermaid
+- [x] Integration test: known topology fixture → export matches expected Mermaid and DOT (`tests/topology_export_tests.rs`, golden strings; ids are sanitised and labels quoted. The output was **not** rendered by a Mermaid parser here)
 - [ ] Incremental discovery (not full rebuild)
 
 ### Risks
@@ -209,6 +209,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Phase:** P5
 **Dependencies:** Objective 5 (SNMP interface counters), optional NetFlow/sFlow collector
 
+> **Status 2026-12-18:** only the SNMP-based ranking exists. NetFlow/sFlow/IPFIX ingestion, protocol breakdown, scan detectors and PCAP capture are **not implemented** and need an external collector or privileges that were out of scope.
+
 ### Required Features
 - Top talkers by interface/device (bytes, packets, flows)
 - Protocol/service breakdown (from NetFlow/sFlow/IPFIX if available)
@@ -221,7 +223,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Deterministic detectors first; ML optional, bounded cost/latency
 
 ### Acceptance Criteria
-- [ ] SNMP-based interface ranking works without external collectors
+- [x] SNMP-based interface ranking works without external collectors (`GET /api/v1/traffic/top`: avg / peak / p95 / volume per interface; `tests/traffic_tests.rs`)
 - [ ] NetFlow ingestion (if enabled) populates protocol/service stats
 - [ ] PCAP capture requires explicit CLI/API call with TTL/size limits
 - [ ] Scan detector: evidence = flow records, threshold = new destinations/min
@@ -294,8 +296,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] GitHub Actions workflow blocks PR on any failed check
-- [ ] Release workflow publishes to GHCR with `vX.Y.Z`, `sha-<short>`, `latest` (semver only for releases)
-- [ ] SBOM attached to release
+- [~] Release workflow publishes to GHCR with `X.Y.Z`, `X.Y`, `sha-<short>`, `latest` (`.github/workflows/release.yml`, multi-arch, keyless cosign signature) — **written but never run**
+- [~] SBOM (SPDX via syft/anchore) attached to the release and attested to the image — same workflow, **never run**
 - [ ] Load test: 1000 concurrent checks, <100ms p99 API latency, <500MB RSS
 - [ ] Resilience test: kill DB → scheduler pauses, resumes on recovery; no data loss
 - [ ] `cargo audit` / `cargo deny` clean on main
@@ -410,7 +412,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Checks still execute and persist observations during silence (a silence only affects `IncidentEngine`; the scheduler and persistence are untouched)
 - [x] Silence expiry → alerts resume if condition persists (within ~5 s; deferred events are persisted and survive a restart)
 - [x] Audit log: who created silence, when, for what, expiry (`silences` table, cancel keeps the row)
-- [ ] Recurring calendars; matching by subnet/tag; alert on forgotten silences (only a 30-day maximum window is enforced)
+- [x] Recurring weekly calendars (UTC) and alert on forgotten one-off silences (`netwatch_silences_stale` + `NetwatchStaleSilence`)
+- [ ] Matching by subnet/tag; calendars in other time zones; monthly recurrence
 
 ### Risks
 - Forgotten silences: alert on silences older than N days
@@ -474,9 +477,9 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Scheduler integration complete (runs at configured interval)
 
 ### Gaps Remaining
-- [ ] Confidence intervals for time-to-saturation (config `confidence_level` stored but not used for intervals)
+- [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error; the older latency-based planner still has no intervals and its `confidence_level` config is unused)
 - [ ] Exponential fit alternative to linear regression
-- [ ] SNMP utilization data (interface, CPU, memory) — blocked on Objective 5
+- [~] SNMP utilization data: interface utilization trends done; CPU/memory are only stored as latest values (no history), so no CPU/memory trend
 
 ### Risks
 - Non-linear growth (step changes): detect and segment

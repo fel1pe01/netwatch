@@ -80,8 +80,16 @@ enum DiscoverKind {
 }
 #[derive(Subcommand)]
 enum MonitorKind {
-    Ping { target: String },
-    Tcp { host: String, port: u16 },
+    Ping {
+        target: String,
+        /// Send 2-20 echo requests and report packet loss and jitter
+        #[arg(long)]
+        count: Option<u32>,
+    },
+    Tcp {
+        host: String,
+        port: u16,
+    },
 }
 #[derive(Subcommand)]
 enum IncidentKind {
@@ -244,7 +252,10 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(NetwatchCommand::Monitor { kind }) => {
             match kind {
-                MonitorKind::Ping { target } => {
+                MonitorKind::Ping { target, count } => {
+                    if count.is_some_and(|c| !(2..=20).contains(&c)) {
+                        anyhow::bail!("--count must be between 2 and 20");
+                    }
                     let res = ping(&target, 2000)
                         .await
                         .unwrap_or_else(|e| HealthCheckResult {
@@ -272,7 +283,18 @@ async fn main() -> Result<()> {
                             .with_label_values(&[proto])
                             .observe(latency_seconds);
                     }
-                    println!("{}", to_string(&res)?);
+                    let mut body = serde_json::to_value(&res)?;
+                    if let Some(count) = count {
+                        match netwatch::monitoring::icmp::ping_quality(None, &target, count, 2000)
+                            .await
+                        {
+                            Ok(q) => body["quality"] = serde_json::to_value(q)?,
+                            Err(e) => {
+                                body["quality_error"] = serde_json::Value::String(e.to_string())
+                            }
+                        }
+                    }
+                    println!("{}", to_string(&body)?);
                 }
                 MonitorKind::Tcp { host, port } => {
                     let res =

@@ -250,7 +250,8 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 |--------|--------|-------------|---------|
 | `netwatch_incidents` | `state` | Incidents by lifecycle state | Operations dashboard |
 | `netwatch_incidents_open` | `severity` | Open + acknowledged incidents | `NetwatchOpenIncidents`, `NetwatchCriticalIncident` |
-| `netwatch_silences_active` | - | Maintenance silences active now | Operations dashboard |
+| `netwatch_silences_active` | - | Maintenance silences active now (recurring windows evaluated at refresh time) | Operations dashboard |
+| `netwatch_silences_stale` | - | One-off silences active for more than 3 days | `NetwatchStaleSilence` |
 | `netwatch_monitored_checks` | `state` (`up`/`down`) | Entity/protocol pairs checked in the last hour, by latest result | Operations dashboard |
 | `netwatch_snmp_targets` | `state` (`up`/`down`/`unknown`) | SNMP targets by last poll outcome | `NetwatchSnmpTargetDown` |
 | `netwatch_snmp_interfaces` | `oper_status` (`up`/`down`/`other`) | Interfaces reported by SNMP targets | Operations dashboard |

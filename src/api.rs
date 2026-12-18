@@ -455,6 +455,9 @@ pub struct PingRequest {
     target: String,
     #[serde(default = "default_timeout_ms")]
     timeout_ms: u64,
+    /// 2-20 sends a burst and adds a `quality` object (packet loss, jitter) to the response
+    #[serde(default)]
+    count: Option<u32>,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -464,7 +467,13 @@ fn default_timeout_ms() -> u64 {
 pub async fn ping_handler(
     State(state): State<AppState>,
     Json(req): Json<PingRequest>,
-) -> Json<HealthCheckResult> {
+) -> Result<Json<Value>, ApiError> {
+    if req.count.is_some_and(|c| !(2..=20).contains(&c)) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "count must be between 2 and 20",
+        ));
+    }
     let policy = state.ssrf_state.policy();
     let res = crate::monitoring::icmp::ping_with_ssrf(policy, &req.target, req.timeout_ms)
         .await
@@ -483,7 +492,21 @@ pub async fn ping_handler(
             .with_label_values(&[proto])
             .observe(latency_seconds);
     }
-    Json(res)
+    let mut body = json!(res);
+    if let (Some(count), true) = (req.count, res.evidence != "ssrf_validation") {
+        match crate::monitoring::icmp::ping_quality(
+            Some(policy),
+            &req.target,
+            count,
+            req.timeout_ms,
+        )
+        .await
+        {
+            Ok(q) => body["quality"] = json!(q),
+            Err(e) => body["quality_error"] = json!(e.to_string()),
+        }
+    }
+    Ok(Json(body))
 }
 
 #[derive(Deserialize)]
@@ -1040,6 +1063,7 @@ pub struct SilenceCreateRequest {
     starts_at: Option<DateTime<Utc>>,
     expires_at: Option<DateTime<Utc>>,
     duration_minutes: Option<i64>,
+    recurrence: Option<crate::silences::Recurrence>,
 }
 
 #[derive(Deserialize)]
@@ -1074,6 +1098,18 @@ pub async fn silence_create_handler(
     let starts_at = req.starts_at;
     let expires_at = match (req.expires_at, req.duration_minutes) {
         (Some(at), None) => at,
+        (None, _) if req.recurrence.is_some() => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "a recurring silence needs expires_at (end of its validity)",
+            ))
+        }
+        (_, Some(_)) if req.recurrence.is_some() => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "a recurring silence uses expires_at, not duration_minutes",
+            ))
+        }
         (None, Some(minutes)) if minutes > 0 => {
             starts_at.unwrap_or_else(Utc::now)
                 + chrono::Duration::try_minutes(minutes).ok_or_else(|| {
@@ -1096,6 +1132,7 @@ pub async fn silence_create_handler(
             created_by: actor,
             starts_at,
             expires_at,
+            recurrence: req.recurrence,
         })
         .await
         .map_err(silence_error)?;
@@ -1349,6 +1386,149 @@ pub async fn snmp_history_handler(
     }
 }
 
+#[derive(Deserialize)]
+pub struct TrafficTopParams {
+    window: Option<String>,
+    by: Option<String>,
+    direction: Option<String>,
+    target_id: Option<String>,
+    limit: Option<usize>,
+}
+
+/// GET /api/v1/traffic/top - interface ranking from SNMP history (Viewer)
+pub async fn traffic_top_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<TrafficTopParams>,
+) -> Result<Json<Value>, ApiError> {
+    let window_name = params.window.as_deref().unwrap_or("1h");
+    let window = match window_name {
+        "1h" | "6h" | "24h" | "7d" => parse_window(window_name),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "window must be one of: 1h, 6h, 24h, 7d",
+        )
+    })?;
+    let by = params
+        .by
+        .as_deref()
+        .unwrap_or("avg_bps")
+        .parse::<crate::traffic::SortBy>()
+        .map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "by must be one of: avg_bps, peak_bps, p95_bps, volume",
+            )
+        })?;
+    let direction = params
+        .direction
+        .as_deref()
+        .unwrap_or("total")
+        .parse::<crate::traffic::Direction>()
+        .map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "direction must be one of: in, out, total",
+            )
+        })?;
+    let limit = params.limit.unwrap_or(10);
+    if !(1..=100).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 100",
+        ));
+    }
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::traffic::top_interfaces(
+        &state.storage.pool,
+        Utc::now(),
+        window,
+        params.target_id.as_deref(),
+        by,
+        direction,
+        limit,
+    )
+    .await
+    {
+        Ok((items, truncated)) => Ok(Json(json!({
+            "window": window_name,
+            "by": params.by.as_deref().unwrap_or("avg_bps"),
+            "direction": params.direction.as_deref().unwrap_or("total"),
+            "truncated": truncated,
+            "items": items,
+        }))),
+        Err(e) => {
+            tracing::error!("Traffic ranking failed: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CapacityInterfaceParams {
+    window: Option<String>,
+    threshold: Option<f64>,
+    target_id: Option<String>,
+}
+
+/// GET /api/v1/capacity/interfaces - utilization trend and time to threshold per interface (Viewer)
+pub async fn capacity_interfaces_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<CapacityInterfaceParams>,
+) -> Result<Json<Value>, ApiError> {
+    let window_name = params.window.as_deref().unwrap_or("7d");
+    let window = match window_name {
+        "24h" | "7d" | "30d" => parse_window(window_name),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "window must be one of: 24h, 7d, 30d",
+        )
+    })?;
+    let threshold = params.threshold.unwrap_or(80.0);
+    if !(1.0..=100.0).contains(&threshold) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "threshold must be between 1 and 100 (percent)",
+        ));
+    }
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::capacity_interfaces::interface_capacity(
+        &state.storage.pool,
+        Utc::now(),
+        window,
+        threshold,
+        params.target_id.as_deref(),
+    )
+    .await
+    {
+        Ok(items) => Ok(Json(json!({
+            "window": window_name,
+            "threshold_pct": threshold,
+            "model": "linear least squares on hourly average utilization (busier direction); 95% interval from the slope's standard error (normal approximation)",
+            "items": items,
+        }))),
+        Err(e) => {
+            tracing::error!("Interface capacity failed: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -1399,6 +1579,11 @@ pub fn router(app_state: AppState) -> Router {
             axum::routing::delete(silence_cancel_handler),
         )
         .route("/api/v1/slo", get(slo_handler))
+        .route("/api/v1/traffic/top", get(traffic_top_handler))
+        .route(
+            "/api/v1/capacity/interfaces",
+            get(capacity_interfaces_handler),
+        )
         .route("/api/v1/snmp/devices", get(snmp_devices_handler))
         .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
         .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))

@@ -70,12 +70,14 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Área | Estado |
 |------|--------|
 | CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/interfaces`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/interfaces`, `traffic/top`, `capacity/interfaces`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
+| Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) | ✅ |
+| Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
 | Notificaciones Telegram | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
-| Silencios de mantenimiento (ventanas puntuales, alertas aplazadas persistentes; sin calendarios recurrentes) | ✅ |
-| SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`); sin pérdida/jitter | ⚠️ |
+| Silencios de mantenimiento (puntuales y calendarios semanales en UTC, alertas aplazadas persistentes, aviso de silencios olvidados; sin coincidencia por subred/etiqueta) | ✅ |
+| SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`); pérdida y jitter solo ad-hoc (`monitor ping --count`) | ⚠️ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (cargados solo como JSON/YAML; no probados en un Grafana real) | ⚠️ |
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
@@ -87,7 +89,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 285 tests pasan, 0 fallan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
+**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 310 tests pasan, 0 fallan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
 
 ## Documentación
 
@@ -101,7 +103,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | [docs/DOCKER.md](docs/DOCKER.md) | Imagen y Compose |
 | [docs/TELEGRAM.md](docs/TELEGRAM.md) | Bot y notificaciones |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Despliegue, backup, troubleshooting |
-| [docs/TESTING.md](docs/TESTING.md) · [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Tests y contribución |
+| [docs/TESTING.md](docs/TESTING.md) · [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) | Tests y contribución |
+| [SECURITY.md](SECURITY.md) | Política de seguridad y modelo de amenazas |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/ROADMAP.md](docs/ROADMAP.md) · [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) | Arquitectura, hoja de ruta y estado por objetivo |
 
 ## Validación previa al push
@@ -124,13 +127,13 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Implementado salvo traps y modelo de VLAN |
-| 6 | Análisis de tráfico | Planificado |
+| 6 | Análisis de tráfico | Parcial (ranking de interfaces por SNMP: medio/pico/p95/volumen; sin NetFlow, PCAP ni detectores de escaneo) |
 | 7 | Detección de anomalías | Implementado |
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
 | 9 | Multi-sitio | Planificado |
 | 10 | Análisis de causa raíz | Implementado |
 | 11 | Auditoría de cambios / drift | Implementado |
-| 12 | Mantenimiento y silencios | Implementado (silencios puntuales; faltan calendarios recurrentes y tags/subredes) |
+| 12 | Mantenimiento y silencios | Implementado (puntuales y semanales; faltan tags/subredes y otras zonas horarias) |
 | 13 | Monitorización sintética | Implementado |
 | 14 | Planificación de capacidad | Implementado |
 | 15 | Informes de incidentes reproducibles | Implementado (`netwatch incident report`) |

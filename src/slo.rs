@@ -12,7 +12,7 @@
 
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::incidents::{IncidentState, IncidentStore};
-use crate::silences::{Silence, SilenceStore};
+use crate::silences::SilenceStore;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -100,11 +100,6 @@ pub fn classify_burn(short_window_rate: f64, long_window_rate: f64) -> BurnStatu
     }
 }
 
-/// End of a silence's effective window: cancelling early shortens it.
-fn effective_end(s: &Silence) -> DateTime<Utc> {
-    s.cancelled_at.map_or(s.expires_at, |c| c.min(s.expires_at))
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SloReport {
     pub entity_id: String,
@@ -168,7 +163,7 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
             && windows
                 .iter()
                 .filter(|s| s.matches(q.entity_id, &entity_type))
-                .any(|s| s.starts_at <= at && at < effective_end(s))
+                .any(|s| s.covers(at))
         {
             excluded += 1;
             continue;

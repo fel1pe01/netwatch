@@ -88,6 +88,15 @@ groups:
           summary: "Critical incident open"
           description: "There are {{ $value }} critical incidents open (GET /api/v1/incidents?state=open)"
 
+      - alert: NetwatchStaleSilence
+        expr: netwatch_silences_stale > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Maintenance silence active for more than 3 days"
+          description: "{{ $value }} one-off silence(s) look forgotten (GET /api/v1/silences?active=true)"
+
       # SNMP targets (only when snmp.targets is configured)
       - alert: NetwatchSnmpTargetDown
         expr: netwatch_snmp_targets{state="down"} > 0

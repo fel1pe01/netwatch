@@ -276,9 +276,12 @@ Perform an ICMP ping check. Requires authentication (Operator role minimum).
 ```json
 {
   "target": "192.168.1.1",
-  "timeout_ms": 2000
+  "timeout_ms": 2000,
+  "count": 10
 }
 ```
+
+`count` is optional (2-20; `400` otherwise). With it, a burst of echo requests (0.2 s apart) is sent after the single check and the response gains a `quality` object: `{ "sent": 10, "received": 9, "packet_loss_percent": 10.0, "rtt_min_ms", "rtt_avg_ms", "rtt_max_ms", "jitter_ms" }` (`jitter_ms` is the round-trip standard deviation, `mdev` of iputils ping). If the burst fails, `quality_error` is returned instead. `latency_ms` is in whole milliseconds, so sub-millisecond replies show `0`; use `quality` for precise values. Loss/jitter are ad-hoc: they are not persisted by scheduled checks yet.
 
 **Response:**
 ```json
@@ -495,7 +498,8 @@ Requires **Operator** role. Body:
 | `entity_id` | Exact entity id (e.g. `device-1`). Optional if `entity_type` is given |
 | `entity_type` | `device`, `interface`, `service`, `subnet`, `gateway`... (case-insensitive). Optional if `entity_id` is given |
 | `reason` | Required, max 500 chars |
-| `duration_minutes` **or** `expires_at` | Exactly one (RFC 3339 for `expires_at`); max window 30 days |
+| `duration_minutes` **or** `expires_at` | Exactly one (RFC 3339 for `expires_at`); max window 30 days. With `recurrence`, only `expires_at` is accepted and it is the end of the validity (max 365 days) |
+| `recurrence` | Optional weekly schedule, evaluated in UTC: `{"days": ["sat","sun"], "start": "02:00", "duration_minutes": 180}` (days `mon`..`sun`, `HH:MM`, 1-1440 minutes; a window may run past midnight). The silence is only active inside those windows between `starts_at` and `expires_at` |
 | `starts_at` | Optional, RFC 3339; defaults to now (use it to schedule a future window) |
 
 `201` with the silence (`id`, matchers, `reason`, `created_by`, `created_at`, `starts_at`, `expires_at`, `cancelled_at`, `cancelled_by`); `400` on invalid input.
@@ -514,7 +518,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   http://127.0.0.1:8080/api/v1/silences
 ```
 
-Not implemented yet: recurring calendars and matching by subnet/tag.
+One-off silences active for more than 3 days are counted in `netwatch_silences_stale` (alert `NetwatchStaleSilence`). SLO calculations exclude only the instants a silence actually covered (recurrence and early cancellation included). Not implemented yet: matching by subnet/tag and time zones other than UTC.
 
 ---
 
@@ -566,6 +570,40 @@ Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset
 #### GET /api/v1/snmp/interfaces/history
 
 Viewer role. Traffic points of one interface, newest first. Query: `target_id` and `if_index` (required), `since` / `until` (RFC 3339), `limit` (1-1000, default 200). Returns `{ items: [ { observed_at, in_bps, out_bps, in_octets, out_octets, in_errors, out_errors } ], total, limit }`. Points are written every `snmp.history_interval_seconds` and only for interfaces that are operationally up; retention is `snmp.history_retention_days`. This is API-only: per-interface series are not Prometheus metrics (cardinality).
+
+---
+
+### Traffic ranking
+
+#### GET /api/v1/traffic/top
+
+Viewer role. Ranks interfaces by traffic using the SNMP history (`snmp.history_interval_seconds`), so it needs SNMP targets with history enabled. No flow, protocol or payload data is involved.
+
+| Query | Default | Values |
+|-------|---------|--------|
+| `window` | `1h` | `1h`, `6h`, `24h`, `7d` |
+| `by` | `avg_bps` | `avg_bps`, `peak_bps`, `p95_bps` (95th percentile), `volume` (estimated bytes) |
+| `direction` | `total` | `in`, `out`, `total` (in + out) |
+| `target_id` | all | restrict to one SNMP target |
+| `limit` | `10` | 1-100 |
+
+Each item: `target_id`, `device_name`, `if_index`, `if_name`, `if_descr`, `speed_bps`, `samples`, `first_sample_at`, `last_sample_at`, `inbound` / `outbound` / `total` (`avg_bps`, `peak_bps`, `p95_bps`, `volume_bytes`) and `avg_utilization_pct` (busier direction over the speed). `volume_bytes` holds each sample's rate until the next sample (gaps over 1 h are not extrapolated), so it is an estimate whose accuracy depends on the history interval. At most 200 000 history rows are read; `truncated: true` flags a cut-off.
+
+---
+
+### Interface capacity trend
+
+#### GET /api/v1/capacity/interfaces
+
+Viewer role. Fits a straight line to the hourly average utilization (busier direction, percent of interface speed) taken from the SNMP history and reports when the threshold will be reached.
+
+| Query | Default | Values |
+|-------|---------|--------|
+| `window` | `7d` | `24h`, `7d`, `30d` (history retention must cover it: `snmp.history_retention_days`) |
+| `threshold` | `80` | 1-100 (percent) |
+| `target_id` | all | one SNMP target |
+
+Each item: `target_id`, `device_name`, `if_index`, `if_name`, `speed_bps`, `status` (`growing`, `ok`, `saturated`, `insufficient_data` when fewer than 24 hourly buckets), `current_utilization_pct` (fitted value now), `headroom_pct`, `fit` (`n`, `slope_per_day`, `intercept`, `r2`, `slope_se_per_day`) and `time_to_threshold` (`days`, `days_low`, `days_high`). The interval is the 95 % range from the slope's standard error (normal approximation): `days_high` is `null` when the slowest plausible slope is not positive, i.e. the threshold may never be reached. Items are ordered most constrained first. Interfaces with unknown speed are skipped. The model assumes linear growth; step changes and seasonality are not handled.
 
 ---
 

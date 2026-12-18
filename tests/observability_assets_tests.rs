@@ -290,6 +290,7 @@ fn state_gauges_use_only_enumeration_labels() {
         "netwatch_incidents",
         "netwatch_incidents_open",
         "netwatch_silences_active",
+        "netwatch_silences_stale",
         "netwatch_monitored_checks",
         "netwatch_snmp_targets",
         "netwatch_snmp_interfaces",

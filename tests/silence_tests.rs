@@ -6,7 +6,7 @@ use netwatch::config::Config;
 use netwatch::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use netwatch::incidents::{IncidentEngine, IncidentStore};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
-use netwatch::silences::{NewSilence, SilenceError, SilenceStore};
+use netwatch::silences::{NewSilence, Recurrence, SilenceError, SilenceStore};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
 use reqwest::Client;
@@ -29,6 +29,7 @@ fn new_silence(entity_id: Option<&str>, entity_type: Option<&str>, secs: i64) ->
         created_by: "ops".to_string(),
         starts_at: None,
         expires_at: Utc::now() + Duration::seconds(secs),
+        recurrence: None,
     }
 }
 
@@ -233,6 +234,113 @@ async fn deferred_alert_survives_restart() -> Result<()> {
     Ok(())
 }
 
+fn weekly(days: &[&str], start: &str, minutes: u32) -> Recurrence {
+    Recurrence {
+        days: days.iter().map(|d| d.to_string()).collect(),
+        start: start.to_string(),
+        duration_minutes: minutes,
+    }
+}
+
+fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::DateTime<Utc> {
+    use chrono::TimeZone;
+    Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+}
+
+#[test]
+fn recurrence_windows_including_past_midnight() {
+    // 2026-12-19 is a Saturday, 2026-12-18 a Friday
+    let sat_night = weekly(&["sat"], "02:00", 120);
+    assert!(sat_night.is_in_window(utc(2026, 12, 19, 2, 0)));
+    assert!(sat_night.is_in_window(utc(2026, 12, 19, 3, 59)));
+    assert!(!sat_night.is_in_window(utc(2026, 12, 19, 4, 0)));
+    assert!(!sat_night.is_in_window(utc(2026, 12, 19, 1, 59)));
+    assert!(!sat_night.is_in_window(utc(2026, 12, 20, 2, 30))); // Sunday
+
+    // Friday 23:00 for 2 h runs into Saturday 00:59
+    let overnight = weekly(&["fri"], "23:00", 120);
+    assert!(overnight.is_in_window(utc(2026, 12, 18, 23, 30)));
+    assert!(overnight.is_in_window(utc(2026, 12, 19, 0, 59)));
+    assert!(!overnight.is_in_window(utc(2026, 12, 19, 1, 0)));
+    // a full-day window repeats every listed day
+    let all_day = weekly(
+        &["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+        "00:00",
+        1440,
+    );
+    assert!(all_day.is_in_window(utc(2026, 12, 19, 13, 0)));
+
+    for bad in [
+        weekly(&[], "02:00", 60),
+        weekly(&["funday"], "02:00", 60),
+        weekly(&["sat"], "25:00", 60),
+        weekly(&["sat"], "02:00", 0),
+        weekly(&["sat"], "02:00", 1441),
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    assert!(sat_night.validate().is_ok());
+}
+
+#[tokio::test]
+async fn recurring_silence_only_applies_inside_its_window() {
+    let dir = tempdir().unwrap();
+    let store = SilenceStore::new(storage(&dir).await.pool.clone());
+    let mut new = new_silence(Some("device-1"), None, 60 * 60 * 24 * 90);
+    new.recurrence = Some(weekly(&["sat"], "02:00", 120));
+    let created = store.create(new).await.unwrap();
+    assert!(created.recurrence.is_some());
+
+    // Find the next Saturday after now: inside (03:00) and outside (12:00) the window
+    let mut day = Utc::now().date_naive() + Duration::days(1);
+    while chrono::Datelike::weekday(&day) != chrono::Weekday::Sat {
+        day += Duration::days(1);
+    }
+    let at = |h, m| chrono::TimeZone::from_utc_datetime(&Utc, &day.and_hms_opt(h, m, 0).unwrap());
+    assert!(store
+        .find_active_for("device-1", "Device", at(3, 0))
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .find_active_for("device-1", "Device", at(12, 0))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .find_active_for("device-2", "Device", at(3, 0))
+        .await
+        .unwrap()
+        .is_none());
+
+    // Not stale (recurring silences are meant to live long); validity is capped
+    assert!(!created.is_stale_at(Utc::now() + Duration::days(30)));
+    let mut too_long = new_silence(Some("d"), None, 60 * 60 * 24 * 400);
+    too_long.recurrence = Some(weekly(&["sat"], "02:00", 60));
+    assert!(matches!(
+        store.create(too_long).await,
+        Err(SilenceError::Invalid(_))
+    ));
+    let mut bad = new_silence(Some("d"), None, 3600);
+    bad.recurrence = Some(weekly(&["xyz"], "02:00", 60));
+    assert!(matches!(
+        store.create(bad).await,
+        Err(SilenceError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn one_off_silence_becomes_stale_after_three_days() {
+    let dir = tempdir().unwrap();
+    let store = SilenceStore::new(storage(&dir).await.pool.clone());
+    let s = store
+        .create(new_silence(Some("device-1"), None, 60 * 60 * 24 * 20))
+        .await
+        .unwrap();
+    assert!(!s.is_stale_at(Utc::now()));
+    assert!(s.is_stale_at(Utc::now() + Duration::days(4)));
+}
+
 const OPERATOR: &str = "tok-operator";
 const VIEWER: &str = "tok-viewer";
 
@@ -374,4 +482,41 @@ async fn silence_api_lifecycle_and_roles() {
         .await
         .unwrap();
     assert_eq!(list["total"], 1);
+
+    // Recurring silences through the API
+    let valid = json!({
+        "entity_id": "device-9", "reason": "weekly patching",
+        "expires_at": (Utc::now() + Duration::days(60)).to_rfc3339(),
+        "recurrence": {"days": ["sat", "sun"], "start": "02:00", "duration_minutes": 180}
+    });
+    let resp = client
+        .post(&url)
+        .bearer_auth(OPERATOR)
+        .json(&valid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap()["recurrence"]["start"],
+        "02:00"
+    );
+
+    let mut no_expiry = valid.clone();
+    no_expiry.as_object_mut().unwrap().remove("expires_at");
+    no_expiry["duration_minutes"] = json!(30);
+    for bad in [no_expiry, {
+        let mut v = valid.clone();
+        v["recurrence"]["days"] = json!(["funday"]);
+        v
+    }] {
+        let resp = client
+            .post(&url)
+            .bearer_auth(OPERATOR)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
 }

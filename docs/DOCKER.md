@@ -25,13 +25,9 @@
 **Permisos ICMP en contenedor**:
 - El binario `ping` usa raw sockets (ICMP).
 - En Docker, requiere `--cap-add=NET_RAW` **o** `--network=host`.
-- El `compose.yaml` actual **no** añade `cap_add: NET_RAW` — **ICMP no funcionará** en contenedor sin privilegios extra.
-- **Solución**: Añadir en `compose.yaml` bajo `netwatch:`:
-  ```yaml
-  cap_add:
-    - NET_RAW
-  ```
-  O usar `network_mode: host` (menos aislamiento).
+- `compose.yaml` ya añade `cap_add: [NET_RAW]` al servicio `netwatch` (2026-12-18; sin verificar en Docker real). Con `docker run` usa `--cap-add=NET_RAW`.
+- **Configuración**: compose monta `${NETWATCH_CONFIG_FILE:-./config.example.yaml}` como `/data/netwatch.yaml`. El ejemplo tiene `auth.tokens: {}` (toda la API devuelve 401): copia `config.example.yaml` a `config.yaml`, añade un token y arranca con `NETWATCH_CONFIG_FILE=./config.yaml docker compose --profile core up -d`.
+- Los destinos SNMP/checks en redes privadas siguen bloqueados por SSRF: añade la red a `ssrf.allowed_cidrs`.
 
 ---
 

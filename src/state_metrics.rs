@@ -41,6 +41,14 @@ pub static SILENCES_ACTIVE: Lazy<IntGauge> = Lazy::new(|| {
     .expect("failed to create gauge")
 });
 
+pub static SILENCES_STALE: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!(
+        "netwatch_silences_stale",
+        "Active one-off silences older than 3 days (likely forgotten)"
+    )
+    .expect("failed to create gauge")
+});
+
 pub static MONITORED_CHECKS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "netwatch_monitored_checks",
@@ -86,6 +94,7 @@ pub fn init() {
         INCIDENTS_OPEN.with_label_values(&[s]).set(0);
     }
     SILENCES_ACTIVE.set(0);
+    SILENCES_STALE.set(0);
     for s in UP_DOWN {
         MONITORED_CHECKS.with_label_values(&[s]).set(0);
     }
@@ -124,13 +133,13 @@ pub async fn refresh(pool: &SqlitePool) -> Result<()> {
     .await?;
     set_all(&INCIDENTS_OPEN, &SEVERITIES, &open);
 
-    let silences: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM silences WHERE cancelled_at IS NULL \
-         AND julianday(starts_at) <= julianday('now') AND julianday('now') < julianday(expires_at)",
-    )
-    .fetch_one(pool)
-    .await?;
-    SILENCES_ACTIVE.set(silences);
+    // Evaluated in Rust: recurring silences depend on the current time of day
+    let now = chrono::Utc::now();
+    let (active, _) = crate::silences::SilenceStore::new(pool.clone())
+        .list(true, now, 100_000, 0)
+        .await?;
+    SILENCES_ACTIVE.set(active.len() as i64);
+    SILENCES_STALE.set(active.iter().filter(|s| s.is_stale_at(now)).count() as i64);
 
     let checks: Vec<(String, i64)> = sqlx::query_as(
         "SELECT CASE WHEN success THEN 'up' ELSE 'down' END, COUNT(*) FROM ( \

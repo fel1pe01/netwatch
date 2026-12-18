@@ -134,7 +134,7 @@
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 4,
+        "w": 3,
         "x": 4,
         "y": 1
       },
@@ -192,8 +192,8 @@
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 8,
+        "w": 3,
+        "x": 7,
         "y": 1
       },
       "fieldConfig": {
@@ -244,14 +244,72 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "Entity/protocol pairs whose latest check succeeded (last hour)",
+      "description": "One-off silences active for more than 3 days",
       "id": 5,
+      "title": "Stale silences",
+      "type": "stat",
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 10,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "textMode": "auto"
+      },
+      "pluginVersion": "8.0.0",
+      "targets": [
+        {
+          "expr": "netwatch_silences_stale",
+          "legendFormat": "stale",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": "Prometheus",
+      "description": "Entity/protocol pairs whose latest check succeeded (last hour)",
+      "id": 6,
       "title": "Monitored checks up",
       "type": "stat",
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 12,
+        "x": 13,
         "y": 1
       },
       "fieldConfig": {
@@ -303,13 +361,13 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 6,
+      "id": 7,
       "title": "Monitored checks down",
       "type": "stat",
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 16,
+        "x": 17,
         "y": 1
       },
       "fieldConfig": {
@@ -361,13 +419,13 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 7,
+      "id": 8,
       "title": "Active Prometheus alerts",
       "type": "stat",
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 20,
+        "w": 3,
+        "x": 21,
         "y": 1
       },
       "fieldConfig": {
@@ -419,7 +477,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 8,
+      "id": 9,
       "title": "Open incidents by severity",
       "type": "timeseries",
       "gridPos": {
@@ -499,7 +557,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 9,
+      "id": 10,
       "title": "Incidents by state",
       "type": "timeseries",
       "gridPos": {
@@ -575,7 +633,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 10,
+      "id": 11,
       "title": "Monitored checks (latest result)",
       "type": "timeseries",
       "gridPos": {
@@ -655,7 +713,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 11,
+      "id": 12,
       "title": "Synthetic checks per second",
       "type": "timeseries",
       "gridPos": {
@@ -730,7 +788,7 @@
     },
     {
       "collapsed": false,
-      "id": 12,
+      "id": 13,
       "title": "SLO burn rate",
       "type": "row",
       "gridPos": {
@@ -744,7 +802,7 @@
     {
       "datasource": "Prometheus",
       "description": "1h and 6h burn rate >= 14.4",
-      "id": 13,
+      "id": 14,
       "title": "Objectives in fast burn",
       "type": "stat",
       "gridPos": {
@@ -802,7 +860,7 @@
     {
       "datasource": "Prometheus",
       "description": "1h and 6h burn rate >= 6",
-      "id": 14,
+      "id": 15,
       "title": "Objectives in slow burn",
       "type": "stat",
       "gridPos": {
@@ -860,7 +918,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 15,
+      "id": 16,
       "title": "Objectives without data",
       "type": "stat",
       "gridPos": {
@@ -918,7 +976,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 16,
+      "id": 17,
       "title": "Objectives OK",
       "type": "stat",
       "gridPos": {
@@ -976,7 +1034,7 @@
     {
       "datasource": "Prometheus",
       "description": "Per-objective values: GET /api/v1/slo?entity_id=...&target=...",
-      "id": 17,
+      "id": 18,
       "title": "Objectives by burn status",
       "type": "timeseries",
       "gridPos": {
@@ -1055,7 +1113,7 @@
     },
     {
       "collapsed": false,
-      "id": 18,
+      "id": 19,
       "title": "SNMP",
       "type": "row",
       "gridPos": {
@@ -1069,7 +1127,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 19,
+      "id": 20,
       "title": "SNMP targets up",
       "type": "stat",
       "gridPos": {
@@ -1127,7 +1185,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 20,
+      "id": 21,
       "title": "SNMP targets down",
       "type": "stat",
       "gridPos": {
@@ -1185,7 +1243,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 21,
+      "id": 22,
       "title": "Interfaces up",
       "type": "stat",
       "gridPos": {
@@ -1243,7 +1301,7 @@
     {
       "datasource": "Prometheus",
       "description": "ifOperStatus down (includes administratively disabled ports)",
-      "id": 22,
+      "id": 23,
       "title": "Interfaces down",
       "type": "stat",
       "gridPos": {
@@ -1301,7 +1359,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 23,
+      "id": 24,
       "title": "SNMP poll failure rate",
       "type": "stat",
       "gridPos": {
@@ -1363,7 +1421,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 24,
+      "id": 25,
       "title": "SNMP poll p95",
       "type": "stat",
       "gridPos": {
@@ -1417,7 +1475,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 25,
+      "id": 26,
       "title": "SNMP targets by state",
       "type": "timeseries",
       "gridPos": {
@@ -1497,7 +1555,7 @@
     {
       "datasource": "Prometheus",
       "description": "Per-interface traffic: GET /api/v1/snmp/interfaces (not exported as metrics to keep cardinality bounded)",
-      "id": 26,
+      "id": 27,
       "title": "SNMP interfaces by oper status",
       "type": "timeseries",
       "gridPos": {
@@ -1576,7 +1634,7 @@
     },
     {
       "collapsed": false,
-      "id": 27,
+      "id": 28,
       "title": "Synthetic checks & scheduler",
       "type": "row",
       "gridPos": {
@@ -1590,7 +1648,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 28,
+      "id": 29,
       "title": "Synthetic check total duration p95 by target",
       "type": "timeseries",
       "gridPos": {
@@ -1666,7 +1724,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 29,
+      "id": 30,
       "title": "Synthetic phases p95 (DNS / TCP / TLS / TTFB)",
       "type": "timeseries",
       "gridPos": {
@@ -1757,7 +1815,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 30,
+      "id": 31,
       "title": "Scheduler job runs per second",
       "type": "timeseries",
       "gridPos": {
@@ -1833,7 +1891,7 @@
     {
       "datasource": "Prometheus",
       "description": "",
-      "id": 31,
+      "id": 32,
       "title": "Scheduler job errors per second",
       "type": "timeseries",
       "gridPos": {

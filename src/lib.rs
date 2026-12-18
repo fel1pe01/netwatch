@@ -6,6 +6,8 @@ pub mod anomaly;
 pub mod api;
 #[path = "auth.rs"]
 pub mod auth;
+#[path = "capacity_interfaces.rs"]
+pub mod capacity_interfaces;
 #[path = "capacity_planning.rs"]
 pub mod capacity_planning;
 #[path = "config.rs"]
@@ -74,3 +76,5 @@ pub mod topology;
 pub mod topology_builder;
 #[path = "topology_store.rs"]
 pub mod topology_store;
+#[path = "traffic.rs"]
+pub mod traffic;

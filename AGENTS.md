@@ -132,7 +132,7 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 285 tests (measured 2026-12-18) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
+- **Unit/integration**: `cargo test` — 310 tests (measured 2026-12-18) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
 - **E2E smoke**: `./scripts/e2e_smoke.sh` — 55 checks against release binary; 52 PASS, 0 FAIL, 3 NOT IMPLEMENTED (placeholders: vlans, subnets, gateways)
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
@@ -204,7 +204,7 @@ Key sections:
 
 ## ⚠️ Estado actual (2026-11-22)
 
-**BUILD VERIFICADO** — 285 tests pass (medido 2026-12-18), 52/55 E2E checks pass (3 NOT IMPLEMENTED), build clean.
+**BUILD VERIFICADO** — 310 tests pass (medido 2026-12-18), 52/55 E2E checks pass (3 NOT IMPLEMENTED), build clean.
 
 | Component | Status |
 |-----------|--------|

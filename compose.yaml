@@ -9,6 +9,9 @@ services:
       dockerfile: Dockerfile
     container_name: netwatch
     restart: unless-stopped
+    # ICMP checks use the system ping binary, which needs raw sockets
+    cap_add:
+      - NET_RAW
     profiles:
       - core
       - full
@@ -16,7 +19,8 @@ services:
       - "${NETWATCH_PORT:-8085}:8080"
     volumes:
       - netwatch-data:/data
-      - ./config.example.yaml:/data/netwatch.yaml:ro
+      # Copy config.example.yaml to config.yaml, add an auth token and set NETWATCH_CONFIG_FILE=./config.yaml
+      - ${NETWATCH_CONFIG_FILE:-./config.example.yaml}:/data/netwatch.yaml:ro
     environment:
       - NETWATCH_STORAGE_PATH=/data/netwatch.sqlite
       - NETWATCH_LOG_LEVEL=${NETWATCH_LOG_LEVEL:-info}

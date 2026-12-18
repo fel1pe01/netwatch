@@ -62,7 +62,10 @@ ICMP echo request (requiere binario `ping` en PATH).
 
 ```bash
 netwatch monitor ping 1.2.3.4
+netwatch monitor ping 1.2.3.4 --count 10   # adds "quality": packet loss and jitter (verified on loopback)
 ```
+
+`--count` (2-20) envía una ráfaga y añade `quality` con `packet_loss_percent`, `rtt_*_ms` y `jitter_ms` (desviación típica del RTT). Es una medición puntual: los checks programados no guardan pérdida ni jitter.
 
 **Argumentos**:
 - `TARGET` (string, requerido): IP o hostname destino.

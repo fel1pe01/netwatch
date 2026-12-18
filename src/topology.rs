@@ -345,6 +345,112 @@ impl TopologyGraph {
     }
 }
 
+impl TopologyGraph {
+    /// Mermaid flowchart. Node ids are reduced to `[A-Za-z0-9_]` (made unique when two ids
+    /// collapse to the same text) and labels are quoted, so addresses and names with dots,
+    /// dashes or colons stay valid. Output order follows the sorted node ids: deterministic.
+    pub fn to_mermaid(&self) -> String {
+        let mut nodes = self.nodes();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut ids: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+        let mut used = std::collections::HashSet::new();
+        for node in &nodes {
+            let base: String = format!(
+                "n_{}",
+                node.id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>()
+            );
+            let mut candidate = base.clone();
+            let mut n = 2;
+            while !used.insert(candidate.clone()) {
+                candidate = format!("{}_{}", base, n);
+                n += 1;
+            }
+            ids.insert(node.id.as_str(), candidate);
+        }
+
+        let mut out = String::from("graph TD\n");
+        for node in &nodes {
+            let label = format!("{} ({})", node.label, node.node_type)
+                .replace('"', "'")
+                .replace(['\n', '\r'], " ");
+            out.push_str(&format!(
+                "    {}[\"{}\"]:::{}\n",
+                ids[node.id.as_str()],
+                label,
+                node.state
+            ));
+        }
+        let mut edges = self.edges();
+        edges.sort_by(|a, b| (&a.source, &a.target).cmp(&(&b.source, &b.target)));
+        for edge in edges {
+            if let (Some(s), Some(t)) =
+                (ids.get(edge.source.as_str()), ids.get(edge.target.as_str()))
+            {
+                out.push_str(&format!("    {} -->|{}| {}\n", s, edge.edge_type, t));
+            }
+        }
+        for (state, fill) in [
+            ("online", "#22c55e"),
+            ("degraded", "#f59e0b"),
+            ("offline", "#ef4444"),
+            ("unknown", "#9ca3af"),
+        ] {
+            out.push_str(&format!(
+                "    classDef {} fill:{},stroke:#333,stroke-width:2px;\n",
+                state, fill
+            ));
+        }
+        out
+    }
+
+    /// Graphviz DOT (ids and labels are escaped).
+    pub fn to_dot(&self) -> String {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut nodes = self.nodes();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut out =
+            String::from("digraph topology {\n    rankdir=LR;\n    node [fontname=\"Arial\"];\n");
+        for node in nodes {
+            let shape = match node.node_type {
+                TopologyNodeType::Device => "box",
+                TopologyNodeType::Interface => "circle",
+                TopologyNodeType::Subnet => "hexagon",
+                TopologyNodeType::Gateway => "diamond",
+                TopologyNodeType::Service => "ellipse",
+            };
+            let color = match node.state {
+                NodeState::Online => "green",
+                NodeState::Degraded => "orange",
+                NodeState::Offline => "red",
+                NodeState::Unknown => "gray",
+            };
+            out.push_str(&format!(
+                "    \"{}\" [label=\"{} ({})\", shape={}, style=filled, fillcolor={}];\n",
+                esc(&node.id),
+                esc(&node.label),
+                node.node_type,
+                shape,
+                color
+            ));
+        }
+        let mut edges = self.edges();
+        edges.sort_by(|a, b| (&a.source, &a.target).cmp(&(&b.source, &b.target)));
+        for edge in edges {
+            out.push_str(&format!(
+                "    \"{}\" -> \"{}\" [label=\"{}\", color=blue];\n",
+                esc(&edge.source),
+                esc(&edge.target),
+                edge.edge_type
+            ));
+        }
+        out.push_str("}\n");
+        out
+    }
+}
+
 impl Default for TopologyGraph {
     fn default() -> Self {
         Self::new()

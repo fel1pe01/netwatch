@@ -539,86 +539,12 @@ impl TopologyBuilder {
 
     // Export to Mermaid
     pub fn export_mermaid(&self) -> String {
-        let mut output = String::from("graph TD\n");
-
-        // Add nodes
-        for node in self.graph_lock().nodes() {
-            let _shape = match node.node_type {
-                crate::topology::TopologyNodeType::Device => "box",
-                crate::topology::TopologyNodeType::Interface => "circle",
-                crate::topology::TopologyNodeType::Subnet => "hexagon",
-                crate::topology::TopologyNodeType::Gateway => "diamond",
-                crate::topology::TopologyNodeType::Service => "ellipse",
-            };
-            let color = match node.state {
-                NodeState::Online => "#22c55e",
-                NodeState::Degraded => "#f59e0b",
-                NodeState::Offline => "#ef4444",
-                NodeState::Unknown => "#9ca3af",
-            };
-            let node_id = node.id.replace('-', "_");
-            let node_line = format!(
-                "    {}[{}::{}]:::style{}\n",
-                node_id, node.label, node.node_type, node_id
-            );
-            let class_line = format!(
-                "    classDef style{} fill:{},stroke:#333,stroke-width:2px;\n",
-                node_id, color
-            );
-            output.push_str(&node_line);
-            output.push_str(&class_line);
-        }
-
-        // Add edges
-        for edge in self.graph_lock().edges() {
-            let edge_line = format!(
-                "    {} -->|{}| {}\n",
-                edge.source.replace('-', "_"),
-                edge.edge_type,
-                edge.target.replace('-', "_")
-            );
-            output.push_str(&edge_line);
-        }
-
-        output
+        self.graph_lock().to_mermaid()
     }
 
     // Export to Graphviz DOT
     pub fn export_dot(&self) -> String {
-        let mut output =
-            String::from("digraph topology {\n    rankdir=LR;\n    node [fontname=\"Arial\"];\n");
-
-        // Add nodes
-        for node in self.graph_lock().nodes() {
-            let shape = match node.node_type {
-                crate::topology::TopologyNodeType::Device => "box",
-                crate::topology::TopologyNodeType::Interface => "circle",
-                crate::topology::TopologyNodeType::Subnet => "hexagon",
-                crate::topology::TopologyNodeType::Gateway => "diamond",
-                crate::topology::TopologyNodeType::Service => "ellipse",
-            };
-            let color = match node.state {
-                NodeState::Online => "green",
-                NodeState::Degraded => "orange",
-                NodeState::Offline => "red",
-                NodeState::Unknown => "gray",
-            };
-            output.push_str(&format!(
-                "    \"{}\" [label=\"{} ({})\", shape={}, style=filled, fillcolor={}];\n",
-                node.id, node.label, node.node_type, shape, color
-            ));
-        }
-
-        // Add edges
-        for edge in self.graph_lock().edges() {
-            output.push_str(&format!(
-                "    \"{}\" -> \"{}\" [label=\"{}\", color=blue];\n",
-                edge.source, edge.target, edge.edge_type
-            ));
-        }
-
-        output.push_str("}\n");
-        output
+        self.graph_lock().to_dot()
     }
 
     // Export to JSON

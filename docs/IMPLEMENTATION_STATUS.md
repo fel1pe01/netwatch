@@ -11,11 +11,11 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 2 Topology | `GET /api/v1/topology` returns the persisted graph | `src/api.rs` `topology_handler`, `tests/incident_api_tests.rs` |
 | 3 Incidents | HTTP API: list, get, acknowledge, resolve, close (operator role) | `tests/incident_api_tests.rs` |
 | 3/10 Hypotheses | Routes with path parameters were unreachable (`{id}` syntax on axum 0.7); fixed to `:id` | `hypothesis_routes_with_path_params_are_reachable` |
-| 12 Maintenance | One-off silences (API, engine suppression, deferred re-evaluation, audit trail). **Not done:** recurring calendars, subnet/tag matching, forgotten-silence alerts | `src/silences.rs`, `tests/silence_tests.rs` |
+| 12 Maintenance | One-off and weekly recurring (UTC) silences (API, engine suppression, deferred re-evaluation, audit trail, stale-silence alert). **Not done:** subnet/tag matching, other time zones | `src/silences.rs`, `tests/silence_tests.rs` |
 | 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
 | 16 DR | SQLite backup/restore scripts with verification + drill in CI. **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, RPO/RTO measurement | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
 
-Verified 2026-12-18: 285 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
+Verified 2026-12-18: 310 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
 
 **Status Definitions:**
 - **Implemented** — Connected to execution flow, behavior verifiable, tests exist
@@ -34,7 +34,7 @@ Verified 2026-12-18: 285 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 | 3 | Event & Incident Engine | **Implemented** (typed events, state machine, persistence, alert rules, deduplication, cooldown, auto-resolve, correlation, Telegram/Alertmanager notifiers, root cause tracking) | — |
 | 4 | Deployable Observability Stack | **Partial** (Dockerfile, compose, configs exist; stack deployment untested — Docker not available in CI) | Stack integration test, backup/restore procedures |
 | 5 | Inventory & SNMP Monitoring | **Partial** | SNMP v2c/v3 polling, rates, history, vendor, API and check pipeline implemented; no inventory model |
-| 6 | Traffic Analysis & Consumption | **Planned** | No NetFlow/sFlow, no PCAP, no baselines |
+| 6 | Traffic Analysis & Consumption | **Partial** (SNMP interface ranking only) | No NetFlow/sFlow, no PCAP, no baselines |
 | 7 | Intelligent Anomaly Detection | **Implemented** (spike/drift/pattern break detection, baselines, EventBus, scheduler, incident correlation, deduplication, constant-series handling; unit tests passing) | Detector registry, false positive tracking, pattern break config exposure |
 | 8 | Professional Software Engineering | **Partial** | CI passes, tests pass (196); CD, SBOM, signing, load/resilience tests missing |
 | 9 | Distributed & Multi-site Monitoring | **Planned** | No agent protocol, no central collector |
@@ -175,11 +175,12 @@ Verified 2026-12-18: 285 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 
 ### Objective 6: Traffic Analysis & Consumption
 
-**Global Status:** Planned
+**Global Status:** Partial (updated 2026-12-18): SNMP-based interface ranking only
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
-| Top talkers by interface/device | ❌ | No traffic data source |
+| Top interfaces by traffic (avg / peak / p95 / volume) | ✅ | `src/traffic.rs`, `GET /api/v1/traffic/top`, `tests/traffic_tests.rs` |
+| Top talkers by host / flow | ❌ | needs NetFlow/sFlow |
 | Protocol/service breakdown | ❌ | No NetFlow/sFlow ingestion |
 | Optional PCAP capture (on-demand, limited) | ❌ | No PCAP code |
 | Scan detection (new destinations, port scans) | ❌ | No flow analysis |
@@ -189,9 +190,9 @@ Verified 2026-12-18: 285 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 | No payload capture by default | ✅ | Design principle |
 | Deterministic detectors first | ✅ | Design principle |
 
-**Tests:** None.
+**Tests:** `tests/traffic_tests.rs` (2) + unit tests in `src/traffic.rs`.
 
-**Next Verifiable Step:** Integrate NetFlow collector (e.g., `goflow2` via API) or implement IPFIX parser; start with SNMP interface counters for top talkers.
+**Next Verifiable Step:** integrate a NetFlow/IPFIX collector (e.g. `goflow2`) through its API for host/protocol breakdown.
 
 ---
 

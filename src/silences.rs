@@ -4,14 +4,18 @@
 //! time window. Checks keep running and their results keep being persisted. Silences are
 //! never deleted: cancelling records who and when, so the history stays auditable.
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveTime, SecondsFormat, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Longest allowed silence; forgotten open-ended silences are a known risk.
+/// Longest allowed one-off silence; forgotten open-ended silences are a known risk.
 pub const MAX_SILENCE_HOURS: i64 = 24 * 30;
+/// Longest validity of a recurring silence (its windows repeat inside this range).
+pub const MAX_RECURRING_DAYS: i64 = 365;
+/// One-off silences older than this are reported as stale (see `netwatch_silences_stale`).
+pub const STALE_AFTER_DAYS: i64 = 3;
 const MAX_REASON_LEN: usize = 500;
 const MAX_FIELD_LEN: usize = 200;
 
@@ -29,6 +33,67 @@ pub enum SilenceError {
     DateParse(#[from] chrono::ParseError),
 }
 
+/// Weekly schedule, evaluated in UTC: on each listed day the silence is active from `start`
+/// for `duration_minutes` (a window may run past midnight).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Recurrence {
+    /// Lowercase three-letter weekdays: mon, tue, wed, thu, fri, sat, sun
+    pub days: Vec<String>,
+    /// `HH:MM`
+    pub start: String,
+    /// 1..=1440
+    pub duration_minutes: u32,
+}
+
+fn weekday_of(name: &str) -> Option<Weekday> {
+    match name {
+        "mon" => Some(Weekday::Mon),
+        "tue" => Some(Weekday::Tue),
+        "wed" => Some(Weekday::Wed),
+        "thu" => Some(Weekday::Thu),
+        "fri" => Some(Weekday::Fri),
+        "sat" => Some(Weekday::Sat),
+        "sun" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+impl Recurrence {
+    pub fn validate(&self) -> Result<(), SilenceError> {
+        let bad = |m: &str| Err(SilenceError::Invalid(format!("recurrence: {}", m)));
+        if self.days.is_empty() || self.days.len() > 7 {
+            return bad("days must list 1-7 weekdays");
+        }
+        if self.days.iter().any(|d| weekday_of(d).is_none()) {
+            return bad("days must be mon, tue, wed, thu, fri, sat or sun");
+        }
+        if NaiveTime::parse_from_str(&self.start, "%H:%M").is_err() {
+            return bad("start must be HH:MM");
+        }
+        if !(1..=1440).contains(&self.duration_minutes) {
+            return bad("duration_minutes must be between 1 and 1440");
+        }
+        Ok(())
+    }
+
+    /// Whether `at` falls inside any window of the schedule.
+    pub fn is_in_window(&self, at: DateTime<Utc>) -> bool {
+        let Ok(start) = NaiveTime::parse_from_str(&self.start, "%H:%M") else {
+            return false;
+        };
+        let days: Vec<Weekday> = self.days.iter().filter_map(|d| weekday_of(d)).collect();
+        // A window lasts at most 24 h, so only today's and yesterday's occurrences can cover `at`
+        (0..=1).any(|back| {
+            let date = at.date_naive() - Duration::days(back);
+            if !days.contains(&date.weekday()) {
+                return false;
+            }
+            let begin = Utc.from_utc_datetime(&date.and_time(start));
+            begin <= at && at < begin + Duration::minutes(i64::from(self.duration_minutes))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Silence {
     pub id: String,
@@ -43,11 +108,33 @@ pub struct Silence {
     pub expires_at: DateTime<Utc>,
     pub cancelled_at: Option<DateTime<Utc>>,
     pub cancelled_by: Option<String>,
+    /// `None` for a one-off silence covering `starts_at..expires_at`
+    pub recurrence: Option<Recurrence>,
 }
 
 impl Silence {
+    /// End of the effective validity: cancelling early shortens it.
+    pub fn effective_end(&self) -> DateTime<Utc> {
+        self.cancelled_at
+            .map_or(self.expires_at, |c| c.min(self.expires_at))
+    }
+
+    /// Whether this silence suppressed alerts at `at` (also for past instants).
+    pub fn covers(&self, at: DateTime<Utc>) -> bool {
+        self.starts_at <= at
+            && at < self.effective_end()
+            && self.recurrence.as_ref().is_none_or(|r| r.is_in_window(at))
+    }
+
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
-        self.cancelled_at.is_none() && self.starts_at <= now && now < self.expires_at
+        self.cancelled_at.is_none() && self.covers(now)
+    }
+
+    /// One-off silence that has been active for a long time: likely forgotten.
+    pub fn is_stale_at(&self, now: DateTime<Utc>) -> bool {
+        self.recurrence.is_none()
+            && self.is_active_at(now)
+            && now - self.created_at > Duration::days(STALE_AFTER_DAYS)
     }
 
     pub fn matches(&self, entity_id: &str, entity_type: &str) -> bool {
@@ -68,6 +155,7 @@ pub struct NewSilence {
     pub created_by: String,
     pub starts_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+    pub recurrence: Option<Recurrence>,
 }
 
 fn ts(dt: DateTime<Utc>) -> String {
@@ -86,6 +174,7 @@ struct SilenceRow {
     expires_at: String,
     cancelled_at: Option<String>,
     cancelled_by: Option<String>,
+    recurrence: Option<String>,
 }
 
 impl SilenceRow {
@@ -101,6 +190,7 @@ impl SilenceRow {
             expires_at: self.expires_at.parse()?,
             cancelled_at: self.cancelled_at.map(|s| s.parse()).transpose()?,
             cancelled_by: self.cancelled_by,
+            recurrence: self.recurrence.and_then(|r| serde_json::from_str(&r).ok()),
         })
     }
 }
@@ -142,11 +232,23 @@ impl SilenceStore {
                 "expires_at must be in the future".to_string(),
             ));
         }
-        if new.expires_at - starts_at > Duration::hours(MAX_SILENCE_HOURS) {
-            return Err(SilenceError::Invalid(format!(
-                "silence cannot last more than {} hours",
-                MAX_SILENCE_HOURS
-            )));
+        match &new.recurrence {
+            None if new.expires_at - starts_at > Duration::hours(MAX_SILENCE_HOURS) => {
+                return Err(SilenceError::Invalid(format!(
+                    "silence cannot last more than {} hours",
+                    MAX_SILENCE_HOURS
+                )));
+            }
+            Some(r) => {
+                r.validate()?;
+                if new.expires_at - starts_at > Duration::days(MAX_RECURRING_DAYS) {
+                    return Err(SilenceError::Invalid(format!(
+                        "a recurring silence cannot stay valid for more than {} days",
+                        MAX_RECURRING_DAYS
+                    )));
+                }
+            }
+            None => {}
         }
 
         let silence = Silence {
@@ -160,10 +262,11 @@ impl SilenceStore {
             expires_at: new.expires_at,
             cancelled_at: None,
             cancelled_by: None,
+            recurrence: new.recurrence,
         };
         sqlx::query(
             "INSERT INTO silences (id, entity_id, entity_type, reason, created_by, created_at, \
-             starts_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             starts_at, expires_at, recurrence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&silence.id)
         .bind(&silence.entity_id)
@@ -173,6 +276,12 @@ impl SilenceStore {
         .bind(ts(silence.created_at))
         .bind(ts(silence.starts_at))
         .bind(ts(silence.expires_at))
+        .bind(
+            silence
+                .recurrence
+                .as_ref()
+                .and_then(|r| serde_json::to_string(r).ok()),
+        )
         .execute(&self.pool)
         .await?;
         Ok(silence)
