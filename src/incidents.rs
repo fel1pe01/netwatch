@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::notifications::{IncidentNotification, NotificationManager};
+use crate::silences::SilenceStore;
 use crate::topology::TopologyEdgeType;
 use crate::topology_store::TopologyStore;
 
@@ -595,6 +596,10 @@ pub struct IncidentEngine {
     cooldown_seconds: u64,
     topology_store: Option<Arc<TopologyStore>>,
     notification_manager: Option<Arc<NotificationManager>>,
+    silence_store: Option<Arc<SilenceStore>>,
+    /// Firing events held back by a silence (latest per dedup_key), re-evaluated once the
+    /// silence ends so a condition that persists still alerts. In memory only.
+    deferred: HashMap<String, crate::events::Event>,
 }
 
 impl IncidentEngine {
@@ -609,7 +614,15 @@ impl IncidentEngine {
             cooldown_seconds,
             topology_store: None,
             notification_manager: None,
+            silence_store: None,
+            deferred: HashMap::new(),
         }
+    }
+
+    /// Enable maintenance silences: matching firing events create no incident/notification.
+    pub fn with_silence_store(mut self, silence_store: Arc<SilenceStore>) -> Self {
+        self.silence_store = Some(silence_store);
+        self
     }
 
     /// Set notification manager for sending Telegram notifications
@@ -628,10 +641,36 @@ impl IncidentEngine {
     }
 
     pub async fn run(mut self) -> Result<()> {
-        while let Ok(event) = self.event_bus.recv().await {
-            if let Err(e) = self.process_event(event).await {
-                tracing::error!("Incident engine error processing event: {}", e);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                received = self.event_bus.recv() => match received {
+                    Ok(event) => {
+                        if let Err(e) = self.process_event(event).await {
+                            tracing::error!("Incident engine error processing event: {}", e);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!("Incident engine lagged; {} events dropped", missed);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = tick.tick() => {
+                    if let Err(e) = self.process_deferred().await {
+                        tracing::error!("Incident engine error re-evaluating silenced events: {}", e);
+                    }
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Re-evaluates events held back by silences: those whose silence is over are
+    /// processed now (unless a recovery arrived meanwhile); the rest stay deferred.
+    pub async fn process_deferred(&mut self) -> Result<()> {
+        let pending: Vec<_> = self.deferred.drain().map(|(_, e)| e).collect();
+        for event in pending {
+            self.handle_firing_event(event).await?;
         }
         Ok(())
     }
@@ -653,8 +692,26 @@ impl IncidentEngine {
     async fn handle_firing_event(&mut self, event: crate::events::Event) -> Result<()> {
         use crate::events::{EventType, Severity};
 
-        // Check if this entity is suppressed by an upstream root cause
         let entity_type_str = format!("{:?}", event.entity_type);
+
+        if let Some(silences) = &self.silence_store {
+            if let Some(silence) = silences
+                .find_active_for(&event.entity_id, &entity_type_str, Utc::now())
+                .await?
+            {
+                tracing::debug!(
+                    "Silenced {} ({}) by silence {} until {}",
+                    event.entity_id,
+                    entity_type_str,
+                    silence.id,
+                    silence.expires_at
+                );
+                self.deferred.insert(event.dedup_key.clone(), event);
+                return Ok(());
+            }
+        }
+
+        // Check if this entity is suppressed by an upstream root cause
         if self
             .is_suppressed_by_root_cause(&event.entity_id, &entity_type_str)
             .await?
@@ -754,6 +811,9 @@ impl IncidentEngine {
     }
 
     async fn handle_recovery_event(&mut self, event: crate::events::Event) -> Result<()> {
+        // The condition cleared: a silenced firing event for this entity is obsolete.
+        self.deferred
+            .retain(|_, e| !(e.entity_id == event.entity_id && e.entity_type == event.entity_type));
         if let Some(mut existing) = self.store.find_by_dedup_key(&event.dedup_key).await? {
             if existing.state == IncidentState::Open
                 || existing.state == IncidentState::Acknowledged

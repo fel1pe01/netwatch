@@ -1032,6 +1032,197 @@ pub async fn topology_handler(State(state): State<AppState>) -> Result<Json<Valu
     }
 }
 
+#[derive(Deserialize)]
+pub struct SilenceCreateRequest {
+    entity_id: Option<String>,
+    entity_type: Option<String>,
+    reason: String,
+    starts_at: Option<DateTime<Utc>>,
+    expires_at: Option<DateTime<Utc>>,
+    duration_minutes: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct SilenceListParams {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    active: Option<bool>,
+}
+
+fn silence_error(e: crate::silences::SilenceError) -> ApiError {
+    use crate::silences::SilenceError;
+    match e {
+        SilenceError::Invalid(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
+        SilenceError::NotFound(_) => api_error(StatusCode::NOT_FOUND, "silence not found"),
+        SilenceError::AlreadyCancelled(_) => {
+            api_error(StatusCode::CONFLICT, "silence already cancelled")
+        }
+        other => {
+            tracing::error!("Silence store error: {}", other);
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+        }
+    }
+}
+
+/// POST /api/v1/silences - schedule a maintenance silence (Operator)
+pub async fn silence_create_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(req): Json<SilenceCreateRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let starts_at = req.starts_at;
+    let expires_at = match (req.expires_at, req.duration_minutes) {
+        (Some(at), None) => at,
+        (None, Some(minutes)) if minutes > 0 => {
+            starts_at.unwrap_or_else(Utc::now)
+                + chrono::Duration::try_minutes(minutes).ok_or_else(|| {
+                    api_error(StatusCode::BAD_REQUEST, "duration_minutes is too large")
+                })?
+        }
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "provide exactly one of expires_at or a positive duration_minutes",
+            ))
+        }
+    };
+    let store = crate::silences::SilenceStore::new(state.storage.pool.clone());
+    let silence = store
+        .create(crate::silences::NewSilence {
+            entity_id: req.entity_id,
+            entity_type: req.entity_type,
+            reason: req.reason,
+            created_by: actor,
+            starts_at,
+            expires_at,
+        })
+        .await
+        .map_err(silence_error)?;
+    Ok((StatusCode::CREATED, Json(json!(silence))))
+}
+
+/// GET /api/v1/silences - history of silences (Viewer); `active=true` keeps current ones
+pub async fn silence_list_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SilenceListParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(50);
+    if !(1..=500).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500",
+        ));
+    }
+    let offset = params.offset.unwrap_or(0);
+    let store = crate::silences::SilenceStore::new(state.storage.pool.clone());
+    let (items, total) = store
+        .list(params.active.unwrap_or(false), Utc::now(), limit, offset)
+        .await
+        .map_err(silence_error)?;
+    Ok(Json(
+        json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+    ))
+}
+
+/// DELETE /api/v1/silences/:id - cancel a silence early; the record is kept for audit (Operator)
+pub async fn silence_cancel_handler(
+    State(state): State<AppState>,
+    Path(silence_id): Path<String>,
+    user: Option<axum::Extension<AuthUser>>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let store = crate::silences::SilenceStore::new(state.storage.pool.clone());
+    let silence = store
+        .cancel(&silence_id, &actor)
+        .await
+        .map_err(silence_error)?;
+    Ok(Json(json!(silence)))
+}
+
+#[derive(Deserialize)]
+pub struct SloParams {
+    entity_id: String,
+    /// Target as a percentage, e.g. 99.9
+    target: f64,
+    window: Option<String>,
+    protocol: Option<String>,
+    exclude_maintenance: Option<bool>,
+}
+
+fn parse_window(w: &str) -> Option<chrono::Duration> {
+    match w {
+        "1h" => Some(chrono::Duration::hours(1)),
+        "6h" => Some(chrono::Duration::hours(6)),
+        "24h" => Some(chrono::Duration::hours(24)),
+        "7d" => Some(chrono::Duration::days(7)),
+        "30d" => Some(chrono::Duration::days(30)),
+        _ => None,
+    }
+}
+
+fn slo_error(e: crate::slo::SloError) -> ApiError {
+    match e {
+        crate::slo::SloError::Invalid(msg) => api_error(StatusCode::BAD_REQUEST, &msg),
+        other => {
+            tracing::error!("SLO computation failed: {}", other);
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+        }
+    }
+}
+
+/// GET /api/v1/slo - availability, error budget and burn rate for one entity (Viewer)
+pub async fn slo_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SloParams>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::slo::{classify_burn, compute_slo, SloQuery};
+    if params.entity_id.trim().is_empty() || params.entity_id.len() > 200 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid entity_id"));
+    }
+    let window_name = params.window.as_deref().unwrap_or("24h");
+    let window = parse_window(window_name).ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "window must be one of: 1h, 6h, 24h, 7d, 30d",
+        )
+    })?;
+    let target = params.target / 100.0;
+    let exclude = params.exclude_maintenance.unwrap_or(true);
+    let now = Utc::now();
+    let pool = &state.storage.pool;
+    let run = |window: chrono::Duration| {
+        compute_slo(
+            pool,
+            SloQuery {
+                entity_id: &params.entity_id,
+                protocol: params.protocol.as_deref(),
+                target,
+                window,
+                now,
+                exclude_maintenance: exclude,
+            },
+        )
+    };
+    let report = run(window).await.map_err(slo_error)?;
+    let short = run(chrono::Duration::hours(1)).await.map_err(slo_error)?;
+    let long = run(chrono::Duration::hours(6)).await.map_err(slo_error)?;
+    let rate = |r: &crate::slo::SloReport| r.error_budget.map(|b| b.consumed_ratio);
+    let status = match (rate(&short), rate(&long)) {
+        (Some(s), Some(l)) => Some(classify_burn(s, l)),
+        _ => None,
+    };
+    Ok(Json(json!({
+        "window": window_name,
+        "report": report,
+        "burn": {
+            "rate_1h": rate(&short),
+            "rate_6h": rate(&long),
+            "status": status,
+        },
+    })))
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -1073,6 +1264,15 @@ pub fn router(app_state: AppState) -> Router {
             "/api/v1/incidents/:incident_id/hypothesis/confirm",
             post(confirm_hypothesis_handler),
         )
+        .route(
+            "/api/v1/silences",
+            get(silence_list_handler).post(silence_create_handler),
+        )
+        .route(
+            "/api/v1/silences/:silence_id",
+            axum::routing::delete(silence_cancel_handler),
+        )
+        .route("/api/v1/slo", get(slo_handler))
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .layer(axum::middleware::from_fn_with_state(

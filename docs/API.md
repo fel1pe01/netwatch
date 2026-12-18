@@ -482,6 +482,75 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ---
 
+### Silences (maintenance windows)
+
+A silence suppresses incident creation and notifications for matching entities. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are held in memory only (lost on restart). Silences are never deleted: the history records who created and who cancelled them.
+
+#### POST /api/v1/silences
+
+Requires **Operator** role. Body:
+
+| Field | Description |
+|-------|-------------|
+| `entity_id` | Exact entity id (e.g. `device-1`). Optional if `entity_type` is given |
+| `entity_type` | `device`, `interface`, `service`, `subnet`, `gateway`... (case-insensitive). Optional if `entity_id` is given |
+| `reason` | Required, max 500 chars |
+| `duration_minutes` **or** `expires_at` | Exactly one (RFC 3339 for `expires_at`); max window 30 days |
+| `starts_at` | Optional, RFC 3339; defaults to now (use it to schedule a future window) |
+
+`201` with the silence (`id`, matchers, `reason`, `created_by`, `created_at`, `starts_at`, `expires_at`, `cancelled_at`, `cancelled_by`); `400` on invalid input.
+
+#### GET /api/v1/silences
+
+Viewer role. Query: `active=true` (only current), `limit` (1-500), `offset`. Returns `{ items, total, limit, offset }`, newest first, including cancelled/expired ones unless `active=true`.
+
+#### DELETE /api/v1/silences/:silence_id
+
+Operator role. Cancels early and records `cancelled_by`/`cancelled_at` (`404` unknown, `409` already cancelled).
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"entity_id":"device-1","reason":"switch upgrade","duration_minutes":30}' \
+  http://127.0.0.1:8080/api/v1/silences
+```
+
+Not implemented yet: recurring calendars and matching by subnet/tag.
+
+---
+
+### SLO (availability, error budget, burn rate)
+
+#### GET /api/v1/slo
+
+Viewer role. Computed on demand from persisted `check_results`.
+
+| Query | Description |
+|-------|-------------|
+| `entity_id` | Required |
+| `target` | Required, percentage in (0, 100), e.g. `99.9` |
+| `window` | `1h`, `6h`, `24h` (default), `7d`, `30d` |
+| `protocol` | Optional (`icmp`, `tcp`, `dns`, `http`, ...) |
+| `exclude_maintenance` | Default `true`: checks inside a [silence](#silences-maintenance-windows) window for the entity are left out of the maths (counted in `excluded_maintenance_checks`) |
+
+```json
+{
+  "window": "24h",
+  "report": {
+    "entity_id": "device-1", "total_checks": 100, "successful_checks": 90,
+    "excluded_maintenance_checks": 0, "status": "ok", "availability": 0.9,
+    "error_budget": { "target": 0.99, "availability": 0.9, "consumed_ratio": 10.0, "remaining_ratio": 0.0 }
+  },
+  "burn": { "rate_1h": 16.7, "rate_6h": 10.0, "status": "slow_burn" }
+}
+```
+
+* `availability = successful / total`; with no observations `status` is `no_data` and availability/budget are `null` (not treated as an outage).
+* `consumed_ratio = (1 - availability) / (1 - target)`; `>= 1` means the budget is exhausted. This is also the burn rate of that window.
+* `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= 14.4`; `slow_burn` when both are `>= 6`; otherwise `ok` (`null` without data). Thresholds are fixed constants (`src/slo.rs`).
+* Not implemented: packet loss and jitter, per-target SLO configuration, burn-rate alerts, materialised aggregates (computed from raw rows each call).
+
+---
+
 ### Root Cause Analysis
 
 #### GET /api/v1/incidents/hypotheses

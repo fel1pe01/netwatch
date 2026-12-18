@@ -19,6 +19,8 @@ pub mod discovery;
 pub mod drift;
 #[path = "events.rs"]
 pub mod events;
+#[path = "incident_report.rs"]
+pub mod incident_report;
 #[path = "incidents.rs"]
 pub mod incidents;
 #[path = "logging.rs"]
@@ -42,6 +44,10 @@ pub mod root_cause;
 pub mod scheduler;
 #[path = "service.rs"]
 pub mod service;
+#[path = "silences.rs"]
+pub mod silences;
+#[path = "slo.rs"]
+pub mod slo;
 #[path = "snmp.rs"]
 pub mod snmp;
 #[path = "ssrf.rs"]

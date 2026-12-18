@@ -32,6 +32,7 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON |
 | `netwatch discover local` | Interfaces y rutas del host (Linux) |
 | `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
+| `netwatch incident report <ID> [--format markdown\|json]` | Informe reproducible de un incidente (ver [CLI.md](CLI.md)) |
 
 Ejemplos:
 
@@ -40,6 +41,7 @@ Ejemplos:
 ./target/release/netwatch monitor tcp example.com 443
 ./target/release/netwatch discover local
 ./target/release/netwatch capacity report --format json
+./target/release/netwatch --config config.yaml incident report <ID_INCIDENTE>
 ```
 
 Detalle: [CLI.md](CLI.md).
@@ -88,6 +90,9 @@ B=http://127.0.0.1:8080
 | Topología (nodos y aristas) | `curl -H "$H" $B/api/v1/topology` |
 | Incidentes (filtra con `?state=open`) | `curl -H "$H" "$B/api/v1/incidents?state=open"` |
 | Reconocer / resolver / cerrar incidente (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"reason":"..."}' $B/api/v1/incidents/<ID>/acknowledge` (también `resolve`, `close`) |
+| Silenciar una entidad 30 min (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"entity_id":"device-1","reason":"mantenimiento","duration_minutes":30}' $B/api/v1/silences` |
+| Ver silencios activos / cancelar uno | `curl -H "$H" "$B/api/v1/silences?active=true"` · `curl -X DELETE -H "$H" $B/api/v1/silences/<ID>` |
+| SLO de una entidad (disponibilidad, presupuesto de error, burn rate) | `curl -H "$H" "$B/api/v1/slo?entity_id=device-1&target=99.9&window=7d"` |
 | Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |
 | TCP ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"host":"example.com","port":443}' $B/api/v1/monitor/tcp` |

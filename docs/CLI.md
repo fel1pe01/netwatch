@@ -167,6 +167,26 @@ Generated: 2026-12-01T12:00:00Z
 
 ---
 
+### `netwatch incident`
+
+#### `netwatch incident report <ID> [--format markdown|json] [--before-minutes N] [--after-minutes N]`
+
+Informe reproducible de un incidente, construido solo con datos persistidos (incidente, eventos, checks, silencios, topología). Lee la base de `storage.path` del `--config` (o `NETWATCH_STORAGE_PATH`); si el fichero no existe falla sin crearlo.
+
+```bash
+netwatch --config config.yaml incident report <INCIDENT_ID>                  # markdown
+netwatch --config config.yaml incident report <INCIDENT_ID> --format json    # JSON (schema_version 1)
+```
+
+El `<ID>` sale de `GET /api/v1/incidents`. Contenido: cabecera, **timeline** (transiciones con actor, eventos, cambios de estado de checks, silencios), **mediciones** antes/durante/después (checks, fallos, disponibilidad, p50/p95 de latencia), entidades afectadas (la principal y vecinas en la topología), silencios de mantenimiento, causa probable (solo la hipótesis registrada y si un operador la confirmó) y **comandos de diagnóstico** copiables (`ping`, `traceroute`, `dig`, `curl`, `netwatch monitor tcp`) derivados de los targets observados; los targets con caracteres no válidos para un host se descartan.
+
+- Ventanas: `--before-minutes` (30 por defecto) y `--after-minutes` (15), de 0 a 1440.
+- Redacción: valores de claves tipo token/password/secret/authorization/api_key/cookie/community y cadenas con aspecto de token de Telegram o `Bearer ...` salen como `[REDACTED]`.
+- Límite de 5000 filas por sección; si se alcanza, el informe lo indica en `truncated`.
+- No incluye comandos `snmpwalk` (la recolección SNMP no está implementada).
+
+---
+
 ## Modo Servidor (sin subcomando)
 
 ```bash

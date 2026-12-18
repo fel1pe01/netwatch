@@ -2,6 +2,20 @@
 
 This document provides a verifiable, code-referenced status for each of the 16 strategic objectives and their constituent functionalities.
 
+## Update 2026-12-18 (supersedes the per-objective tables below where they disagree)
+
+| Objective | Change | Evidence |
+|-----------|--------|----------|
+| 1 SLO | Availability, error budget, burn rate (fast/slow classification), maintenance exclusion. **Not done:** burn-rate alerts, packet loss/jitter, per-target SLO config | `src/slo.rs`, `GET /api/v1/slo`, `tests/slo_tests.rs` |
+| 2 Topology | `GET /api/v1/topology` returns the persisted graph | `src/api.rs` `topology_handler`, `tests/incident_api_tests.rs` |
+| 3 Incidents | HTTP API: list, get, acknowledge, resolve, close (operator role) | `tests/incident_api_tests.rs` |
+| 3/10 Hypotheses | Routes with path parameters were unreachable (`{id}` syntax on axum 0.7); fixed to `:id` | `hypothesis_routes_with_path_params_are_reachable` |
+| 12 Maintenance | One-off silences (API, engine suppression, deferred re-evaluation, audit trail). **Not done:** recurring calendars, subnet/tag matching, forgotten-silence alerts | `src/silences.rs`, `tests/silence_tests.rs` |
+| 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
+| 16 DR | SQLite backup/restore scripts with verification + drill in CI. **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, RPO/RTO measurement | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
+
+Verified 2026-12-18: 255 tests pass, `clippy -D warnings` and `fmt` clean, E2E 48 passed / 0 failed / 3 not implemented.
+
 **Status Definitions:**
 - **Implemented** — Connected to execution flow, behavior verifiable, tests exist
 - **Partial** — Code exists but not integrated, or missing critical pieces

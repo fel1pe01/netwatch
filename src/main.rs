@@ -68,6 +68,11 @@ enum NetwatchCommand {
         #[clap(subcommand)]
         kind: CapacityKind,
     },
+    #[command(name = "incident")]
+    Incident {
+        #[clap(subcommand)]
+        kind: IncidentKind,
+    },
 }
 #[derive(Subcommand)]
 enum DiscoverKind {
@@ -78,6 +83,22 @@ enum DiscoverKind {
 enum MonitorKind {
     Ping { target: String },
     Tcp { host: String, port: u16 },
+}
+#[derive(Subcommand)]
+enum IncidentKind {
+    /// Build a reproducible incident report (markdown or json) from persisted data
+    Report {
+        /// Incident id (see GET /api/v1/incidents)
+        id: String,
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Minutes of baseline measurements before the incident opened
+        #[arg(long, default_value_t = 30)]
+        before_minutes: i64,
+        /// Minutes of measurements after the incident was resolved
+        #[arg(long, default_value_t = 15)]
+        after_minutes: i64,
+    },
 }
 #[derive(Subcommand)]
 enum CapacityKind {
@@ -334,6 +355,45 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         },
+        Some(NetwatchCommand::Incident { kind }) => match kind {
+            IncidentKind::Report {
+                id,
+                format,
+                before_minutes,
+                after_minutes,
+            } => {
+                if format != "markdown" && format != "json" {
+                    anyhow::bail!("--format must be 'markdown' or 'json'");
+                }
+                if !(0..=1440).contains(&before_minutes) || !(0..=1440).contains(&after_minutes) {
+                    anyhow::bail!("--before-minutes/--after-minutes must be between 0 and 1440");
+                }
+                if !std::path::Path::new(&config.storage.path).exists() {
+                    anyhow::bail!(
+                        "database not found at {} (use --config or NETWATCH_STORAGE_PATH)",
+                        config.storage.path
+                    );
+                }
+                let storage = Storage::connect(&config.storage.path).await?;
+                let options = netwatch::incident_report::ReportOptions {
+                    before: chrono::Duration::minutes(before_minutes),
+                    after: chrono::Duration::minutes(after_minutes),
+                };
+                let report = netwatch::incident_report::build_report(
+                    &storage,
+                    &id,
+                    &options,
+                    chrono::Utc::now(),
+                )
+                .await?;
+                if format == "json" {
+                    println!("{}", report.to_json()?);
+                } else {
+                    println!("{}", report.to_markdown());
+                }
+                return Ok(());
+            }
+        },
         None => {
             // Server mode handled below
         }
@@ -411,6 +471,9 @@ async fn main() -> Result<()> {
 
     let incident_engine = IncidentEngine::new(incident_store.clone(), event_bus.subscribe(), 300)
         .with_topology_store(topology_store.clone())
+        .with_silence_store(Arc::new(netwatch::silences::SilenceStore::new(
+            storage.pool.clone(),
+        )))
         .with_notification_manager(notification_manager.clone());
 
     // Initialize service store

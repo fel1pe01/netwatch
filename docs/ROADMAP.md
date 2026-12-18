@@ -9,17 +9,19 @@ This document maps the 16 strategic objectives to implementation phases, depende
 | P0 | Foundation | 8, 1 | ✅ Complete | Core wiring: config, storage, scheduler, basic monitoring persistence |
 | P1 | Operational Observability | 3, 4, 13 | ⚠️ **Partial** | Events, incidents, alerts, Prometheus/Grafana stack, synthetic checks |
 | P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology, SNMP, inventory |
-| P3 | Operational Reliability | 11, 12, 15, 16 | 🔄 In Progress | Drift detection ✅ Complete; Maintenance windows 🔄; Incident reports ⏳; Disaster recovery ⏳ |
+| P3 | Operational Reliability | 11, 12, 15, 16 | 🔄 In Progress | Drift detection ✅; Silences/maintenance ✅ (no recurring calendars); Incident reports ✅; Disaster recovery ⚠️ SQLite only (no full-stack restore, no RPO/RTO measured) |
 | P4 | Intelligence & Capacity | 7, 10, 14 | ✅ **Complete** | Anomaly detection ✅, root cause ✅, capacity planning ✅ |
 | P5 | Scale & Advanced Analysis | 9, 6 | Planned | Distributed agents, traffic analysis |
 
 **Objective 8 (Engineering Quality) is transversal** — CI/CD, testing, security, documentation apply to every phase.
 
+Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see note) · `[ ]` not done.
+
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
 - **P1**: ⚠️ **Partial** — Events, incidents, alerts, synthetic checks with per-phase metrics ✅; Incident correlation & auto-resolve ✅; Telegram/Alertmanager notifiers (unit tests only); Alert engine with 6 rule types (incident creation tests only; no alert rule evaluation tests); **Docker/Compose stack deployment untested (Docker not available in CI)**
-- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; Service nodes + DependsOn edges ✅; SNMP collector placeholder; inventory tables exist but empty
-- **P3**: 🔄 In Progress — Drift detection ✅ Complete; Maintenance windows 🔄 (silence fields exist); Incident reports ⏳; Disaster recovery ⏳
+- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; `GET /api/v1/topology` serves the persisted graph; Service nodes + DependsOn edges ✅; SNMP collector placeholder; inventory tables exist but empty
+- **P3**: 🔄 In Progress — Drift detection ✅ Complete; Maintenance silences ✅ (API + engine + SLO exclusion; no recurring calendars/tag matching); Incident reports ✅ (`netwatch incident report`); Disaster recovery ⚠️ (SQLite backup/restore scripts + CI drill; Prometheus/Grafana/Kafka manual)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
 - **P5**: Planned — Distributed agents, traffic analysis
 
@@ -47,10 +49,10 @@ This document maps the 16 strategic objectives to implementation phases, depende
 - [x] Availability % matches formula: `successful_checks / total_checks` per window
 - [x] p50/p95/p99 computed via `percentile_cont` or equivalent on raw latency_ms (`Storage::compute_percentile`)
 - [ ] Packet loss & jitter measurement
-- [ ] Error budget % = `1 - (actual_availability / target_availability)`
-- [ ] Burn rate alert fires when budget consumed faster than threshold
-- [ ] Planned maintenance windows exclude checks from SLO math (configurable)
-- [ ] Unit tests with synthetic data verify all formulas
+- [x] Error budget: `consumed = (1 - availability) / (1 - target)` (standard SRE form; the older `1 - actual/target` formula was dropped because it is not a budget ratio) — `src/slo.rs`, `GET /api/v1/slo`
+- [ ] Burn rate alert fires when budget consumed faster than threshold (burn rate and fast/slow classification are computed and exposed by `GET /api/v1/slo`; **no alert is emitted yet**)
+- [x] Planned maintenance windows exclude checks from SLO math (`exclude_maintenance`, default true; cancelled silences only count until cancellation)
+- [x] Unit tests with synthetic data verify all formulas (`src/slo.rs` tests, `tests/slo_tests.rs`)
 - [ ] Integration test: 24h simulated run produces correct SLO dashboard values
 
 ### Risks
@@ -118,6 +120,7 @@ This document maps the 16 strategic objectives to implementation phases, depende
 - [ ] Telegram: message sent on open/ack/resolve; retry on 429/5xx; no blocking on failure (unit tests only; no integration test)
 - [ ] No silent event loss: broadcast channel bounded, backpressure handled (no test)
 - [x] Unit tests for state machine, dedup, correlation logic
+- [x] HTTP API: list/get incidents, acknowledge/resolve/close (operator role, actor from token, 409 on invalid transition) — `tests/incident_api_tests.rs`
 - [x] Root cause hypothesis tracking with operator confirmation API
 
 ### Risks
@@ -399,10 +402,11 @@ This document maps the 16 strategic objectives to implementation phases, depende
 - History: all silences with creator, reason, duration
 
 ### Acceptance Criteria
-- [ ] Schedule silence via API; verify no alert fires during window
-- [ ] Checks still execute and persist observations during silence
-- [ ] Silence expiry → alerts resume immediately if condition persists
-- [ ] Audit log: who created silence, when, for what, expiry
+- [x] Schedule silence via API; verify no alert fires during window (`POST /api/v1/silences`; `tests/silence_tests.rs`)
+- [x] Checks still execute and persist observations during silence (a silence only affects `IncidentEngine`; the scheduler and persistence are untouched)
+- [x] Silence expiry → alerts resume if condition persists (within ~5 s; deferred events are in memory only and are lost on restart)
+- [x] Audit log: who created silence, when, for what, expiry (`silences` table, cancel keeps the row)
+- [ ] Recurring calendars; matching by subnet/tag; alert on forgotten silences (only a 30-day maximum window is enforced)
 
 ### Risks
 - Forgotten silences: alert on silences older than N days
@@ -494,11 +498,11 @@ This document maps the 16 strategic objectives to implementation phases, depende
 - No secrets in report
 
 ### Acceptance Criteria
-- [ ] `netwatch incident report <incident-id> --format markdown` → valid report
-- [ ] Report includes all timeline events with timestamps
-- [ ] Metrics section shows pre-incident baseline vs. incident window
-- [ ] Diagnostic commands are copy-paste runnable
-- [ ] Redaction test: SNMP credentials, Telegram tokens absent from output
+- [x] `netwatch incident report <incident-id> --format markdown` → valid report (`src/incident_report.rs`)
+- [x] Report includes all timeline events with timestamps (incident transitions, events, check state changes, silences; capped at 5000 rows per section and flagged when truncated)
+- [x] Metrics section shows pre-incident baseline vs. incident window (before / during / after)
+- [x] Diagnostic commands are copy-paste runnable (ping, traceroute, dig, curl, `netwatch monitor tcp`; hostile targets are dropped; no `snmpwalk` because SNMP is not implemented)
+- [x] Redaction test: Telegram tokens, bearer tokens and secret-named fields absent from output (SNMP credentials are covered by key names; SNMP collection itself is not implemented)
 
 ### Risks
 - Large incidents → large reports; add pagination/section filtering
@@ -521,10 +525,10 @@ This document maps the 16 strategic objectives to implementation phases, depende
 - Encryption at rest for backups (optional, documented)
 
 ### Acceptance Criteria
-- [ ] `scripts/backup.sh` produces timestamped archives for all persistent data
-- [ ] `scripts/restore.sh <backup-dir>` brings up functional stack
-- [ ] Post-restore: API serves data, Prometheus has metrics, Grafana has dashboards
-- [ ] CI includes restore test (or documented manual drill quarterly)
+- [~] `scripts/backup.sh` produces timestamped, verified archives — **SQLite only**; Prometheus/Grafana/Kafka are manual (see `docs/OPERATIONS.md`)
+- [~] `scripts/restore.sh <archive>` restores and verifies SQLite (sha256, integrity, row counts); it does not bring up a stack
+- [ ] Post-restore: API serves data, Prometheus has metrics, Grafana has dashboards (only the SQLite part is verified by the drill)
+- [x] CI includes restore test for SQLite (`scripts/backup_restore_drill.sh`, run by `check.sh` and CI)
 - [ ] RPO ≤ 1h for SQLite, ≤ 15m for Prometheus (WAL), RTO ≤ 10min
 
 ### Risks

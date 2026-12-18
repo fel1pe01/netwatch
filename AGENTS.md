@@ -41,6 +41,9 @@ src/
   scheduler.rs         # Async job scheduler with concurrency limit
   events.rs            # EventBus (broadcast), CheckEvidence, EntityType
   incidents.rs         # IncidentEngine, IncidentStore, state machine
+  incident_report.rs   # `incident report` CLI: timeline, measurements, redaction
+  silences.rs          # Maintenance silences (store, matching, audit)
+  slo.rs               # Availability, error budget, burn rate
   drift.rs             # DriftDetector (expected vs actual)
   topology.rs/.builder.rs/.store.rs  # Graph + Mermaid/DOT/JSON export
   snmp.rs              # SNMP collector (placeholder)
@@ -126,8 +129,8 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 228 tests (measured 2026-12-18) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
-- **E2E smoke**: `./scripts/e2e_smoke.sh` — 48 checks against release binary (5 CLI, 13 HTTP, 10 metrics, 4 placeholder endpoints, 1 invalid content-type, 15 metrics); 44 PASS, 0 FAIL, 4 NOT IMPLEMENTED
+- **Unit/integration**: `cargo test` — 255 tests (measured 2026-12-18) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
+- **E2E smoke**: `./scripts/e2e_smoke.sh` — 51 checks against release binary; 48 PASS, 0 FAIL, 3 NOT IMPLEMENTED (placeholders: vlans, subnets, gateways)
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
 - **Test DB isolation**: each test uses `tempfile::tempdir()` for SQLite
@@ -198,7 +201,7 @@ Key sections:
 
 ## ⚠️ Estado actual (2026-11-22)
 
-**BUILD VERIFICADO** — 228 tests pass (medido 2026-12-18), 44/48 E2E checks pass (4 NOT IMPLEMENTED), build clean.
+**BUILD VERIFICADO** — 255 tests pass (medido 2026-12-18), 48/51 E2E checks pass (3 NOT IMPLEMENTED), build clean.
 
 | Component | Status |
 |-----------|--------|

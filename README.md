@@ -69,11 +69,14 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 | Área | Estado |
 |------|--------|
-| CLI (`monitor ping/tcp`, `discover local`, `capacity report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
+| CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Notificaciones Telegram | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
+| Silencios de mantenimiento (ventanas puntuales; sin calendarios recurrentes) | ✅ |
+| SLO: disponibilidad, presupuesto de error, burn rate (sin alerta automática; sin pérdida/jitter) | ⚠️ |
+| Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |
 | SNMP | ⚠️ solo tablas y config; sin recolección |
@@ -83,7 +86,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 228 tests pasan, 0 fallan; servidor + `curl` contra el binario release. El E2E (`scripts/e2e_smoke.sh`) no se re-ejecutó en esta revisión.
+**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 255 tests pasan, 0 fallan (una ejecución intermitente falló `inventory_empty_db_returns_200_with_empty_items` bajo carga y no se reprodujo); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 48 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
 
 ## Documentación
 
@@ -115,7 +118,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 
 | # | Objetivo | Estado |
 |---|----------|--------|
-| 1 | Monitorización continua y SLA/SLO | Parcial (cálculo SLO pendiente) |
+| 1 | Monitorización continua y SLA/SLO | Parcial (disponibilidad, percentiles, presupuesto y burn rate listos; faltan alertas de burn, pérdida/jitter) |
 | 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
@@ -126,11 +129,11 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 9 | Multi-sitio | Planificado |
 | 10 | Análisis de causa raíz | Implementado |
 | 11 | Auditoría de cambios / drift | Implementado |
-| 12 | Mantenimiento y silencios | Parcial |
+| 12 | Mantenimiento y silencios | Implementado (silencios puntuales; faltan calendarios recurrentes y tags/subredes) |
 | 13 | Monitorización sintética | Implementado |
 | 14 | Planificación de capacidad | Implementado |
-| 15 | Informes de incidentes reproducibles | Planificado |
-| 16 | Recuperación ante desastres verificada | Planificado |
+| 15 | Informes de incidentes reproducibles | Implementado (`netwatch incident report`) |
+| 16 | Recuperación ante desastres verificada | Parcial (SQLite verificado; sin restauración de stack completo ni RPO/RTO medidos) |
 
 Detalle y criterios de aceptación: [docs/ROADMAP.md](docs/ROADMAP.md) · evidencia por objetivo: [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
