@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, FromRow, Row, SqlitePool};
+use sqlx::{
+    sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, AssertSqlSafe, FromRow, Row,
+    SqlitePool,
+};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -131,7 +134,8 @@ impl Storage {
             args.push(limit.to_string());
         }
 
-        let mut q = sqlx::query_as::<_, ObservationRow>(&query);
+        // SQL fragments are literals; filter values are bound separately.
+        let mut q = sqlx::query_as::<_, ObservationRow>(AssertSqlSafe(query.as_str()));
         for arg in args {
             q = q.bind(arg);
         }
@@ -159,7 +163,7 @@ impl Storage {
         }
         query.push_str(" ORDER BY observed_at DESC");
 
-        let mut q = sqlx::query(&query);
+        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
         for arg in args {
             q = q.bind(arg);
         }
@@ -187,7 +191,7 @@ impl Storage {
         }
         query.push_str(" ORDER BY observed_at ASC");
 
-        let mut q = sqlx::query(&query);
+        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
         for arg in args {
             q = q.bind(arg);
         }
@@ -252,7 +256,7 @@ impl Storage {
             args.push(until.to_rfc3339());
         }
 
-        let mut q = sqlx::query(&query);
+        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
         for arg in args {
             q = q.bind(arg);
         }
@@ -293,7 +297,7 @@ impl Storage {
             args.push(until.to_rfc3339());
         }
 
-        let mut q = sqlx::query(&query);
+        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
         for arg in args {
             q = q.bind(arg);
         }
@@ -751,7 +755,8 @@ pub async fn get_check_results(
 
     // Count total
     let count_query = format!("SELECT COUNT(*) FROM check_results {}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_query);
+    // WHERE fragments are literals; filter values are bound separately.
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
     }
@@ -765,7 +770,7 @@ pub async fn get_check_results(
         "SELECT * FROM check_results {} ORDER BY observed_at DESC LIMIT ? OFFSET ?",
         where_sql
     );
-    let mut items_q = sqlx::query_as::<_, CheckResultRow>(&items_query);
+    let mut items_q = sqlx::query_as::<_, CheckResultRow>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
     }
@@ -833,7 +838,7 @@ pub async fn get_events(
 
     // Count total
     let count_query = format!("SELECT COUNT(*) FROM events_v2 {}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_query);
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
     }
@@ -847,7 +852,7 @@ pub async fn get_events(
         "SELECT * FROM events_v2 {} ORDER BY event_ts DESC LIMIT ? OFFSET ?",
         where_sql
     );
-    let mut items_q = sqlx::query_as::<_, EventV2Row>(&items_query);
+    let mut items_q = sqlx::query_as::<_, EventV2Row>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
     }
@@ -942,7 +947,8 @@ pub async fn get_devices(
 
     // Count total
     let count_query = format!("SELECT COUNT(*) FROM devices {}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_query);
+    // WHERE fragments are literals and ORDER BY values are allowlisted.
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
     }
@@ -958,7 +964,7 @@ pub async fn get_devices(
          FROM devices {} ORDER BY {} {} LIMIT ? OFFSET ?",
         where_sql, order_by, order_dir
     );
-    let mut items_q = sqlx::query_as::<_, DeviceRow>(&items_query);
+    let mut items_q = sqlx::query_as::<_, DeviceRow>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
     }
@@ -1072,7 +1078,7 @@ pub async fn get_interfaces(
     };
 
     let count_query = format!("SELECT COUNT(*) FROM interfaces {}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_query);
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
     }
@@ -1086,7 +1092,7 @@ pub async fn get_interfaces(
          FROM interfaces {} ORDER BY {} {} LIMIT ? OFFSET ?",
         where_sql, order_by, order_dir
     );
-    let mut items_q = sqlx::query_as::<_, InterfaceRow>(&items_query);
+    let mut items_q = sqlx::query_as::<_, InterfaceRow>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
     }
@@ -1211,7 +1217,7 @@ pub async fn get_routes(
     };
 
     let count_query = format!("SELECT COUNT(*) FROM routes {}", where_sql);
-    let mut count_q = sqlx::query_scalar::<_, i64>(&count_query);
+    let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
     }
@@ -1225,7 +1231,7 @@ pub async fn get_routes(
          FROM routes {} ORDER BY {} {} LIMIT ? OFFSET ?",
         where_sql, order_by, order_dir
     );
-    let mut items_q = sqlx::query_as::<_, RouteRow>(&items_query);
+    let mut items_q = sqlx::query_as::<_, RouteRow>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
     }

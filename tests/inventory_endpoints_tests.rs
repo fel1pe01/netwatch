@@ -311,6 +311,29 @@ async fn inventory_sql_injection_filter_is_harmless() {
         );
     }
 
+    let resp = client
+        .get(format!("{}/api/v1/devices", base_url))
+        .query(&[("hostname", injection)])
+        .headers(headers.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["total"], 0);
+    assert!(body["items"].as_array().unwrap().is_empty());
+
+    for path in ["devices", "interfaces", "routes"] {
+        let resp = client
+            .get(format!("{}/api/v1/{}", base_url, path))
+            .query(&[("order_by", injection), ("order_dir", injection)])
+            .headers(headers.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
     handle.abort();
 }
 
