@@ -551,6 +551,20 @@ Viewer role. Computed on demand from persisted `check_results`.
 
 ---
 
+### SNMP
+
+Data comes from the configured `snmp.targets` (see CONFIGURATION.md). Credentials are never returned.
+
+#### GET /api/v1/snmp/devices
+
+Viewer role. `{ "items": [ { target_id, address, sys_name, sys_descr, sys_object_id, sys_location, sys_contact, sys_up_time_ticks, interface_count, interfaces_truncated, last_polled_at, last_success_at, last_error } ] }`. After a failed poll the previous system info is kept and `last_error` is set.
+
+#### GET /api/v1/snmp/interfaces
+
+Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset`. Returns `{ items, total, limit, offset }`; each item has `if_index`, `if_name`, `if_descr`, `if_type`, `if_mtu`, `speed_bps`, `admin_status`/`oper_status` (1 up, 2 down...), `in_octets`/`out_octets` (+ `counter_bits` 32 or 64), error/discard counters, `in_bps`/`out_bps` (from the previous poll; `null` on the first one) and `in_utilization_pct`/`out_utilization_pct` (`rate / speed * 100`).
+
+---
+
 ### Root Cause Analysis
 
 #### GET /api/v1/incidents/hypotheses

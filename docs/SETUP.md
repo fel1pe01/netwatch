@@ -159,7 +159,7 @@ curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/api/v1/interfaces
 # 1. Compilar
 cargo build --locked --release
 
-# 2. Crear .env desde plantilla (config.example.yaml referencia ${API_TOKEN}, ${SNMP_*}: deben existir, aunque vacías)
+# 2. Crear .env desde plantilla (opcional con config.example.yaml; las variables solo se exigen si tu YAML usa ${VAR} sin valor por defecto)
 cp .env.example .env
 
 # 3. Copiar la config de ejemplo y añadir un token en auth.tokens

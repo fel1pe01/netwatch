@@ -75,6 +75,35 @@ pub struct HealthConfig {
 pub struct SnmpConfig {
     pub enabled: bool,
     pub interval: u64,
+    /// Devices to poll; empty means SNMP collection does nothing.
+    #[serde(default)]
+    pub targets: Vec<crate::snmp::SnmpTarget>,
+    /// Interfaces read per device (the rest are reported as truncated)
+    #[serde(default = "default_snmp_max_interfaces")]
+    pub max_interfaces: usize,
+}
+
+fn default_snmp_max_interfaces() -> usize {
+    crate::snmp::DEFAULT_MAX_INTERFACES
+}
+
+impl SnmpConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled && !self.targets.is_empty() && self.interval == 0 {
+            anyhow::bail!("snmp.interval must be greater than 0 when targets are configured");
+        }
+        if !(1..=4096).contains(&self.max_interfaces) {
+            anyhow::bail!("snmp.max_interfaces must be between 1 and 4096");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.targets {
+            t.validate()?;
+            if !seen.insert(t.id.as_str()) {
+                anyhow::bail!("duplicate snmp target id: {}", t.id);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Telegram notifier configuration (application-level settings)
@@ -445,6 +474,8 @@ impl Default for Config {
             snmp: SnmpConfig {
                 enabled: true,
                 interval: 60,
+                targets: Vec::new(),
+                max_interfaces: crate::snmp::DEFAULT_MAX_INTERFACES,
             },
             scheduler: SchedulerConfig::default(),
             capacity: CapacityConfig {
@@ -547,6 +578,8 @@ pub(crate) fn expand_env_vars(content: &str) -> Result<String> {
                             chars.next();
                         }
                         default_value = Some(default);
+                        // The default consumed the closing brace: the placeholder is complete
+                        break;
                     } else {
                         var_name.push(c);
                         chars.next();

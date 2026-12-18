@@ -24,7 +24,6 @@ use netwatch::notifications::NotificationManager;
 use netwatch::rate_limit::RateLimiter;
 use netwatch::scheduler::Scheduler;
 use netwatch::service::ServiceStore;
-use netwatch::snmp::SnmpCollector;
 use netwatch::ssrf::SsrfState;
 use netwatch::storage::{
     prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
@@ -402,6 +401,7 @@ async fn main() -> Result<()> {
     // Initialize logging from config
     init_logging(&config.logging.level);
     config.slo.validate()?;
+    config.snmp.validate()?;
 
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
@@ -426,7 +426,6 @@ async fn main() -> Result<()> {
     let capacity_planner = Arc::new(tokio::sync::Mutex::new(capacity_planner));
 
     // Initialize SNMP collector
-    let snmp_collector = SnmpCollector::new(config.scheduler.concurrency, 100);
 
     // Initialize event bus
     let event_bus = Arc::new(EventBus::new());
@@ -512,7 +511,7 @@ async fn main() -> Result<()> {
         event_bus.clone(),
         check_result_tx.clone(),
         &config,
-        ssrf_policy,
+        ssrf_policy.clone(),
     )
     .await?;
 
@@ -579,27 +578,16 @@ async fn main() -> Result<()> {
         scheduler.add_job(job);
     }
 
-    // Register SNMP polling jobs
-    if config.snmp.enabled && config.snmp.interval > 0 {
-        let snmp_collector = Arc::new(snmp_collector);
-        let storage = storage.clone();
-        let interval = Duration::from_secs(config.snmp.interval);
-        let job = netwatch::scheduler::Job {
-            name: "snmp_poll".to_string(),
-            interval,
-            task: Arc::new(move || {
-                let _collector = snmp_collector.clone();
-                let _storage = storage.clone();
-                Box::pin(async move {
-                    // In a real implementation, this would iterate over configured SNMP targets
-                    // For now, this is a placeholder
-                    tracing::debug!("SNMP polling job executed (placeholder)");
-                    Ok(())
-                })
-            }),
-        };
-        scheduler.add_job(job);
-    }
+    // Register SNMP polling jobs (one per configured target)
+    netwatch::snmp_jobs::register_snmp_jobs(
+        &mut scheduler,
+        storage.clone(),
+        event_bus.clone(),
+        check_result_tx.clone(),
+        &config,
+        ssrf_policy.clone(),
+    )
+    .await?;
 
     // Register anomaly detection job
     if config.anomaly.enabled.unwrap_or(true) {

@@ -249,14 +249,43 @@ health:
 snmp:
   enabled: true
   interval: 60
+  max_interfaces: 256
+  targets:
+    - id: "core-sw-1"
+      address: "192.0.2.10"
+      version: "v2c"
+      community: "${SNMP_COMMUNITY}"
+    - id: "edge-fw-1"
+      address: "192.0.2.11"
+      version: "v3"
+      username: "netwatch"
+      auth_protocol: "SHA256"
+      auth_password: "${SNMP_AUTH_PASSWORD}"
+      priv_protocol: "AES128"
+      priv_password: "${SNMP_PRIV_PASSWORD}"
 ```
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable SNMP polling (placeholder) |
-| `interval` | u64 | `60` | SNMP polling interval in seconds |
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` (struct default; the example file sets `false`) | Run polling jobs (only if `targets` is not empty) |
+| `interval` | `60` | Seconds between polls of each target (must be > 0 with targets) |
+| `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
+| `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id` |
+| `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
+| `targets[].port` | `161` | |
+| `targets[].version` | required | `v2c` or `v3` (authPriv; password and username required) |
+| `targets[].community` | - | v2c community |
+| `targets[].username`, `auth_protocol` (`SHA256`), `auth_password`, `priv_protocol` (`AES128`), `priv_password` | - | v3 USM credentials |
+| `targets[].timeout_ms` | `2000` | 100-60000 per request |
+| `targets[].retries` | `1` | 0-5 |
 
-> **Status**: SNMP collector is a placeholder - tables exist but no collection code implemented.
+How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
+- One scheduler job per target. A poll reads the system group and walks IF-MIB/ifXTable (interfaces are discovered by walking, indices need not be contiguous; HC 64-bit counters are used when present, otherwise 32-bit with wrap handling). A whole poll is capped at 60 s; device-supplied text is stripped of control characters and truncated.
+- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll; no history) and exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value.
+- Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences.
+- **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
+- **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
+- Concurrency is limited by `scheduler.concurrency`. Not implemented: per-target request rate limit, CPU/memory (HOST-RESOURCES-MIB), history of counters, traps, SNMPv1, noAuth/authNoPriv v3.
 
 ### Scheduler Configuration
 

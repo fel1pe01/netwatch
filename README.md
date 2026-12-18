@@ -6,7 +6,7 @@ Agente modular de monitorización de red escrito en Rust (Tokio + Axum + SQLite)
 
 ```bash
 cargo build --locked --release                 # compilar
-cp .env.example .env                           # variables de entorno (pueden quedar vacías)
+cp .env.example .env                           # variables de entorno (opcional con la config de ejemplo)
 cp config.example.yaml config.yaml             # configuración
 # añade un token en config.yaml → auth.tokens (ver "Autenticación" más abajo)
 ./target/release/netwatch --config config.yaml # arrancar (desde la raíz del repo)
@@ -70,7 +70,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Área | Estado |
 |------|--------|
 | CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/interfaces`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Notificaciones Telegram | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
@@ -79,14 +79,14 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |
-| SNMP | ⚠️ solo tablas y config; sin recolección |
+| SNMP v2c/v3: sistema + interfaces, tasas y utilización, API, estado up/down (`snmp.targets`); sin histórico ni modelo de inventario | ⚠️ |
 | TLS en la API | ❌ no implementado (el servidor se niega a arrancar si `tls.enabled: true`) |
 | Recarga de config en caliente | ❌ |
 | Stack Docker/Compose | ⚠️ definido, **sin validar** (sin Docker en el entorno de revisión) |
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 261 tests pasan, 0 fallan (una ejecución anterior falló `inventory_empty_db_returns_200_with_empty_items` bajo carga y no se reprodujo); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 48 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
+**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 279 tests pasan, 0 fallan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 48 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
 
 ## Documentación
 
@@ -122,7 +122,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
-| 5 | Inventario y SNMP | Planificado |
+| 5 | Inventario y SNMP | Parcial (polling v2c/v3 y tasas listos; faltan histórico e inventario) |
 | 6 | Análisis de tráfico | Planificado |
 | 7 | Detección de anomalías | Implementado |
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |

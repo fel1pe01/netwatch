@@ -50,6 +50,10 @@ pub mod silences;
 pub mod slo;
 #[path = "snmp.rs"]
 pub mod snmp;
+#[path = "snmp_jobs.rs"]
+pub mod snmp_jobs;
+#[path = "snmp_store.rs"]
+pub mod snmp_store;
 #[path = "ssrf.rs"]
 pub mod ssrf;
 #[path = "state_tracker.rs"]

@@ -207,3 +207,12 @@ fn test_expand_env_vars_empty_default() {
     let result = expand_env_vars(input).unwrap();
     assert_eq!(result, "value: ");
 }
+
+#[test]
+fn test_expand_env_vars_default_does_not_swallow_following_text() {
+    std::env::remove_var("NETWATCH_TEST_UNSET_VAR");
+    let input =
+        "a: ${NETWATCH_TEST_UNSET_VAR:-}\nb: {inline}\nc: ${NETWATCH_TEST_UNSET_VAR:-dflt} end}\n";
+    let result = expand_env_vars(input).unwrap();
+    assert_eq!(result, "a: \nb: {inline}\nc: dflt end}\n");
+}

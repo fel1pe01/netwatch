@@ -60,6 +60,8 @@ rustls-pemfile = "2.0"
 x509-parser = "0.15"
 
 [dev-dependencies]
+# SNMP agent used as an in-process mock device in tests
+async-snmp = { version = "0.18", features = ["agent"] }
 assert_cmd = "2.2.2"
 futures = "0.3"
 predicates = "3.1.4"

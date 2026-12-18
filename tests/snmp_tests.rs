@@ -1,0 +1,559 @@
+use async_snmp::agent::Agent;
+use async_snmp::handler::{
+    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, OidTable, RequestContext,
+};
+use async_snmp::{oid, Oid, Value, VarBind};
+use netwatch::snmp::{SnmpCollector, SnmpCredentials, SnmpTarget, SnmpVersion};
+use netwatch::snmp_jobs::SnmpPoller;
+use netwatch::snmp_store;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+/// Static MIB served by the in-process mock device.
+struct StaticMib(OidTable<Value>);
+
+impl MibHandler for StaticMib {
+    fn get<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        oid: &'a Oid,
+    ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .get(oid)
+                .cloned()
+                .map(GetResult::Value)
+                .unwrap_or(GetResult::NoSuchObject))
+        })
+    }
+
+    fn get_next<'a>(
+        &'a self,
+        _ctx: &'a RequestContext,
+        oid: &'a Oid,
+    ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .get_next(oid)
+                .map(|(o, v)| GetNextResult::Value(VarBind::new(o.clone(), v.clone())))
+                .unwrap_or(GetNextResult::EndOfMibView))
+        })
+    }
+}
+
+fn text(s: &str) -> Value {
+    Value::OctetString(s.as_bytes().to_vec().into())
+}
+
+fn column_oid(entry: &[u32], col: u32, idx: u32) -> Oid {
+    let mut arcs = entry.to_vec();
+    arcs.push(col);
+    arcs.push(idx);
+    Oid::from(arcs.as_slice())
+}
+
+// ifTable entry (1.3.6.1.2.1.2.2.1) and ifXTable entry (1.3.6.1.2.1.31.1.1.1)
+const IF_ENTRY: [u32; 9] = [1, 3, 6, 1, 2, 1, 2, 2, 1];
+const IFX_ENTRY: [u32; 10] = [1, 3, 6, 1, 2, 1, 31, 1, 1, 1];
+
+/// Two interfaces with non-contiguous indices (2 and 7); index 7 has HC counters.
+fn device_mib(extra_interfaces: u32) -> OidTable<Value> {
+    let mut t = OidTable::new();
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 1, 0), text("Mock Router 1.0"));
+    t.insert(
+        oid!(1, 3, 6, 1, 2, 1, 1, 2, 0),
+        Value::ObjectIdentifier(oid!(1, 3, 6, 1, 4, 1, 99999, 1)),
+    );
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 3, 0), Value::TimeTicks(123_456));
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 5, 0), text("core-sw-1"));
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 6, 0), text("rack 4\u{7}"));
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 7, 0), Value::Integer(72));
+
+    let mut add_if = |idx: u32, descr: &str, oper: i32, in32: u32, hc: Option<u64>| {
+        let ent = |c: u32| column_oid(&IF_ENTRY, c, idx);
+        t.insert(ent(2), text(descr));
+        t.insert(ent(3), Value::Integer(6));
+        t.insert(ent(4), Value::Integer(1500));
+        t.insert(ent(5), Value::Gauge32(1_000_000_000));
+        t.insert(ent(7), Value::Integer(1));
+        t.insert(ent(8), Value::Integer(oper));
+        t.insert(ent(10), Value::Counter32(in32));
+        t.insert(ent(16), Value::Counter32(in32 / 2));
+        t.insert(ent(14), Value::Counter32(3));
+        t.insert(ent(20), Value::Counter32(1));
+        let ifx = |c: u32| column_oid(&IFX_ENTRY, c, idx);
+        t.insert(ifx(1), text(&format!("Gi0/{idx}")));
+        if let Some(hc) = hc {
+            t.insert(ifx(6), Value::Counter64(hc));
+            t.insert(ifx(10), Value::Counter64(hc / 2));
+            t.insert(ifx(15), Value::Gauge32(1000));
+        }
+    };
+    add_if(2, "GigabitEthernet0/2", 1, 1_000, None);
+    add_if(7, "GigabitEthernet0/7", 2, 5, Some(9_000_000_000_000));
+    for i in 0..extra_interfaces {
+        add_if(100 + i, &format!("Vlan{}", 100 + i), 1, 0, None);
+    }
+    t
+}
+
+async fn spawn_device(
+    community: &str,
+    extra_interfaces: u32,
+) -> (u16, tokio_util::sync::CancellationToken) {
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .community(community.as_bytes())
+        .handler(
+            oid!(1, 3, 6, 1, 2, 1),
+            Arc::new(StaticMib(device_mib(extra_interfaces))),
+        )
+        .allow_all_access()
+        .build()
+        .await
+        .unwrap();
+    let port = agent.local_addr().port();
+    let token = agent.cancellation_token();
+    tokio::spawn(async move {
+        let _ = agent.run().await;
+    });
+    (port, token)
+}
+
+async fn spawn_v3_device() -> (u16, tokio_util::sync::CancellationToken) {
+    use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol};
+    let engine = AuthoritativeEngine::install(b"mock-engine".to_vec(), |_| {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap();
+    let agent = Agent::builder()
+        .bind("127.0.0.1:0")
+        .authoritative_engine(engine)
+        .usm_user("monitor", |u| {
+            u.auth_priv(
+                AuthProtocol::Sha256,
+                b"monitorauth123",
+                PrivProtocol::Aes128,
+                b"monitorpriv123",
+            )
+        })
+        .unwrap()
+        .handler(oid!(1, 3, 6, 1, 2, 1), Arc::new(StaticMib(device_mib(0))))
+        .allow_all_access()
+        .build()
+        .await
+        .unwrap();
+    let port = agent.local_addr().port();
+    let token = agent.cancellation_token();
+    tokio::spawn(async move {
+        let _ = agent.run().await;
+    });
+    (port, token)
+}
+
+fn v3_target(port: u16, priv_password: &str) -> SnmpTarget {
+    let mut t = target(port, "unused");
+    t.credentials = SnmpCredentials {
+        version: SnmpVersion::V3,
+        community: None,
+        username: Some("monitor".to_string()),
+        auth_protocol: Some("SHA256".to_string()),
+        auth_password: Some("monitorauth123".to_string()),
+        priv_protocol: Some("AES128".to_string()),
+        priv_password: Some(priv_password.to_string()),
+    };
+    t.timeout_ms = 2000;
+    t
+}
+
+#[tokio::test]
+async fn snmpv3_auth_priv_works_and_wrong_secret_fails() {
+    let (port, stop) = spawn_v3_device().await;
+    let collector = SnmpCollector::new(1, 100);
+    let poll = collector
+        .poll(&v3_target(port, "monitorpriv123"))
+        .await
+        .unwrap();
+    assert_eq!(poll.system.sys_name.as_deref(), Some("core-sw-1"));
+    assert_eq!(poll.interfaces.len(), 2);
+    assert!(collector
+        .poll(&v3_target(port, "wrong-priv-pass"))
+        .await
+        .is_err());
+    stop.cancel();
+}
+
+fn target(port: u16, community: &str) -> SnmpTarget {
+    SnmpTarget {
+        id: "mock".to_string(),
+        address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port,
+        credentials: SnmpCredentials {
+            version: SnmpVersion::V2c,
+            community: Some(community.to_string()),
+            username: None,
+            auth_protocol: None,
+            auth_password: None,
+            priv_protocol: None,
+            priv_password: None,
+        },
+        timeout_ms: 1000,
+        retries: 0,
+    }
+}
+
+#[tokio::test]
+async fn polls_system_and_interfaces_from_a_device() {
+    let (port, stop) = spawn_device("s3cret", 0).await;
+    let poll = SnmpCollector::new(2, 100)
+        .poll(&target(port, "s3cret"))
+        .await
+        .unwrap();
+    stop.cancel();
+
+    assert_eq!(poll.system.sys_descr, "Mock Router 1.0");
+    assert_eq!(poll.system.sys_object_id, "1.3.6.1.4.1.99999.1");
+    assert_eq!(poll.system.sys_up_time, 123_456);
+    assert_eq!(poll.system.sys_name.as_deref(), Some("core-sw-1"));
+    // control characters from the device are stripped
+    assert_eq!(poll.system.sys_location.as_deref(), Some("rack 4"));
+    assert_eq!(poll.system.sys_services, 72);
+    assert!(!poll.interfaces_truncated);
+
+    // Indices are discovered by walking, not assumed contiguous
+    let idx: Vec<u32> = poll.interfaces.iter().map(|i| i.if_index).collect();
+    assert_eq!(idx, vec![2, 7]);
+
+    let a = &poll.interfaces[0];
+    assert_eq!(a.if_descr, "GigabitEthernet0/2");
+    assert_eq!(a.if_name, "Gi0/2");
+    assert_eq!((a.if_oper_status, a.if_admin_status), (1, 1));
+    assert_eq!(a.if_speed, 1_000_000_000);
+    assert_eq!((a.if_in_octets, a.counter_bits), (1_000, 32));
+    assert_eq!(a.if_out_octets, 500);
+    assert_eq!(a.if_in_errors, 3);
+
+    let b = &poll.interfaces[1];
+    assert_eq!(b.if_oper_status, 2);
+    // 64-bit counters win when the device provides them
+    assert_eq!((b.if_in_octets, b.counter_bits), (9_000_000_000_000, 64));
+    assert_eq!(b.if_high_speed, Some(1000));
+}
+
+#[tokio::test]
+async fn wrong_community_fails_instead_of_returning_data() {
+    let (port, stop) = spawn_device("right", 0).await;
+    let result = SnmpCollector::new(1, 100)
+        .poll(&target(port, "wrong"))
+        .await;
+    stop.cancel();
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn unreachable_device_times_out() {
+    // Nothing listens on this port
+    let result = SnmpCollector::new(1, 100).poll(&target(9, "public")).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn interface_count_is_bounded() {
+    let (port, stop) = spawn_device("public", 20).await;
+    let poll = SnmpCollector::new(1, 100)
+        .with_max_interfaces(5)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.interfaces.len(), 5);
+    assert!(poll.interfaces_truncated);
+}
+
+#[tokio::test]
+async fn missing_credentials_are_rejected_before_any_traffic() {
+    let mut t = target(161, "x");
+    t.credentials.community = None;
+    assert!(SnmpCollector::new(1, 100).poll(&t).await.is_err());
+    t.credentials.version = SnmpVersion::V3;
+    t.credentials.username = Some("u".to_string());
+    assert!(SnmpCollector::new(1, 100).poll(&t).await.is_err());
+}
+
+mod pipeline {
+    use super::*;
+    use netwatch::api::{router, AppState};
+    use netwatch::auth::{AuthConfig, AuthState};
+    use netwatch::config::Config;
+    use netwatch::events::EventBus;
+    use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
+    use netwatch::ssrf::{SsrfConfig, SsrfPolicy, SsrfState};
+    use netwatch::state_tracker::StateTrackerConfig;
+    use netwatch::storage::{CheckResultMessage, Storage};
+    use serde_json::Value;
+    use tempfile::tempdir;
+    use tokio::sync::mpsc;
+
+    struct Harness {
+        poller: SnmpPoller,
+        storage: Arc<Storage>,
+        rx: mpsc::Receiver<CheckResultMessage>,
+        events: tokio::sync::broadcast::Receiver<netwatch::events::Event>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn harness(allow_loopback: bool) -> Harness {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.sqlite");
+        let storage = Arc::new(Storage::connect(db.to_str().unwrap()).await.unwrap());
+        let (tx, rx) = mpsc::channel(32);
+        let bus = Arc::new(EventBus::new());
+        let events = bus.subscribe();
+        let policy = Arc::new(
+            SsrfPolicy::new(SsrfConfig {
+                allow_loopback,
+                ..SsrfConfig::default()
+            })
+            .unwrap(),
+        );
+        let poller = SnmpPoller::new(
+            Arc::new(SnmpCollector::new(2, 100)),
+            storage.pool.clone(),
+            bus,
+            tx,
+            policy,
+            StateTrackerConfig {
+                consecutive_failures_threshold: 1,
+                consecutive_successes_threshold: 1,
+            },
+        );
+        Harness {
+            poller,
+            storage,
+            rx,
+            events,
+            _dir: dir,
+        }
+    }
+
+    fn written(msg: CheckResultMessage) -> netwatch::storage::CheckResult {
+        match msg {
+            CheckResultMessage::WriteCheckResult(r) => r,
+            _ => panic!("unexpected message"),
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_persists_inventory_rates_and_check_result() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut h = harness(true).await;
+        let t = target(port, "public");
+
+        h.poller.poll_target(&t).await.unwrap();
+        let first = written(h.rx.recv().await.unwrap());
+        assert!(first.success);
+        assert_eq!(
+            (first.protocol.as_str(), first.entity_id.as_str()),
+            ("snmp", "mock")
+        );
+
+        let devices = snmp_store::list_devices(&h.storage.pool).await.unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].sys_name.as_deref(), Some("core-sw-1"));
+        assert_eq!(devices[0].interface_count, 2);
+        assert!(devices[0].last_error.is_none());
+
+        let (ifs, total) = snmp_store::list_interfaces(&h.storage.pool, Some("mock"), 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        // first sample: no rate yet; high speed (Mbit/s) wins over ifSpeed
+        assert!(ifs.iter().all(|i| i.in_bps.is_none()));
+        assert_eq!(ifs[1].speed_bps, 1_000_000_000);
+
+        // second poll: counters unchanged -> zero rate
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        h.poller.poll_target(&t).await.unwrap();
+        let (ifs, _) = snmp_store::list_interfaces(&h.storage.pool, None, 50, 0)
+            .await
+            .unwrap();
+        assert!(ifs.iter().all(|i| i.in_bps == Some(0.0)));
+        assert!(ifs.iter().all(|i| i.in_utilization_pct == Some(0.0)));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn failed_poll_records_error_keeps_data_and_emits_state_change() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut h = harness(true).await;
+        let t = target(port, "public");
+        h.poller.poll_target(&t).await.unwrap();
+        assert!(written(h.rx.recv().await.unwrap()).success);
+
+        stop.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        h.poller.poll_target(&t).await.unwrap();
+        let failed = written(h.rx.recv().await.unwrap());
+        assert!(!failed.success);
+        assert!(failed.last_state_change);
+
+        let ev = h.events.try_recv().unwrap();
+        assert_eq!(ev.entity_id, "mock");
+
+        let dev = &snmp_store::list_devices(&h.storage.pool).await.unwrap()[0];
+        assert!(dev.last_error.is_some());
+        assert_eq!(dev.sys_name.as_deref(), Some("core-sw-1")); // last known info kept
+        let (_, total) = snmp_store::list_interfaces(&h.storage.pool, None, 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+    }
+
+    #[tokio::test]
+    async fn ssrf_policy_blocks_targets_without_sending_traffic() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut h = harness(false).await; // loopback not allowed
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        let r = written(h.rx.recv().await.unwrap());
+        assert!(!r.success);
+        assert!(r.error.unwrap().contains("SSRF"));
+        assert!(snmp_store::list_interfaces(&h.storage.pool, None, 50, 0)
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_lists_devices_and_interfaces_without_secrets() {
+        let (port, stop) = spawn_device("topsecret", 0).await;
+        let h = harness(true).await;
+        h.poller
+            .poll_target(&target(port, "topsecret"))
+            .await
+            .unwrap();
+        stop.cancel();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState::new(
+            h.storage.clone(),
+            Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+            Arc::new(AuthState::new(AuthConfig {
+                enabled: false,
+                ..AuthConfig::default()
+            })),
+            Arc::new(RateLimiter::new(RateLimitConfig::default())),
+            Arc::new(Config::default()),
+        );
+        let app = router(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        let body = client
+            .get(format!("{base}/api/v1/snmp/devices"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!body.contains("topsecret"));
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["items"][0]["sys_name"], "core-sw-1");
+
+        let v: Value = client
+            .get(format!(
+                "{base}/api/v1/snmp/interfaces?target_id=mock&limit=1"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["items"][0]["if_descr"], "GigabitEthernet0/2");
+
+        let resp = client
+            .get(format!("{base}/api/v1/snmp/interfaces?limit=0"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+}
+
+mod config {
+    use netwatch::config::Config;
+    use tempfile::tempdir;
+
+    fn load(snmp_yaml: &str) -> anyhow::Result<Config> {
+        for var in ["API_TOKEN", "SNMP_AUTH_PASSWORD", "SNMP_PRIV_PASSWORD"] {
+            std::env::set_var(var, "x");
+        }
+        std::env::set_var("TEST_SNMP_COMMUNITY", "env-community-value");
+        let example = format!("{}/config.example.yaml", env!("CARGO_MANIFEST_DIR"));
+        let original = std::fs::read_to_string(example)?;
+        let start = original.find("\nsnmp:\n").unwrap();
+        let end = original[start + 1..].find("\n\n").unwrap() + start + 1;
+        let yaml = format!("{}\n{}{}", &original[..start], snmp_yaml, &original[end..]);
+        let dir = tempdir()?;
+        let path = dir.path().join("c.yaml");
+        std::fs::write(&path, yaml)?;
+        Config::from_path(&path)
+    }
+
+    #[test]
+    fn targets_parse_with_defaults_and_env_secrets() {
+        let cfg = load(
+            "snmp:\n  enabled: true\n  interval: 30\n  targets:\n    - id: core-sw-1\n      address: 192.0.2.10\n      version: v2c\n      community: \"${TEST_SNMP_COMMUNITY}\"\n",
+        )
+        .unwrap();
+        cfg.snmp.validate().unwrap();
+        let t = &cfg.snmp.targets[0];
+        assert_eq!((t.port, t.timeout_ms, t.retries), (161, 2000, 1));
+        assert_eq!(
+            t.credentials.community.as_deref(),
+            Some("env-community-value")
+        );
+        // the community must not appear when the config is debug-printed
+        assert!(!format!("{cfg:?}").contains("env-community-value"));
+    }
+
+    #[test]
+    fn invalid_targets_are_rejected() {
+        let base = "snmp:\n  enabled: true\n  interval: 30\n  targets:\n";
+        let cases = [
+            // v2c without community
+            "    - id: a\n      address: 192.0.2.10\n      version: v2c\n",
+            // bad id
+            "    - id: \"a b\"\n      address: 192.0.2.10\n      version: v2c\n      community: c\n",
+            // timeout out of range
+            "    - id: a\n      address: 192.0.2.10\n      version: v2c\n      community: c\n      timeout_ms: 5\n",
+            // v3 without passwords
+            "    - id: a\n      address: 192.0.2.10\n      version: v3\n      username: u\n",
+            // duplicate ids
+            "    - id: a\n      address: 192.0.2.10\n      version: v2c\n      community: c\n    - id: a\n      address: 192.0.2.11\n      version: v2c\n      community: c\n",
+        ];
+        for case in cases {
+            let cfg = load(&format!("{base}{case}")).unwrap();
+            assert!(cfg.snmp.validate().is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn older_configs_without_targets_still_load() {
+        let cfg = load("snmp:\n  enabled: false\n  interval: 60\n").unwrap();
+        assert!(cfg.snmp.targets.is_empty());
+        cfg.snmp.validate().unwrap();
+    }
+}

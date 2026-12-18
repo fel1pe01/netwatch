@@ -38,7 +38,9 @@ netwatch/
 │   ├── topology_builder.rs    # Topology graph construction
 │   ├── topology_store.rs      # Topology persistence
 │   ├── service.rs             # Service status tracking
-│   ├── snmp.rs                # SNMP collector (placeholder)
+│   ├── snmp.rs                # SNMP v2c/v3 collector
+│   ├── snmp_jobs.rs           # per-target polling jobs
+│   ├── snmp_store.rs          # SNMP persistence
 │   ├── discovery/             # Network discovery modules
 │   │   ├── mod.rs
 │   │   ├── interfaces.rs      # Network interface discovery
@@ -129,7 +131,7 @@ netwatch/
 | `topology_builder.rs` | Builds topology from discovery and SNMP data |
 | `topology_store.rs` | Persists topology snapshots and changes |
 | `service.rs` | Service entity with independent status tracking |
-| `snmp.rs` | SNMP data collection (placeholder - not implemented) |
+| `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs` | SNMP v2c/v3 collection, polling jobs, persistence |
 | `discovery/` | Network interface and routing table discovery |
 | `monitoring/` | Health check implementations and metrics |
 
@@ -218,7 +220,7 @@ Services:
 | Topology discovery | ✅ Implemented | Interfaces, routes, graph export |
 | Drift detection | ✅ Implemented | Expected vs actual comparison |
 | Root cause analysis | ✅ Implemented | Hypothesis model, confirmation API |
-| SNMP monitoring | ⚠️ Placeholder | Tables exist, no collector code |
+| SNMP monitoring | ✅ | v2c/v3 polling, no counter history |
 | Telegram notifications | ✅ Implemented | Rate limited, retries, HTML |
 | Alertmanager webhook | ✅ Implemented | Receives Alertmanager payloads |
 | API authentication | ❌ Not implemented | No auth/TLS on API |

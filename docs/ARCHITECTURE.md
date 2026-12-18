@@ -24,7 +24,9 @@ src/
 ├── topology.rs          # Topology graph models
 ├── topology_builder.rs  # Topology construction from discovery/SNMP
 ├── topology_store.rs    # Topology persistence + snapshots
-├── snmp.rs              # SNMP collector (placeholder)
+├── snmp.rs              # SNMP v2c/v3 collector
+├── snmp_jobs.rs         # per-target polling jobs
+├── snmp_store.rs        # snmp_devices / snmp_interfaces
 ├── monitoring/
 │   ├── mod.rs           # HealthCheckResult, re-exports
 │   ├── icmp.rs          # ping() via system `ping` binary
@@ -57,7 +59,7 @@ src/
 | `topology.rs` | Graph models (nodes, edges, snapshots, diffs) | ✅ Implemented |
 | `topology_builder.rs` | Build graph from discovery/SNMP, Mermaid/DOT/JSON export | ✅ Working |
 | `topology_store.rs` | Persist topology nodes/edges, snapshots, diff with latest | ✅ Working |
-| `snmp.rs` | SNMP collector framework | ⚠️ Placeholder job |
+| `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs` | SNMP v2c/v3 polling, rates, persistence | ✅ (no history/inventory model) |
 
 ### Execution Flows
 
@@ -99,7 +101,7 @@ main()
       - health_check_dns (interval from config.health.interval) — target: localhost (hardcoded)
       - health_check_tls (interval from config.health.interval) — target: localhost:8080 (hardcoded)
       - topology_discovery (if config.discovery.enabled)
-      - snmp_poll (if config.snmp.enabled, placeholder)
+      - snmp_poll_<target> (one per `snmp.targets` entry when `snmp.enabled`)
   → Each job:
       → runs check (ping/http/dns/tls)
       → records metrics
@@ -514,7 +516,7 @@ Requires restart: listen address, storage path, TLS certs.
 2. **No config hot-reload** — Restart required for any change
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires `ping` binary** — No raw socket fallback
-5. **SNMP collector placeholder** — Job exists but no real polling
+5. **SNMP**: polling works (v2c/v3) but only latest values are kept (no counter history) and there is no inventory model
 6. **Placeholders for 5 API endpoints** — `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology`
 7. **No SLA/SLO calculations** — Availability/percentiles not computed from observations
 8. **No incident engine consuming events** — EventBus emits but no subscriber creates incidents

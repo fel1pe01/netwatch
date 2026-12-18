@@ -1,6 +1,6 @@
 # Netwatch — Agent Guide
 
-Rust network monitoring agent (Tokio + Axum + SQLite). Linux/WSL target. Discovers interfaces/routes, runs ICMP/TCP/DNS/HTTP/TLS checks, SNMP placeholder, topology graph, drift detection, anomaly detection, capacity planning, alerting, incident correlation, Prometheus metrics, REST API.
+Rust network monitoring agent (Tokio + Axum + SQLite). Linux/WSL target. Discovers interfaces/routes, runs ICMP/TCP/DNS/HTTP/TLS checks, SNMP v2c/v3 polling, topology graph, drift detection, anomaly detection, capacity planning, alerting, incident correlation, Prometheus metrics, REST API.
 
 ---
 
@@ -46,7 +46,9 @@ src/
   slo.rs               # Availability, error budget, burn rate
   drift.rs             # DriftDetector (expected vs actual)
   topology.rs/.builder.rs/.store.rs  # Graph + Mermaid/DOT/JSON export
-  snmp.rs              # SNMP collector (placeholder)
+  snmp.rs              # SNMP v2c/v3 collector (system + IF-MIB), rate calculator
+  snmp_jobs.rs         # Per-target SNMP polling jobs -> store + check results
+  snmp_store.rs        # snmp_devices / snmp_interfaces persistence
   capacity_planning.rs # Linear regression, time-to-saturation, reports
   anomaly.rs           # Spike/drift/pattern-break detection, baselines
   alerts.rs            # AlertEngine: 6 rule types, cooldown, dedup
@@ -123,13 +125,13 @@ Key sections:
 - `rate_limit` — IP-based, excluded paths
 - `auth` — optional token auth, public paths
 - `tls` — HTTPS server cert/key
-- `snmp` — **placeholder only** (tables exist, no collection code)
+- `snmp` — `targets[]` (v2c/v3, secrets via `${VAR}`), polled every `interval`; targets must pass `ssrf.*`
 
 ---
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 261 tests (measured 2026-12-18) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
+- **Unit/integration**: `cargo test` — 279 tests (measured 2026-12-18) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier)
 - **E2E smoke**: `./scripts/e2e_smoke.sh` — 51 checks against release binary; 48 PASS, 0 FAIL, 3 NOT IMPLEMENTED (placeholders: vlans, subnets, gateways)
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
@@ -153,7 +155,7 @@ Key sections:
 |------|--------|-------|
 | ICMP monitoring | ✅ | System `ping` binary; Linux only; no raw socket fallback |
 | TCP/DNS/HTTP/TLS | ✅ | Full per-phase latency (DNS, TCP, TLS, TTFB) |
-| SNMP | ⚠️ | Tables + config exist; `SnmpCollector` is placeholder |
+| SNMP | ✅/⚠️ | v2c/v3 polling, rates, API; no counter history or inventory model |
 | Discovery | ✅ | Linux `/sys/class/net` + `/proc/net/route` |
 | Topology | ✅ | Graph from discovery; Mermaid/DOT/JSON export; `DependsOn`/`GatewayOf` edges for incident correlation |
 | Scheduler | ✅ | Jobs for ICMP, HTTP, DNS, TLS, synthetic, topology, SNMP, anomaly, capacity, alerts, service checks |
@@ -201,12 +203,12 @@ Key sections:
 
 ## ⚠️ Estado actual (2026-11-22)
 
-**BUILD VERIFICADO** — 261 tests pass (medido 2026-12-18), 48/51 E2E checks pass (3 NOT IMPLEMENTED), build clean.
+**BUILD VERIFICADO** — 279 tests pass (medido 2026-12-18), 48/51 E2E checks pass (3 NOT IMPLEMENTED), build clean.
 
 | Component | Status |
 |-----------|--------|
 | TLS on API | ❌ **NOT implemented** — server refuses to start if TLS configured (fail-closed) |
-| SNMP collector | ⚠️ **Placeholder** — tables exist, no polling code |
+| SNMP collector | ✅ v2c/v3 polling verified against a mock agent; ⚠️ no history/inventory |
 | Scheduler → checks → SQLite → events | ✅ **Complete** — jobs run with hysteresis (down after N failures, up after M successes from confirmed down); persist to check_results/events_v2 via CheckResultWriter actor; load last state from DB on startup; REST endpoints /api/v1/checks, /api/v1/events with pagination and filters; retention pruning job; **persistence verified: 5 tests confirm check_results/events_v2 survive restart, migrations on empty/existing DB, load_last_state after restart, pruning preserves recent data** |
 | Auth on API | ✅ Token-based (Bearer), roles, public paths `/health`, `/metrics` |
 | Default bind | `127.0.0.1:8080` — secure by default |

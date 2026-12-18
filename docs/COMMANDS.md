@@ -8,7 +8,7 @@ Todo lo que necesitas copiar y pegar. Los comandos de la sección CLI/API se han
 
 ```bash
 cargo build --locked --release                 # 1. compilar → target/release/netwatch
-cp .env.example .env                           # 2. variables (pueden quedar vacías, pero deben existir)
+cp .env.example .env                           # 2. variables (opcional con config.example.yaml: ya no exige ninguna)
 cp config.example.yaml config.yaml             # 3. configuración
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # 4. genera un token
 # 5. pega el token en config.yaml → auth.tokens (ver sección 4) y arranca:
@@ -54,7 +54,7 @@ Detalle: [CLI.md](CLI.md).
 | `NETWATCH_STORAGE_PATH` | Sobrescribe `storage.path` (fichero SQLite) |
 | `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` | Telegram ([TELEGRAM.md](TELEGRAM.md)) |
-| `API_TOKEN`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD` | Referenciadas por `config.example.yaml`; deben existir (vacías valen) |
+| `SNMP_COMMUNITY`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD`, `API_TOKEN` | Se referencian como `${VAR:-}` en el ejemplo (opcionales). Con `${VAR}` sin valor por defecto la variable es obligatoria |
 
 Se cargan desde `.env` en el directorio actual (está en `.gitignore`).
 
@@ -92,6 +92,7 @@ B=http://127.0.0.1:8080
 | Reconocer / resolver / cerrar incidente (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"reason":"..."}' $B/api/v1/incidents/<ID>/acknowledge` (también `resolve`, `close`) |
 | Silenciar una entidad 30 min (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"entity_id":"device-1","reason":"mantenimiento","duration_minutes":30}' $B/api/v1/silences` |
 | Ver silencios activos / cancelar uno | `curl -H "$H" "$B/api/v1/silences?active=true"` · `curl -X DELETE -H "$H" $B/api/v1/silences/<ID>` |
+| Dispositivos SNMP / interfaces con tasas | `curl -H "$H" $B/api/v1/snmp/devices` · `curl -H "$H" "$B/api/v1/snmp/interfaces?target_id=core-sw-1"` |
 | SLO de una entidad (disponibilidad, presupuesto de error, burn rate) | `curl -H "$H" "$B/api/v1/slo?entity_id=device-1&target=99.9&window=7d"` |
 | Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |
@@ -152,7 +153,7 @@ Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versi
 | Síntoma | Causa / solución |
 |---------|------------------|
 | `creating migrator … No such file or directory` | Ejecutaste desde otro directorio; usa la raíz del repo |
-| `Required environment variable 'X' not set` | Falta `X` en `.env` (cópiala de `.env.example`) |
+| `Required environment variable 'X' not set` | Tu YAML usa `${X}` sin valor por defecto: define `X` en `.env` o usa `${X:-}` |
 | `missing field …` al cargar YAML | Config antigua: faltan secciones; parte de `config.example.yaml` |
 | `unknown variant 'Administrator'` / `missing field permissions` | `role` en minúsculas y añade `permissions` |
 | `401 Unauthorized` | Sin token en `auth.tokens` o cabecera `Authorization: Bearer …` ausente |

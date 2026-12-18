@@ -6,6 +6,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 
 | Objective | Change | Evidence |
 |-----------|--------|----------|
+| 5 SNMP | v2c/v3 polling of system + IF-MIB, rates/utilization, `snmp` check results, API. **Not done:** history, inventory model, per-target rate limit | `src/snmp.rs`, `src/snmp_jobs.rs`, `tests/snmp_tests.rs` |
 | 1 SLO | Availability, error budget, burn rate (fast/slow classification), maintenance exclusion, burn-rate alerts via `slo.objectives`. **Not done:** packet loss/jitter, configurable thresholds | `src/slo.rs`, `GET /api/v1/slo`, `tests/slo_tests.rs` |
 | 2 Topology | `GET /api/v1/topology` returns the persisted graph | `src/api.rs` `topology_handler`, `tests/incident_api_tests.rs` |
 | 3 Incidents | HTTP API: list, get, acknowledge, resolve, close (operator role) | `tests/incident_api_tests.rs` |
@@ -14,7 +15,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
 | 16 DR | SQLite backup/restore scripts with verification + drill in CI. **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, RPO/RTO measurement | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
 
-Verified 2026-12-18: 261 tests pass, `clippy -D warnings` and `fmt` clean, E2E 48 passed / 0 failed / 3 not implemented.
+Verified 2026-12-18: 279 tests pass, `clippy -D warnings` and `fmt` clean, E2E 48 passed / 0 failed / 3 not implemented.
 
 **Status Definitions:**
 - **Implemented** — Connected to execution flow, behavior verifiable, tests exist
@@ -32,7 +33,7 @@ Verified 2026-12-18: 261 tests pass, `clippy -D warnings` and `fmt` clean, E2E 4
 | 2 | Live Topology Map | **Partial** (graph built, exports work, Service nodes + DependsOn edges) | Incremental discovery, visual state derivation from dependency, integration test with fixture |
 | 3 | Event & Incident Engine | **Implemented** (typed events, state machine, persistence, alert rules, deduplication, cooldown, auto-resolve, correlation, Telegram/Alertmanager notifiers, root cause tracking) | — |
 | 4 | Deployable Observability Stack | **Partial** (Dockerfile, compose, configs exist; stack deployment untested — Docker not available in CI) | Stack integration test, backup/restore procedures |
-| 5 | Inventory & SNMP Monitoring | **Planned** | Inventory tables exist but empty; SNMP collector placeholder only |
+| 5 | Inventory & SNMP Monitoring | **Partial** | SNMP v2c/v3 polling, rates, API and check pipeline implemented; no counter history or inventory model |
 | 6 | Traffic Analysis & Consumption | **Planned** | No NetFlow/sFlow, no PCAP, no baselines |
 | 7 | Intelligent Anomaly Detection | **Implemented** (spike/drift/pattern break detection, baselines, EventBus, scheduler, incident correlation, deduplication, constant-series handling; unit tests passing) | Detector registry, false positive tracking, pattern break config exposure |
 | 8 | Professional Software Engineering | **Partial** | CI passes, tests pass (196); CD, SBOM, signing, load/resilience tests missing |
@@ -146,24 +147,27 @@ Verified 2026-12-18: 261 tests pass, `clippy -D warnings` and `fmt` clean, E2E 4
 
 ### Objective 5: Inventory & SNMP Monitoring
 
-**Global Status:** Planned
+**Global Status:** Partial (updated 2026-12-18)
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
-| Device inventory (router/switch/AP/server) | ❌ | `devices` table exists; empty |
-| Site/network/VLAN/tags | ❌ | `sites`, `networks`, `vlans` tables; empty |
-| Interface inventory with vendor/model | ❌ | `interfaces` table; no SNMP sysObjectID lookup |
-| SNMPv2c support | ❌ | No SNMP code |
-| SNMPv3 authPriv | ❌ | No SNMP code |
-| IF-MIB polling (status, counters, errors) | ❌ | No SNMP code |
-| Rate calculation (counter deltas, wrap handling) | ❌ | No rate calculator |
-| Credential protection (env/secrets, no logs) | ❌ | No credential handling |
-| Concurrency/rate limits per target | ❌ | No SNMP scheduler integration |
-| No unauthorized scanning | ✅ | Design: only inventory targets; not enforced |
+| SNMPv2c polling | ✅ | `src/snmp.rs`; `tests/snmp_tests.rs` (mock agent) |
+| SNMPv3 authPriv | ✅ | `snmpv3_auth_priv_works_and_wrong_secret_fails` |
+| IF-MIB / ifXTable polling (status, speed, counters, errors, discards) | ✅ | walks, HC counters preferred, bounded by `snmp.max_interfaces` |
+| Rate calculation (32/64-bit wrap, reboot reset) + utilization % | ✅ | `RateCalculator`, `snmp_store` |
+| Persistence + API | ✅ | `snmp_devices`/`snmp_interfaces`, `GET /api/v1/snmp/devices|interfaces` |
+| Up/down as `snmp` check results with hysteresis, events, SLO | ✅ | `src/snmp_jobs.rs`, `poll_persists_inventory_rates_and_check_result` |
+| Credential protection (env, no logs/API/DB) | ✅ | Debug masks, `skip_serializing`, config test |
+| SSRF + target list only (no scanning) | ✅ | `ssrf_policy_blocks_targets_without_sending_traffic` |
+| Concurrency limit / per-request timeout | ✅ | `scheduler.concurrency`, `timeout_ms`, 60 s poll deadline |
+| Per-target req/s rate limit | ❌ | not implemented |
+| Counter history (time series) | ❌ | only latest values + rate are stored |
+| Device inventory model (type, site, VLAN, tags), vendor/model from sysObjectID | ❌ | `devices`/`sites`/`vlans` tables still unused by SNMP |
+| CPU/memory (HOST-RESOURCES-MIB), traps, SNMPv1, v3 noAuth/authNoPriv | ❌ | not implemented |
 
-**Tests:** None.
+**Tests:** `tests/snmp_tests.rs` (13) + unit tests in `src/snmp.rs`.
 
-**Next Verifiable Step:** Add `snmp` module with `snmp` crate; create `SnmpCollector` implementing `Collector` trait; test against `snmpsim`.
+**Next Verifiable Step:** store interface counters as observations (history) and map `sysObjectID` to vendor/model for the inventory.
 
 ---
 

@@ -1223,6 +1223,70 @@ pub async fn slo_handler(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct SnmpInterfaceParams {
+    target_id: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// GET /api/v1/snmp/devices - latest SNMP poll per configured target (Viewer)
+pub async fn snmp_devices_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    match crate::snmp_store::list_devices(&state.storage.pool).await {
+        Ok(items) => Ok(Json(json!({"items": items}))),
+        Err(e) => {
+            tracing::error!("Failed to list SNMP devices: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+/// GET /api/v1/snmp/interfaces - interface state, counters and bit rates (Viewer)
+pub async fn snmp_interfaces_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SnmpInterfaceParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(50);
+    if !(1..=500).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500",
+        ));
+    }
+    let offset = params.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "offset must be non-negative",
+        ));
+    }
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::snmp_store::list_interfaces(
+        &state.storage.pool,
+        params.target_id.as_deref(),
+        limit,
+        offset,
+    )
+    .await
+    {
+        Ok((items, total)) => Ok(Json(
+            json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+        )),
+        Err(e) => {
+            tracing::error!("Failed to list SNMP interfaces: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -1273,6 +1337,8 @@ pub fn router(app_state: AppState) -> Router {
             axum::routing::delete(silence_cancel_handler),
         )
         .route("/api/v1/slo", get(slo_handler))
+        .route("/api/v1/snmp/devices", get(snmp_devices_handler))
+        .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .layer(axum::middleware::from_fn_with_state(

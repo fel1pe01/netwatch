@@ -26,9 +26,29 @@ health:
   interval: 15
 
 snmp:
-  # NOT IMPLEMENTED — placeholder only; enabling has no effect
+  # Polls the listed devices (SNMP v2c / v3) every `interval` seconds. With no targets nothing runs.
+  # Secrets come from environment variables (see the placeholders below); never write them here.
+  # Targets are blocked by ssrf.* unless their network is in ssrf.allowed_cidrs.
   enabled: false
   interval: 60
+  max_interfaces: 256               # interfaces read per device
+  targets: []
+  # targets:
+  #   - id: "core-sw-1"             # [A-Za-z0-9._-], unique
+  #     address: "192.0.2.10"
+  #     port: 161                   # default
+  #     version: "v2c"
+  #     community: "${SNMP_COMMUNITY:-}"
+  #     timeout_ms: 2000            # default, 100-60000
+  #     retries: 1                  # default, 0-5
+  #   - id: "edge-fw-1"
+  #     address: "192.0.2.11"
+  #     version: "v3"               # authPriv only
+  #     username: "netwatch"
+  #     auth_protocol: "SHA256"     # SHA | SHA256 | SHA384 | SHA512 | MD5
+  #     auth_password: "${SNMP_AUTH_PASSWORD:-}"
+  #     priv_protocol: "AES128"     # AES128 | AES192 | AES256 | DES | 3DES
+  #     priv_password: "${SNMP_PRIV_PASSWORD:-}"
 
 scheduler:
   concurrency: 10
@@ -122,7 +142,7 @@ synthetic_checks:
     #   target: "api.example.com/health"
     #   expected_status: 200
     #   headers:
-    #     - ["Authorization", "Bearer ${API_TOKEN}"]
+    #     - ["Authorization", "Bearer ${API_TOKEN:-}"]
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -151,14 +171,6 @@ synthetic_checks:
     #   verify_hostname: true
     #   timeout_ms: 5000
     #   enabled: true
-
-# SNMP credentials (use environment variables for secrets)
-# snmp_v3_users:
-#   - username: "netwatch"
-#     auth_protocol: "SHA"
-#     auth_password: "${SNMP_AUTH_PASSWORD}"
-#     priv_protocol: "AES"
-#     priv_password: "${SNMP_PRIV_PASSWORD}"
 
 # Telegram notifications (credentials from environment variables TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 telegram:
