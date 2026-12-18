@@ -1,6 +1,6 @@
 //! Persistence and queries for SNMP poll results (`snmp_devices`, `snmp_interfaces`).
 
-use crate::snmp::{vendor_from_object_id, DeviceSystemInfo, InterfaceMetrics};
+use crate::snmp::{vendor_from_object_id, InterfaceMetrics, SnmpPoll, SnmpTarget};
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -27,6 +27,16 @@ pub struct SnmpDeviceRow {
     pub sys_location: Option<String>,
     pub sys_contact: Option<String>,
     pub sys_up_time_ticks: Option<i64>,
+    pub cpu_load_percent: Option<f64>,
+    pub memory_total_bytes: Option<i64>,
+    pub memory_used_bytes: Option<i64>,
+    pub site: Option<String>,
+    pub device_type: Option<String>,
+    #[sqlx(rename = "tags")]
+    #[serde(skip)]
+    pub tags_json: String,
+    #[sqlx(skip)]
+    pub tags: Vec<String>,
     pub interface_count: i64,
     pub interfaces_truncated: bool,
     pub last_polled_at: String,
@@ -76,24 +86,31 @@ pub struct InterfaceSample {
 
 pub async fn record_success(
     pool: &SqlitePool,
-    target_id: &str,
+    target: &SnmpTarget,
     address: &str,
-    system: &DeviceSystemInfo,
+    poll: &SnmpPoll,
     interfaces: &[InterfaceSample],
-    truncated: bool,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    let target_id = target.id.as_str();
+    let system = &poll.system;
+    let tags = serde_json::to_string(&target.tags)?;
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO snmp_devices (target_id, address, sys_name, sys_descr, sys_object_id, vendor, \
-         sys_location, sys_contact, sys_up_time_ticks, interface_count, interfaces_truncated, \
+         sys_location, sys_contact, sys_up_time_ticks, cpu_load_percent, memory_total_bytes, \
+         memory_used_bytes, site, device_type, tags, interface_count, interfaces_truncated, \
          last_polled_at, last_success_at, last_error) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
          ON CONFLICT(target_id) DO UPDATE SET address = excluded.address, \
          sys_name = excluded.sys_name, sys_descr = excluded.sys_descr, \
          sys_object_id = excluded.sys_object_id, vendor = excluded.vendor, \
-         sys_location = excluded.sys_location, \
-         sys_contact = excluded.sys_contact, sys_up_time_ticks = excluded.sys_up_time_ticks, \
+         sys_location = excluded.sys_location, sys_contact = excluded.sys_contact, \
+         sys_up_time_ticks = excluded.sys_up_time_ticks, \
+         cpu_load_percent = excluded.cpu_load_percent, \
+         memory_total_bytes = excluded.memory_total_bytes, \
+         memory_used_bytes = excluded.memory_used_bytes, site = excluded.site, \
+         device_type = excluded.device_type, tags = excluded.tags, \
          interface_count = excluded.interface_count, \
          interfaces_truncated = excluded.interfaces_truncated, \
          last_polled_at = excluded.last_polled_at, last_success_at = excluded.last_success_at, \
@@ -108,8 +125,37 @@ pub async fn record_success(
     .bind(&system.sys_location)
     .bind(&system.sys_contact)
     .bind(int(system.sys_up_time))
+    .bind(poll.host.cpu_load_percent)
+    .bind(poll.host.memory_total_bytes.map(int))
+    .bind(poll.host.memory_used_bytes.map(int))
+    .bind(&target.site)
+    .bind(&target.device_type)
+    .bind(tags)
     .bind(interfaces.len() as i64)
-    .bind(truncated)
+    .bind(poll.interfaces_truncated)
+    .bind(ts(now))
+    .bind(ts(now))
+    .execute(&mut *tx)
+    .await?;
+
+    // Inventory: make the device visible in /api/v1/devices. A device already discovered with
+    // the same IP is updated instead of duplicated (the IP is the unique key there).
+    let ip = target.address.to_string();
+    sqlx::query(
+        "INSERT INTO devices (id, hostname, ip, device_type, source, confidence, observed_at, \
+         created_at, updated_at, last_seen) VALUES (?, ?, ?, ?, 'snmp', 'high', ?, ?, ?, ?) \
+         ON CONFLICT(ip) WHERE ip IS NOT NULL DO UPDATE SET \
+         hostname = COALESCE(excluded.hostname, devices.hostname), \
+         device_type = COALESCE(excluded.device_type, devices.device_type), \
+         observed_at = excluded.observed_at, updated_at = excluded.updated_at, \
+         last_seen = excluded.last_seen",
+    )
+    .bind(format!("snmp:{}", target_id))
+    .bind(system.sys_name.as_deref().or(Some(target_id)))
+    .bind(&ip)
+    .bind(target.device_type.as_deref().unwrap_or("network_device"))
+    .bind(ts(now))
+    .bind(ts(now))
     .bind(ts(now))
     .bind(ts(now))
     .execute(&mut *tx)
@@ -182,12 +228,23 @@ pub async fn record_failure(
     Ok(())
 }
 
-pub async fn list_devices(pool: &SqlitePool) -> Result<Vec<SnmpDeviceRow>> {
-    Ok(
-        sqlx::query_as::<_, SnmpDeviceRow>("SELECT * FROM snmp_devices ORDER BY target_id")
-            .fetch_all(pool)
-            .await?,
-    )
+pub async fn list_devices(
+    pool: &SqlitePool,
+    site: Option<&str>,
+    tag: Option<&str>,
+) -> Result<Vec<SnmpDeviceRow>> {
+    let rows = sqlx::query_as::<_, SnmpDeviceRow>("SELECT * FROM snmp_devices ORDER BY target_id")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|mut r| {
+            r.tags = serde_json::from_str(&r.tags_json).unwrap_or_default();
+            r
+        })
+        .filter(|r| site.is_none_or(|s| r.site.as_deref() == Some(s)))
+        .filter(|r| tag.is_none_or(|t| r.tags.iter().any(|x| x == t)))
+        .collect())
 }
 
 pub async fn list_interfaces(

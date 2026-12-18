@@ -43,9 +43,14 @@ snmp:
   #     community: "${SNMP_COMMUNITY:-}"
   #     timeout_ms: 2000            # default, 100-60000
   #     retries: 1                  # default, 0-5
+  #     max_requests_per_second: 20 # optional pacing (operations, not packets)
+  #     site: "madrid"              # optional inventory metadata
+  #     device_type: "switch"
+  #     tags: ["core", "rack4"]
   #   - id: "edge-fw-1"
   #     address: "192.0.2.11"
-  #     version: "v3"               # authPriv only
+  #     version: "v3"               # v1 | v2c | v3
+  #     security_level: "auth_priv" # auth_priv (default) | auth_no_priv | no_auth_no_priv
   #     username: "netwatch"
   #     auth_protocol: "SHA256"     # SHA | SHA256 | SHA384 | SHA512 | MD5
   #     auth_password: "${SNMP_AUTH_PASSWORD:-}"

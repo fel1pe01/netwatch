@@ -557,7 +557,7 @@ Data comes from the configured `snmp.targets` (see CONFIGURATION.md). Credential
 
 #### GET /api/v1/snmp/devices
 
-Viewer role. `{ "items": [ { target_id, address, sys_name, sys_descr, sys_object_id, vendor, sys_location, sys_contact, sys_up_time_ticks, interface_count, interfaces_truncated, last_polled_at, last_success_at, last_error } ] }`. `vendor` comes from the enterprise number in sysObjectID (Cisco, Juniper, MikroTik, ...; `null` if unknown; the model is not derived, use `sys_descr`). After a failed poll the previous system info is kept and `last_error` is set.
+Viewer role. Optional filters: `site`, `tag` (exact match). `{ "items": [ { target_id, address, sys_name, sys_descr, sys_object_id, vendor, sys_location, sys_contact, sys_up_time_ticks, cpu_load_percent, memory_total_bytes, memory_used_bytes, site, device_type, tags, interface_count, interfaces_truncated, last_polled_at, last_success_at, last_error } ] }`. `vendor` comes from the enterprise number in sysObjectID (Cisco, Juniper, MikroTik, ...; `null` if unknown; the model is not derived, use `sys_descr`). After a failed poll the previous system info is kept and `last_error` is set.
 
 #### GET /api/v1/snmp/interfaces
 

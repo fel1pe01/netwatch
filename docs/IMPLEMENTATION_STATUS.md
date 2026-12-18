@@ -6,7 +6,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 
 | Objective | Change | Evidence |
 |-----------|--------|----------|
-| 5 SNMP | v2c/v3 polling of system + IF-MIB, rates/utilization, `snmp` check results, API. **Not done:** inventory model (site/VLAN/tags), per-target rate limit | `src/snmp.rs`, `src/snmp_jobs.rs`, `tests/snmp_tests.rs` |
+| 5 SNMP | v2c/v3 polling of system + IF-MIB, rates/utilization, `snmp` check results, API. **Not done:** traps, VLAN model | `src/snmp.rs`, `src/snmp_jobs.rs`, `tests/snmp_tests.rs` |
 | 1 SLO | Availability, error budget, burn rate (fast/slow classification), maintenance exclusion, burn-rate alerts via `slo.objectives`. **Not done:** packet loss/jitter, configurable thresholds | `src/slo.rs`, `GET /api/v1/slo`, `tests/slo_tests.rs` |
 | 2 Topology | `GET /api/v1/topology` returns the persisted graph | `src/api.rs` `topology_handler`, `tests/incident_api_tests.rs` |
 | 3 Incidents | HTTP API: list, get, acknowledge, resolve, close (operator role) | `tests/incident_api_tests.rs` |
@@ -147,12 +147,13 @@ Verified 2026-12-18: 285 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 
 ### Objective 5: Inventory & SNMP Monitoring
 
-**Global Status:** Partial (updated 2026-12-18)
+**Global Status:** Mostly implemented (updated 2026-12-18); traps and VLAN model pending
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
-| SNMPv2c polling | ✅ | `src/snmp.rs`; `tests/snmp_tests.rs` (mock agent) |
-| SNMPv3 authPriv | ✅ | `snmpv3_auth_priv_works_and_wrong_secret_fails` |
+| SNMPv1 / v2c polling | ✅ | `src/snmp.rs`; `tests/snmp_tests.rs` (mock agent) |
+| SNMPv3 authPriv / authNoPriv / noAuthNoPriv | ✅ | `snmpv3_auth_priv_works_and_wrong_secret_fails`, `v1_and_weaker_v3_security_levels_are_supported` |
+| CPU / memory (HOST-RESOURCES-MIB) | ✅ | `polls_system_and_interfaces_from_a_device` |
 | IF-MIB / ifXTable polling (status, speed, counters, errors, discards) | ✅ | walks, HC counters preferred, bounded by `snmp.max_interfaces` |
 | Rate calculation (32/64-bit wrap, reboot reset) + utilization % | ✅ | `RateCalculator`, `snmp_store` |
 | Persistence + API | ✅ | `snmp_devices`/`snmp_interfaces`, `GET /api/v1/snmp/devices|interfaces` |
@@ -160,15 +161,15 @@ Verified 2026-12-18: 285 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 | Credential protection (env, no logs/API/DB) | ✅ | Debug masks, `skip_serializing`, config test |
 | SSRF + target list only (no scanning) | ✅ | `ssrf_policy_blocks_targets_without_sending_traffic` |
 | Concurrency limit / per-request timeout | ✅ | `scheduler.concurrency`, `timeout_ms`, 60 s poll deadline |
-| Per-target req/s rate limit | ❌ | not implemented |
+| Per-target pacing | ✅ | `max_requests_per_second` (operations, not packets); `pacing_slows_a_poll_down` |
 | Counter history (time series) | ✅ | `snmp_interface_history`, `GET /api/v1/snmp/interfaces/history`; sampled, up interfaces only |
 | Vendor from sysObjectID | ✅/⚠️ | enterprise-number table (17 vendors); no model |
-| Device inventory model (type, site, VLAN, tags) | ❌ | `devices`/`sites`/`vlans` tables still unused by SNMP |
-| CPU/memory (HOST-RESOURCES-MIB), traps, SNMPv1, v3 noAuth/authNoPriv | ❌ | not implemented |
+| Device inventory (type, site, tags) | ✅ | upsert into `devices`; `site`/`tag` filters; VLAN model ❌ |
+| Traps/informs, UCD-SNMP MIB | ❌ | not implemented |
 
 **Tests:** `tests/snmp_tests.rs` (15) + unit tests in `src/snmp.rs`.
 
-**Next Verifiable Step:** link SNMP devices to the `devices` inventory (type, site, tags) and add HOST-RESOURCES-MIB CPU/memory.
+**Next Verifiable Step:** SNMP trap receiver and a VLAN/subnet inventory model.
 
 ---
 

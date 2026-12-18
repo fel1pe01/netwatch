@@ -3,7 +3,7 @@ use async_snmp::handler::{
     BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, OidTable, RequestContext,
 };
 use async_snmp::{oid, Oid, Value, VarBind};
-use netwatch::snmp::{SnmpCollector, SnmpCredentials, SnmpTarget, SnmpVersion};
+use netwatch::snmp::{SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion};
 use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
@@ -70,6 +70,31 @@ fn device_mib(extra_interfaces: u32) -> OidTable<Value> {
     t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 5, 0), text("core-sw-1"));
     t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 6, 0), text("rack 4\u{7}"));
     t.insert(oid!(1, 3, 6, 1, 2, 1, 1, 7, 0), Value::Integer(72));
+
+    // HOST-RESOURCES-MIB: two CPUs (20% / 40%), RAM and a disk row
+    t.insert(
+        oid!(1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 196608),
+        Value::Integer(20),
+    );
+    t.insert(
+        oid!(1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 196609),
+        Value::Integer(40),
+    );
+    let storage = |col: u32, idx: u32| column_oid(&[1, 3, 6, 1, 2, 1, 25, 2, 3, 1], col, idx);
+    t.insert(
+        storage(2, 1),
+        Value::ObjectIdentifier(oid!(1, 3, 6, 1, 2, 1, 25, 2, 1, 2)),
+    );
+    t.insert(storage(4, 1), Value::Integer(1024));
+    t.insert(storage(5, 1), Value::Integer(1000));
+    t.insert(storage(6, 1), Value::Integer(250));
+    t.insert(
+        storage(2, 2),
+        Value::ObjectIdentifier(oid!(1, 3, 6, 1, 2, 1, 25, 2, 1, 4)),
+    );
+    t.insert(storage(4, 2), Value::Integer(4096));
+    t.insert(storage(5, 2), Value::Integer(999_999));
+    t.insert(storage(6, 2), Value::Integer(1));
 
     let mut add_if = |idx: u32, descr: &str, oper: i32, in32: u32, hc: Option<u64>| {
         let ent = |c: u32| column_oid(&IF_ENTRY, c, idx);
@@ -140,6 +165,12 @@ async fn spawn_v3_device() -> (u16, tokio_util::sync::CancellationToken) {
             )
         })
         .unwrap()
+        .usm_user("authonly", |u| {
+            u.auth(AuthProtocol::Sha256, b"authonlypass123")
+        })
+        .unwrap()
+        .usm_user("open", Ok)
+        .unwrap()
         .handler(oid!(1, 3, 6, 1, 2, 1), Arc::new(StaticMib(device_mib(0))))
         .allow_all_access()
         .build()
@@ -157,6 +188,7 @@ fn v3_target(port: u16, priv_password: &str) -> SnmpTarget {
     let mut t = target(port, "unused");
     t.credentials = SnmpCredentials {
         version: SnmpVersion::V3,
+        security_level: SnmpSecurityLevel::AuthPriv,
         community: None,
         username: Some("monitor".to_string()),
         auth_protocol: Some("SHA256".to_string()),
@@ -185,6 +217,49 @@ async fn snmpv3_auth_priv_works_and_wrong_secret_fails() {
     stop.cancel();
 }
 
+#[tokio::test]
+async fn v1_and_weaker_v3_security_levels_are_supported() {
+    let collector = SnmpCollector::new(1, 100);
+
+    // SNMPv1 against an agent that answers v1 and v2c on the same community
+    let (port, stop) = spawn_device("v1community", 0).await;
+    let mut t = target(port, "v1community");
+    t.credentials.version = SnmpVersion::V1;
+    let poll = collector.poll(&t).await.unwrap();
+    assert_eq!(poll.system.sys_name.as_deref(), Some("core-sw-1"));
+    stop.cancel();
+
+    let (port, stop) = spawn_v3_device().await;
+    let mut t = v3_target(port, "");
+    t.credentials.username = Some("authonly".to_string());
+    t.credentials.auth_password = Some("authonlypass123".to_string());
+    t.credentials.priv_password = None;
+    t.credentials.security_level = SnmpSecurityLevel::AuthNoPriv;
+    assert!(collector.poll(&t).await.is_ok());
+    t.credentials.auth_password = Some("wrong-auth-pass".to_string());
+    assert!(collector.poll(&t).await.is_err());
+
+    let mut t = v3_target(port, "");
+    t.credentials.username = Some("open".to_string());
+    t.credentials.auth_password = None;
+    t.credentials.priv_password = None;
+    t.credentials.security_level = SnmpSecurityLevel::NoAuthNoPriv;
+    assert!(collector.poll(&t).await.is_ok());
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn pacing_slows_a_poll_down() {
+    let (port, stop) = spawn_device("public", 0).await;
+    let mut t = target(port, "public");
+    t.max_requests_per_second = Some(200); // ~5 ms between operations
+    let start = std::time::Instant::now();
+    SnmpCollector::new(1, 100).poll(&t).await.unwrap();
+    // A poll performs dozens of operations; unpaced it takes only a few milliseconds
+    assert!(start.elapsed() >= std::time::Duration::from_millis(150));
+    stop.cancel();
+}
+
 fn target(port: u16, community: &str) -> SnmpTarget {
     SnmpTarget {
         id: "mock".to_string(),
@@ -192,6 +267,7 @@ fn target(port: u16, community: &str) -> SnmpTarget {
         port,
         credentials: SnmpCredentials {
             version: SnmpVersion::V2c,
+            security_level: SnmpSecurityLevel::default(),
             community: Some(community.to_string()),
             username: None,
             auth_protocol: None,
@@ -201,6 +277,10 @@ fn target(port: u16, community: &str) -> SnmpTarget {
         },
         timeout_ms: 1000,
         retries: 0,
+        max_requests_per_second: None,
+        site: None,
+        device_type: None,
+        tags: Vec::new(),
     }
 }
 
@@ -221,6 +301,10 @@ async fn polls_system_and_interfaces_from_a_device() {
     assert_eq!(poll.system.sys_location.as_deref(), Some("rack 4"));
     assert_eq!(poll.system.sys_services, 72);
     assert!(!poll.interfaces_truncated);
+    assert_eq!(poll.host.cpu_load_percent, Some(30.0));
+    // RAM row only (the disk row must not be picked up): 1000 units of 1024 bytes
+    assert_eq!(poll.host.memory_total_bytes, Some(1_024_000));
+    assert_eq!(poll.host.memory_used_bytes, Some(256_000));
 
     // Indices are discovered by walking, not assumed contiguous
     let idx: Vec<u32> = poll.interfaces.iter().map(|i| i.if_index).collect();
@@ -370,7 +454,9 @@ mod pipeline {
             ("snmp", "mock")
         );
 
-        let devices = snmp_store::list_devices(&h.storage.pool).await.unwrap();
+        let devices = snmp_store::list_devices(&h.storage.pool, None, None)
+            .await
+            .unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].sys_name.as_deref(), Some("core-sw-1"));
         assert_eq!(devices[0].interface_count, 2);
@@ -393,6 +479,66 @@ mod pipeline {
         assert!(ifs.iter().all(|i| i.in_bps == Some(0.0)));
         assert!(ifs.iter().all(|i| i.in_utilization_pct == Some(0.0)));
         stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn device_is_added_to_inventory_with_metadata_and_host_resources() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let h = harness(true).await;
+        let mut t = target(port, "public");
+        t.site = Some("madrid".to_string());
+        t.device_type = Some("switch".to_string());
+        t.tags = vec!["core".to_string(), "rack4".to_string()];
+        h.poller.poll_target(&t).await.unwrap();
+        stop.cancel();
+
+        let dev = &snmp_store::list_devices(&h.storage.pool, None, None)
+            .await
+            .unwrap()[0];
+        assert_eq!(dev.cpu_load_percent, Some(30.0));
+        assert_eq!(dev.memory_total_bytes, Some(1_024_000));
+        assert_eq!(dev.tags, vec!["core", "rack4"]);
+        assert_eq!(dev.site.as_deref(), Some("madrid"));
+
+        let by = |site: Option<&str>, tag: Option<&str>| {
+            let pool = h.storage.pool.clone();
+            let site = site.map(String::from);
+            let tag = tag.map(String::from);
+            async move {
+                snmp_store::list_devices(&pool, site.as_deref(), tag.as_deref())
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+        assert_eq!(by(Some("madrid"), Some("core")).await, 1);
+        assert_eq!(by(Some("paris"), None).await, 0);
+        assert_eq!(by(None, Some("missing")).await, 0);
+
+        // Visible in the generic inventory. The loopback "local" device already owns this IP,
+        // so it is enriched instead of duplicated (IP is the unique key).
+        let row: (String, String) =
+            sqlx::query_as("SELECT hostname, device_type FROM devices WHERE ip = '127.0.0.1'")
+                .fetch_one(&h.storage.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, ("core-sw-1".into(), "switch".into()));
+        // Polling again does not create a duplicate
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&h.storage.pool)
+            .await
+            .unwrap();
+        let (port2, stop2) = spawn_device("public", 0).await;
+        h.poller
+            .poll_target(&target(port2, "public"))
+            .await
+            .unwrap();
+        stop2.cancel();
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&h.storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
     }
 
     #[tokio::test]
@@ -478,7 +624,9 @@ mod pipeline {
         let ev = h.events.try_recv().unwrap();
         assert_eq!(ev.entity_id, "mock");
 
-        let dev = &snmp_store::list_devices(&h.storage.pool).await.unwrap()[0];
+        let dev = &snmp_store::list_devices(&h.storage.pool, None, None)
+            .await
+            .unwrap()[0];
         assert!(dev.last_error.is_some());
         assert_eq!(dev.sys_name.as_deref(), Some("core-sw-1")); // last known info kept
         let (_, total) = snmp_store::list_interfaces(&h.storage.pool, None, 50, 0)
@@ -644,6 +792,32 @@ mod config {
             let cfg = load(&format!("{base}{case}")).unwrap();
             assert!(cfg.snmp.validate().is_err(), "{case}");
         }
+    }
+
+    #[test]
+    fn v1_security_level_pacing_and_metadata_parse() {
+        let cfg = load(
+            "snmp:\n  enabled: true\n  interval: 30\n  targets:\n    - id: old-router\n      address: 192.0.2.20\n      version: v1\n      community: c\n      max_requests_per_second: 10\n      site: madrid\n      device_type: router\n      tags: [core, wan]\n    - id: lab\n      address: 192.0.2.21\n      version: v3\n      security_level: auth_no_priv\n      username: u\n      auth_password: password123\n",
+        )
+        .unwrap();
+        cfg.snmp.validate().unwrap();
+        assert_eq!(cfg.snmp.targets[0].max_requests_per_second, Some(10));
+        assert_eq!(cfg.snmp.targets[0].tags, vec!["core", "wan"]);
+        assert_eq!(
+            cfg.snmp.targets[1].credentials.security_level,
+            netwatch::snmp::SnmpSecurityLevel::AuthNoPriv
+        );
+        // authNoPriv does not require a privacy password, authPriv (default) does
+        let bad = load(
+            "snmp:\n  enabled: true\n  interval: 30\n  targets:\n    - id: x\n      address: 192.0.2.22\n      version: v3\n      username: u\n      auth_password: password123\n",
+        )
+        .unwrap();
+        assert!(bad.snmp.validate().is_err());
+        let bad_rate = load(
+            "snmp:\n  enabled: true\n  interval: 30\n  targets:\n    - id: x\n      address: 192.0.2.22\n      version: v2c\n      community: c\n      max_requests_per_second: 0\n",
+        )
+        .unwrap();
+        assert!(bad_rate.snmp.validate().is_err());
     }
 
     #[test]

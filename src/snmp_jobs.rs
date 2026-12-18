@@ -146,11 +146,10 @@ impl SnmpPoller {
                 let samples = self.compute_rates(target, &poll, observed_at).await;
                 match snmp_store::record_success(
                     &self.pool,
-                    &target.id,
+                    target,
                     &address,
-                    &poll.system,
+                    &poll,
                     &samples,
-                    poll.interfaces_truncated,
                     observed_at,
                 )
                 .await

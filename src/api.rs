@@ -1230,9 +1230,24 @@ pub struct SnmpInterfaceParams {
     offset: Option<i64>,
 }
 
+#[derive(Deserialize)]
+pub struct SnmpDeviceParams {
+    site: Option<String>,
+    tag: Option<String>,
+}
+
 /// GET /api/v1/snmp/devices - latest SNMP poll per configured target (Viewer)
-pub async fn snmp_devices_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    match crate::snmp_store::list_devices(&state.storage.pool).await {
+pub async fn snmp_devices_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SnmpDeviceParams>,
+) -> Result<Json<Value>, ApiError> {
+    match crate::snmp_store::list_devices(
+        &state.storage.pool,
+        params.site.as_deref(),
+        params.tag.as_deref(),
+    )
+    .await
+    {
         Ok(items) => Ok(Json(json!({"items": items}))),
         Err(e) => {
             tracing::error!("Failed to list SNMP devices: {}", e);

@@ -20,7 +20,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
 - **P1**: ⚠️ **Partial** — Events, incidents, alerts, synthetic checks with per-phase metrics ✅; Incident correlation & auto-resolve ✅; Telegram/Alertmanager notifiers (unit tests only); Alert engine with 6 rule types (incident creation tests only; no alert rule evaluation tests); **Docker/Compose stack deployment untested (Docker not available in CI)**
-- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; `GET /api/v1/topology` serves the persisted graph; Service nodes + DependsOn edges ✅; SNMP polling (v2c/v3) with history implemented; no inventory model yet
+- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; `GET /api/v1/topology` serves the persisted graph; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources implemented; traps and VLAN model pending
 - **P3**: 🔄 In Progress — Drift detection ✅ Complete; Maintenance silences ✅ (API + engine + SLO exclusion; no recurring calendars/tag matching); Incident reports ✅ (`netwatch incident report`); Disaster recovery ⚠️ (SQLite backup/restore scripts + CI drill; Prometheus/Grafana/Kafka manual)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
 - **P5**: Planned — Distributed agents, traffic analysis
@@ -189,11 +189,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Interface metrics stored: latest values and rates in `snmp_interfaces` plus sampled history in `snmp_interface_history` (up interfaces, configurable interval/retention) — not in the legacy `observations` table
 - [x] Utilization % = `rate / speed * 100` (`in_utilization_pct`/`out_utilization_pct` in `GET /api/v1/snmp/interfaces`; `ifHighSpeed` preferred over `ifSpeed`)
 - [x] Credentials come from the environment through `${VAR}` expansion, never stored in SQLite, never serialised or logged
-- [~] Concurrency limit (`scheduler.concurrency`) and per-request timeout/retries; **no per-target req/s limit**
+- [x] Concurrency limit (`scheduler.concurrency`), per-request timeout/retries and per-target pacing (`max_requests_per_second`, counted in operations, not UDP packets)
 - [x] Integration test with a mock agent (no `snmpsim` needed)
 - [x] No community strings in logs or API output (Debug masks secrets; config/API tests)
 - [x] Targets come only from `snmp.targets` and must pass the SSRF policy (no scanning)
-- [~] Vendor derived from the sysObjectID enterprise number (17 vendors; no model). **Not done:** inventory model (site/VLAN/tags), CPU/memory (HOST-RESOURCES-MIB), SNMP traps, SNMPv1, v3 noAuth/authNoPriv
+- [x] Inventory: devices upserted into `devices`, `site`/`device_type`/`tags` metadata, vendor from the sysObjectID enterprise number (17 vendors; no model)
+- [x] CPU/memory from HOST-RESOURCES-MIB; SNMPv1; SNMPv3 authNoPriv and noAuthNoPriv (tested against the mock agent)
+- [ ] SNMP traps/informs; VLAN model; UCD-SNMP MIB
 
 ### Risks
 - SNMPv3 engine ID discovery adds complexity; start with pre-configured

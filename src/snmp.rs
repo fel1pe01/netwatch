@@ -23,8 +23,11 @@ const MAX_TEXT_LEN: usize = 512;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SnmpCredentials {
     pub version: SnmpVersion,
+    /// v3 only; defaults to `auth_priv`
+    #[serde(default)]
+    pub security_level: SnmpSecurityLevel,
     #[serde(skip_serializing)]
-    pub community: Option<String>, // v2c
+    pub community: Option<String>, // v1 / v2c
     pub username: Option<String>,      // v3
     pub auth_protocol: Option<String>, // v3: SHA, MD5
     #[serde(skip_serializing)]
@@ -40,6 +43,7 @@ impl fmt::Debug for SnmpCredentials {
         let mask = |s: &Option<String>| s.as_ref().map(|_| "[REDACTED]");
         f.debug_struct("SnmpCredentials")
             .field("version", &self.version)
+            .field("security_level", &self.security_level)
             .field("community", &mask(&self.community))
             .field("username", &self.username)
             .field("auth_protocol", &self.auth_protocol)
@@ -53,8 +57,21 @@ impl fmt::Debug for SnmpCredentials {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum SnmpVersion {
+    /// Legacy: community string in clear text, no 64-bit counters
+    V1,
     V2c,
     V3,
+}
+
+/// SNMPv3 security level. `auth_priv` is the default and the only one that protects the
+/// payload; the weaker levels exist for devices that cannot do better.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SnmpSecurityLevel {
+    NoAuthNoPriv,
+    AuthNoPriv,
+    #[default]
+    AuthPriv,
 }
 
 fn default_port() -> u16 {
@@ -83,6 +100,17 @@ pub struct SnmpTarget {
     pub timeout_ms: u64,
     #[serde(default = "default_retries")]
     pub retries: u32,
+    /// Pacing: at most this many operations (a GET or a walk) per second against the device.
+    /// A walk may use several UDP requests, so this bounds operations, not packets.
+    #[serde(default)]
+    pub max_requests_per_second: Option<u32>,
+    /// Free-form inventory metadata
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    pub device_type: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl SnmpTarget {
@@ -112,6 +140,26 @@ impl SnmpTarget {
         if self.retries > 5 {
             return Err(anyhow!(
                 "snmp target {}: retries must be at most 5",
+                self.id
+            ));
+        }
+        if self
+            .max_requests_per_second
+            .is_some_and(|r| !(1..=1000).contains(&r))
+        {
+            return Err(anyhow!(
+                "snmp target {}: max_requests_per_second must be between 1 and 1000",
+                self.id
+            ));
+        }
+        let meta_ok = |s: &str| s.len() <= 64 && !s.chars().any(|c| c.is_control());
+        if self.site.as_deref().is_some_and(|s| !meta_ok(s))
+            || self.device_type.as_deref().is_some_and(|s| !meta_ok(s))
+            || self.tags.len() > 16
+            || self.tags.iter().any(|t| t.is_empty() || !meta_ok(t))
+        {
+            return Err(anyhow!(
+                "snmp target {}: site/device_type/tags must be short (<= 64 chars, max 16 tags) and printable",
                 self.id
             ));
         }
@@ -157,6 +205,7 @@ pub struct DeviceSystemInfo {
 #[derive(Debug, Clone)]
 pub struct SnmpPoll {
     pub system: DeviceSystemInfo,
+    pub host: HostResources,
     pub interfaces: Vec<InterfaceMetrics>,
     /// The device has more interfaces than `max_interfaces`.
     pub interfaces_truncated: bool,
@@ -197,6 +246,45 @@ pub fn vendor_from_object_id(sys_object_id: &str) -> Option<&'static str> {
         .iter()
         .find(|(n, _)| *n == enterprise)
         .map(|(_, name)| *name)
+}
+
+/// Spaces operations against one device by a minimum interval.
+struct Pacer {
+    interval: Option<Duration>,
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+impl Pacer {
+    fn new(max_per_second: Option<u32>) -> Self {
+        Self {
+            interval: max_per_second.map(|r| Duration::from_secs_f64(1.0 / f64::from(r.max(1)))),
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    async fn wait(&self) {
+        let Some(interval) = self.interval else {
+            return;
+        };
+        let mut next = self.next.lock().await;
+        tokio::time::sleep_until(*next).await;
+        *next = tokio::time::Instant::now() + interval;
+    }
+}
+
+/// A connected client plus its pacer.
+struct Session {
+    client: Client,
+    pacer: Pacer,
+}
+
+/// CPU and memory from HOST-RESOURCES-MIB (devices that do not implement it yield `None`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HostResources {
+    /// Average of hrProcessorLoad over all processors
+    pub cpu_load_percent: Option<f64>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_used_bytes: Option<u64>,
 }
 
 /// SNMP collector with a concurrency limit shared by all targets.
@@ -244,32 +332,30 @@ impl SnmpCollector {
 
     fn build_auth(target: &SnmpTarget) -> Result<Auth> {
         let creds = &target.credentials;
+        let community = || {
+            creds
+                .community
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| anyhow!("Community string required for SNMPv1/v2c"))
+        };
         match creds.version {
-            SnmpVersion::V2c => {
-                let community = creds
-                    .community
-                    .as_deref()
-                    .filter(|c| !c.is_empty())
-                    .ok_or_else(|| anyhow!("Community string required for SNMPv2c"))?;
-                Ok(Auth::v2c(community))
-            }
+            SnmpVersion::V1 => Ok(Auth::v1(community()?)),
+            SnmpVersion::V2c => Ok(Auth::v2c(community()?)),
             SnmpVersion::V3 => {
                 let username = creds
                     .username
                     .as_deref()
                     .filter(|u| !u.is_empty())
                     .ok_or_else(|| anyhow!("Username required for SNMPv3"))?;
+                if creds.security_level == SnmpSecurityLevel::NoAuthNoPriv {
+                    return Ok(Auth::usm(username));
+                }
                 let auth_password = creds
                     .auth_password
                     .as_deref()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("Auth password required for SNMPv3"))?;
-                let priv_password = creds
-                    .priv_password
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .ok_or_else(|| anyhow!("Priv password required for SNMPv3"))?;
-
                 let auth_name = creds.auth_protocol.as_deref().unwrap_or("SHA256");
                 let auth_protocol = match auth_name.to_uppercase().as_str() {
                     "SHA" | "SHA1" => AuthProtocol::Sha1,
@@ -279,6 +365,18 @@ impl SnmpCollector {
                     "MD5" => AuthProtocol::Md5,
                     _ => return Err(anyhow!("Unsupported auth protocol: {}", auth_name)),
                 };
+                let usm = UsmConfig::new(username.to_string());
+                if creds.security_level == SnmpSecurityLevel::AuthNoPriv {
+                    let usm = usm
+                        .auth(auth_protocol, auth_password)
+                        .map_err(|e| anyhow!("Failed to create USM config: {}", e))?;
+                    return Ok(Auth::from(usm));
+                }
+                let priv_password = creds
+                    .priv_password
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| anyhow!("Priv password required for SNMPv3 authPriv"))?;
                 let priv_name = creds.priv_protocol.as_deref().unwrap_or("AES128");
                 let priv_protocol = match priv_name.to_uppercase().as_str() {
                     "AES" | "AES128" => PrivProtocol::Aes128,
@@ -288,8 +386,7 @@ impl SnmpCollector {
                     "3DES" | "DES3" => PrivProtocol::Des3,
                     _ => return Err(anyhow!("Unsupported priv protocol: {}", priv_name)),
                 };
-
-                let usm = UsmConfig::new(username.to_string())
+                let usm = usm
                     .auth_priv(auth_protocol, auth_password, priv_protocol, priv_password)
                     .map_err(|e| anyhow!("Failed to create USM config: {}", e))?;
                 Ok(Auth::from(usm))
@@ -297,7 +394,7 @@ impl SnmpCollector {
         }
     }
 
-    async fn build_client(&self, target: &SnmpTarget) -> Result<Client> {
+    async fn build_client(&self, target: &SnmpTarget) -> Result<Session> {
         let auth = Self::build_auth(target)?;
         let addr = match target.address {
             IpAddr::V4(a) => format!("{}:{}", a, target.port),
@@ -308,7 +405,10 @@ impl SnmpCollector {
             .retry(Retry::fixed(target.retries, Duration::from_millis(100))?)
             .connect()
             .await?;
-        Ok(client)
+        Ok(Session {
+            client,
+            pacer: Pacer::new(target.max_requests_per_second),
+        })
     }
 
     /// System info plus interfaces in one session, bounded by [`POLL_DEADLINE`].
@@ -317,9 +417,12 @@ impl SnmpCollector {
         tokio::time::timeout(POLL_DEADLINE, async {
             let client = self.build_client(target).await?;
             let system = self.read_system(&client).await?;
+            // Optional MIB: a failure here must not fail the whole poll
+            let host = self.read_host_resources(&client).await.unwrap_or_default();
             let (interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
             Ok(SnmpPoll {
                 system,
+                host,
                 interfaces,
                 interfaces_truncated,
             })
@@ -342,11 +445,24 @@ impl SnmpCollector {
         Ok(self.poll(target).await?.interfaces)
     }
 
-    async fn get_value(&self, client: &Client, oid: Oid) -> Result<Option<Value>> {
-        let response = client
-            .get(&oid)
-            .await
-            .map_err(|e| anyhow!("SNMP get failed: {}", e))?;
+    async fn get_value(&self, session: &Session, oid: Oid) -> Result<Option<Value>> {
+        session.pacer.wait().await;
+        let response = match session.client.get(&oid).await {
+            Ok(r) => r,
+            // SNMPv1 reports a missing object as an error instead of an exception value
+            Err(e)
+                if matches!(
+                    *e,
+                    async_snmp::Error::Snmp {
+                        status: async_snmp::ErrorStatus::NoSuchName,
+                        ..
+                    }
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(anyhow!("SNMP get failed: {}", e)),
+        };
         Ok(response
             .varbinds
             .first()
@@ -354,7 +470,7 @@ impl SnmpCollector {
             .filter(|v| !is_missing(v)))
     }
 
-    async fn read_system(&self, client: &Client) -> Result<DeviceSystemInfo> {
+    async fn read_system(&self, client: &Session) -> Result<DeviceSystemInfo> {
         let text = |v: Option<Value>| v.map(|v| value_text(&v)).filter(|s| !s.is_empty());
         let sys_descr = text(
             self.get_value(client, oid!(1, 3, 6, 1, 2, 1, 1, 1, 0))
@@ -399,19 +515,62 @@ impl SnmpCollector {
         })
     }
 
+    /// CPU load (hrProcessorLoad) and RAM usage (hrStorage row of type hrStorageRam).
+    async fn read_host_resources(&self, session: &Session) -> Result<HostResources> {
+        let limit = 256;
+        let (loads, _) = self
+            .walk_column(session, oid!(1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2), limit)
+            .await?;
+        let loads: Vec<f64> = loads
+            .values()
+            .filter_map(|v| v.as_u64())
+            .filter(|v| *v <= 100)
+            .map(|v| v as f64)
+            .collect();
+        let cpu_load_percent =
+            (!loads.is_empty()).then(|| loads.iter().sum::<f64>() / loads.len() as f64);
+
+        let storage = |col: u32| Oid::from(&[1, 3, 6, 1, 2, 1, 25, 2, 3, 1, col][..]);
+        let (types, _) = self.walk_column(session, storage(2), limit).await?;
+        let ram_index = types.iter().find_map(|(idx, v)| match v {
+            Value::ObjectIdentifier(o) if o.to_string() == "1.3.6.1.2.1.25.2.1.2" => Some(*idx),
+            _ => None,
+        });
+        let (mut total, mut used) = (None, None);
+        if let Some(idx) = ram_index {
+            let get = |col: u32| {
+                let mut arcs = vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, col];
+                arcs.push(idx);
+                self.get_value(session, Oid::from(arcs.as_slice()))
+            };
+            let unit = get(4).await?.and_then(|v| v.as_u64()).unwrap_or(0);
+            let size = get(5).await?.and_then(|v| v.as_u64());
+            let in_use = get(6).await?.and_then(|v| v.as_u64());
+            total = size.map(|s| s.saturating_mul(unit));
+            used = in_use.map(|u| u.saturating_mul(unit));
+        }
+        Ok(HostResources {
+            cpu_load_percent,
+            memory_total_bytes: total.filter(|t| *t > 0),
+            memory_used_bytes: used,
+        })
+    }
+
     /// Walks one table column; returns `ifIndex -> value` (at most `limit` rows) and whether the
     /// walk was cut short.
     async fn walk_column(
         &self,
-        client: &Client,
+        session: &Session,
         base: Oid,
         limit: usize,
     ) -> Result<(BTreeMap<u32, Value>, bool)> {
+        session.pacer.wait().await;
         let options = WalkOptions {
             result_limit: None,
-            ..client.walk_options()
+            ..session.client.walk_options()
         };
-        let mut stream = client
+        let mut stream = session
+            .client
             .walk_with(base.clone(), options)
             .map_err(|e| anyhow!("SNMP walk failed: {}", e))?;
         let mut rows = BTreeMap::new();
@@ -434,7 +593,7 @@ impl SnmpCollector {
         Ok((rows, truncated))
     }
 
-    async fn read_interfaces(&self, client: &Client) -> Result<(Vec<InterfaceMetrics>, bool)> {
+    async fn read_interfaces(&self, client: &Session) -> Result<(Vec<InterfaceMetrics>, bool)> {
         let limit = self.max_interfaces;
         // ifDescr defines which interfaces exist (indices need not be contiguous)
         let (descr, truncated) = self
@@ -614,6 +773,7 @@ mod tests {
     fn credentials_debug_and_json_hide_secrets() {
         let creds = SnmpCredentials {
             version: SnmpVersion::V3,
+            security_level: SnmpSecurityLevel::AuthPriv,
             community: Some("public-secret".into()),
             username: Some("monitor".into()),
             auth_protocol: Some("SHA".into()),
@@ -630,6 +790,22 @@ mod tests {
             );
         }
         assert!(debug.contains("monitor"));
+    }
+
+    #[tokio::test]
+    async fn pacer_spaces_operations() {
+        let pacer = Pacer::new(Some(20)); // 50 ms apart
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            pacer.wait().await;
+        }
+        assert!(start.elapsed() >= std::time::Duration::from_millis(190));
+        let unlimited = Pacer::new(None);
+        let start = std::time::Instant::now();
+        for _ in 0..50 {
+            unlimited.wait().await;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
     }
 
     #[test]

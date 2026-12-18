@@ -275,7 +275,10 @@ snmp:
 | `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id` |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
 | `targets[].port` | `161` | |
-| `targets[].version` | required | `v2c` or `v3` (authPriv; password and username required) |
+| `targets[].version` | required | `v1` (legacy, clear-text community), `v2c` or `v3` |
+| `targets[].security_level` | `auth_priv` | v3 only: `auth_priv` (default; auth + privacy passwords required), `auth_no_priv` (auth password only) or `no_auth_no_priv` (username only; no protection at all, use only on isolated management networks). Passwords must be at least 8 characters (RFC 3414) |
+| `targets[].max_requests_per_second` | unlimited | 1-1000. Paces operations (each GET or walk counts as one) against the device; a walk can use several UDP requests, so this bounds operations, not packets |
+| `targets[].site`, `device_type`, `tags` | - | Inventory metadata (<= 64 printable chars, max 16 tags). Filterable in `GET /api/v1/snmp/devices?site=&tag=`; `device_type` is also written to the generic `devices` inventory |
 | `targets[].community` | - | v2c community |
 | `targets[].username`, `auth_protocol` (`SHA256`), `auth_password`, `priv_protocol` (`AES128`), `priv_password` | - | v3 USM credentials |
 | `targets[].timeout_ms` | `2000` | 100-60000 per request |
@@ -287,7 +290,7 @@ How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
 - Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences.
 - **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
 - **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
-- Concurrency is limited by `scheduler.concurrency`. Not implemented: per-target request rate limit, CPU/memory (HOST-RESOURCES-MIB), traps, SNMPv1, noAuth/authNoPriv v3.
+- Concurrency is limited by `scheduler.concurrency`. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes` (absent otherwise; the poll does not fail). Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: traps, SNMPv2c/v3 SET, UCD-SNMP (Net-SNMP load/memory) MIB.
 
 ### Scheduler Configuration
 

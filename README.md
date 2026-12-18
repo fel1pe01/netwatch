@@ -80,7 +80,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |
-| SNMP v2c/v3: sistema + interfaces, tasas, utilización, histórico de tráfico, fabricante (por sysObjectID), API y estado up/down (`snmp.targets`); sin modelo de inventario | ⚠️ |
+| SNMP v1/v2c/v3: sistema, CPU/memoria, interfaces, tasas, utilización, histórico de tráfico, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); sin traps | ⚠️ |
 | TLS en la API | ❌ no implementado (el servidor se niega a arrancar si `tls.enabled: true`) |
 | Recarga de config en caliente | ❌ |
 | Stack Docker/Compose | ⚠️ definido, **sin validar** (sin Docker en el entorno de revisión) |
@@ -123,7 +123,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
-| 5 | Inventario y SNMP | Parcial (polling v2c/v3, tasas e histórico listos; falta el modelo de inventario) |
+| 5 | Inventario y SNMP | Implementado salvo traps y modelo de VLAN |
 | 6 | Análisis de tráfico | Planificado |
 | 7 | Detección de anomalías | Implementado |
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
