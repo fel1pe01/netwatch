@@ -12,7 +12,7 @@ Netwatch uses a multi-layered testing approach:
 | Integration tests | `tests/*.rs` | ~146 | API, database, workflows |
 | E2E smoke tests | `scripts/e2e_smoke.sh` | 52 checks | Full system validation |
 
-**Total: 196 automated tests + 48 E2E checks (44 PASS, 4 NOT IMPLEMENTED)** (measured 2026-11-22)
+**Total: 228 automated tests (measured 2026-12-18, `cargo test --locked --all-targets --all-features --no-fail-fast`: 228 passed, 0 failed) + 48 E2E checks (44 PASS, 4 NOT IMPLEMENTED; last run 2026-11-22)**
 
 ## Running Tests
 

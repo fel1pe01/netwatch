@@ -1,0 +1,152 @@
+# Comandos de Netwatch — guía rápida
+
+Todo lo que necesitas copiar y pegar. Los comandos de la sección CLI/API se han comprobado contra el binario release (2026-12-18); los de Docker **no** (no hay Docker en el entorno de revisión).
+
+> Ejecuta siempre `netwatch` **desde la raíz del repo**: las migraciones se leen de `./migrations` relativo al directorio actual.
+
+## 1. Primer arranque (5 pasos)
+
+```bash
+cargo build --locked --release                 # 1. compilar → target/release/netwatch
+cp .env.example .env                           # 2. variables (pueden quedar vacías, pero deben existir)
+cp config.example.yaml config.yaml             # 3. configuración
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # 4. genera un token
+# 5. pega el token en config.yaml → auth.tokens (ver sección 4) y arranca:
+./target/release/netwatch --config config.yaml
+```
+
+Comprobar que responde:
+
+```bash
+curl http://127.0.0.1:8080/health              # {"status":"ok"}
+```
+
+## 2. CLI
+
+| Comando | Qué hace |
+|---------|----------|
+| `netwatch` | Arranca servidor HTTP + scheduler |
+| `netwatch --config <PATH>` | Igual, con fichero de configuración |
+| `netwatch --version` / `--help` | Versión / ayuda |
+| `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON |
+| `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON |
+| `netwatch discover local` | Interfaces y rutas del host (Linux) |
+| `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
+
+Ejemplos:
+
+```bash
+./target/release/netwatch monitor ping 1.1.1.1
+./target/release/netwatch monitor tcp example.com 443
+./target/release/netwatch discover local
+./target/release/netwatch capacity report --format json
+```
+
+Detalle: [CLI.md](CLI.md).
+
+## 3. Variables de entorno
+
+| Variable | Efecto |
+|----------|--------|
+| `NETWATCH_LISTEN` | Sobrescribe `agent.listen` (por defecto `127.0.0.1:8080`) |
+| `NETWATCH_STORAGE_PATH` | Sobrescribe `storage.path` (fichero SQLite) |
+| `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` | Telegram ([TELEGRAM.md](TELEGRAM.md)) |
+| `API_TOKEN`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD` | Referenciadas por `config.example.yaml`; deben existir (vacías valen) |
+
+Se cargan desde `.env` en el directorio actual (está en `.gitignore`).
+
+## 4. API REST con `curl`
+
+La autenticación está **activada por defecto**. Con `tokens: {}` todo `/api/v1/*` devuelve `401`. Añade un token en `config.yaml` (`role` en minúsculas y `permissions` obligatorio):
+
+```yaml
+auth:
+  enabled: true
+  tokens:
+    "TU_TOKEN":
+      username: "admin"
+      role: "administrator"            # administrator | operator | viewer
+      permissions: ["Read", "Write", "Configure", "Admin"]
+```
+
+```bash
+export TOKEN="TU_TOKEN"
+H="Authorization: Bearer $TOKEN"
+B=http://127.0.0.1:8080
+```
+
+| Acción | Comando |
+|--------|---------|
+| Salud (público) | `curl $B/health` |
+| Métricas Prometheus (público) | `curl $B/metrics` |
+| Interfaces | `curl -H "$H" $B/api/v1/interfaces` |
+| Rutas | `curl -H "$H" $B/api/v1/routes` |
+| Dispositivos / hosts | `curl -H "$H" $B/api/v1/devices` · `curl -H "$H" $B/api/v1/hosts` |
+| Resultados de checks | `curl -H "$H" "$B/api/v1/checks?limit=10&protocol=icmp&success=false"` |
+| Eventos | `curl -H "$H" "$B/api/v1/events?limit=10&event_type=check_completed"` |
+| Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
+| Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |
+| TCP ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"host":"example.com","port":443}' $B/api/v1/monitor/tcp` |
+| Informe de capacidad | `curl -H "$H" -H "Content-Type: application/json" -d '{"format":"markdown"}' $B/api/v1/capacity/report` |
+
+Paginación en `checks`/`events`: `limit` (1–500), `offset`, `since`/`until` (RFC 3339). Referencia completa: [API.md](API.md).
+
+Notas:
+- `/api/v1/vlans`, `/subnets`, `/gateways`, `/topology` son placeholders y devuelven `[]`.
+- No existen rutas HTTP para listar/reconocer/cerrar incidentes.
+- Las comprobaciones a `127.0.0.1` o IPs privadas las bloquea SSRF por defecto (`ssrf.allow_loopback` / `allowed_cidrs`).
+- Las peticiones `POST` exigen `Content-Type: application/json` (si no, `415`).
+
+## 5. Desarrollo y validación
+
+| Tarea | Comando |
+|-------|---------|
+| Formato | `cargo fmt --check` |
+| Lint estricto | `cargo clippy --all-targets --all-features -- -D warnings` |
+| Tests | `cargo test --locked --all-targets --all-features --no-fail-fast` |
+| Doc tests | `cargo test --locked --doc --all-features` |
+| Build release | `cargo build --locked --release` |
+| E2E (necesita binario release y el puerto 8080 libre) | `./scripts/e2e_smoke.sh` |
+| **Validación completa antes de push** | `./scripts/check.sh` |
+| Iteración rápida | `./scripts/check.sh --quick` |
+| Sin Docker / sin audit / sin E2E | `./scripts/check.sh --skip-docker` · `--skip-audit` · `--skip-e2e` |
+
+Un solo test: `cargo test --test http_integration_tests`. Detalle: [TESTING.md](TESTING.md), [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## 6. Docker Compose (no verificado en esta revisión)
+
+```bash
+cp .env.example .env
+docker compose --profile core up -d            # solo netwatch (puerto 8085 → 8080)
+docker compose --profile full up -d            # + prometheus, grafana, alertmanager, kafka
+docker compose ps
+docker compose logs -f netwatch
+docker compose --profile full down             # parar (añade -v para borrar volúmenes)
+docker compose config -q                       # validar compose.yaml
+```
+
+Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.example.yaml` como `/data/netwatch.yaml` con `auth.tokens: {}`: añade un token (edita el fichero) o la API responderá `401`. Detalle: [DOCKER.md](DOCKER.md).
+
+## 7. Operación
+
+| Tarea | Comando |
+|-------|---------|
+| Backup SQLite (requiere `sqlite3`) | `sqlite3 netwatch.sqlite ".backup 'backups/netwatch.sqlite.backup'"` |
+| Parar el servidor | `Ctrl+C` (apagado ordenado con SIGINT/SIGTERM) |
+| Más logs | `NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml` |
+
+Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versionan. Más en [OPERATIONS.md](OPERATIONS.md).
+
+## Problemas frecuentes
+
+| Síntoma | Causa / solución |
+|---------|------------------|
+| `creating migrator … No such file or directory` | Ejecutaste desde otro directorio; usa la raíz del repo |
+| `Required environment variable 'X' not set` | Falta `X` en `.env` (cópiala de `.env.example`) |
+| `missing field …` al cargar YAML | Config antigua: faltan secciones; parte de `config.example.yaml` |
+| `unknown variant 'Administrator'` / `missing field permissions` | `role` en minúsculas y añade `permissions` |
+| `401 Unauthorized` | Sin token en `auth.tokens` o cabecera `Authorization: Bearer …` ausente |
+| `SSRF validation failed` | Destino privado/loopback bloqueado; ajusta `ssrf.*` |
+| Puerto 8080 ocupado (E2E) | Para el otro netwatch |
+| El servidor no arranca con `tls.enabled: true` | TLS en la API no está implementado (fail-closed) |

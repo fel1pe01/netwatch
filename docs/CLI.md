@@ -1,6 +1,6 @@
 # CLI Reference — All Available Commands
 
-> **Estado**: Generado desde `src/main.rs` (struct `Cli`, `NetwatchCommand`, subcomandos). Como no hay binario release en este entorno, **no se ha ejecutado `netwatch --help`**. Marcas: ✅ = existe en código, ❌ = no verificado en runtime, ⚠️ = placeholder.
+> **Estado** (2026-12-18): sintaxis y `--help` verificados contra el binario release; los ejemplos de salida provienen del código y **no se han re-ejecutado** en esta revisión. Resumen rápido de comandos: [COMMANDS.md](COMMANDS.md).
 
 ---
 
@@ -46,7 +46,7 @@ Discovered M routes:
   ...
 ```
 
-**Estado**: ✅ Implementado (`main.rs:288-316`), ❌ No verificado en runtime.
+**Estado**: ✅ Implementado (`main.rs:288-316`), ✅ `--help` verificado.
 
 **Código**: `discovery::interfaces::discover_interfaces()`, `discovery::routing::discover_routes()`.
 
@@ -84,7 +84,7 @@ netwatch monitor ping 1.2.3.4
 
 **Timeout**: Hardcoded a 2000ms en CLI (`main.rs:225`).
 
-**Estado**: ✅ Implementado (`main.rs:76, 223-252`), ❌ No verificado.
+**Estado**: ✅ Implementado (`main.rs:76, 223-252`), ✅ `--help` verificado.
 
 ---
 
@@ -117,7 +117,7 @@ netwatch monitor tcp example.com 443
 
 **Timeout**: Hardcoded a 2000ms en CLI (`main.rs:256`).
 
-**Estado**: ✅ Implementado (`main.rs:77, 254-283`), ❌ No verificado.
+**Estado**: ✅ Implementado (`main.rs:77, 254-283`), ✅ `--help` verificado.
 
 ---
 
@@ -161,7 +161,7 @@ Generated: 2026-12-01T12:00:00Z
 }
 ```
 
-**Estado**: ✅ Implementado (`main.rs:80-86, 320-332`), ❌ No verificado.
+**Estado**: ✅ Implementado (`main.rs:80-86, 320-332`), ✅ `--help` verificado.
 
 **Código**: `capacity_planning::CapacityPlanner::analyze_capacity()`.
 
@@ -176,12 +176,13 @@ netwatch [--config <PATH>]
 Inicia el servidor HTTP API + scheduler + background jobs.
 
 - Lee config de `--config` o default.
+- **Ejecutar desde la raíz del repo**: las migraciones SQL se leen de `./migrations` relativo al directorio actual (`src/storage.rs`).
 - Carga `.env` al inicio (`config::load_env_file()`).
 - Bind por defecto: `127.0.0.1:8080` (config `agent.listen`).
 - Logs via `tracing` (nivel en `logging.level` o `NETWATCH_LOG_LEVEL`).
 - Graceful shutdown en SIGINT/SIGTERM (drena writer actor, cierra pool SQLite, aborta scheduler).
 
-**Estado**: ✅ Implementado (`main.rs:206-693`), ❌ No verificado.
+**Estado**: ✅ Implementado (`main.rs:206-693`), ✅ `--help` verificado.
 
 ---
 
@@ -212,7 +213,7 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 
 | Test | Estado |
 |------|--------|
-| `cargo test` (incluye `cli_tests.rs`) | ❌ no verificado |
+| `cargo test` (incluye `cli_tests.rs`) | ✅ 228 passed, 0 failed (2026-12-18) |
 | `./scripts/e2e_smoke.sh` (5 CLI tests: version, help, monitor ping, monitor tcp, discover local) | ❌ no verificado (requiere binario release) |
 | Ejecución manual de cada subcomando | ❌ no verificado |
 

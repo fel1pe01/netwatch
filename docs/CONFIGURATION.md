@@ -475,6 +475,18 @@ auth:
 
 **Roles**: Administrator (full access), Operator (read/write), Viewer (read-only, MAC fields hidden)
 
+Con `tokens: {}` **todas** las rutas `/api/v1/*` devuelven `401`. Formato real de un token (verificado 2026-12-18): el `role` va en minúsculas (`administrator` | `operator` | `viewer`) y `permissions` es obligatorio (`Read`, `Write`, `Configure`, `Admin`):
+
+```yaml
+auth:
+  enabled: true
+  tokens:
+    "TOKEN_LARGO_Y_ALEATORIO":
+      username: "admin"
+      role: "administrator"
+      permissions: ["Read", "Write", "Configure", "Admin"]
+```
+
 ### TLS Configuration
 
 ```yaml

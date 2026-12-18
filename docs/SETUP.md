@@ -1,6 +1,6 @@
 # Setup Guide
 
-> **Estado**: Documentación generada a partir del código (versión actual: main/336e30d). Marcas de verificación: ✅ = verificado (ejecutado y comprobado), ❌ = no verificado (no se pudo ejecutar en este entorno), ⚠️ = no implementado.
+> **Estado**: verificado el 2026-12-18 ejecutando el binario release (`netwatch --help`, servidor + `curl`). Para una lista rápida de comandos ver [COMMANDS.md](COMMANDS.md).
 
 ---
 
@@ -8,13 +8,11 @@
 
 | Requisito | Versión mínima | Verificación | Notas |
 |-----------|----------------|--------------|-------|
-| Rust toolchain | 1.99+ (edition 2021) | ❌ no verificado | `cargo --version` |
+| Rust toolchain | 1.99+ (edition 2021) | ✅ | `cargo --version` |
 | `ping` (iputils-ping) | cualquiera | ✅ código | Requerido para ICMP; el Dockerfile lo instala |
 | SQLite3 | 3.x | ✅ código | `libsqlite3-0` en runtime |
 | Linux / WSL2 | kernel 5.10+ | ✅ código | Discovery usa `/sys/class/net` y `/proc/net/route` |
 | Docker + Compose | 20.10+ / 2.0+ | ❌ no verificado | Solo para despliegue en contenedor; perfil `core`, `observability`, `messaging`, `full` |
-
-> **Nota**: En este entorno no hay toolchain Rust ni Docker disponibles, por lo que la compilación y los tests no se han ejecutado aquí. Las marcas ✅ indican que el código **existe y compila** (según CI históric), no que se hayan verificado ahora.
 
 ---
 
@@ -118,7 +116,9 @@ telegram:
 
 Ver `src/auth.rs:8-41` para la matriz exacta.
 
-### Definir tokens (en `config.yaml` o `.env` via YAML)
+### Definir tokens (en `config.yaml`)
+
+> La auth está **activada por defecto**. Sin tokens, todas las rutas `/api/v1/*` devuelven `401`. `role` va en minúsculas y `permissions` es obligatorio; si no, el servidor no arranca.
 
 ```yaml
 auth:
@@ -126,13 +126,16 @@ auth:
   tokens:
     "token-admin-abc123":
       username: "admin"
-      role: "Administrator"
+      role: "administrator"
+      permissions: ["Read", "Write", "Configure", "Admin"]
     "token-operator-xyz789":
       username: "operador"
-      role: "Operator"
+      role: "operator"
+      permissions: ["Read", "Write"]
     "token-viewer-def456":
       username: "visor"
-      role: "Viewer"
+      role: "viewer"
+      permissions: ["Read"]
   public_paths:
     - "/health"
     - "/metrics"
@@ -156,14 +159,14 @@ curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/api/v1/interfaces
 # 1. Compilar
 cargo build --locked --release
 
-# 2. Crear .env desde plantilla
+# 2. Crear .env desde plantilla (config.example.yaml referencia ${API_TOKEN}, ${SNMP_*}: deben existir, aunque vacías)
 cp .env.example .env
-# Editar .env con TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID si se usan notificaciones
 
-# 3. Ejecutar (usa config por defecto o --config)
-./target/release/netwatch
-# O con config custom:
-./target/release/netwatch --config /ruta/a/netwatch.yaml
+# 3. Copiar la config de ejemplo y añadir un token en auth.tokens
+cp config.example.yaml config.yaml
+
+# 4. Ejecutar DESDE LA RAÍZ DEL REPO (las migraciones se leen de ./migrations)
+./target/release/netwatch --config config.yaml
 ```
 
 ### Verificación `/health`
@@ -204,12 +207,11 @@ python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"
 
 ---
 
-## Resumen de verificaciones
+## Resumen de verificaciones (2026-12-18)
 
 | Área | Estado |
 |------|--------|
-| Compilación `cargo build --release` | ❌ no verificado (sin toolchain) |
-| Tests unitarios/integración (`cargo test`) | ❌ no verificado |
-| E2E smoke test (`./scripts/e2e_smoke.sh`) | ❌ no verificado (requiere binario release) |
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | ✅ 228 passed, 0 failed |
+| Servidor + `curl` (`/health`, `/api/v1/*`, `/metrics`) | ✅ verificado con binario release |
+| E2E smoke test (`./scripts/e2e_smoke.sh`) | ❌ no re-ejecutado en esta revisión |
 | Docker build (`docker compose build`) | ❌ no verificado (sin Docker) |
-| Verificación sintaxis compose (`docker compose config -q`) | ❌ no verificado |

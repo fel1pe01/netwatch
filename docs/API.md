@@ -448,7 +448,6 @@ List events with pagination. Requires authentication (Viewer role minimum).
 - `event_type` — Filter by event type
 - `entity_id` — Filter by entity ID
 - `entity_type` — Filter by entity type
-- `severity` — Filter by severity (info, warning, critical)
 - `since` — Filter by event_ts (RFC3339)
 - `until` — Filter by event_ts (RFC3339)
 
@@ -456,88 +455,7 @@ List events with pagination. Requires authentication (Viewer role minimum).
 
 ### Incidents
 
-#### GET /api/v1/incidents
-
-List incidents with pagination. Requires authentication (Viewer role minimum).
-
-**Response:**
-```json
-{
-  "items": [
-    {
-      "id": "inc-1",
-      "dedup_key": "device-1:icmp",
-      "entity_id": "device-1",
-      "entity_type": "device",
-      "state": "open",
-      "severity": "critical",
-      "title": "ICMP Check Down",
-      "description": "ICMP check failing for device-1",
-      "labels": { "team": "network" },
-      "evidence": [],
-      "opened_at": "2024-01-15T10:30:00Z",
-      "acknowledged_at": null,
-      "resolved_at": null,
-      "closed_at": null,
-      "acknowledged_by": null,
-      "cooldown_until": "2024-01-15T10:35:00Z",
-      "silence_until": null,
-      "root_cause_hypothesis_id": null,
-      "root_cause_confirmed": false,
-      "root_cause_confirmed_at": null,
-      "root_cause_confirmed_by": null,
-      "correlation_id": "corr-1",
-      "transitions": []
-    }
-  ],
-  "total": 1,
-  "limit": 50,
-  "offset": 0
-}
-```
-
-#### POST /api/v1/incidents/{incident_id}/acknowledge
-
-Acknowledge an incident. Requires authentication (Operator role minimum).
-
-**Request:**
-```json
-{
-  "actor": "admin",
-  "reason": "Investigating"
-}
-```
-
-**Response:**
-```json
-{
-  "status": "ok",
-  "message": "incident acknowledged"
-}
-```
-
-#### POST /api/v1/incidents/{incident_id}/resolve
-
-Resolve an incident. Requires authentication (Operator role minimum).
-
-**Request:**
-```json
-{
-  "actor": "admin",
-  "reason": "Issue fixed"
-}
-```
-
-#### POST /api/v1/incidents/{incident_id}/close
-
-Close an incident. Requires authentication (Administrator role minimum).
-
-**Request:**
-```json
-{
-  "actor": "admin"
-}
-```
+> **No implementado como HTTP**: `GET /api/v1/incidents` y `POST /api/v1/incidents/{id}/acknowledge|resolve|close` **no existen** (verificado 2026-12-18: devuelven `404`). El motor de incidentes (`src/incidents.rs`) funciona internamente; solo están expuestas las rutas de hipótesis de la sección siguiente.
 
 ---
 
@@ -595,7 +513,7 @@ Confirm or reject a root cause hypothesis. Requires authentication (Operator rol
 
 ### Placeholder Endpoints
 
-These endpoints are placeholders (not yet implemented, return empty paginated responses):
+These endpoints are placeholders (not yet implemented, return an empty JSON array):
 
 | Endpoint | Description | Status |
 |----------|-------------|--------|
@@ -604,14 +522,9 @@ These endpoints are placeholders (not yet implemented, return empty paginated re
 | `GET /api/v1/gateways` | Gateway inventory | Placeholder |
 | `GET /api/v1/topology` | Network topology | Placeholder |
 
-**Response for placeholders:**
+**Response for placeholders** (verificado 2026-12-18):
 ```json
-{
-  "items": [],
-  "total": 0,
-  "limit": 50,
-  "offset": 0
-}
+[]
 ```
 
 ---

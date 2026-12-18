@@ -168,6 +168,32 @@ telegram:
   max_retries: 3
   retry_backoff_seconds: 5
 
+# Telegram bot commands (token/chat/allowed users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALLOWED_USER_IDS)
+telegram_bot:
+  commands_enabled: false
+  polling_timeout_seconds: 30
+  per_user_rate_limit: 20
+  per_chat_rate_limit: 20
+  max_rows: 50
+  command_timeout_seconds: 5
+  max_concurrent_commands: 3
+
+# API authentication (enabled by default; with no tokens every /api/v1/* call returns 401)
+# Roles: administrator | operator | viewer. Permissions: Read, Write, Configure, Admin.
+# Use a long random token, e.g.: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+auth:
+  enabled: true
+  tokens: {}
+  # tokens:
+  #   "REPLACE_WITH_RANDOM_TOKEN":
+  #     username: "admin"
+  #     role: "administrator"
+  #     permissions: ["Read", "Write", "Configure", "Admin"]
+  public_paths:
+    - "/health"
+    - "/metrics"
+  token_header: "Authorization"
+
 # Kafka configuration (optional)
 # kafka:
 #   enabled: false
