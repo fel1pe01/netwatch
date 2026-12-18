@@ -128,6 +128,33 @@ async fn test_check_results_and_events_survive_restart() {
     .unwrap();
     assert_eq!(events.items.len(), 5, "events_v2 should survive restart");
 
+    let injected = Some("' OR 1=1 --".to_string());
+    let filtered_checks = get_check_results(
+        &storage2.pool,
+        CheckResultsFilter {
+            entity_id: injected.clone(),
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered_checks.total, 0);
+    assert!(filtered_checks.items.is_empty());
+
+    let filtered_events = get_events(
+        &storage2.pool,
+        EventsFilter {
+            entity_id: injected,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered_events.total, 0);
+    assert!(filtered_events.items.is_empty());
+
     // Verify event data integrity
     for (i, ev) in events.items.iter().enumerate() {
         let expected_type = if (4 - i) % 2 == 0 {
