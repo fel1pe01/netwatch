@@ -74,8 +74,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Notificaciones Telegram | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
-| Silencios de mantenimiento (ventanas puntuales; sin calendarios recurrentes) | ✅ |
-| SLO: disponibilidad, presupuesto de error, burn rate (sin alerta automática; sin pérdida/jitter) | ⚠️ |
+| Silencios de mantenimiento (ventanas puntuales, alertas aplazadas persistentes; sin calendarios recurrentes) | ✅ |
+| SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`); sin pérdida/jitter | ⚠️ |
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |
@@ -86,7 +86,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 255 tests pasan, 0 fallan (una ejecución intermitente falló `inventory_empty_db_returns_200_with_empty_items` bajo carga y no se reprodujo); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 48 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
+**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 261 tests pasan, 0 fallan (una ejecución anterior falló `inventory_empty_db_returns_200_with_empty_items` bajo carga y no se reprodujo); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 48 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
 
 ## Documentación
 
@@ -118,7 +118,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 
 | # | Objetivo | Estado |
 |---|----------|--------|
-| 1 | Monitorización continua y SLA/SLO | Parcial (disponibilidad, percentiles, presupuesto y burn rate listos; faltan alertas de burn, pérdida/jitter) |
+| 1 | Monitorización continua y SLA/SLO | Parcial (disponibilidad, percentiles, presupuesto, burn rate y alertas listos; faltan pérdida/jitter) |
 | 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |

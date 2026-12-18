@@ -596,10 +596,9 @@ pub struct IncidentEngine {
     cooldown_seconds: u64,
     topology_store: Option<Arc<TopologyStore>>,
     notification_manager: Option<Arc<NotificationManager>>,
+    /// Firing events held back by a silence are kept in the store (latest per dedup_key) and
+    /// re-evaluated once the silence ends, so a condition that persists still alerts.
     silence_store: Option<Arc<SilenceStore>>,
-    /// Firing events held back by a silence (latest per dedup_key), re-evaluated once the
-    /// silence ends so a condition that persists still alerts. In memory only.
-    deferred: HashMap<String, crate::events::Event>,
 }
 
 impl IncidentEngine {
@@ -615,7 +614,6 @@ impl IncidentEngine {
             topology_store: None,
             notification_manager: None,
             silence_store: None,
-            deferred: HashMap::new(),
         }
     }
 
@@ -668,8 +666,10 @@ impl IncidentEngine {
     /// Re-evaluates events held back by silences: those whose silence is over are
     /// processed now (unless a recovery arrived meanwhile); the rest stay deferred.
     pub async fn process_deferred(&mut self) -> Result<()> {
-        let pending: Vec<_> = self.deferred.drain().map(|(_, e)| e).collect();
-        for event in pending {
+        let Some(silences) = self.silence_store.clone() else {
+            return Ok(());
+        };
+        for event in silences.take_deferred().await? {
             self.handle_firing_event(event).await?;
         }
         Ok(())
@@ -706,7 +706,7 @@ impl IncidentEngine {
                     silence.id,
                     silence.expires_at
                 );
-                self.deferred.insert(event.dedup_key.clone(), event);
+                silences.defer_event(&event, &entity_type_str).await?;
                 return Ok(());
             }
         }
@@ -812,8 +812,11 @@ impl IncidentEngine {
 
     async fn handle_recovery_event(&mut self, event: crate::events::Event) -> Result<()> {
         // The condition cleared: a silenced firing event for this entity is obsolete.
-        self.deferred
-            .retain(|_, e| !(e.entity_id == event.entity_id && e.entity_type == event.entity_type));
+        if let Some(silences) = &self.silence_store {
+            silences
+                .discard_deferred(&event.entity_id, &format!("{:?}", event.entity_type))
+                .await?;
+        }
         if let Some(mut existing) = self.store.find_by_dedup_key(&event.dedup_key).await? {
             if existing.state == IncidentState::Open
                 || existing.state == IncidentState::Acknowledged

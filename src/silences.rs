@@ -261,6 +261,66 @@ impl SilenceStore {
         })
     }
 
+    /// Remembers a firing event suppressed by a silence (latest per dedup_key).
+    pub async fn defer_event(
+        &self,
+        event: &crate::events::Event,
+        entity_type: &str,
+    ) -> Result<(), SilenceError> {
+        let json = serde_json::to_string(event)
+            .map_err(|e| SilenceError::Invalid(format!("event not serializable: {}", e)))?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO deferred_alerts \
+             (dedup_key, entity_id, entity_type, event_json, deferred_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&event.dedup_key)
+        .bind(&event.entity_id)
+        .bind(entity_type)
+        .bind(json)
+        .bind(ts(Utc::now()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drops deferred events of an entity whose condition has cleared.
+    pub async fn discard_deferred(
+        &self,
+        entity_id: &str,
+        entity_type: &str,
+    ) -> Result<(), SilenceError> {
+        sqlx::query("DELETE FROM deferred_alerts WHERE entity_id = ? AND entity_type = ?")
+            .bind(entity_id)
+            .bind(entity_type)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Removes and returns every deferred event. Undecodable rows are dropped with a warning.
+    pub async fn take_deferred(&self) -> Result<Vec<crate::events::Event>, SilenceError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT dedup_key, event_json FROM deferred_alerts ORDER BY deferred_at",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut events = Vec::new();
+        for (key, json) in rows {
+            let removed = sqlx::query("DELETE FROM deferred_alerts WHERE dedup_key = ?")
+                .bind(&key)
+                .execute(&self.pool)
+                .await?;
+            if removed.rows_affected() == 0 {
+                continue;
+            }
+            match serde_json::from_str(&json) {
+                Ok(event) => events.push(event),
+                Err(e) => tracing::warn!("Dropping undecodable deferred alert {}: {}", key, e),
+            }
+        }
+        Ok(events)
+    }
+
     /// First silence active at `now` that matches the entity, if any.
     pub async fn find_active_for(
         &self,

@@ -199,6 +199,40 @@ async fn recovery_during_silence_discards_deferred_alert() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn deferred_alert_survives_restart() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    let incidents = Arc::new(IncidentStore::new(st.pool.clone()));
+    let silences = Arc::new(SilenceStore::new(st.pool.clone()));
+    silences
+        .create(new_silence(Some("device-1"), None, 1))
+        .await
+        .unwrap();
+
+    {
+        let bus = Arc::new(EventBus::new());
+        let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
+            .with_silence_store(silences.clone());
+        engine
+            .process_event(event("device-1", EventType::CheckFailed))
+            .await?;
+        assert!(incidents.list_open().await?.is_empty());
+    } // first engine dropped: simulated process restart
+
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let bus = Arc::new(EventBus::new());
+    let mut restarted = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
+        .with_silence_store(silences.clone());
+    restarted.process_deferred().await?;
+    assert_eq!(incidents.list_open().await?.len(), 1);
+
+    // Nothing is left to re-fire
+    restarted.process_deferred().await?;
+    assert_eq!(incidents.list_open().await?.len(), 1);
+    Ok(())
+}
+
 const OPERATOR: &str = "tok-operator";
 const VIEWER: &str = "tok-viewer";
 

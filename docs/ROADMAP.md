@@ -50,7 +50,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] p50/p95/p99 computed via `percentile_cont` or equivalent on raw latency_ms (`Storage::compute_percentile`)
 - [ ] Packet loss & jitter measurement
 - [x] Error budget: `consumed = (1 - availability) / (1 - target)` (standard SRE form; the older `1 - actual/target` formula was dropped because it is not a budget ratio) — `src/slo.rs`, `GET /api/v1/slo`
-- [ ] Burn rate alert fires when budget consumed faster than threshold (burn rate and fast/slow classification are computed and exposed by `GET /api/v1/slo`; **no alert is emitted yet**)
+- [x] Burn rate alert fires when budget consumed faster than threshold (`slo.objectives` config, `SloMonitor` emits `ThresholdBreached`/`ThresholdRecovered`; thresholds are fixed at 14.4 / 6)
 - [x] Planned maintenance windows exclude checks from SLO math (`exclude_maintenance`, default true; cancelled silences only count until cancellation)
 - [x] Unit tests with synthetic data verify all formulas (`src/slo.rs` tests, `tests/slo_tests.rs`)
 - [ ] Integration test: 24h simulated run produces correct SLO dashboard values
@@ -404,7 +404,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Acceptance Criteria
 - [x] Schedule silence via API; verify no alert fires during window (`POST /api/v1/silences`; `tests/silence_tests.rs`)
 - [x] Checks still execute and persist observations during silence (a silence only affects `IncidentEngine`; the scheduler and persistence are untouched)
-- [x] Silence expiry → alerts resume if condition persists (within ~5 s; deferred events are in memory only and are lost on restart)
+- [x] Silence expiry → alerts resume if condition persists (within ~5 s; deferred events are persisted and survive a restart)
 - [x] Audit log: who created silence, when, for what, expiry (`silences` table, cancel keeps the row)
 - [ ] Recurring calendars; matching by subnet/tag; alert on forgotten silences (only a 30-day maximum window is enforced)
 

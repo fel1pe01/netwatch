@@ -10,10 +10,14 @@
 //! Checks that fall inside a maintenance silence (see `silences`) can be excluded so planned
 //! downtime does not count against the budget.
 
+use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
+use crate::incidents::{IncidentState, IncidentStore};
 use crate::silences::{Silence, SilenceStore};
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -178,6 +182,182 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         availability: avail,
         error_budget: budget,
     })
+}
+
+/// One SLO objective to watch for burn-rate alerts (config section `slo.objectives`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SloObjective {
+    pub entity_id: String,
+    /// `device` (default), `service` or `interface`
+    #[serde(default = "default_entity_type")]
+    pub entity_type: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// Target availability as a percentage, e.g. 99.9
+    pub target: f64,
+}
+
+fn default_entity_type() -> String {
+    "device".to_string()
+}
+
+impl SloObjective {
+    pub fn validate(&self) -> Result<(), SloError> {
+        if self.entity_id.trim().is_empty() {
+            return Err(SloError::Invalid("slo objective needs an entity_id".into()));
+        }
+        if !matches!(
+            self.entity_type.as_str(),
+            "device" | "service" | "interface"
+        ) {
+            return Err(SloError::Invalid(format!(
+                "slo objective {}: entity_type must be device, service or interface",
+                self.entity_id
+            )));
+        }
+        error_budget(self.target / 100.0, 1.0)
+            .map(|_| ())
+            .map_err(|_| {
+                SloError::Invalid(format!(
+                    "slo objective {}: target must be a percentage between 0 and 100 (exclusive)",
+                    self.entity_id
+                ))
+            })
+    }
+
+    fn key(&self) -> String {
+        format!(
+            "slo_burn:{}:{}",
+            self.entity_id,
+            self.protocol.as_deref().unwrap_or("any")
+        )
+    }
+
+    fn entity(&self) -> EntityType {
+        match self.entity_type.as_str() {
+            "service" => EntityType::Service,
+            "interface" => EntityType::Interface,
+            _ => EntityType::Device,
+        }
+    }
+}
+
+/// Watches objectives and emits `ThresholdBreached` / `ThresholdRecovered` events when the
+/// burn status changes, so the incident engine, silences and notifications apply as usual.
+pub struct SloMonitor {
+    pool: SqlitePool,
+    bus: Arc<EventBus>,
+    last: HashMap<String, BurnStatus>,
+}
+
+impl SloMonitor {
+    pub fn new(pool: SqlitePool, bus: Arc<EventBus>) -> Self {
+        Self {
+            pool,
+            bus,
+            last: HashMap::new(),
+        }
+    }
+
+    pub async fn evaluate(
+        &mut self,
+        objectives: &[SloObjective],
+        now: DateTime<Utc>,
+    ) -> Result<(), SloError> {
+        for obj in objectives {
+            let run = |window| {
+                compute_slo(
+                    &self.pool,
+                    SloQuery {
+                        entity_id: &obj.entity_id,
+                        protocol: obj.protocol.as_deref(),
+                        target: obj.target / 100.0,
+                        window,
+                        now,
+                        exclude_maintenance: true,
+                    },
+                )
+            };
+            let short = run(Duration::hours(1)).await?;
+            let long = run(Duration::hours(6)).await?;
+            let (Some(sb), Some(lb)) = (short.error_budget, long.error_budget) else {
+                // No data in a window: neither fire nor recover on silence of the collector.
+                continue;
+            };
+            let status = classify_burn(sb.consumed_ratio, lb.consumed_ratio);
+            let key = obj.key();
+            let previous = match self.last.get(&key) {
+                Some(p) => *p,
+                // After a restart, recover only if an incident from before it is still open.
+                None if status == BurnStatus::Ok => {
+                    if self.has_open_incident(&key).await? {
+                        BurnStatus::SlowBurn
+                    } else {
+                        BurnStatus::Ok
+                    }
+                }
+                None => BurnStatus::Ok,
+            };
+            if status != previous {
+                let event = self.build_event(obj, status, sb.consumed_ratio, lb.consumed_ratio);
+                if let Err(e) = self.bus.emit(event).await {
+                    tracing::error!("Failed to emit SLO burn event: {}", e);
+                    continue;
+                }
+            }
+            self.last.insert(key, status);
+        }
+        Ok(())
+    }
+
+    async fn has_open_incident(&self, dedup_key: &str) -> Result<bool, SloError> {
+        let found = IncidentStore::new(self.pool.clone())
+            .find_by_dedup_key(dedup_key)
+            .await
+            .map_err(|e| SloError::Invalid(e.to_string()))?;
+        Ok(found
+            .is_some_and(|i| matches!(i.state, IncidentState::Open | IncidentState::Acknowledged)))
+    }
+
+    fn build_event(&self, obj: &SloObjective, status: BurnStatus, short: f64, long: f64) -> Event {
+        let (event_type, severity, threshold) = match status {
+            BurnStatus::FastBurn => (
+                EventType::ThresholdBreached,
+                Severity::Critical,
+                FAST_BURN_THRESHOLD,
+            ),
+            BurnStatus::SlowBurn => (
+                EventType::ThresholdBreached,
+                Severity::Warning,
+                SLOW_BURN_THRESHOLD,
+            ),
+            BurnStatus::Ok => (EventType::ThresholdRecovered, Severity::Info, 0.0),
+        };
+        let mut event = Event::new(
+            event_type,
+            obj.entity_id.clone(),
+            obj.entity(),
+            severity,
+            "slo".to_string(),
+            EventEvidence {
+                threshold: Some(crate::events::ThresholdEvidence {
+                    metric: format!("slo_burn_rate (target {}%)", obj.target),
+                    value: short.min(long),
+                    threshold,
+                    operator: ">=".to_string(),
+                }),
+                raw: Some(serde_json::json!({
+                    "protocol": obj.protocol,
+                    "burn_rate_1h": short,
+                    "burn_rate_6h": long,
+                    "target_percent": obj.target,
+                })),
+                ..Default::default()
+            },
+        );
+        event.dedup_key = obj.key();
+        event
+    }
 }
 
 #[cfg(test)]

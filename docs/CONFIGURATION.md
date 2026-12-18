@@ -454,6 +454,30 @@ telegram:
 > chat_id: "${TELEGRAM_CHAT_ID}"
 > ```
 
+### SLO Burn-Rate Alerts
+
+```yaml
+slo:
+  enabled: true
+  interval: 60
+  objectives:
+    - entity_id: "device-1"
+      entity_type: "device"   # device (default) | service | interface
+      protocol: "icmp"        # optional
+      target: 99.9            # percent, between 0 and 100 (exclusive)
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | Run the evaluation job (only if `objectives` is not empty) |
+| `interval` | `60` | Seconds between evaluations (must be > 0) |
+| `objectives[].entity_id` | required | Entity whose `check_results` are evaluated |
+| `objectives[].entity_type` | `device` | Type used for the incident and for silence matching |
+| `objectives[].protocol` | all | Restrict to one protocol |
+| `objectives[].target` | required | Availability target in percent |
+
+The whole section is optional (older config files keep working); invalid values make the server refuse to start. When the 1h **and** 6h burn rates are both `>= 14.4` a critical `ThresholdBreached` event is emitted (`>= 6`: warning); when they drop back, `ThresholdRecovered` resolves the incident. Dedup key: `slo_burn:<entity_id>:<protocol|any>`. Windows without observations neither fire nor recover. Active silences suppress the incident and their time is excluded from the maths.
+
 ### Authentication Configuration
 
 ```yaml

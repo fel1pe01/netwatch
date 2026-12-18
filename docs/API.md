@@ -484,7 +484,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ### Silences (maintenance windows)
 
-A silence suppresses incident creation and notifications for matching entities. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are held in memory only (lost on restart). Silences are never deleted: the history records who created and who cancelled them.
+A silence suppresses incident creation and notifications for matching entities. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. Silences are never deleted: the history records who created and who cancelled them.
 
 #### POST /api/v1/silences
 
@@ -547,7 +547,7 @@ Viewer role. Computed on demand from persisted `check_results`.
 * `availability = successful / total`; with no observations `status` is `no_data` and availability/budget are `null` (not treated as an outage).
 * `consumed_ratio = (1 - availability) / (1 - target)`; `>= 1` means the budget is exhausted. This is also the burn rate of that window.
 * `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= 14.4`; `slow_burn` when both are `>= 6`; otherwise `ok` (`null` without data). Thresholds are fixed constants (`src/slo.rs`).
-* Not implemented: packet loss and jitter, per-target SLO configuration, burn-rate alerts, materialised aggregates (computed from raw rows each call).
+* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md). Not implemented: packet loss and jitter, configurable thresholds, materialised aggregates (computed from raw rows each call).
 
 ---
 

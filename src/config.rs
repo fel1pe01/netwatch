@@ -354,6 +354,47 @@ impl Default for AnomalyConfig {
     }
 }
 
+/// SLO burn-rate alerting. Absent from older config files, hence all-default.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SloConfig {
+    #[serde(default = "default_slo_enabled")]
+    pub enabled: bool,
+    /// Seconds between evaluations
+    #[serde(default = "default_slo_interval")]
+    pub interval: u64,
+    #[serde(default)]
+    pub objectives: Vec<crate::slo::SloObjective>,
+}
+
+fn default_slo_enabled() -> bool {
+    true
+}
+
+fn default_slo_interval() -> u64 {
+    60
+}
+
+impl Default for SloConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval: 60,
+            objectives: Vec::new(),
+        }
+    }
+}
+
+impl SloConfig {
+    pub fn validate(&self) -> Result<(), crate::slo::SloError> {
+        if self.interval == 0 {
+            return Err(crate::slo::SloError::Invalid(
+                "slo.interval must be greater than 0".to_string(),
+            ));
+        }
+        self.objectives.iter().try_for_each(|o| o.validate())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
     pub agent: AgentConfig,
@@ -371,6 +412,8 @@ pub struct Config {
     pub synthetic_checks: SyntheticChecksConfig,
     pub telegram: TelegramNotifierConfig,
     pub telegram_bot: TelegramBotConfig,
+    #[serde(default)]
+    pub slo: SloConfig,
     pub auth: AuthConfig,
     pub tls: TlsConfig,
     pub ssrf: SsrfConfig,
@@ -421,6 +464,7 @@ impl Default for Config {
             },
             telegram: TelegramNotifierConfig::default(),
             telegram_bot: TelegramBotConfig::default(),
+            slo: SloConfig::default(),
             auth: AuthConfig::default(),
             tls: TlsConfig::default(),
             ssrf: SsrfConfig::default(),

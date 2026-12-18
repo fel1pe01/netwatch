@@ -194,6 +194,18 @@ auth:
     - "/metrics"
   token_header: "Authorization"
 
+# SLO burn-rate alerts (optional). Each objective raises an incident when the error budget burns
+# too fast (1h and 6h burn rate >= 14.4 critical, >= 6 warning). Checks inside silences are excluded.
+slo:
+  enabled: true
+  interval: 60                      # seconds between evaluations
+  objectives: []
+  # objectives:
+  #   - entity_id: "device-1"
+  #     entity_type: "device"       # device (default) | service | interface
+  #     protocol: "icmp"            # optional; omit to use all protocols
+  #     target: 99.9                # availability target, percent
+
 # Kafka configuration (optional)
 # kafka:
 #   enabled: false

@@ -228,3 +228,165 @@ async fn slo_endpoint_reports_budget_and_burn() {
         assert_eq!(resp.status(), 400, "{bad}");
     }
 }
+
+mod burn_alerts {
+    use super::*;
+    use netwatch::config::SloConfig;
+    use netwatch::events::{EventBus, EventType};
+    use netwatch::incidents::{Incident, IncidentSeverity, IncidentStore};
+    use netwatch::slo::{SloMonitor, SloObjective};
+    use std::collections::HashMap;
+
+    fn objective() -> SloObjective {
+        SloObjective {
+            entity_id: "device-1".to_string(),
+            entity_type: "device".to_string(),
+            protocol: Some("icmp".to_string()),
+            target: 99.0,
+        }
+    }
+
+    /// One check per minute for the last hour; every other one fails when `failing`.
+    async fn seed_hour(st: &Storage, failing: bool) {
+        for i in 0..60 {
+            insert_check(st, "device-1", "icmp", !(failing && i % 2 == 0), i).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn emits_breach_once_then_recovery() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        seed_hour(&st, true).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone());
+        let objectives = [objective()];
+
+        monitor.evaluate(&objectives, Utc::now()).await.unwrap();
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.event_type, EventType::ThresholdBreached);
+        assert_eq!(ev.dedup_key, "slo_burn:device-1:icmp");
+
+        // Same state: no duplicate
+        monitor.evaluate(&objectives, Utc::now()).await.unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // A flood of recent successes dilutes both windows below the slow threshold
+        for _ in 0..700 {
+            insert_check(&st, "device-1", "icmp", true, 0).await;
+        }
+        monitor.evaluate(&objectives, Utc::now()).await.unwrap();
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.event_type, EventType::ThresholdRecovered);
+        assert_eq!(ev.dedup_key, "slo_burn:device-1:icmp");
+    }
+
+    #[tokio::test]
+    async fn healthy_or_missing_data_emits_nothing() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone());
+
+        // No observations at all
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        assert!(rx.try_recv().is_err());
+
+        seed_hour(&st, false).await;
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn recovers_an_incident_left_open_before_restart() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        seed_hour(&st, false).await;
+        let incident = Incident::new(
+            "slo_burn:device-1:icmp".to_string(),
+            "device-1".to_string(),
+            "Device".to_string(),
+            IncidentSeverity::Critical,
+            "burn".to_string(),
+            None,
+            vec![],
+            HashMap::new(),
+            None,
+        );
+        IncidentStore::new(st.pool.clone())
+            .create(&incident)
+            .await
+            .unwrap();
+
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        // Fresh monitor = restarted process with no memory of the earlier breach
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone());
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().event_type,
+            EventType::ThresholdRecovered
+        );
+    }
+
+    #[test]
+    fn config_validation() {
+        let mut cfg = SloConfig::default();
+        assert!(cfg.validate().is_ok());
+        cfg.objectives.push(objective());
+        assert!(cfg.validate().is_ok());
+
+        for bad_target in [0.0, 100.0, 120.0, -1.0] {
+            let mut o = objective();
+            o.target = bad_target;
+            assert!(o.validate().is_err(), "{bad_target}");
+        }
+        let mut o = objective();
+        o.entity_id = " ".to_string();
+        assert!(o.validate().is_err());
+        let mut o = objective();
+        o.entity_type = "rack".to_string();
+        assert!(o.validate().is_err());
+        cfg.interval = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn example_config_loads_and_slo_section_is_optional() {
+        for var in ["API_TOKEN", "SNMP_AUTH_PASSWORD", "SNMP_PRIV_PASSWORD"] {
+            std::env::set_var(var, "x");
+        }
+        let example = format!("{}/config.example.yaml", env!("CARGO_MANIFEST_DIR"));
+        let cfg = netwatch::config::Config::from_path(&std::path::PathBuf::from(&example)).unwrap();
+        assert!(cfg.slo.objectives.is_empty());
+
+        let dir = tempdir().unwrap();
+        let original = std::fs::read_to_string(&example).unwrap();
+
+        // Older config files have no `slo` section at all
+        let start = original.find("\nslo:\n").unwrap();
+        let end = original.find("# Kafka configuration").unwrap();
+        let without = format!("{}\n{}", &original[..start], &original[end..]);
+        assert!(!without.contains("\nslo:\n"));
+        let path = dir.path().join("without_slo.yaml");
+        std::fs::write(&path, without).unwrap();
+        let cfg = netwatch::config::Config::from_path(&path).unwrap();
+        assert!(cfg.slo.enabled && cfg.slo.objectives.is_empty());
+
+        let with = original
+            .replace("  interval: 60                      # seconds between evaluations", "  interval: 30")
+            .replace(
+                "  objectives: []\n",
+                "  objectives:\n    - entity_id: \"device-1\"\n      protocol: \"icmp\"\n      target: 99.9\n",
+            );
+        let path = dir.path().join("with_slo.yaml");
+        std::fs::write(&path, with).unwrap();
+        let cfg = netwatch::config::Config::from_path(&path).unwrap();
+        assert_eq!(cfg.slo.interval, 30);
+        assert_eq!(cfg.slo.objectives.len(), 1);
+        assert_eq!(cfg.slo.objectives[0].entity_type, "device");
+        assert!(cfg.slo.validate().is_ok());
+    }
+}

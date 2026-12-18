@@ -401,6 +401,7 @@ async fn main() -> Result<()> {
 
     // Initialize logging from config
     init_logging(&config.logging.level);
+    config.slo.validate()?;
 
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
@@ -616,6 +617,30 @@ async fn main() -> Result<()> {
                     let mut detector = anomaly_detector.lock().await;
                     if let Err(e) = detector.analyze_and_emit(&event_bus).await {
                         tracing::error!("Anomaly detection failed: {}", e);
+                    }
+                    Ok(())
+                })
+            }),
+        };
+        scheduler.add_job(job);
+    }
+
+    // Register SLO burn-rate job
+    if config.slo.enabled && !config.slo.objectives.is_empty() {
+        let monitor = Arc::new(tokio::sync::Mutex::new(netwatch::slo::SloMonitor::new(
+            storage.pool.clone(),
+            event_bus.clone(),
+        )));
+        let objectives = Arc::new(config.slo.objectives.clone());
+        let job = netwatch::scheduler::Job {
+            name: "slo_burn_rate".to_string(),
+            interval: Duration::from_secs(config.slo.interval),
+            task: Arc::new(move || {
+                let monitor = monitor.clone();
+                let objectives = objectives.clone();
+                Box::pin(async move {
+                    if let Err(e) = monitor.lock().await.evaluate(&objectives, Utc::now()).await {
+                        tracing::error!("SLO burn-rate evaluation failed: {}", e);
                     }
                     Ok(())
                 })
