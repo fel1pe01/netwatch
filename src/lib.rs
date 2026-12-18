@@ -56,6 +56,8 @@ pub mod snmp_jobs;
 pub mod snmp_store;
 #[path = "ssrf.rs"]
 pub mod ssrf;
+#[path = "state_metrics.rs"]
+pub mod state_metrics;
 #[path = "state_tracker.rs"]
 pub mod state_tracker;
 #[path = "storage.rs"]

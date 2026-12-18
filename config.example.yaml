@@ -32,6 +32,8 @@ snmp:
   enabled: false
   interval: 60
   max_interfaces: 256               # interfaces read per device
+  history_interval_seconds: 300     # interface traffic history point per target (0 = off)
+  history_retention_days: 14
   targets: []
   # targets:
   #   - id: "core-sw-1"             # [A-Za-z0-9._-], unique

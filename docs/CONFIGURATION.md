@@ -270,6 +270,8 @@ snmp:
 | `enabled` | `true` (struct default; the example file sets `false`) | Run polling jobs (only if `targets` is not empty) |
 | `interval` | `60` | Seconds between polls of each target (must be > 0 with targets) |
 | `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
+| `history_interval_seconds` | `300` | Interval between traffic history points per target; `0` disables history. Only interfaces that are operationally up and have a computed rate are recorded |
+| `history_retention_days` | `14` | Days of history kept (1-365; pruned about once an hour) |
 | `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id` |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
 | `targets[].port` | `161` | |
@@ -281,11 +283,11 @@ snmp:
 
 How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
 - One scheduler job per target. A poll reads the system group and walks IF-MIB/ifXTable (interfaces are discovered by walking, indices need not be contiguous; HC 64-bit counters are used when present, otherwise 32-bit with wrap handling). A whole poll is capped at 60 s; device-supplied text is stripped of control characters and truncated.
-- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll; no history) and exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value.
+- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll) and, every `history_interval_seconds`, in `snmp_interface_history` (volume ≈ up interfaces × 86400 / interval rows per day and target: 256 interfaces at 300 s is ~74k rows/day) and exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value.
 - Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences.
 - **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
 - **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
-- Concurrency is limited by `scheduler.concurrency`. Not implemented: per-target request rate limit, CPU/memory (HOST-RESOURCES-MIB), history of counters, traps, SNMPv1, noAuth/authNoPriv v3.
+- Concurrency is limited by `scheduler.concurrency`. Not implemented: per-target request rate limit, CPU/memory (HOST-RESOURCES-MIB), traps, SNMPv1, noAuth/authNoPriv v3.
 
 ### Scheduler Configuration
 

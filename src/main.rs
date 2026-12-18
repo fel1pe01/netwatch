@@ -578,6 +578,25 @@ async fn main() -> Result<()> {
         scheduler.add_job(job);
     }
 
+    // Gauges derived from persisted state (incidents, silences, SNMP, latest checks)
+    netwatch::state_metrics::init();
+    {
+        let pool = storage.pool.clone();
+        scheduler.add_job(netwatch::scheduler::Job {
+            name: "state_metrics".to_string(),
+            interval: Duration::from_secs(30),
+            task: Arc::new(move || {
+                let pool = pool.clone();
+                Box::pin(async move {
+                    if let Err(e) = netwatch::state_metrics::refresh(&pool).await {
+                        tracing::error!("State metrics refresh failed: {}", e);
+                    }
+                    Ok(())
+                })
+            }),
+        });
+    }
+
     // Register SNMP polling jobs (one per configured target)
     netwatch::snmp_jobs::register_snmp_jobs(
         &mut scheduler,

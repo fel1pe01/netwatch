@@ -244,6 +244,31 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `netwatch_scheduler_jobs_total` | counter | Jobs started by job name | N/A |
 | `netwatch_scheduler_errors_total` | counter | Job errors by job name | Rate > 0 |
 
+Gauges refreshed every 30 s from the database (fixed enumeration labels only, so cardinality is bounded; no entity, host or target labels):
+
+| Metric | Labels | Description | Used by |
+|--------|--------|-------------|---------|
+| `netwatch_incidents` | `state` | Incidents by lifecycle state | Operations dashboard |
+| `netwatch_incidents_open` | `severity` | Open + acknowledged incidents | `NetwatchOpenIncidents`, `NetwatchCriticalIncident` |
+| `netwatch_silences_active` | - | Maintenance silences active now | Operations dashboard |
+| `netwatch_monitored_checks` | `state` (`up`/`down`) | Entity/protocol pairs checked in the last hour, by latest result | Operations dashboard |
+| `netwatch_snmp_targets` | `state` (`up`/`down`/`unknown`) | SNMP targets by last poll outcome | `NetwatchSnmpTargetDown` |
+| `netwatch_snmp_interfaces` | `oper_status` (`up`/`down`/`other`) | Interfaces reported by SNMP targets | Operations dashboard |
+| `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
+
+SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`.
+
+### Grafana dashboards
+
+Provisioned from `grafana/dashboards/` (folder "Netwatch"):
+
+| Dashboard (uid) | Content |
+|-----------------|---------|
+| Netwatch Overview (`netwatch-overview`) | Service status, uptime, check rate/failure rate, latency percentiles by protocol, active alerts |
+| Netwatch Operations (`netwatch-operations`) | Open/critical incidents, silences, monitored checks up/down, SLO burn status, SNMP targets and interfaces, synthetic check durations (total and per phase), scheduler runs and errors |
+
+`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export. The dashboards and rules have not been loaded into a running Grafana/Prometheus in this environment.
+
 ### Prometheus Integration
 
 ```yaml

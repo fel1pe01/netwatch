@@ -92,7 +92,7 @@ B=http://127.0.0.1:8080
 | Reconocer / resolver / cerrar incidente (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"reason":"..."}' $B/api/v1/incidents/<ID>/acknowledge` (también `resolve`, `close`) |
 | Silenciar una entidad 30 min (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"entity_id":"device-1","reason":"mantenimiento","duration_minutes":30}' $B/api/v1/silences` |
 | Ver silencios activos / cancelar uno | `curl -H "$H" "$B/api/v1/silences?active=true"` · `curl -X DELETE -H "$H" $B/api/v1/silences/<ID>` |
-| Dispositivos SNMP / interfaces con tasas | `curl -H "$H" $B/api/v1/snmp/devices` · `curl -H "$H" "$B/api/v1/snmp/interfaces?target_id=core-sw-1"` |
+| Dispositivos SNMP / interfaces con tasas | `curl -H "$H" $B/api/v1/snmp/devices` · `curl -H "$H" "$B/api/v1/snmp/interfaces?target_id=core-sw-1"` · historial: `curl -H "$H" "$B/api/v1/snmp/interfaces/history?target_id=core-sw-1&if_index=2&limit=100"` |
 | SLO de una entidad (disponibilidad, presupuesto de error, burn rate) | `curl -H "$H" "$B/api/v1/slo?entity_id=device-1&target=99.9&window=7d"` |
 | Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |

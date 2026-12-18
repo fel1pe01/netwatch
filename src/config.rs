@@ -81,6 +81,20 @@ pub struct SnmpConfig {
     /// Interfaces read per device (the rest are reported as truncated)
     #[serde(default = "default_snmp_max_interfaces")]
     pub max_interfaces: usize,
+    /// Seconds between interface traffic history points per target (0 disables history)
+    #[serde(default = "default_snmp_history_interval")]
+    pub history_interval_seconds: u64,
+    /// Days of interface history kept
+    #[serde(default = "default_snmp_history_retention")]
+    pub history_retention_days: u32,
+}
+
+fn default_snmp_history_interval() -> u64 {
+    300
+}
+
+fn default_snmp_history_retention() -> u32 {
+    14
 }
 
 fn default_snmp_max_interfaces() -> usize {
@@ -91,6 +105,9 @@ impl SnmpConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.enabled && !self.targets.is_empty() && self.interval == 0 {
             anyhow::bail!("snmp.interval must be greater than 0 when targets are configured");
+        }
+        if !(1..=365).contains(&self.history_retention_days) {
+            anyhow::bail!("snmp.history_retention_days must be between 1 and 365");
         }
         if !(1..=4096).contains(&self.max_interfaces) {
             anyhow::bail!("snmp.max_interfaces must be between 1 and 4096");
@@ -476,6 +493,8 @@ impl Default for Config {
                 interval: 60,
                 targets: Vec::new(),
                 max_interfaces: crate::snmp::DEFAULT_MAX_INTERFACES,
+                history_interval_seconds: default_snmp_history_interval(),
+                history_retention_days: default_snmp_history_retention(),
             },
             scheduler: SchedulerConfig::default(),
             capacity: CapacityConfig {

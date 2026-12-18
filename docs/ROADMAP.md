@@ -20,7 +20,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
 - **P1**: ⚠️ **Partial** — Events, incidents, alerts, synthetic checks with per-phase metrics ✅; Incident correlation & auto-resolve ✅; Telegram/Alertmanager notifiers (unit tests only); Alert engine with 6 rule types (incident creation tests only; no alert rule evaluation tests); **Docker/Compose stack deployment untested (Docker not available in CI)**
-- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; `GET /api/v1/topology` serves the persisted graph; Service nodes + DependsOn edges ✅; SNMP polling (v2c/v3) implemented; no inventory model yet
+- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; `GET /api/v1/topology` serves the persisted graph; Service nodes + DependsOn edges ✅; SNMP polling (v2c/v3) with history implemented; no inventory model yet
 - **P3**: 🔄 In Progress — Drift detection ✅ Complete; Maintenance silences ✅ (API + engine + SLO exclusion; no recurring calendars/tag matching); Incident reports ✅ (`netwatch incident report`); Disaster recovery ⚠️ (SQLite backup/restore scripts + CI drill; Prometheus/Grafana/Kafka manual)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
 - **P5**: Planned — Distributed agents, traffic analysis
@@ -154,8 +154,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [ ] `docker compose --profile observability up` → Prometheus scrapes netwatch, Grafana loads dashboards
 - [ ] `docker compose --profile full up` → all services healthy, Kafka optional for core
 - [ ] Stop/start containers → Prometheus/Grafana/SQLite data intact
-- [ ] Dashboards provisioned (no manual import): overview, device detail, SLO, topology, incidents
-- [ ] Alertmanager routes netwatch alerts to Telegram (test with mock)
+- [~] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) exist as JSON; a test checks that every metric they use is exported. **Not verified in a running Grafana** (no Docker here); device-detail and topology dashboards do not exist
+- [ ] Alertmanager routes netwatch alerts to Telegram (test with mock). Prometheus rules now cover incidents, SNMP targets and SLO burn (`prometheus/rules/netwatch.yml`); rule syntax was checked as YAML only, `promtool` is not available here
 - [ ] `docker compose down -v` → volumes removed; `up` → clean slate
 - [ ] Resource limits defined (CPU/memory) for each service
 
@@ -186,14 +186,14 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] SNMPv2c and SNMPv3 authPriv polling against a simulated agent returns the expected OIDs (`tests/snmp_tests.rs`, in-process `async-snmp` agent; wrong community / wrong privacy password fail)
-- [~] Interface metrics stored: latest values and rates in `snmp_interfaces` (not in `observations`, and **no history** of counters yet)
+- [x] Interface metrics stored: latest values and rates in `snmp_interfaces` plus sampled history in `snmp_interface_history` (up interfaces, configurable interval/retention) — not in the legacy `observations` table
 - [x] Utilization % = `rate / speed * 100` (`in_utilization_pct`/`out_utilization_pct` in `GET /api/v1/snmp/interfaces`; `ifHighSpeed` preferred over `ifSpeed`)
 - [x] Credentials come from the environment through `${VAR}` expansion, never stored in SQLite, never serialised or logged
 - [~] Concurrency limit (`scheduler.concurrency`) and per-request timeout/retries; **no per-target req/s limit**
 - [x] Integration test with a mock agent (no `snmpsim` needed)
 - [x] No community strings in logs or API output (Debug masks secrets; config/API tests)
 - [x] Targets come only from `snmp.targets` and must pass the SSRF policy (no scanning)
-- [ ] Inventory model (site/VLAN/tags, vendor/model from sysObjectID), CPU/memory (HOST-RESOURCES-MIB), SNMP traps, SNMPv1, v3 noAuth/authNoPriv
+- [~] Vendor derived from the sysObjectID enterprise number (17 vendors; no model). **Not done:** inventory model (site/VLAN/tags), CPU/memory (HOST-RESOURCES-MIB), SNMP traps, SNMPv1, v3 noAuth/authNoPriv
 
 ### Risks
 - SNMPv3 engine ID discovery adds complexity; start with pre-configured

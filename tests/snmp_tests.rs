@@ -4,7 +4,7 @@ use async_snmp::handler::{
 };
 use async_snmp::{oid, Oid, Value, VarBind};
 use netwatch::snmp::{SnmpCollector, SnmpCredentials, SnmpTarget, SnmpVersion};
-use netwatch::snmp_jobs::SnmpPoller;
+use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -305,6 +305,13 @@ mod pipeline {
     }
 
     async fn harness(allow_loopback: bool) -> Harness {
+        harness_with_history(allow_loopback, std::time::Duration::ZERO).await
+    }
+
+    async fn harness_with_history(
+        allow_loopback: bool,
+        history_interval: std::time::Duration,
+    ) -> Harness {
         let dir = tempdir().unwrap();
         let db = dir.path().join("t.sqlite");
         let storage = Arc::new(Storage::connect(db.to_str().unwrap()).await.unwrap());
@@ -327,6 +334,10 @@ mod pipeline {
             StateTrackerConfig {
                 consecutive_failures_threshold: 1,
                 consecutive_successes_threshold: 1,
+            },
+            HistoryConfig {
+                interval: history_interval,
+                retention_days: 14,
             },
         );
         Harness {
@@ -382,6 +393,71 @@ mod pipeline {
         assert!(ifs.iter().all(|i| i.in_bps == Some(0.0)));
         assert!(ifs.iter().all(|i| i.in_utilization_pct == Some(0.0)));
         stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn history_is_sampled_for_up_interfaces_only_and_pruned() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let h = harness_with_history(true, std::time::Duration::from_secs(1)).await;
+        let t = target(port, "public");
+
+        // First poll has no rates yet: nothing to record
+        h.poller.poll_target(&t).await.unwrap();
+        let (rows, total) = snmp_store::list_history(&h.storage.pool, "mock", 2, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!((rows.len(), total), (0, 0));
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        h.poller.poll_target(&t).await.unwrap();
+        // Immediately again: still inside the history interval
+        h.poller.poll_target(&t).await.unwrap();
+        stop.cancel();
+
+        // Interface 2 is up; interface 7 is operationally down and is skipped
+        let (up, _) = snmp_store::list_history(&h.storage.pool, "mock", 2, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(up.len(), 1);
+        assert_eq!((up[0].in_bps, up[0].in_octets), (0.0, 1000));
+        let (down, _) = snmp_store::list_history(&h.storage.pool, "mock", 7, None, None, 10)
+            .await
+            .unwrap();
+        assert!(down.is_empty());
+
+        // Bounds filter and pruning
+        let now = chrono::Utc::now();
+        let (none, _) = snmp_store::list_history(
+            &h.storage.pool,
+            "mock",
+            2,
+            Some(now + chrono::Duration::minutes(1)),
+            None,
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(none.is_empty());
+        let removed =
+            snmp_store::prune_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
+                .await
+                .unwrap();
+        assert_eq!(removed, 1);
+    }
+
+    #[tokio::test]
+    async fn history_disabled_writes_nothing() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let h = harness(true).await; // interval zero
+        let t = target(port, "public");
+        h.poller.poll_target(&t).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        h.poller.poll_target(&t).await.unwrap();
+        stop.cancel();
+        let (_, total) = snmp_store::list_history(&h.storage.pool, "mock", 2, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 0);
     }
 
     #[tokio::test]
@@ -482,6 +558,26 @@ mod pipeline {
         assert_eq!(v["total"], 2);
         assert_eq!(v["items"].as_array().unwrap().len(), 1);
         assert_eq!(v["items"][0]["if_descr"], "GigabitEthernet0/2");
+
+        let resp = client
+            .get(format!(
+                "{base}/api/v1/snmp/interfaces/history?target_id=mock&if_index=2&limit=5000"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let v: Value = client
+            .get(format!(
+                "{base}/api/v1/snmp/interfaces/history?target_id=mock&if_index=2"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["total"], 0);
 
         let resp = client
             .get(format!("{base}/api/v1/snmp/interfaces?limit=0"))

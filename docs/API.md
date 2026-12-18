@@ -557,11 +557,15 @@ Data comes from the configured `snmp.targets` (see CONFIGURATION.md). Credential
 
 #### GET /api/v1/snmp/devices
 
-Viewer role. `{ "items": [ { target_id, address, sys_name, sys_descr, sys_object_id, sys_location, sys_contact, sys_up_time_ticks, interface_count, interfaces_truncated, last_polled_at, last_success_at, last_error } ] }`. After a failed poll the previous system info is kept and `last_error` is set.
+Viewer role. `{ "items": [ { target_id, address, sys_name, sys_descr, sys_object_id, vendor, sys_location, sys_contact, sys_up_time_ticks, interface_count, interfaces_truncated, last_polled_at, last_success_at, last_error } ] }`. `vendor` comes from the enterprise number in sysObjectID (Cisco, Juniper, MikroTik, ...; `null` if unknown; the model is not derived, use `sys_descr`). After a failed poll the previous system info is kept and `last_error` is set.
 
 #### GET /api/v1/snmp/interfaces
 
 Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset`. Returns `{ items, total, limit, offset }`; each item has `if_index`, `if_name`, `if_descr`, `if_type`, `if_mtu`, `speed_bps`, `admin_status`/`oper_status` (1 up, 2 down...), `in_octets`/`out_octets` (+ `counter_bits` 32 or 64), error/discard counters, `in_bps`/`out_bps` (from the previous poll; `null` on the first one) and `in_utilization_pct`/`out_utilization_pct` (`rate / speed * 100`).
+
+#### GET /api/v1/snmp/interfaces/history
+
+Viewer role. Traffic points of one interface, newest first. Query: `target_id` and `if_index` (required), `since` / `until` (RFC 3339), `limit` (1-1000, default 200). Returns `{ items: [ { observed_at, in_bps, out_bps, in_octets, out_octets, in_errors, out_errors } ], total, limit }`. Points are written every `snmp.history_interval_seconds` and only for interfaces that are operationally up; retention is `snmp.history_retention_days`. This is API-only: per-interface series are not Prometheus metrics (cardinality).
 
 ---
 

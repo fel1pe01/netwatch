@@ -162,6 +162,43 @@ pub struct SnmpPoll {
     pub interfaces_truncated: bool,
 }
 
+/// IANA enterprise numbers of common network vendors (sysObjectID 1.3.6.1.4.1.<n>...).
+const ENTERPRISES: &[(u32, &str)] = &[
+    (9, "Cisco"),
+    (11, "HP"),
+    (311, "Microsoft"),
+    (674, "Dell"),
+    (2011, "Huawei"),
+    (2636, "Juniper"),
+    (3375, "F5"),
+    (4526, "Netgear"),
+    (6574, "Synology"),
+    (8072, "Net-SNMP"),
+    (11863, "TP-Link"),
+    (12356, "Fortinet"),
+    (14823, "Aruba"),
+    (14988, "MikroTik"),
+    (25461, "Palo Alto Networks"),
+    (30065, "Arista"),
+    (41112, "Ubiquiti"),
+];
+
+/// Vendor name for a sysObjectID such as `1.3.6.1.4.1.9.1.2504`. Only the vendor is derived;
+/// the model is not (sysDescr is the best source and is stored as-is).
+pub fn vendor_from_object_id(sys_object_id: &str) -> Option<&'static str> {
+    let enterprise: u32 = sys_object_id
+        .trim_start_matches('.')
+        .strip_prefix("1.3.6.1.4.1.")?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    ENTERPRISES
+        .iter()
+        .find(|(n, _)| *n == enterprise)
+        .map(|(_, name)| *name)
+}
+
 /// SNMP collector with a concurrency limit shared by all targets.
 pub struct SnmpCollector {
     semaphore: Arc<Semaphore>,
@@ -593,6 +630,19 @@ mod tests {
             );
         }
         assert!(debug.contains("monitor"));
+    }
+
+    #[test]
+    fn vendor_is_derived_from_enterprise_number() {
+        assert_eq!(vendor_from_object_id("1.3.6.1.4.1.9.1.2504"), Some("Cisco"));
+        assert_eq!(
+            vendor_from_object_id(".1.3.6.1.4.1.14988.1"),
+            Some("MikroTik")
+        );
+        assert_eq!(vendor_from_object_id("1.3.6.1.4.1.99999.1"), None);
+        assert_eq!(vendor_from_object_id("1.3.6.1.2.1.1"), None);
+        assert_eq!(vendor_from_object_id("not-an-oid"), None);
+        assert_eq!(vendor_from_object_id("1.3.6.1.4.1."), None);
     }
 
     #[test]

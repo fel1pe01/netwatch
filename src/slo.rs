@@ -52,6 +52,16 @@ pub enum BurnStatus {
     FastBurn,
 }
 
+impl BurnStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BurnStatus::Ok => "ok",
+            BurnStatus::SlowBurn => "slow_burn",
+            BurnStatus::FastBurn => "fast_burn",
+        }
+    }
+}
+
 /// `successful / total`, or `None` when there are no observations (no data is not an outage).
 pub fn availability(successful: u64, total: u64) -> Option<f64> {
     (total > 0).then(|| successful as f64 / total as f64)
@@ -264,6 +274,7 @@ impl SloMonitor {
         objectives: &[SloObjective],
         now: DateTime<Utc>,
     ) -> Result<(), SloError> {
+        let mut tally: HashMap<&'static str, i64> = HashMap::new();
         for obj in objectives {
             let run = |window| {
                 compute_slo(
@@ -282,9 +293,11 @@ impl SloMonitor {
             let long = run(Duration::hours(6)).await?;
             let (Some(sb), Some(lb)) = (short.error_budget, long.error_budget) else {
                 // No data in a window: neither fire nor recover on silence of the collector.
+                *tally.entry("no_data").or_default() += 1;
                 continue;
             };
             let status = classify_burn(sb.consumed_ratio, lb.consumed_ratio);
+            *tally.entry(status.as_str()).or_default() += 1;
             let key = obj.key();
             let previous = match self.last.get(&key) {
                 Some(p) => *p,
@@ -307,6 +320,9 @@ impl SloMonitor {
             }
             self.last.insert(key, status);
         }
+        let counts: Vec<(String, i64)> =
+            tally.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        crate::state_metrics::set_slo_statuses(&counts);
         Ok(())
     }
 

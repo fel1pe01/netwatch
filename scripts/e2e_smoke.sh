@@ -583,6 +583,10 @@ test_metrics_before_checks() {
     # AppMetrics (netwatch_info, netwatch_uptime_seconds) must always be present
     assert_metrics_contains "netwatch_info" "Metrics: netwatch_info present"
     assert_metrics_contains "netwatch_uptime_seconds" "Metrics: netwatch_uptime_seconds present"
+    assert_metrics_contains 'netwatch_incidents_open{severity="critical"}' "Metrics: open incidents gauge present"
+    assert_metrics_contains 'netwatch_silences_active' "Metrics: active silences gauge present"
+    assert_metrics_contains 'netwatch_slo_objectives{status="fast_burn"}' "Metrics: SLO objectives gauge present"
+    assert_metrics_contains 'netwatch_snmp_targets{state="up"}' "Metrics: SNMP targets gauge present"
     # Scheduler metrics (CounterVec with 'job' label) only appear when jobs run.
     # They are not part of AppMetrics and may not be present immediately after startup.
 }

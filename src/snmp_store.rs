@@ -1,6 +1,6 @@
 //! Persistence and queries for SNMP poll results (`snmp_devices`, `snmp_interfaces`).
 
-use crate::snmp::{DeviceSystemInfo, InterfaceMetrics};
+use crate::snmp::{vendor_from_object_id, DeviceSystemInfo, InterfaceMetrics};
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -22,6 +22,8 @@ pub struct SnmpDeviceRow {
     pub sys_name: Option<String>,
     pub sys_descr: Option<String>,
     pub sys_object_id: Option<String>,
+    /// Derived from the enterprise number in sysObjectID; `None` for unknown vendors
+    pub vendor: Option<String>,
     pub sys_location: Option<String>,
     pub sys_contact: Option<String>,
     pub sys_up_time_ticks: Option<i64>,
@@ -83,13 +85,14 @@ pub async fn record_success(
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO snmp_devices (target_id, address, sys_name, sys_descr, sys_object_id, \
+        "INSERT INTO snmp_devices (target_id, address, sys_name, sys_descr, sys_object_id, vendor, \
          sys_location, sys_contact, sys_up_time_ticks, interface_count, interfaces_truncated, \
          last_polled_at, last_success_at, last_error) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
          ON CONFLICT(target_id) DO UPDATE SET address = excluded.address, \
          sys_name = excluded.sys_name, sys_descr = excluded.sys_descr, \
-         sys_object_id = excluded.sys_object_id, sys_location = excluded.sys_location, \
+         sys_object_id = excluded.sys_object_id, vendor = excluded.vendor, \
+         sys_location = excluded.sys_location, \
          sys_contact = excluded.sys_contact, sys_up_time_ticks = excluded.sys_up_time_ticks, \
          interface_count = excluded.interface_count, \
          interfaces_truncated = excluded.interfaces_truncated, \
@@ -101,6 +104,7 @@ pub async fn record_success(
     .bind(&system.sys_name)
     .bind(&system.sys_descr)
     .bind(&system.sys_object_id)
+    .bind(vendor_from_object_id(&system.sys_object_id))
     .bind(&system.sys_location)
     .bind(&system.sys_contact)
     .bind(int(system.sys_up_time))
@@ -228,10 +232,117 @@ pub async fn prune_unknown_targets(pool: &SqlitePool, configured: &[String]) -> 
             .bind(&id)
             .execute(pool)
             .await?;
+        sqlx::query("DELETE FROM snmp_interface_history WHERE target_id = ?")
+            .bind(&id)
+            .execute(pool)
+            .await?;
         sqlx::query("DELETE FROM snmp_devices WHERE target_id = ?")
             .bind(&id)
             .execute(pool)
             .await?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct InterfaceHistoryRow {
+    pub observed_at: String,
+    pub in_bps: f64,
+    pub out_bps: f64,
+    pub in_octets: i64,
+    pub out_octets: i64,
+    pub in_errors: i64,
+    pub out_errors: i64,
+}
+
+/// Appends one history point per interface that is operationally up and has a computed rate.
+/// Returns the number of rows written.
+pub async fn record_history(
+    pool: &SqlitePool,
+    target_id: &str,
+    samples: &[InterfaceSample],
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut tx = pool.begin().await?;
+    let mut written = 0;
+    for s in samples {
+        let (Some(in_bps), Some(out_bps)) = (s.in_bps, s.out_bps) else {
+            continue;
+        };
+        if s.metrics.if_oper_status != 1 {
+            continue;
+        }
+        let m = &s.metrics;
+        sqlx::query(
+            "INSERT OR REPLACE INTO snmp_interface_history (target_id, if_index, observed_at, in_bps, \
+             out_bps, in_octets, out_octets, in_errors, out_errors) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(target_id)
+        .bind(i64::from(m.if_index))
+        .bind(ts(now))
+        .bind(in_bps)
+        .bind(out_bps)
+        .bind(int(m.if_in_octets))
+        .bind(int(m.if_out_octets))
+        .bind(int(m.if_in_errors))
+        .bind(int(m.if_out_errors))
+        .execute(&mut *tx)
+        .await?;
+        written += 1;
+    }
+    tx.commit().await?;
+    Ok(written)
+}
+
+/// Newest first, optionally bounded by `since`/`until`; returns (rows, total matching).
+pub async fn list_history(
+    pool: &SqlitePool,
+    target_id: &str,
+    if_index: i64,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: i64,
+) -> Result<(Vec<InterfaceHistoryRow>, i64)> {
+    let since = since.map(ts);
+    let until = until.map(ts);
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM snmp_interface_history WHERE target_id = ?1 AND if_index = ?2 \
+         AND (?3 IS NULL OR observed_at >= ?3) AND (?4 IS NULL OR observed_at <= ?4)",
+    )
+    .bind(target_id)
+    .bind(if_index)
+    .bind(&since)
+    .bind(&until)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as::<_, InterfaceHistoryRow>(
+        "SELECT observed_at, in_bps, out_bps, in_octets, out_octets, in_errors, out_errors \
+         FROM snmp_interface_history WHERE target_id = ?1 AND if_index = ?2 \
+         AND (?3 IS NULL OR observed_at >= ?3) AND (?4 IS NULL OR observed_at <= ?4) \
+         ORDER BY observed_at DESC LIMIT ?5",
+    )
+    .bind(target_id)
+    .bind(if_index)
+    .bind(&since)
+    .bind(&until)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+/// Deletes history older than `retention_days`.
+pub async fn prune_history(
+    pool: &SqlitePool,
+    retention_days: u32,
+    now: DateTime<Utc>,
+) -> Result<u64> {
+    let cutoff = now - chrono::Duration::days(i64::from(retention_days));
+    Ok(
+        sqlx::query("DELETE FROM snmp_interface_history WHERE observed_at < ?")
+            .bind(ts(cutoff))
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
 }

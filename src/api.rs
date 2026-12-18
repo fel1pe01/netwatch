@@ -1287,6 +1287,53 @@ pub async fn snmp_interfaces_handler(
     }
 }
 
+#[derive(Deserialize)]
+pub struct SnmpHistoryParams {
+    target_id: String,
+    if_index: i64,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/snmp/interfaces/history - traffic points of one interface, newest first (Viewer)
+pub async fn snmp_history_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SnmpHistoryParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 1000",
+        ));
+    }
+    if params.target_id.is_empty() || params.target_id.len() > 64 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::snmp_store::list_history(
+        &state.storage.pool,
+        &params.target_id,
+        params.if_index,
+        params.since,
+        params.until,
+        limit,
+    )
+    .await
+    {
+        Ok((items, total)) => Ok(Json(
+            json!({"items": items, "total": total, "limit": limit}),
+        )),
+        Err(e) => {
+            tracing::error!("Failed to list SNMP history: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -1339,6 +1386,7 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/slo", get(slo_handler))
         .route("/api/v1/snmp/devices", get(snmp_devices_handler))
         .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
+        .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .layer(axum::middleware::from_fn_with_state(

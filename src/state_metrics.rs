@@ -1,0 +1,168 @@
+//! Gauges derived from persisted state (incidents, silences, SNMP, latest checks, SLO).
+//!
+//! Label values are fixed enumerations, so cardinality stays bounded: no entity ids, hosts or
+//! targets ever appear as labels.
+
+use anyhow::Result;
+use once_cell::sync::Lazy;
+use prometheus::{register_int_gauge, register_int_gauge_vec, IntGauge, IntGaugeVec};
+use sqlx::SqlitePool;
+
+pub const INCIDENT_STATES: [&str; 4] = ["open", "acknowledged", "resolved", "closed"];
+pub const SEVERITIES: [&str; 3] = ["info", "warning", "critical"];
+pub const SLO_STATUSES: [&str; 4] = ["ok", "slow_burn", "fast_burn", "no_data"];
+const UP_DOWN: [&str; 2] = ["up", "down"];
+const SNMP_TARGET_STATES: [&str; 3] = ["up", "down", "unknown"];
+const SNMP_OPER: [&str; 3] = ["up", "down", "other"];
+
+pub static INCIDENTS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_incidents",
+        "Incidents by lifecycle state",
+        &["state"]
+    )
+    .expect("failed to create gauge")
+});
+
+pub static INCIDENTS_OPEN: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_incidents_open",
+        "Open or acknowledged incidents by severity",
+        &["severity"]
+    )
+    .expect("failed to create gauge")
+});
+
+pub static SILENCES_ACTIVE: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!(
+        "netwatch_silences_active",
+        "Maintenance silences active right now"
+    )
+    .expect("failed to create gauge")
+});
+
+pub static MONITORED_CHECKS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_monitored_checks",
+        "Entity/protocol pairs checked in the last hour, by result of their latest check",
+        &["state"]
+    )
+    .expect("failed to create gauge")
+});
+
+pub static SNMP_TARGETS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_snmp_targets",
+        "Configured SNMP targets by outcome of their last poll",
+        &["state"]
+    )
+    .expect("failed to create gauge")
+});
+
+pub static SNMP_INTERFACES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_snmp_interfaces",
+        "Interfaces reported by SNMP targets, by operational status",
+        &["oper_status"]
+    )
+    .expect("failed to create gauge")
+});
+
+pub static SLO_OBJECTIVES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_slo_objectives",
+        "Configured SLO objectives by burn status",
+        &["status"]
+    )
+    .expect("failed to create gauge")
+});
+
+/// Forces registration so every family is exported (with zero values) from startup.
+pub fn init() {
+    for s in INCIDENT_STATES {
+        INCIDENTS.with_label_values(&[s]).set(0);
+    }
+    for s in SEVERITIES {
+        INCIDENTS_OPEN.with_label_values(&[s]).set(0);
+    }
+    SILENCES_ACTIVE.set(0);
+    for s in UP_DOWN {
+        MONITORED_CHECKS.with_label_values(&[s]).set(0);
+    }
+    for s in SNMP_TARGET_STATES {
+        SNMP_TARGETS.with_label_values(&[s]).set(0);
+    }
+    for s in SNMP_OPER {
+        SNMP_INTERFACES.with_label_values(&[s]).set(0);
+    }
+    for s in SLO_STATUSES {
+        SLO_OBJECTIVES.with_label_values(&[s]).set(0);
+    }
+}
+
+/// Sets every label value of `gauge` from `counts`, zeroing the ones not present.
+fn set_all(gauge: &IntGaugeVec, values: &[&str], counts: &[(String, i64)]) {
+    for v in values {
+        let n = counts.iter().find(|(k, _)| k == v).map_or(0, |(_, n)| *n);
+        gauge.with_label_values(&[v]).set(n);
+    }
+}
+
+/// Recomputes all state gauges from the database.
+pub async fn refresh(pool: &SqlitePool) -> Result<()> {
+    let by_state: Vec<(String, i64)> =
+        sqlx::query_as("SELECT state, COUNT(*) FROM incidents GROUP BY state")
+            .fetch_all(pool)
+            .await?;
+    set_all(&INCIDENTS, &INCIDENT_STATES, &by_state);
+
+    let open: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT severity, COUNT(*) FROM incidents \
+         WHERE state IN ('open', 'acknowledged') GROUP BY severity",
+    )
+    .fetch_all(pool)
+    .await?;
+    set_all(&INCIDENTS_OPEN, &SEVERITIES, &open);
+
+    let silences: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM silences WHERE cancelled_at IS NULL \
+         AND julianday(starts_at) <= julianday('now') AND julianday('now') < julianday(expires_at)",
+    )
+    .fetch_one(pool)
+    .await?;
+    SILENCES_ACTIVE.set(silences);
+
+    let checks: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN success THEN 'up' ELSE 'down' END, COUNT(*) FROM ( \
+           SELECT success, ROW_NUMBER() OVER ( \
+             PARTITION BY entity_id, entity_type, protocol ORDER BY observed_at DESC) AS rn \
+           FROM check_results WHERE julianday(observed_at) >= julianday('now', '-1 hour') \
+         ) WHERE rn = 1 GROUP BY 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    set_all(&MONITORED_CHECKS, &UP_DOWN, &checks);
+
+    let targets: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN last_error IS NOT NULL THEN 'down' \
+                     WHEN last_success_at IS NOT NULL THEN 'up' ELSE 'unknown' END, COUNT(*) \
+         FROM snmp_devices GROUP BY 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    set_all(&SNMP_TARGETS, &SNMP_TARGET_STATES, &targets);
+
+    let interfaces: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT CASE oper_status WHEN 1 THEN 'up' WHEN 2 THEN 'down' ELSE 'other' END, COUNT(*) \
+         FROM snmp_interfaces GROUP BY 1",
+    )
+    .fetch_all(pool)
+    .await?;
+    set_all(&SNMP_INTERFACES, &SNMP_OPER, &interfaces);
+    Ok(())
+}
+
+/// Publishes how many SLO objectives are in each burn status.
+pub fn set_slo_statuses(counts: &[(String, i64)]) {
+    set_all(&SLO_OBJECTIVES, &SLO_STATUSES, counts);
+}
