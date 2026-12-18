@@ -85,6 +85,9 @@ B=http://127.0.0.1:8080
 | Dispositivos / hosts | `curl -H "$H" $B/api/v1/devices` · `curl -H "$H" $B/api/v1/hosts` |
 | Resultados de checks | `curl -H "$H" "$B/api/v1/checks?limit=10&protocol=icmp&success=false"` |
 | Eventos | `curl -H "$H" "$B/api/v1/events?limit=10&event_type=check_completed"` |
+| Topología (nodos y aristas) | `curl -H "$H" $B/api/v1/topology` |
+| Incidentes (filtra con `?state=open`) | `curl -H "$H" "$B/api/v1/incidents?state=open"` |
+| Reconocer / resolver / cerrar incidente (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"reason":"..."}' $B/api/v1/incidents/<ID>/acknowledge` (también `resolve`, `close`) |
 | Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |
 | TCP ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"host":"example.com","port":443}' $B/api/v1/monitor/tcp` |
@@ -93,8 +96,7 @@ B=http://127.0.0.1:8080
 Paginación en `checks`/`events`: `limit` (1–500), `offset`, `since`/`until` (RFC 3339). Referencia completa: [API.md](API.md).
 
 Notas:
-- `/api/v1/vlans`, `/subnets`, `/gateways`, `/topology` son placeholders y devuelven `[]`.
-- No existen rutas HTTP para listar/reconocer/cerrar incidentes.
+- `/api/v1/vlans`, `/subnets`, `/gateways` son placeholders y devuelven `[]`.
 - Las comprobaciones a `127.0.0.1` o IPs privadas las bloquea SSRF por defecto (`ssrf.allow_loopback` / `allowed_cidrs`).
 - Las peticiones `POST` exigen `Content-Type: application/json` (si no, `415`).
 
@@ -132,7 +134,9 @@ Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.ex
 
 | Tarea | Comando |
 |-------|---------|
-| Backup SQLite (requiere `sqlite3`) | `sqlite3 netwatch.sqlite ".backup 'backups/netwatch.sqlite.backup'"` |
+| Backup SQLite (consistente, con manifiesto) | `./scripts/backup.sh --db netwatch.sqlite --out backups --keep 30` |
+| Restaurar (con el servidor parado) | `./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db netwatch.sqlite --force` |
+| Simulacro automático de backup/restore | `./scripts/backup_restore_drill.sh` |
 | Parar el servidor | `Ctrl+C` (apagado ordenado con SIGINT/SIGTERM) |
 | Más logs | `NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml` |
 

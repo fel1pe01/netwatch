@@ -514,12 +514,31 @@ test_http_placeholder_endpoints() {
         "/api/v1/vlans"
         "/api/v1/subnets"
         "/api/v1/gateways"
-        "/api/v1/topology"
     )
     local ep
     for ep in "${placeholder_endpoints[@]}"; do
         not_implemented "HTTP GET ${ep}: placeholder endpoint (returns empty array)"
     done
+
+    # Topology endpoint - IMPLEMENTED ({ nodes, edges } from the persisted graph)
+    local ep="/api/v1/topology"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.nodes | type == "array") and (.edges | type == "array")' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: object with nodes and edges arrays"
+    else
+        fail "HTTP ${ep}: expected { nodes, edges }, got: ${resp}"
+    fi
+
+    # Incidents endpoint - IMPLEMENTED (paginated response with items array)
+    ep="/api/v1/incidents"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.items | type == "array") and (.total | type == "number")' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: paginated response with items array"
+    else
+        fail "HTTP ${ep}: expected paginated response, got: ${resp}"
+    fi
 
     # Events endpoint - IMPLEMENTED (paginated response with items array)
     local ep="/api/v1/events"

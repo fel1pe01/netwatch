@@ -455,7 +455,30 @@ List events with pagination. Requires authentication (Viewer role minimum).
 
 ### Incidents
 
-> **No implementado como HTTP**: `GET /api/v1/incidents` y `POST /api/v1/incidents/{id}/acknowledge|resolve|close` **no existen** (verificado 2026-12-18: devuelven `404`). El motor de incidentes (`src/incidents.rs`) funciona internamente; solo están expuestas las rutas de hipótesis de la sección siguiente.
+#### GET /api/v1/incidents
+
+List incidents (newest first). Requires authentication (Viewer role minimum).
+
+**Query parameters:** `limit` (1-500, default 50), `offset` (default 0), `state` (`open` | `acknowledged` | `resolved` | `closed`).
+
+**Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and the root-cause fields.
+
+#### GET /api/v1/incidents/:incident_id
+
+One incident, or `404 {"error":"incident not found"}`.
+
+#### POST /api/v1/incidents/:incident_id/acknowledge | resolve | close
+
+Lifecycle transitions (`open → acknowledged → resolved → closed`; `open → resolved` and re-open are also valid in the state machine). Requires **Operator** role (`403` for Viewer, `401` without token). The actor recorded in the transition is the authenticated username (`anonymous` if auth is disabled), never taken from the body.
+
+**Request body (optional):** `{ "reason": "text, max 1000 chars" }`
+
+**Responses:** `200` updated incident · `404` unknown id · `409` invalid transition (e.g. closing an open incident) · `400` reason too long.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"reason":"investigating"}' http://127.0.0.1:8080/api/v1/incidents/<id>/acknowledge
+```
 
 ---
 
@@ -511,6 +534,16 @@ Confirm or reject a root cause hypothesis. Requires authentication (Operator rol
 
 ---
 
+### Topology
+
+#### GET /api/v1/topology
+
+Persisted topology graph built by the discovery/topology job. Requires authentication (Viewer role minimum).
+
+**Response:** `{ "nodes": [...], "edges": [...] }`. Nodes carry `id`, `node_type` (device, interface, subnet, gateway, service), `label`, `state` (online, degraded, offline, unknown) and `properties`; edges carry `source`, `target`, `edge_type`, `provenance`, `confidence` and `observed_at`. Both arrays are empty until the first topology cycle has run.
+
+---
+
 ### Placeholder Endpoints
 
 These endpoints are placeholders (not yet implemented, return an empty JSON array):
@@ -520,7 +553,6 @@ These endpoints are placeholders (not yet implemented, return an empty JSON arra
 | `GET /api/v1/vlans` | VLAN inventory | Placeholder |
 | `GET /api/v1/subnets` | Subnet inventory | Placeholder |
 | `GET /api/v1/gateways` | Gateway inventory | Placeholder |
-| `GET /api/v1/topology` | Network topology | Placeholder |
 
 **Response for placeholders** (verificado 2026-12-18):
 ```json

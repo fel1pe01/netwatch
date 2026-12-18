@@ -506,6 +506,37 @@ impl IncidentStore {
         rows.into_iter().map(|r| r.to_incident()).collect()
     }
 
+    /// Paginated listing with an optional state filter; returns (page, total matching).
+    pub async fn list_filtered(
+        &self,
+        state: Option<&IncidentState>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<Incident>, i64), IncidentError> {
+        let limit = limit.clamp(1, 500) as i64;
+        let offset = offset as i64;
+        let state = state.map(|s| s.to_string());
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM incidents WHERE (?1 IS NULL OR state = ?1)")
+                .bind(&state)
+                .fetch_one(&self.pool)
+                .await?;
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents WHERE (?1 IS NULL OR state = ?1) \
+             ORDER BY created_at DESC LIMIT ?2 OFFSET ?3",
+        )
+        .bind(&state)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let incidents = rows
+            .into_iter()
+            .map(|r| r.to_incident())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((incidents, total))
+    }
+
     pub async fn list_all(&self, limit: u32, offset: u32) -> Result<Vec<Incident>, IncidentError> {
         let limit = limit.clamp(1, 500) as i64;
         let offset = offset as i64;

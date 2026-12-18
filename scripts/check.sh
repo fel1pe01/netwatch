@@ -253,6 +253,9 @@ fi
 step clippy cargo clippy --locked --all-targets --all-features -- -D warnings
 [ "$STEP_RC" -gt 0 ] && show_tail
 
+step backup-drill ./scripts/backup_restore_drill.sh
+[ "$STEP_RC" -gt 0 ] && show_tail
+
 if [ "$QUICK" -eq 1 ]; then
   record release SKIP 0 "--quick"
 else

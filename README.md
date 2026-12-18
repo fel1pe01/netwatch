@@ -70,13 +70,12 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Área | Estado |
 |------|--------|
 | CLI (`monitor ping/tcp`, `discover local`, `capacity report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Notificaciones Telegram | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
-| `/api/v1/vlans`, `/subnets`, `/gateways`, `/topology` | ⚠️ placeholders (devuelven `[]`) |
-| API HTTP de incidentes (listar/ack/resolver) | ❌ no existe |
+| `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |
 | SNMP | ⚠️ solo tablas y config; sin recolección |
 | TLS en la API | ❌ no implementado (el servidor se niega a arrancar si `tls.enabled: true`) |
 | Recarga de config en caliente | ❌ |
@@ -117,8 +116,8 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | # | Objetivo | Estado |
 |---|----------|--------|
 | 1 | Monitorización continua y SLA/SLO | Parcial (cálculo SLO pendiente) |
-| 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; sin endpoint HTTP real) |
-| 3 | Motor de eventos e incidentes | Implementado (sin API HTTP de incidentes) |
+| 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
+| 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Planificado |
 | 6 | Análisis de tráfico | Planificado |

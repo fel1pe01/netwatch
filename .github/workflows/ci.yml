@@ -62,6 +62,9 @@ jobs:
       - name: Build release
         run: cargo build --locked --release
 
+      - name: Backup/restore drill
+        run: ./scripts/backup_restore_drill.sh
+
   security:
     name: Security audit
     runs-on: ubuntu-latest

@@ -475,6 +475,23 @@ docker run -e NETWATCH_LOG_LEVEL=debug netwatch
 
 ## Backup and Recovery
 
+### Scripted backup and restore (SQLite) — recommended
+
+`scripts/backup.sh` makes a consistent online copy (safe while netwatch is running), verifies `PRAGMA integrity_check` and writes `netwatch-<UTC>.tar.gz` with the database plus a `MANIFEST.json` (sha256, applied migrations, row count per table). It does **not** include `config.yaml` or `.env` (they hold tokens).
+
+```bash
+./scripts/backup.sh --db netwatch.sqlite --out backups --keep 30   # prints the archive path
+./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db netwatch.sqlite --force
+```
+
+`restore.sh` verifies sha256, integrity and row counts *before* touching the destination, refuses to overwrite without `--force`, and keeps the previous database as `<db>.pre-restore-<UTC>`. Stop netwatch before restoring.
+
+`scripts/backup_restore_drill.sh` automates the drill (real schema from `migrations/`, backup under an active writer, restore, tamper rejection, retention); it runs in `scripts/check.sh` and in CI.
+
+Cron example (daily, 30 kept): `0 3 * * * cd /opt/netwatch && ./scripts/backup.sh --db /data/netwatch.sqlite --out /backup/netwatch --keep 30`
+
+**Not covered by the scripts (manual):** Prometheus (snapshot via `POST /api/v1/admin/tsdb/snapshot`, enabled in `compose.yaml`), Grafana (dashboards are versioned in `grafana/`), Kafka. No RPO/RTO has been measured and no full-stack restore (Docker) has been verified.
+
 ### Backup Strategy
 
 ```bash

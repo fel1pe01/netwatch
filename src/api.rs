@@ -816,6 +816,222 @@ pub async fn events_handler(
     }
 }
 
+type ApiError = (StatusCode, Json<ErrorResponse>);
+
+fn api_error(status: StatusCode, msg: &str) -> ApiError {
+    (
+        status,
+        Json(ErrorResponse {
+            error: msg.to_string(),
+        }),
+    )
+}
+
+/// Resolves the acting user for mutating endpoints: requires at least `required`
+/// when auth is enabled; with auth disabled the actor is "anonymous".
+async fn authorize(
+    state: &AppState,
+    user: Option<&AuthUser>,
+    required: Role,
+) -> Result<String, ApiError> {
+    match user {
+        Some(u) if u.can_access(required) => Ok(u.username.clone()),
+        Some(_) => Err(api_error(StatusCode::FORBIDDEN, "Forbidden")),
+        None if state.auth_state.is_enabled().await => {
+            Err(api_error(StatusCode::UNAUTHORIZED, "Unauthorized"))
+        }
+        None => Ok("anonymous".to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct IncidentListParams {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    state: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct IncidentActionRequest {
+    reason: Option<String>,
+}
+
+pub async fn incidents_list_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<IncidentListParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(50);
+    if !(1..=500).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500",
+        ));
+    }
+    let offset = params.offset.unwrap_or(0);
+    let state_filter = match params.state.as_deref() {
+        None => None,
+        Some(s) => Some(s.parse::<crate::incidents::IncidentState>().map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "state must be one of: open, acknowledged, resolved, closed",
+            )
+        })?),
+    };
+    let store = IncidentStore::new(state.storage.pool.clone());
+    match store
+        .list_filtered(state_filter.as_ref(), limit, offset)
+        .await
+    {
+        Ok((items, total)) => Ok(Json(
+            json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+        )),
+        Err(e) => {
+            tracing::error!("Failed to list incidents: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+pub async fn incident_detail_handler(
+    State(state): State<AppState>,
+    Path(incident_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = IncidentStore::new(state.storage.pool.clone());
+    match store.find_by_id(&incident_id).await {
+        Ok(Some(incident)) => Ok(Json(json!(incident))),
+        Ok(None) => Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
+        Err(e) => {
+            tracing::error!("Failed to load incident: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+async fn incident_transition(
+    state: AppState,
+    incident_id: String,
+    user: Option<AuthUser>,
+    body: Option<IncidentActionRequest>,
+    to: crate::incidents::IncidentState,
+) -> Result<Json<Value>, ApiError> {
+    use crate::incidents::IncidentError;
+    let actor = authorize(&state, user.as_ref(), Role::Operator).await?;
+    let reason = body.and_then(|b| b.reason);
+    if reason.as_ref().is_some_and(|r| r.len() > 1000) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "reason must be at most 1000 characters",
+        ));
+    }
+    let store = IncidentStore::new(state.storage.pool.clone());
+    let mut incident = match store.find_by_id(&incident_id).await {
+        Ok(Some(i)) => i,
+        Ok(None) => return Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
+        Err(e) => {
+            tracing::error!("Failed to load incident: {}", e);
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ));
+        }
+    };
+    match incident.transition(to, Some(actor), reason) {
+        Ok(()) => {}
+        Err(IncidentError::InvalidTransition { from, to }) => {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                &format!("invalid state transition: {} -> {}", from, to),
+            ));
+        }
+        Err(e) => {
+            tracing::error!("Incident transition failed: {}", e);
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ));
+        }
+    }
+    if let Err(e) = store.update(&incident).await {
+        tracing::error!("Failed to persist incident: {}", e);
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Internal server error",
+        ));
+    }
+    Ok(Json(json!(incident)))
+}
+
+pub async fn incident_acknowledge_handler(
+    State(state): State<AppState>,
+    Path(incident_id): Path<String>,
+    user: Option<axum::Extension<AuthUser>>,
+    body: Option<Json<IncidentActionRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    incident_transition(
+        state,
+        incident_id,
+        user.map(|e| e.0),
+        body.map(|b| b.0),
+        crate::incidents::IncidentState::Acknowledged,
+    )
+    .await
+}
+
+pub async fn incident_resolve_handler(
+    State(state): State<AppState>,
+    Path(incident_id): Path<String>,
+    user: Option<axum::Extension<AuthUser>>,
+    body: Option<Json<IncidentActionRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    incident_transition(
+        state,
+        incident_id,
+        user.map(|e| e.0),
+        body.map(|b| b.0),
+        crate::incidents::IncidentState::Resolved,
+    )
+    .await
+}
+
+pub async fn incident_close_handler(
+    State(state): State<AppState>,
+    Path(incident_id): Path<String>,
+    user: Option<axum::Extension<AuthUser>>,
+    body: Option<Json<IncidentActionRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    incident_transition(
+        state,
+        incident_id,
+        user.map(|e| e.0),
+        body.map(|b| b.0),
+        crate::incidents::IncidentState::Closed,
+    )
+    .await
+}
+
+/// GET /api/v1/topology - persisted topology graph as { nodes, edges }
+pub async fn topology_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
+    let nodes = store.list_nodes().await;
+    let edges = store.list_edges().await;
+    match (nodes, edges) {
+        (Ok(nodes), Ok(edges)) => Ok(Json(json!({"nodes": nodes, "edges": edges}))),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::error!("Failed to load topology: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -830,14 +1046,31 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/routes", get(routes_handler))
         .route("/api/v1/monitor/ping", post(ping_handler))
         .route("/api/v1/monitor/tcp", post(tcp_handler))
-        .route("/api/v1/topology", get(empty_handler))
+        .route("/api/v1/topology", get(topology_handler))
+        .route("/api/v1/incidents", get(incidents_list_handler))
+        .route(
+            "/api/v1/incidents/:incident_id",
+            get(incident_detail_handler),
+        )
+        .route(
+            "/api/v1/incidents/:incident_id/acknowledge",
+            post(incident_acknowledge_handler),
+        )
+        .route(
+            "/api/v1/incidents/:incident_id/resolve",
+            post(incident_resolve_handler),
+        )
+        .route(
+            "/api/v1/incidents/:incident_id/close",
+            post(incident_close_handler),
+        )
         .route("/api/v1/incidents/hypotheses", get(hypotheses_handler))
         .route(
-            "/api/v1/incidents/hypotheses/{hypothesis_id}",
+            "/api/v1/incidents/hypotheses/:hypothesis_id",
             get(hypothesis_detail_handler),
         )
         .route(
-            "/api/v1/incidents/{incident_id}/hypothesis/confirm",
+            "/api/v1/incidents/:incident_id/hypothesis/confirm",
             post(confirm_hypothesis_handler),
         )
         .route("/api/v1/capacity/report", post(capacity_report_handler))

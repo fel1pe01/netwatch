@@ -340,12 +340,7 @@ async fn http_placeholder_endpoints() {
     let client = Client::new();
 
     // These endpoints return empty arrays
-    let array_endpoints = [
-        "/api/v1/vlans",
-        "/api/v1/subnets",
-        "/api/v1/gateways",
-        "/api/v1/topology",
-    ];
+    let array_endpoints = ["/api/v1/vlans", "/api/v1/subnets", "/api/v1/gateways"];
 
     for endpoint in array_endpoints {
         let resp = client
