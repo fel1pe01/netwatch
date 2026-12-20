@@ -22,6 +22,7 @@ RUN rm -rf src
 # Copy source code
 COPY src ./src
 COPY migrations ./migrations
+COPY web ./web
 
 # Build the actual application
 RUN cargo build --locked --release

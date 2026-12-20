@@ -18,6 +18,14 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 
 > Ejecuta el binario **desde la raíz del repo**: las migraciones se leen de `./migrations`.
 
+## Interfaz web
+
+Abre `http://127.0.0.1:8080/` e introduce el token de la API. El panel muestra
+topología, inventario, checks, incidentes, tráfico y capacidad; permite ejecutar
+las operaciones disponibles e integrar Grafana y Prometheus en marcos.
+La interfaz arranca junto al servidor, sin otro proceso. Para una demo aislada
+con token temporal, sigue [docs/WEB.md](docs/WEB.md).
+
 ## Comandos más usados
 
 | Quiero… | Comando |
@@ -99,6 +107,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | [docs/SETUP.md](docs/SETUP.md) | Instalación, config, auth, rotación de credenciales |
 | [docs/CLI.md](docs/CLI.md) | Referencia del CLI |
 | [docs/API.md](docs/API.md) | Referencia de la API REST |
+| [docs/WEB.md](docs/WEB.md) | Interfaz web, operaciones y servicios incrustados |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Todas las opciones de configuración |
 | [docs/DOCKER.md](docs/DOCKER.md) | Imagen y Compose |
 | [docs/TELEGRAM.md](docs/TELEGRAM.md) | Bot y notificaciones |

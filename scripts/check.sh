@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/check.sh — Puerta de validación previa al push (réplica local de la CI).
 #
-# Por defecto: cargo clean y, desde cero, fmt, check, test, doc-test, clippy,
+# Por defecto: cargo clean y, desde cero, fmt, web-test, check, test, doc-test, clippy,
 # build release, cargo audit, cargo deny, E2E smoke y build de Docker.
 # No se detiene en el primer fallo (salvo --fail-fast) e imprime un resumen.
 #
@@ -24,7 +24,7 @@ Sin opciones ejecuta la validación completa desde cero (la que debe pasar
 antes de hacer push).
 
 Modos parciales (el resultado será INCOMPLETO, código de salida 3):
-  --quick         Solo fmt, check, test y clippy, sin cargo clean (iterar rápido)
+  --quick         Solo fmt, web-test, check, test y clippy, sin cargo clean (iterar rápido)
   --no-clean      Omite el cargo clean inicial
 
 Omisiones explícitas (se aceptan y se listan en el resumen, salida 0):
@@ -213,6 +213,13 @@ fi
 # --- 1. comprobaciones de código ---------------------------------------------
 step fmt cargo fmt --all -- --check
 [ "$STEP_RC" -gt 0 ] && show_tail
+
+if command -v npm >/dev/null 2>&1; then
+  step web-test npm run test:web
+  [ "$STEP_RC" -gt 0 ] && show_tail
+else
+  missing web-test "falta npm; instala Node.js y ejecuta npm ci y npx playwright install chromium"
+fi
 
 step check cargo check --locked --all-targets --all-features
 if [ "$STEP_RC" -gt 0 ]; then CHECK_FAILED=1; show_tail; fi

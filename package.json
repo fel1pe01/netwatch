@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "scripts": {
+    "test:web": "node --test tests/web_ui.test.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.57.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

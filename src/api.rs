@@ -107,7 +107,7 @@ fn filter_interface_row(
         present,
     }
 }
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
     extract::{Path, Request, State},
@@ -1598,6 +1598,47 @@ pub fn router(app_state: AppState) -> Router {
             auth_middleware,
         ))
         .with_state(app_state)
+        .merge(
+            Router::new()
+                .route("/", get(ui_index))
+                .route("/ui/app.js", get(ui_script))
+                .route("/ui/style.css", get(ui_style)),
+        )
+}
+
+async fn ui_index() -> impl axum::response::IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; frame-src http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../web/index.html"),
+    )
+}
+
+async fn ui_script() -> impl axum::response::IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        include_str!("../web/app.js"),
+    )
+}
+
+async fn ui_style() -> impl axum::response::IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        include_str!("../web/style.css"),
+    )
 }
 
 async fn auth_middleware(

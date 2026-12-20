@@ -77,6 +77,47 @@ fn make_auth_headers(token: &str) -> reqwest::header::HeaderMap {
 }
 
 #[tokio::test]
+async fn web_assets_are_public_but_api_remains_protected() {
+    let (base_url, handle, token) = spawn_test_server(true).await;
+    let client = Client::new();
+
+    for (path, content_type) in [
+        ("/", "text/html"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/style.css", "text/css"),
+    ] {
+        let response = client
+            .get(format!("{base_url}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with(content_type));
+        if path == "/" {
+            assert!(response.headers().contains_key("content-security-policy"));
+            assert!(response.text().await.unwrap().contains("/ui/app.js"));
+        }
+    }
+
+    let url = format!("{base_url}/api/v1/topology");
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .get(&url)
+            .headers(make_auth_headers(&token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn inventory_without_token_returns_401() {
     let (base_url, handle, _token) = spawn_test_server(true).await;
     let client = Client::new();

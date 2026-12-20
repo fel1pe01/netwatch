@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Netwatch | Centro de control</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-icon">N</span><div>NETWATCH<small>CENTRO DE CONTROL</small></div></div>
+    <p class="nav-label">OBSERVABILIDAD</p>
+    <nav id="navigation" aria-label="Categorías"></nav>
+    <div class="sidebar-foot"><span class="dot"></span> Monitorización de red <small>Los datos dependen de los módulos configurados.</small></div>
+  </aside>
+  <main>
+    <header>
+      <div><p class="eyebrow">NETWATCH / <span id="breadcrumb">RESUMEN</span></p><h1 id="page-title">Resumen</h1><p id="page-description"></p></div>
+      <div class="header-actions"><span id="connection" class="status">Sin consultar</span><button id="refresh" type="button">Actualizar</button></div>
+    </header>
+    <section class="auth-panel" aria-label="Acceso a la API">
+      <label>Token de API <input id="token" type="password" autocomplete="off" placeholder="Bearer token"></label>
+      <label>Cabecera <input id="token-header" value="Authorization" autocomplete="off"></label>
+      <button id="connect" type="button">Conectar</button>
+      <label class="inline"><input id="auto-refresh" type="checkbox" checked> Actualizar cada 15 s</label>
+      <span class="hint">El token solo se mantiene en esta página.</span>
+    </section>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section id="overview" class="page">
+      <div class="metrics-grid" id="summary"></div>
+      <div class="section-heading"><div><p class="eyebrow">ESTADO DE LA RED</p><h2>Actividad reciente</h2></div></div>
+      <div class="two-columns"><article class="card"><h3>Latencia de los últimos checks</h3><div id="latency-chart" class="chart"></div></article><article class="card"><h3>Incidentes recientes</h3><div id="recent-incidents"></div></article></div>
+    </section>
+    <section id="topology" class="page" hidden>
+      <div class="card"><div class="section-heading"><div><h2>Mapa de topología</h2><p>Nodos y relaciones del último ciclo de descubrimiento.</p></div><span id="topology-count" class="pill"></span></div>
+        <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><pre id="topology-detail">Selecciona un nodo.</pre>
+      </div>
+    </section>
+    <section id="data" class="page" hidden>
+      <div class="card"><div class="section-heading"><div><h2 id="data-title"></h2><p id="data-description"></p></div></div>
+        <form id="query-form" class="query-form"><label>Recurso <select id="resource"></select></label><label>Parámetros de consulta <input id="query" placeholder="limit=50&amp;offset=0"></label><button>Consultar</button></form>
+        <p id="data-meta" class="hint"></p><div id="data-result" class="table-wrap"></div>
+      </div>
+      <article id="history-card" class="card" hidden><h3>Serie de tráfico SNMP</h3><div id="history-chart" class="chart"></div></article>
+    </section>
+    <section id="actions" class="page" hidden>
+      <div class="card"><h2>Operaciones de la API</h2><p>Selecciona una operación, completa los identificadores y revisa el JSON antes de ejecutarla. Las acciones de incidentes y silencios requieren permisos de operador.</p>
+        <form id="action-form"><label>Operación <select id="action"></select></label><label>Identificador <input id="action-id" placeholder="ID cuando sea necesario"></label><label>Cuerpo JSON <textarea id="action-body" rows="9" spellcheck="false"></textarea></label><button class="primary">Ejecutar operación</button></form>
+        <h3>Resultado</h3><pre id="action-result">Todavía no se ha ejecutado ninguna operación.</pre>
+      </div>
+    </section>
+    <section id="external" class="page" hidden>
+      <div class="card"><h2 id="external-title"></h2><p>Introduce la URL accesible desde tu navegador. El servicio conserva su propia autenticación y debe permitir su visualización en un marco.</p>
+        <form id="external-form" class="query-form"><label>URL del servicio <input id="external-url" type="url" required placeholder="http://localhost:3000/"></label><button>Mostrar</button><a id="external-link" target="_blank" rel="noopener noreferrer" hidden>Abrir en otra pestaña</a></form>
+        <p class="hint">No introduzcas credenciales en la URL. Si no aparece, revisa el acceso, la política de marcos y el bloqueo de cookies del navegador.</p>
+        <iframe id="external-frame" title="Servicio de observabilidad" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads" referrerpolicy="no-referrer"></iframe>
+      </div>
+    </section>
+    <footer>Actualización por consultas periódicas, no streaming. <span id="updated"></span></footer>
+  </main>
+</body>
+</html>

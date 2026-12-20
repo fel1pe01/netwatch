@@ -16,6 +16,13 @@ Netwatch uses a multi-layered testing approach:
 
 ## Running Tests
 
+### Web component tests
+
+Install Node.js 20 or later, then run `npm ci`,
+`npx playwright install chromium`, and `npm run test:web`. These headless
+browser tests use a local mock API; see [WEB.md](WEB.md#pruebas-de-la-interfaz)
+for their scope and the separate authenticated demo.
+
 ### Unit & Integration Tests
 
 ```bash

@@ -33,6 +33,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install web test dependencies
+        run: |
+          npm ci
+          npx playwright install --with-deps --only-shell chromium
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -49,6 +60,9 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Run web component tests
+        run: npm run test:web
 
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
