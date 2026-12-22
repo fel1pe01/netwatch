@@ -494,11 +494,12 @@ salen de ejecuciones de ese día; lo que no se pudo ejecutar está en M.3.
   - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.
   - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
   - Objetivo 9: la monitorización distribuida y multi-sitio.
+  - Objetivo 14: el historial de CPU y memoria por SNMP. Solo se guarda el último valor, así que no hay tendencia.
   - Los dashboards de detalle de dispositivo y de topología.
 - **Sin verificar:**
   - El envío a la API real de Telegram: solo se ha probado contra un mock.
   - Telegram dentro del stack de Compose.
-  - La restauración de Prometheus y Grafana, que es manual.
+  - La copia y la restauración de Prometheus y Grafana, que son manuales. El RPO de Prometheus no se ha medido.
   - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
 - **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
 
