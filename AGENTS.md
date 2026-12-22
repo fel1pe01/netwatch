@@ -18,6 +18,8 @@ Run these yourself — don't ask the user.
 | Release build | `cargo build --locked --release` |
 | E2E smoke test | `./scripts/e2e_smoke.sh` (needs release binary) |
 | Local web UI demo (secrets from `.env`) | `./scripts/web_demo.sh [--test-webhook]` |
+| API tokens (create/list/rotate/revoke/verify) | `./scripts/api_token.py create NAME --role operator` (see `docs/AUTH.md`) |
+| Python script tests | `python3 -m unittest discover -s tests -p '*_test.py' -v` |
 | **Full pre-push validation** | `./scripts/check.sh` |
 | Quick iteration | `./scripts/check.sh --quick` |
 | Skip Docker (WSL w/o Docker Desktop) | `./scripts/check.sh --skip-docker` |
@@ -66,6 +68,7 @@ scripts/
   check.sh             # Full CI replica (fmt, check, test, doc-test, clippy, release, audit, deny, e2e, docker)
   e2e_smoke.sh         # 42 checks against release binary (CLI, HTTP, metrics, topology)
   web_demo.sh          # Local web UI + Telegram demo; reads TELEGRAM_*/NETWATCH_WEB_TOKEN from .env
+  api_token.py         # API tokens: value in .env, "${VAR}" reference in auth.tokens (docs/AUTH.md)
   known-failures.txt   # Allowlisted flaky tests
 migrations/            # SQL (append-only, never edit applied migrations)
 docs/                  # Architecture, roadmap, implementation status, testing
@@ -185,6 +188,9 @@ Key sections:
 - **`cargo clean` before `check.sh`** — required for true CI parity (clean build from scratch).
 - **`known-failures.txt`** — only suppresses "known" label in summary; tests still run and fail.
 - **Toolchain drift**: CI may use newer `stable` than local; pin `RUST_TOOLCHAIN` in CI if needed.
+- **`.env` is auto-loaded** (`dotenvy`, from the working directory or a parent) at startup; variables already set in the process environment win.
+- **`${VAR}` is expanded in the whole YAML text, comments included**: a commented `"${X}"` without default makes startup fail if `X` is unset.
+- **Run the binary from the repo root**: migrations are read from `./migrations`.
 - **Default bind is 0.0.0.0:8080** — binds to all interfaces; change to 127.0.0.1 in production or use firewall.
 
 ---

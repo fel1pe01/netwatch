@@ -10,3 +10,4 @@
 /replace.md
 netwatch.sqlite*
 rustup.sh
+__pycache__/

@@ -2,7 +2,8 @@
 # scripts/check.sh — Puerta de validación previa al push (réplica local de la CI).
 #
 # Por defecto: cargo clean y, desde cero, fmt, web-test, check, test, doc-test, clippy,
-# build release, cargo audit, cargo deny, E2E smoke y build de Docker.
+# build release, script-test (scripts/*.py), cargo audit, cargo deny, E2E smoke y build
+# de Docker.
 # No se detiene en el primer fallo (salvo --fail-fast) e imprime un resumen.
 #
 # Los comandos cargo replican los de .github/workflows/ci.yml (incluido --locked
@@ -24,7 +25,8 @@ Sin opciones ejecuta la validación completa desde cero (la que debe pasar
 antes de hacer push).
 
 Modos parciales (el resultado será INCOMPLETO, código de salida 3):
-  --quick         Solo fmt, web-test, check, test y clippy, sin cargo clean (iterar rápido)
+  --quick         Solo fmt, web-test, check, test, clippy y script-test, sin cargo clean
+                  (iterar rápido; el E2E de script-test usa el binario release que haya)
   --no-clean      Omite el cargo clean inicial
 
 Omisiones explícitas (se aceptan y se listan en el resumen, salida 0):
@@ -268,6 +270,15 @@ if [ "$QUICK" -eq 1 ]; then
 else
   step release cargo build --locked --release
   if [ "$STEP_RC" -gt 0 ]; then RELEASE_FAILED=1; show_tail; fi
+fi
+
+# Tests de los scripts en Python (scripts/api_token.py); su prueba E2E usa el
+# binario release y se omite si no existe.
+if command -v python3 >/dev/null 2>&1; then
+  step script-test python3 -m unittest discover -s tests -p '*_test.py' -v
+  [ "$STEP_RC" -gt 0 ] && show_tail
+else
+  missing script-test "falta python3"
 fi
 
 # --- 2. seguridad de dependencias --------------------------------------------

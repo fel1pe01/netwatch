@@ -76,6 +76,9 @@ jobs:
       - name: Build release
         run: cargo build --locked --release
 
+      - name: Run script tests
+        run: python3 -m unittest discover -s tests -p '*_test.py' -v
+
       - name: Backup/restore drill
         run: ./scripts/backup_restore_drill.sh
 

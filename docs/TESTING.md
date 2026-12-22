@@ -25,6 +25,22 @@ for their scope and the separate authenticated demo. If Chromium fails with
 `libasound.so.2: cannot open shared object file`, install the browser's system
 dependencies with `npx playwright install-deps chromium` (needs root).
 
+### Script tests (Python)
+
+`tests/api_token_test.py` covers `scripts/api_token.py` (create, list, rotate,
+revoke, input validation, `.env` preservation and `600` permissions) on
+temporary files, plus an end-to-end test that creates tokens, starts the
+release binary in a temporary directory (it loads that directory's `.env`)
+and checks them with `verify`. The end-to-end test is skipped if
+`target/release/netwatch` (or `NETWATCH_BIN`) does not exist.
+
+```bash
+python3 -m unittest discover -s tests -p '*_test.py' -v
+```
+
+`scripts/check.sh` runs them as `script-test` and CI runs the same command
+after the release build.
+
 ### Telegram and Alertmanager tests
 
 `tests/telegram_api_tests.rs` starts a local mock of the Telegram Bot API and

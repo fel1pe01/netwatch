@@ -4,17 +4,48 @@ Netwatch protege `/api/v1/*` (y por tanto la interfaz web) con tokens
 **Bearer**. La autenticación está activada por defecto y, mientras no definas
 ningún token, todas esas rutas responden `401`.
 
-> **No hay ningún comando ni endpoint que emita tokens.** Un token es un
-> secreto aleatorio que generas tú y que registras en `auth.tokens` de la
-> configuración. Netwatch solo lo compara con la cabecera de cada petición. Los
-> tokens se leen al arrancar: cualquier alta, baja o cambio requiere reiniciar
-> el servidor (no hay hot-reload).
+> **Netwatch no tiene ningún endpoint que emita tokens.** Un token es un
+> secreto aleatorio que se guarda en el `.env` y se registra en `auth.tokens`
+> de la configuración. Netwatch solo lo compara con la cabecera de cada
+> petición. Los tokens se leen al arrancar: cualquier alta, baja o cambio
+> requiere reiniciar el servidor (no hay hot-reload).
 
 Para probar la interfaz en local no necesitas nada de esto:
 `./scripts/web_demo.sh` genera un token temporal (o usa `NETWATCH_WEB_TOKEN`
 del `.env`) y lo imprime. Ver [WEB.md](WEB.md).
 
-## Obtener un token, paso a paso
+## Forma rápida: `scripts/api_token.py`
+
+El script hace los pasos manuales de la sección siguiente. Solo necesita
+Python 3 (biblioteca estándar) y trabaja por defecto con `config.yaml` y `.env`
+de la raíz del repositorio (`--config` y `--env-file` para otros):
+
+```bash
+./scripts/api_token.py create admin --role administrator   # genera, guarda en .env y registra
+./target/release/netwatch --config config.yaml              # (re)inicia desde la raíz
+./scripts/api_token.py verify admin                         # ¿lo acepta? ¿qué rol tiene?
+```
+
+| Subcomando | Qué hace |
+|------------|----------|
+| `create NOMBRE [--role viewer\|operator\|administrator] [--username U] [--quiet]` | Genera `nw_` + 256 bits aleatorios, lo añade al `.env` como `NETWATCH_<NOMBRE>_TOKEN` (permisos `600`) y añade la entrada `"${NETWATCH_<NOMBRE>_TOKEN}"` a `auth.tokens`. Si no existe `config.yaml`, lo crea a partir de `config.example.yaml`. Imprime el valor una vez (`--quiet` lo oculta). El rol por defecto es `viewer` |
+| `list` | Muestra variable, usuario, rol y si el valor está en el entorno o en el `.env`. Nunca muestra valores completos |
+| `rotate NOMBRE` | Genera un valor nuevo en el `.env`. La configuración no cambia |
+| `revoke NOMBRE --yes` | Quita la entrada de la configuración y la variable del `.env` |
+| `verify NOMBRE [--url URL]` | Contra un Netwatch en marcha (por defecto `http://127.0.0.1:8080` o `NETWATCH_URL`): comprueba que el token se acepta y si puede escribir, sin efectos secundarios |
+
+Detalles:
+
+- Edita el YAML línea a línea: conserva comentarios y formato. Si `auth.tokens`
+  tiene un formato que no reconoce (por ejemplo, un mapa en línea con datos),
+  no toca nada y pide editarlo a mano.
+- Lee el `.env` como datos (nunca lo ejecuta) y conserva el resto de líneas.
+- Rechaza nombres, usuarios o roles no válidos y no sobrescribe un token
+  existente (para eso están `rotate` y `revoke`).
+- Después de `create`, `rotate` o `revoke` hay que reiniciar Netwatch. Hasta
+  entonces sigue valiendo lo anterior, y `verify` lo indica.
+
+## Paso a paso (manual)
 
 ### 1. Generar un valor aleatorio
 
@@ -41,10 +72,12 @@ NETWATCH_ADMIN_TOKEN=nw_...
 NETWATCH_GRAFANA_TOKEN=nw_...
 ```
 
-Netwatch **no lee el `.env` por sí mismo**: la variable tiene que estar en el
-entorno del proceso. Por ejemplo, `set -a; . ./.env; set +a` antes de
-arrancar (solo si el `.env` es tuyo y de confianza, porque se ejecuta como shell), o
-`EnvironmentFile=` en systemd, o `environment:` en Compose (ver abajo).
+Netwatch carga el `.env` al arrancar: lo busca en el directorio de trabajo y
+en sus directorios superiores. Arrancando desde la raíz del repositorio no
+hay que hacer nada más. Las variables que ya existen en el entorno del proceso
+tienen prioridad sobre las del archivo. En systemd o Docker, donde no suele
+haber `.env` en el directorio de trabajo, usa `EnvironmentFile=` o
+`environment:` en Compose (ver abajo).
 
 ### 3. Registrarlo en `auth.tokens`
 
@@ -160,9 +193,9 @@ demás.
 |---------|-------|
 | `401` en todo `/api/v1/*` | `tokens: {}`, token mal copiado, falta `Bearer `, o cabecera distinta de `auth.token_header` |
 | `403 Forbidden` | El rol no basta para la operación (ver tabla) |
-| No arranca: `Required environment variable '…' not set` | La variable no está en el entorno del proceso (recuerda: el `.env` no se carga solo) |
+| No arranca: `Required environment variable '…' not set` | La variable no está ni en el entorno ni en el `.env` que encuentra Netwatch (el del directorio de trabajo o uno superior). `./scripts/api_token.py list` lo marca como `FALTA` |
 | No arranca al leer `auth` | Falta `permissions` o `role` no está en minúsculas |
-| El token cambió en `.env` pero sigue valiendo el viejo | Hay que reiniciar Netwatch |
+| El token cambió en `.env` pero sigue valiendo el viejo | Hay que reiniciar Netwatch. Si lo sigue rechazando, una variable del entorno del shell con el mismo nombre tiene prioridad sobre el `.env` |
 | No arranca por una variable que solo aparece en un comentario | `${VAR}` se expande en todo el texto del YAML, **comentarios incluidos**: borra el comentario o usa `${VAR:-}` en él |
 
 ## Seguridad

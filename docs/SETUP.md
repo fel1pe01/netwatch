@@ -107,12 +107,20 @@ telegram:
 ## Autenticación (API REST)
 
 Guía completa (generar, registrar, usar, rotar y diagnosticar tokens):
-**[AUTH.md](AUTH.md)**. Resumen:
+**[AUTH.md](AUTH.md)**. De forma automática:
+
+```bash
+./scripts/api_token.py create admin --role administrator
+./target/release/netwatch --config config.yaml     # desde la raíz del repo
+./scripts/api_token.py verify admin
+```
+
+A mano:
 
 1. Genera un token: `python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"`.
    No hay comando ni endpoint de Netwatch que los emita.
 2. Guárdalo en el entorno (por ejemplo, `NETWATCH_ADMIN_TOKEN` en `.env`; Netwatch no
-   carga el `.env` solo).
+   lo carga al arrancar desde el directorio de trabajo).
 3. Regístralo en `config.yaml` sin escribir el valor:
 
 ```yaml
