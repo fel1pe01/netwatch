@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use petgraph::algo::dijkstra;
+use petgraph::algo::astar;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 use serde::{Deserialize, Serialize};
@@ -119,15 +119,12 @@ impl RootCauseAnalyzer {
 
         // Sort hypotheses by confidence (descending), then by non-empty dependency_path (prefer non-empty)
         hypotheses.sort_by(|a, b| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap()
-                .then_with(|| {
-                    // Prefer non-empty dependency_path for equal confidence
-                    let a_has_path = !a.dependency_path.is_empty();
-                    let b_has_path = !b.dependency_path.is_empty();
-                    b_has_path.cmp(&a_has_path)
-                })
+            b.confidence.total_cmp(&a.confidence).then_with(|| {
+                // Prefer non-empty dependency_path for equal confidence
+                let a_has_path = !a.dependency_path.is_empty();
+                let b_has_path = !b.dependency_path.is_empty();
+                b_has_path.cmp(&a_has_path)
+            })
         });
 
         // Deduplicate by entity_id: keep highest confidence, prefer non-empty dependency_path on tie
@@ -285,7 +282,7 @@ impl RootCauseAnalyzer {
         }
 
         // Sort by score descending
-        scored_causes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        scored_causes.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         if let Some((best_cause, confidence)) = scored_causes.first() {
             let dependency_path = self
@@ -501,38 +498,95 @@ impl DependencyGraph {
         causes
     }
 
-    /// Find shortest path between two nodes
+    /// Most confident path between two nodes (each edge costs 1/confidence), or
+    /// an empty one if there is none. A* with a zero heuristic is Dijkstra that
+    /// also returns the path: rebuilding it from the distances compared floats
+    /// with `==`, and when they were one ulp apart the loop never ended.
     fn find_shortest_path(&self, from: &str, to: &str) -> Vec<String> {
-        let from_idx = self.node_indices.get(from);
-        let to_idx = self.node_indices.get(to);
+        let (Some(&from_idx), Some(&to_idx)) =
+            (self.node_indices.get(from), self.node_indices.get(to))
+        else {
+            return Vec::new();
+        };
+        astar(
+            &self.graph,
+            from_idx,
+            |n| n == to_idx,
+            |e| edge_cost(e.weight().confidence),
+            |_| 0.0,
+        )
+        .map(|(_, nodes)| {
+            nodes
+                .into_iter()
+                .filter_map(|n| self.graph.node_weight(n))
+                .map(|n| n.id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}
 
-        if let (Some(&from_idx), Some(&to_idx)) = (from_idx, to_idx) {
-            let result = dijkstra(&self.graph, from_idx, Some(to_idx), |e| {
-                1.0 / e.weight().confidence
-            });
-            if result.contains_key(&to_idx) {
-                // Reconstruct path by walking backwards from 'to' using the distance map
-                let mut path = Vec::new();
-                let mut current = to_idx;
-                path.push(self.graph.node_weight(current).unwrap().id.clone());
+/// Cost of following an edge: the more confident, the cheaper. A confidence that
+/// is not positive (or NaN) costs the most, so no cost is ever negative.
+fn edge_cost(confidence: f64) -> f64 {
+    if confidence > 0.0 {
+        1.0 / confidence.min(1.0)
+    } else {
+        f64::MAX
+    }
+}
 
-                while current != from_idx {
-                    for edge in self
-                        .graph
-                        .edges_directed(current, petgraph::Direction::Incoming)
-                    {
-                        let edge_weight = 1.0 / edge.weight().confidence;
-                        if result.get(&edge.source()) == Some(&(result[&current] - edge_weight)) {
-                            current = edge.source();
-                            path.push(self.graph.node_weight(current).unwrap().id.clone());
-                            break;
-                        }
-                    }
-                }
-                path.reverse();
-                return path;
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::{Provenance, TopologyEdgeType};
+
+    fn node(id: &str) -> TopologyNode {
+        let now = Utc::now();
+        TopologyNode {
+            id: id.to_string(),
+            node_type: TopologyNodeType::Device,
+            label: id.to_string(),
+            properties: HashMap::new(),
+            state: NodeState::Online,
+            observed_at: now,
+            created_at: now,
+            updated_at: now,
         }
-        Vec::new()
+    }
+
+    fn edge(source: &str, target: &str, confidence: f64) -> TopologyEdge {
+        let now = Utc::now();
+        TopologyEdge {
+            id: format!("{source}->{target}"),
+            source: source.to_string(),
+            target: target.to_string(),
+            edge_type: TopologyEdgeType::DependsOn,
+            provenance: Provenance::Manual,
+            confidence,
+            observed_at: now,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// The edge costs are 1/0.95 and 1/1.0, and (1/0.95 + 1) - 1 != 1/0.95 in f64.
+    /// The path used to be rebuilt by comparing those distances with `==`, which
+    /// found no predecessor and looped forever.
+    #[test]
+    fn shortest_path_does_not_depend_on_exact_float_distances() {
+        let mut graph = DependencyGraph::new();
+        for id in ["service", "device", "gateway"] {
+            graph.add_node(node(id));
+        }
+        graph.add_edge(edge("service", "device", 0.95));
+        graph.add_edge(edge("device", "gateway", 1.0));
+
+        assert_eq!(
+            graph.find_shortest_path("service", "gateway"),
+            vec!["service", "device", "gateway"]
+        );
+        assert!(graph.find_shortest_path("gateway", "service").is_empty());
+        assert!(graph.find_shortest_path("service", "missing").is_empty());
     }
 }
