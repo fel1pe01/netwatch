@@ -144,6 +144,26 @@ The script exits with:
 - Exit code 130: Interrupted (INT)
 - Exit code 143: Terminated (TERM)
 
+### Load test (manual)
+
+`./scripts/load_test.sh` starts the release binary with 1000 synthetic TCP checks
+every 10 s against a local listener (`scheduler.concurrency: 50`) and, meanwhile,
+16 clients request `/health`, `/api/v1/checks`, `/api/v1/incidents`,
+`/api/v1/silences`, `/api/v1/topology` and `/metrics` without pause for 60 s. It
+prints p50/p95/p99/max per endpoint, errors, peak RSS (`VmHWM`), the check results
+written and the runs the scheduler skipped. It exits 1 unless p99 < 100 ms,
+RSS < 500 MB, no HTTP errors and at least one full round of checks was written
+(`LOAD_*` variables change the sizes and limits). Not in CI: shared runners give
+unreliable timings.
+
+Measured on 2026-12-22 (i7-9750H, 12 threads, WSL2): 160 012 requests (2664/s),
+0 errors, p50 5.0 ms, p95 13.2 ms, **p99 17.5 ms**, max 41.6 ms; **peak RSS
+39.3 MB**; 6254 check results (≈ 6.3 rounds of 1000), 0 skipped runs. The local
+target answers at once: with slow or unreachable targets a round takes about
+`checks × timeout / scheduler.concurrency` (1000 × 2 s / 50 = 40 s, more than a
+10 s interval), and the scheduler skips the ticks of checks still running
+(`netwatch_scheduler_skipped_total`). Size the concurrency for that.
+
 ### Pre-push Validation
 
 ```bash
