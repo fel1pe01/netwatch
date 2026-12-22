@@ -1,0 +1,17 @@
+# The Dockerfile copies only Cargo.toml, Cargo.lock, build.rs, src/, migrations/ and web/.
+# Everything else stays out of the build context: target/ is many GB, and secrets
+# (.env) or local databases must never reach the Docker daemon.
+target/
+.git/
+node_modules/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.sqlite.backup
+backups/
+tmp_sqlx/
+test-results/
+playwright-report/
+config.yaml

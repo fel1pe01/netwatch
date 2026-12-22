@@ -1,5 +1,33 @@
-use prometheus::{Encoder, IntGauge, Opts, TextEncoder};
+use once_cell::sync::Lazy;
+use prometheus::{register_int_gauge, Encoder, IntGauge, TextEncoder};
 use std::time::Instant;
+
+static INFO: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!("netwatch_info", "netwatch instance info")
+        .expect("failed to register netwatch_info")
+});
+static UPTIME: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!("netwatch_uptime_seconds", "uptime in seconds")
+        .expect("failed to register netwatch_uptime_seconds")
+});
+
+/// Registers the operational counters at startup, so `/metrics` exports them with 0
+/// before the first retry, drop or failure: rates, dashboards and alert rules then
+/// work from the start instead of seeing no series.
+pub fn init_operational_metrics() {
+    Lazy::force(&crate::storage::STORAGE_WRITE_RETRIES_TOTAL);
+    Lazy::force(&crate::storage::STORAGE_WRITE_FAILURES_TOTAL);
+    for subscriber in [
+        crate::event_recorder::SUBSCRIBER,
+        crate::incidents::SUBSCRIBER,
+    ] {
+        crate::events::EVENTS_DROPPED_TOTAL.with_label_values(&[subscriber]);
+    }
+    for outcome in ["sent", "failed", "dropped"] {
+        crate::notifications::NOTIFICATIONS_TOTAL.with_label_values(&["telegram", outcome]);
+    }
+    crate::notifications::NOTIFICATION_RETRIES_TOTAL.with_label_values(&["telegram"]);
+}
 
 pub struct AppMetrics {
     pub info: IntGauge,
@@ -9,16 +37,10 @@ pub struct AppMetrics {
 
 impl AppMetrics {
     pub fn new() -> Self {
-        let info_opts = Opts::new("netwatch_info", "netwatch instance info");
-        let info = IntGauge::with_opts(info_opts).unwrap();
-        let uptime_opts = Opts::new("netwatch_uptime_seconds", "uptime in seconds");
-        let uptime = IntGauge::with_opts(uptime_opts).unwrap();
-
+        // Registered once per process; every AppMetrics shares the same gauges.
+        let info = INFO.clone();
+        let uptime = UPTIME.clone();
         let start_time = Instant::now();
-
-        let registry = prometheus::default_registry();
-        let _ = registry.register(Box::new(info.clone()));
-        let _ = registry.register(Box::new(uptime.clone()));
 
         // Set initial uptime to 0
         uptime.set(0);
@@ -39,8 +61,11 @@ impl AppMetrics {
         let encoder = TextEncoder::new();
         let metric_families = registry.gather();
         let mut buffer = Vec::new();
-        encoder.encode(&metric_families, &mut buffer).unwrap();
-        String::from_utf8(buffer).unwrap()
+        if let Err(e) = encoder.encode(&metric_families, &mut buffer) {
+            tracing::error!("Failed to encode metrics: {}", e);
+        }
+        String::from_utf8(buffer)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 

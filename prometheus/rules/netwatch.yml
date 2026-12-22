@@ -59,15 +59,45 @@ groups:
       #     summary: "Collector errors detected"
       #     description: "Collector {{ $labels.collector }} has errors: {{ $labels.error }}"
 
-      # Storage errors - NOT IMPLEMENTED YET
-      # - alert: NetwatchStorageErrors
-      #   expr: rate(netwatch_storage_errors_total[5m]) > 0
-      #   for: 1m
-      #   labels:
-      #     severity: critical
-      #   annotations:
-      #     summary: "Storage errors detected"
-      #     description: "Storage layer reporting errors at rate {{ $value }}/s"
+      # Storage (single writer). Retries mean SQLite is locked or unavailable and the
+      # checks are waiting for it; failures are rows dropped after a permanent error.
+      - alert: NetwatchStorageUnavailable
+        expr: rate(netwatch_storage_write_retries_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SQLite writes are being retried"
+          description: "The writer has retried for 5 minutes (database locked, read-only or disk full); checks wait until it recovers"
+
+      - alert: NetwatchStorageWriteFailures
+        expr: increase(netwatch_storage_write_failures_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rows dropped by the storage writer"
+          description: "Writes failed with a permanent error in the last 10 minutes (see the netwatch log)"
+
+      # Event bus: a subscriber fell behind the buffer and lost events
+      - alert: NetwatchEventsDropped
+        expr: increase(netwatch_eventbus_dropped_events_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Events lost by {{ $labels.subscriber }}"
+          description: "{{ $labels.subscriber }} lags behind the event bus and dropped events in the last 10 minutes"
+
+      # Notifications not delivered: retries exhausted, rejected, or queue full
+      - alert: NetwatchNotificationsFailing
+        expr: increase(netwatch_notifications_total{outcome=~"failed|dropped"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.channel }} notifications not delivered"
+          description: "{{ $labels.channel }} notifications {{ $labels.outcome }} in the last 15 minutes"
 
       # Incidents (gauges refreshed every 30s from the incident table)
       - alert: NetwatchOpenIncidents

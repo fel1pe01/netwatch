@@ -151,13 +151,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] `docker compose --profile core up` → netwatch API reachable, SQLite persists
-- [ ] `docker compose --profile observability up` → Prometheus scrapes netwatch, Grafana loads dashboards
-- [ ] `docker compose --profile full up` → all services healthy, Kafka optional for core
-- [ ] Stop/start containers → Prometheus/Grafana/SQLite data intact
-- [~] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) exist as JSON; a test checks that every metric they use is exported. **Not verified in a running Grafana** (no Docker here); device-detail and topology dashboards do not exist
-- [ ] Alertmanager routes netwatch alerts to Telegram (test with mock). Prometheus rules now cover incidents, SNMP targets and SLO burn (`prometheus/rules/netwatch.yml`); rule syntax was checked as YAML only, `promtool` is not available here
-- [ ] `docker compose down -v` → volumes removed; `up` → clean slate
-- [ ] Resource limits defined (CPU/memory) for each service
+- [x] `docker compose --profile observability up` → Prometheus scrapes netwatch, Grafana loads dashboards — verified 2026-12-22 with `./scripts/compose_smoke.sh` (isolated copy, `--profile full`: netwatch itself is in the `core`/`full` profiles): target `netwatch` up, 14 rules loaded, 2/2 dashboards provisioned, Grafana queries Prometheus
+- [x] `docker compose --profile full up` → all services healthy, Kafka optional for core — 6/6 running, netwatch healthy; netwatch has no Kafka code at all. The Kafka scrape job was removed: neither the broker nor kafka-ui exposes Prometheus metrics (needs a JMX exporter)
+- [x] Stop/start containers → Prometheus/Grafana/SQLite data intact — `compose_smoke.sh`: a silence, the pre-stop Prometheus samples and a Grafana folder survive
+- [~] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) are provisioned in Grafana 11.1.0 (`compose_smoke.sh`); a test checks that every metric they use is exported. Device-detail and topology dashboards do not exist
+- [~] Alertmanager routes netwatch alerts to Telegram (test with mock) — in the stack an alert posted to Alertmanager reaches `/api/v1/alerts/webhook` (`compose_smoke.sh`; the webhook needs a token in `credentials_file` or the path in `auth.public_paths`); the forward to Telegram is tested against a mock only in process (`tests/telegram_api_tests.rs`), since the Telegram API base cannot be configured. Rules (incidents, SNMP, SLO burn, storage, event loss, notifications) pass `promtool check` and the unit tests in `prometheus/tests/netwatch_rules_test.yml` (`scripts/check_observability.sh`, CI docker job)
+- [x] `docker compose down -v` → volumes removed; `up` → clean slate — `compose_smoke.sh`
+- [x] Resource limits defined (CPU/memory) for each service — `deploy.resources` limits and reservations for all six services in `compose.yaml`
 
 ### Risks
 - Kafka adds significant resource overhead; keep optional

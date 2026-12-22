@@ -92,7 +92,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y recurrentes: semanales, mensuales por fecha o por enésimo día de la semana, en cualquier zona horaria IANA; selección por entidad, tipo, subred o etiqueta; alertas aplazadas persistentes, aviso de silencios olvidados) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
-| Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (dashboards vistos en Grafana 11.1.0 con datos reales el 2026-12-22; reglas no probadas en un Prometheus real) | ⚠️ |
+| Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 14 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
@@ -101,7 +101,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | SNMP v1/v2c/v3: sistema, CPU/memoria, interfaces, tasas, utilización, histórico de tráfico, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); sin traps | ⚠️ |
 | TLS en la API | ❌ no implementado (el servidor se niega a arrancar si `tls.enabled: true`) |
 | Recarga de config en caliente | ❌ |
-| Stack Docker/Compose | ⚠️ definido, **sin validar** (sin Docker en el entorno de revisión) |
+| Stack Docker/Compose (límites de CPU/memoria, persistencia tras parar/arrancar, `down -v` limpio; validado con `./scripts/compose_smoke.sh` sobre una copia aislada el 2026-12-22) | ✅ |
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 

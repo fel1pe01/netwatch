@@ -390,6 +390,9 @@ else
   if [ "$STEP_RC" -gt 0 ]; then show_tail; fi
   # Limpiar imagen de validación (best-effort, no registrado como paso)
   docker rmi netwatch:check >/dev/null 2>&1 || true
+  # promtool/amtool de las imágenes de compose.yaml (lo mismo que el job docker de la CI)
+  step promtool ./scripts/check_observability.sh
+  if [ "$STEP_RC" -gt 0 ]; then show_tail; fi
 fi
 
 # --- resumen ------------------------------------------------------------------

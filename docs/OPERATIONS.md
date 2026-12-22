@@ -307,7 +307,14 @@ Default routes:
 - **Warning**: 30s wait, repeat 4h
 - **Info**: 24h repeat
 
-Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`
+Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`. Like every
+`/api/v1/*` path it needs a token when `auth.enabled: true`: put a Netwatch token
+in a file and uncomment `http_config.authorization.credentials_file` in
+`alertmanager/alertmanager.yml`, or (trusted network only) add the path to
+`auth.public_paths`. Otherwise Alertmanager gets `401` and nothing arrives.
+
+Kafka is not scraped: neither the broker nor kafka-ui exposes Prometheus
+metrics; that needs a JMX exporter, which is not part of the stack.
 
 ## Log Analysis
 

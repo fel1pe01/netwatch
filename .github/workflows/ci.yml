@@ -163,3 +163,8 @@ jobs:
           tags: netwatch:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # promtool/amtool from the images compose.yaml pins: Prometheus config,
+      # alert rule unit tests and Alertmanager config (same script as check.sh).
+      - name: Validate Prometheus rules and Alertmanager config
+        run: ./scripts/check_observability.sh

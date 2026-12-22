@@ -51,6 +51,31 @@ that `compose.yaml` enables embedding and the internal URLs. URL validation and
 frame-header parsing are unit tests in `src/observability.rs`. The browser side
 is in `tests/web_ui.test.cjs`.
 
+### Prometheus rules and Alertmanager config
+
+`./scripts/check_observability.sh` runs, with the tools of the images that
+`compose.yaml` pins (Docker needed, containers without network):
+`promtool check config` (Prometheus config and the rule files it loads),
+`promtool test rules prometheus/tests/netwatch_rules_test.yml` (alert unit
+tests: each alert fires with the expected labels and annotations, and not
+before its `for`) and `amtool check-config`. The CI docker job and
+`scripts/check.sh` (step `promtool`) run it.
+
+### Docker Compose stack
+
+`./scripts/compose_smoke.sh` builds `netwatch-smoke:local` (`--no-build` reuses
+it) and starts `--profile full` as an isolated copy: project `nwsmoke`, its own
+network, container names, volumes and ports (18185, 19190, 13100, 19193...;
+`SMOKE_*_PORT` to change), so a stack already running from the checkout is not
+touched. It checks that all six services run and netwatch is healthy, that
+Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
+dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
+to Alertmanager reaches `/api/v1/alerts/webhook`, that SQLite, Prometheus and
+Grafana data survive `stop`/`start`, and that `down -v` + `up` starts clean. It
+always ends with `down -v`. Telegram credentials are emptied for the run.
+Not in CI (it pulls about 1 GB of images); run it after touching `compose.yaml`,
+`prometheus/`, `grafana/` or `alertmanager/`.
+
 ### Telegram and Alertmanager tests
 
 `tests/telegram_api_tests.rs` starts a local mock of the Telegram Bot API and

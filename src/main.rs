@@ -646,6 +646,7 @@ async fn main() -> Result<()> {
 
     // Gauges derived from persisted state (incidents, silences, SNMP, latest checks)
     netwatch::state_metrics::init();
+    netwatch::metrics::init_operational_metrics();
     {
         let pool = storage.pool.clone();
         scheduler.add_job(netwatch::scheduler::Job {

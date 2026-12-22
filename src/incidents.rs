@@ -658,6 +658,9 @@ pub fn notification_for(incident: &Incident) -> IncidentNotification {
     }
 }
 
+/// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
+pub const SUBSCRIBER: &str = "incident_engine";
+
 /// Incident Engine - consumes events from EventBus and manages incident lifecycle
 pub struct IncidentEngine {
     pub store: Arc<IncidentStore>,
@@ -727,7 +730,7 @@ impl IncidentEngine {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        crate::events::record_lagged("incident_engine", missed);
+                        crate::events::record_lagged(SUBSCRIBER, missed);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },

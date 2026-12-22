@@ -1,0 +1,131 @@
+# Unit tests for prometheus/rules/netwatch.yml:
+#   docker run --rm --entrypoint promtool -v "$PWD/prometheus:/prometheus:ro" \
+#     prom/prometheus:v2.53.0 test rules /prometheus/tests/netwatch_rules_test.yml
+rule_files:
+  - ../rules/netwatch.yml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'up{job="netwatch", instance="netwatch:8080"}'
+        values: '1 1 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: NetwatchDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: NetwatchDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: netwatch, instance: "netwatch:8080"}
+            exp_annotations:
+              summary: "Netwatch instance is down"
+              description: "Netwatch has been down for more than 1 minute"
+
+  - interval: 30s
+    input_series:
+      # 50 % of the icmp checks fail, tcp is healthy
+      - series: 'netwatch_health_checks_total{protocol="icmp", job="netwatch", instance="i"}'
+        values: '0+10x40'
+      - series: 'netwatch_health_check_failures_total{protocol="icmp", job="netwatch", instance="i"}'
+        values: '0+5x40'
+      - series: 'netwatch_health_checks_total{protocol="tcp", job="netwatch", instance="i"}'
+        values: '0+10x40'
+      - series: 'netwatch_health_check_failures_total{protocol="tcp", job="netwatch", instance="i"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NetwatchHighFailureRate
+        exp_alerts:
+          - exp_labels: {severity: warning, protocol: icmp}
+            exp_annotations:
+              summary: "High health check failure rate for icmp"
+              description: "Failure rate for icmp is above 10%"
+
+  - interval: 30s
+    input_series:
+      - series: 'netwatch_incidents_open{severity="critical", job="netwatch", instance="i"}'
+        values: '1x10'
+      - series: 'netwatch_incidents_open{severity="warning", job="netwatch", instance="i"}'
+        values: '3x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: NetwatchCriticalIncident
+        exp_alerts:
+          - exp_labels: {severity: critical, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "Critical incident open"
+              description: "There are 1 critical incidents open (GET /api/v1/incidents?state=open)"
+      - eval_time: 1m
+        alertname: NetwatchOpenIncidents
+        exp_alerts: []
+
+  - interval: 30s
+    input_series:
+      # The writer keeps retrying: SQLite has been locked for 15 minutes
+      - series: 'netwatch_storage_write_retries_total{job="netwatch", instance="i"}'
+        values: '0+1x30'
+      - series: 'netwatch_storage_write_failures_total{job="netwatch", instance="i"}'
+        values: '0 0 0 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NetwatchStorageUnavailable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: NetwatchStorageUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "SQLite writes are being retried"
+              description: "The writer has retried for 5 minutes (database locked, read-only or disk full); checks wait until it recovers"
+      - eval_time: 3m
+        alertname: NetwatchStorageWriteFailures
+        exp_alerts:
+          - exp_labels: {severity: warning, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "Rows dropped by the storage writer"
+              description: "Writes failed with a permanent error in the last 10 minutes (see the netwatch log)"
+
+  - interval: 30s
+    input_series:
+      - series: 'netwatch_eventbus_dropped_events_total{subscriber="incident_engine", job="netwatch", instance="i"}'
+        values: '0 0 4 4 4 4'
+      - series: 'netwatch_eventbus_dropped_events_total{subscriber="event_recorder", job="netwatch", instance="i"}'
+        values: '0x5'
+      # Telegram is failing; delivered ones must not alert
+      - series: 'netwatch_notifications_total{channel="telegram", outcome="failed", job="netwatch", instance="i"}'
+        values: '0 0 1 1 1 1'
+      - series: 'netwatch_notifications_total{channel="telegram", outcome="sent", job="netwatch", instance="i"}'
+        values: '0+1x5'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NetwatchEventsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, subscriber: incident_engine, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "Events lost by incident_engine"
+              description: "incident_engine lags behind the event bus and dropped events in the last 10 minutes"
+      - eval_time: 2m
+        alertname: NetwatchNotificationsFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, channel: telegram, outcome: failed, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "telegram notifications not delivered"
+              description: "telegram notifications failed in the last 15 minutes"
+
+  - interval: 30s
+    input_series:
+      - series: 'netwatch_slo_objectives{status="fast_burn", job="netwatch", instance="i"}'
+        values: '0 0 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: NetwatchSloFastBurn
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: NetwatchSloFastBurn
+        exp_alerts:
+          - exp_labels: {severity: critical, status: fast_burn, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "SLO error budget burning fast"
+              description: "2 objective(s) have a 1h and 6h burn rate >= 14.4"

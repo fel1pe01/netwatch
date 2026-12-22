@@ -201,6 +201,7 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     // Make every metric family exist
     let _app = AppMetrics::new();
     state_metrics::init();
+    netwatch::metrics::init_operational_metrics();
     HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc();
     HEALTH_CHECK_FAILURES_TOTAL
         .with_label_values(&["icmp"])
