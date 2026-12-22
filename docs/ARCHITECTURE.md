@@ -106,7 +106,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_health_check_latency_seconds` | histogram | `protocol` |
 | `netwatch_synthetic_checks_total` | counter | `protocol`, `result` |
 | `netwatch_synthetic_check_total_duration_seconds` | histogram | `protocol` |
-| `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`, `netwatch_scheduler_skipped_total` | counter | `job` |
+| `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`, `netwatch_scheduler_skipped_total` | counter | `job` (stored by Prometheus as `exported_job`: the scrape sets its own `job`) |
 | `netwatch_storage_write_retries_total`, `netwatch_storage_write_failures_total` | counter | — |
 | `netwatch_eventbus_dropped_events_total` | counter | `subscriber` |
 | `netwatch_notifications_total` | counter | `channel`, `outcome` |
@@ -121,7 +121,8 @@ verification (`docs/OPERATIONS.md`).
 take a closed set of values, except `job`, whose values are the registered job names
 (they include check and SNMP target ids, so they are bounded by the configuration).
 `tests/metrics_cardinality_test.rs` and `tests/observability_assets_tests.rs` (every
-metric used by the dashboards and rules is exported) enforce it.
+metric used by the dashboards and rules is exported, and every label they group by
+exists on it) enforce it.
 
 ---
 
