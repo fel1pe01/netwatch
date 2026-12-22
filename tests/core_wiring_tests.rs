@@ -1046,3 +1046,46 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         .get::<Option<f64>, _>("jitter_ms")
         .is_some_and(|j| j >= 0.0));
 }
+
+async fn scheduled_jobs(config: &Config) -> Vec<String> {
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(
+        Storage::connect(dir.path().join("test.sqlite").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let (_writer, check_result_tx) =
+        netwatch::storage::CheckResultWriter::new(storage.pool.clone(), 10);
+    let mut scheduler = netwatch::scheduler::Scheduler::new(2);
+    let policy = Arc::new(netwatch::ssrf::SsrfPolicy::new(config.ssrf.clone()).unwrap());
+    netwatch::monitoring_jobs::register_monitoring_jobs(
+        &mut scheduler,
+        storage,
+        Arc::new(netwatch::events::EventBus::new()),
+        check_result_tx,
+        config,
+        policy,
+    )
+    .await
+    .unwrap();
+    scheduler
+        .job_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_loopback_self_check_runs_only_where_ssrf_allows_loopback() {
+    // Default config: no synthetic checks and loopback blocked. The self-check
+    // could only fail there and opened a false "local is down" incident.
+    let config = Config::default();
+    assert!(!config.ssrf.allow_loopback);
+    let jobs = scheduled_jobs(&config).await;
+    assert!(!jobs.iter().any(|j| j == "health_check_icmp"), "{jobs:?}");
+
+    let mut relaxed = Config::default();
+    relaxed.ssrf.allow_loopback = true;
+    let jobs = scheduled_jobs(&relaxed).await;
+    assert!(jobs.iter().any(|j| j == "health_check_icmp"), "{jobs:?}");
+}

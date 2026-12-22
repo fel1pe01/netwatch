@@ -423,8 +423,19 @@ pub async fn register_monitoring_jobs(
 
     // Backward compatibility: register legacy health check jobs if no synthetic checks configured
     let has_synthetic_checks = !config.synthetic_checks.checks.is_empty();
+    // The self-check pings 127.0.0.1 through the main policy. With loopback
+    // blocked (the default) it can only fail, and after the failure threshold
+    // it opened a false "local is down" incident.
+    let loopback_allowed =
+        ssrf_policy.is_ip_allowed(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    if !has_synthetic_checks && config.health.interval > 0 && !loopback_allowed {
+        tracing::info!(
+            "Loopback self-check (health_check_icmp) not scheduled: the SSRF policy blocks \
+             127.0.0.1. Configure synthetic_checks, or set ssrf.allow_loopback to enable it"
+        );
+    }
 
-    if !has_synthetic_checks && config.health.interval > 0 {
+    if !has_synthetic_checks && config.health.interval > 0 && loopback_allowed {
         let interval = Duration::from_secs(config.health.interval);
 
         let event_bus = event_bus.clone();

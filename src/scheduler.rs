@@ -44,6 +44,11 @@ impl Scheduler {
         self.jobs.push(job);
     }
 
+    /// Names of the registered jobs, in registration order.
+    pub fn job_names(&self) -> Vec<&str> {
+        self.jobs.iter().map(|job| job.name.as_str()).collect()
+    }
+
     /// Runs every job at its interval with at most `max_workers` runs at a time.
     ///
     /// A job never overlaps with itself: while one run is queued or executing, its

@@ -245,7 +245,7 @@ health:
 |-------|------|---------|-------------|
 | `interval` | u64 | `15` | Legacy ICMP health check interval (seconds) |
 
-> **Note**: This is used only when `synthetic_checks.checks` is empty. Prefer `synthetic_checks` for new configurations.
+> **Note**: The legacy check pings 127.0.0.1. It runs only when `synthetic_checks.checks` is empty **and** the SSRF policy allows loopback (`ssrf.allow_loopback: true`); with the default policy it is not scheduled (it could only fail, and opened a false `local` incident). Prefer `synthetic_checks` for new configurations.
 
 ### SNMP Configuration
 
