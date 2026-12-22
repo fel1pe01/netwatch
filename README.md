@@ -101,7 +101,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-22:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 334 tests pasan, 0 fallan; `npm run test:web` → 13 pasan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK; `./scripts/check.sh` completo (incl. Docker) APTO.
+**Verificado el 2026-12-22:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 348 tests pasan, 0 fallan; `npm run test:web` → 18 pasan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK; `./scripts/check.sh` completo (incl. Docker) APTO.
 
 ## Documentación
 

@@ -15,7 +15,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
 | 16 DR | SQLite backup/restore scripts with verification + drill in CI. **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, RPO/RTO measurement | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
 
-Verified 2026-12-22: 334 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
+Verified 2026-12-22: 348 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
 
 **Status Definitions:**
 - **Implemented** — Connected to execution flow, behavior verifiable, tests exist
