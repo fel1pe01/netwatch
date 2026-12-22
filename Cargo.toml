@@ -23,8 +23,6 @@ prometheus = "0.14"
 # Logging
 tracing = "0.1"
 tracing-subscriber = "0.3"
-# Temp files
-tempfile = "3.5"
 futures = "0.3"
 # Environment variables from .env file
 dotenvy = "0.15"
@@ -60,6 +58,8 @@ rustls-pemfile = "2.0"
 x509-parser = "0.15"
 
 [dev-dependencies]
+# Temp dirs/files for test isolation (only used by tests)
+tempfile = "3.5"
 # SNMP agent used as an in-process mock device in tests
 async-snmp = { version = "0.18", features = ["agent"] }
 assert_cmd = "2.2.2"
