@@ -202,12 +202,16 @@ telegram_bot:
 
 # API authentication (enabled by default; with no tokens every /api/v1/* call returns 401)
 # Roles: administrator | operator | viewer. Permissions: Read, Write, Configure, Admin.
-# Use a long random token, e.g.: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+# Generate a random token (python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"),
+# export it (e.g. NETWATCH_ADMIN_TOKEN) and use the variable as the key: never write the value here.
+# Placeholders are expanded even inside comments, so the key below is written as
+# "$ {NETWATCH_ADMIN_TOKEN}": remove the space after "$" when you uncomment it.
+# Guide: docs/AUTH.md
 auth:
   enabled: true
   tokens: {}
   # tokens:
-  #   "REPLACE_WITH_RANDOM_TOKEN":
+  #   "$ {NETWATCH_ADMIN_TOKEN}":
   #     username: "admin"
   #     role: "administrator"
   #     permissions: ["Read", "Write", "Configure", "Admin"]

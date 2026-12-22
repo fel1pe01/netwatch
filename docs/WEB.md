@@ -5,7 +5,8 @@
 1. Configura y arranca Netwatch siguiendo [SETUP.md](SETUP.md). Abre
    `http://127.0.0.1:8080/` o el origen donde esté publicado; en Compose el
    puerto publicado por defecto es `8085`.
-2. Introduce el token en **Token de API** y pulsa **Conectar**. La cabecera por
+2. Introduce el token en **Token de API** y pulsa **Conectar** (cómo obtener
+   uno: [AUTH.md](AUTH.md)). La cabecera por
    defecto es `Authorization`; si has configurado `auth.token_header`, indica
    su nombre. El token se envía como `Bearer`, únicamente a la API del mismo
    origen, y permanece en memoria hasta cerrar o recargar la página. Si marcas

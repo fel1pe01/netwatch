@@ -106,50 +106,36 @@ telegram:
 
 ## Autenticación (API REST)
 
-### Roles y permisos
+Guía completa (generar, registrar, usar, rotar y diagnosticar tokens):
+**[AUTH.md](AUTH.md)**. Resumen:
 
-| Rol | Permisos | Endpoints típicos |
-|-----|----------|-------------------|
-| `Administrator` | Read, Write, Configure, Admin | Todos, incluyendo configuración y admin |
-| `Operator` | Read, Write | Monitoring, checks, incidents (ack/resolve) |
-| `Viewer` | Read | Solo lectura: interfaces, routes, checks, events, metrics |
-
-Ver `src/auth.rs:8-41` para la matriz exacta.
-
-### Definir tokens (en `config.yaml`)
-
-> La auth está **activada por defecto**. Sin tokens, todas las rutas `/api/v1/*` devuelven `401`. `role` va en minúsculas y `permissions` es obligatorio; si no, el servidor no arranca.
+1. Genera un token: `python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"`.
+   No hay comando ni endpoint de Netwatch que los emita.
+2. Guárdalo en el entorno (por ejemplo, `NETWATCH_ADMIN_TOKEN` en `.env`; Netwatch no
+   carga el `.env` solo).
+3. Regístralo en `config.yaml` sin escribir el valor:
 
 ```yaml
 auth:
   enabled: true
   tokens:
-    "token-admin-abc123":
+    "${NETWATCH_ADMIN_TOKEN}":
       username: "admin"
-      role: "administrator"
-      permissions: ["Read", "Write", "Configure", "Admin"]
-    "token-operator-xyz789":
-      username: "operador"
-      role: "operator"
-      permissions: ["Read", "Write"]
-    "token-viewer-def456":
-      username: "visor"
-      role: "viewer"
-      permissions: ["Read"]
-  public_paths:
-    - "/health"
-    - "/metrics"
-  token_header: "Authorization"
+      role: "administrator"            # administrator | operator | viewer (minúsculas)
+      permissions: ["Read", "Write", "Configure", "Admin"]   # obligatorio
 ```
 
-### Enviar token en peticiones
+4. Reinicia y envía `Authorization: Bearer <token>`:
 
 ```bash
-curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8080/api/v1/interfaces
+curl -H "Authorization: Bearer $NETWATCH_ADMIN_TOKEN" http://127.0.0.1:8080/api/v1/interfaces
 ```
 
-- Header por defecto: `Authorization: Bearer <token>`
-- Rutas públicas (sin auth): `/health`, `/metrics` (configurable en `auth.public_paths`)
+La auth está **activada por defecto**: sin tokens, todo `/api/v1/*` devuelve
+`401`. `/health` y `/metrics` son públicas (`auth.public_paths`). `viewer`
+solo puede leer (sin MAC). `operator` y `administrator` además gestionan
+incidentes, silencios y envíos a Telegram. Hoy no hay operaciones exclusivas de
+administrador. La matriz exacta está en [AUTH.md](AUTH.md#roles).
 
 ---
 
@@ -193,15 +179,9 @@ curl http://127.0.0.1:8080/health
 
 ### Tokens de API (auth)
 
-```bash
-# Generar token seguro (ejemplo)
-./target/release/netwatch # no tiene subcomando para esto; usa script o:
-python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"
-```
-
-1. Añade el nuevo token a `auth.tokens` en `config.yaml` (o actualiza vía API si hay endpoint admin — ⚠️ no existe endpoint para rotar tokens en runtime)
-2. Revoca el viejo eliminándolo del mapa
-3. Reinicia netwatch
+Añade el token nuevo como otra entrada de `auth.tokens`, reinicia, cambia los
+clientes, elimina la entrada vieja y vuelve a reiniciar. Detalle en
+[AUTH.md](AUTH.md#rotar-y-revocar).
 
 > **Limitación**: No hay hot-reload de config ni API de administración de tokens en runtime. Requiere reinicio.
 

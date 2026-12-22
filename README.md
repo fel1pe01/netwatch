@@ -108,6 +108,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 |-----------|-----------|
 | [docs/COMMANDS.md](docs/COMMANDS.md) | **Guía rápida de comandos** |
 | [docs/SETUP.md](docs/SETUP.md) | Instalación, config, auth, rotación de credenciales |
+| [docs/AUTH.md](docs/AUTH.md) | Tokens de API: cómo obtenerlos, roles, uso, rotación |
 | [docs/CLI.md](docs/CLI.md) | Referencia del CLI |
 | [docs/API.md](docs/API.md) | Referencia de la API REST |
 | [docs/WEB.md](docs/WEB.md) | Interfaz web, operaciones y servicios incrustados |

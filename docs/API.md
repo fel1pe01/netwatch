@@ -21,6 +21,10 @@ Token-based authentication is enabled by default (Bearer token). The `/health` a
 
 **Request header:** `Authorization: Bearer <token>`
 
+Tokens are random secrets you generate and register in `auth.tokens` (there is
+no endpoint that issues them). Step-by-step guide and the exact role matrix:
+[AUTH.md](AUTH.md).
+
 **Error responses:**
 - `401 Unauthorized`: Missing or invalid token
 - `403 Forbidden`: Insufficient role for the requested operation

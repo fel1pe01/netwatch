@@ -535,11 +535,13 @@ Con `tokens: {}` **todas** las rutas `/api/v1/*` devuelven `401`. Formato real d
 auth:
   enabled: true
   tokens:
-    "TOKEN_LARGO_Y_ALEATORIO":
+    "${NETWATCH_ADMIN_TOKEN}":     # valor en el entorno, nunca en el YAML
       username: "admin"
       role: "administrator"
       permissions: ["Read", "Write", "Configure", "Admin"]
 ```
+
+Cómo generar, registrar, usar y rotar tokens: [AUTH.md](AUTH.md).
 
 ### TLS Configuration
 
