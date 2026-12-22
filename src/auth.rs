@@ -92,6 +92,21 @@ pub struct AuthConfig {
     pub token_header: String,
 }
 
+impl AuthConfig {
+    /// Rejects empty or blank token keys, typically a `"${VAR}"` whose
+    /// variable exists but is empty.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tokens.keys().any(|t| t.trim().is_empty()) {
+            return Err(
+                "auth.tokens contains an empty token: check that every \"${VAR}\" \
+                 used as a token has a value"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
 fn default_public_paths() -> Vec<String> {
     vec!["/health".to_string(), "/metrics".to_string()]
 }
@@ -126,6 +141,9 @@ impl AuthState {
 
     /// Validate a token and return the associated user
     pub async fn validate_token(&self, token: &str) -> Option<AuthUser> {
+        if token.trim().is_empty() {
+            return None;
+        }
         let config = self.config.read().await;
         config.tokens.get(token).cloned()
     }
@@ -222,6 +240,27 @@ pub mod token {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_tokens_never_authenticate_and_fail_validation() {
+        let mut tokens = HashMap::new();
+        tokens.insert(String::new(), AuthUser::new("x".into(), Role::Operator));
+        tokens.insert(" ".into(), AuthUser::new("y".into(), Role::Operator));
+        let config = AuthConfig {
+            enabled: true,
+            tokens,
+            ..AuthConfig::default()
+        };
+        assert!(config.validate().is_err());
+        let state = AuthState::new(config);
+        assert!(state.validate_token("").await.is_none());
+        assert!(state.validate_token(" ").await.is_none());
+
+        let mut ok = AuthConfig::default();
+        ok.tokens
+            .insert("nw_token".into(), AuthUser::new("z".into(), Role::Viewer));
+        assert!(ok.validate().is_ok());
+    }
 
     #[test]
     fn test_role_permissions() {

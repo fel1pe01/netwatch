@@ -230,3 +230,32 @@ fn has_check_results_table(path: &std::path::Path) -> bool {
         row.0 == 1
     })
 }
+
+/// A token written as "${VAR}" whose variable is empty must stop startup
+/// instead of registering an empty token.
+#[test]
+fn cli_serve_refuses_empty_auth_token() {
+    let work = tempfile::tempdir().unwrap();
+    let example =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.yaml"))
+            .unwrap();
+    let config = example.replacen(
+        "  tokens: {}",
+        "  tokens:\n    \"${NW_TEST_EMPTY_TOKEN}\":\n      username: \"x\"\n      role: \"operator\"\n      permissions: [\"Read\"]",
+        1,
+    );
+    assert_ne!(config, example, "auth.tokens anchor not found");
+    let path = work.path().join("netwatch.yaml");
+    std::fs::write(&path, config).unwrap();
+    let mut cmd = netwatch_bin();
+    cmd.arg("--config")
+        .arg(&path)
+        .current_dir(work.path())
+        .env("NW_TEST_EMPTY_TOKEN", "")
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("empty token"));
+}

@@ -253,6 +253,7 @@ async fn main() -> Result<()> {
         .observability
         .apply_env_overrides(|key| std::env::var(key).ok());
     config.observability.validate()?;
+    config.auth.validate().map_err(anyhow::Error::msg)?;
 
     match cli.command {
         Some(NetwatchCommand::Monitor { kind }) => {
