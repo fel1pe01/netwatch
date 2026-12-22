@@ -44,6 +44,8 @@ fn check_result(entity: &str, protocol: &str, success: bool, latency_ms: u128) -
         consecutive_successes: 0,
         last_state_change: false,
         previous_state: None,
+        packet_loss_pct: None,
+        jitter_ms: None,
         observed_at: now,
         created_at: now,
     }

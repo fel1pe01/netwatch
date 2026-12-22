@@ -382,6 +382,10 @@ pub struct CheckResult {
     pub consecutive_successes: u32,
     pub last_state_change: bool,
     pub previous_state: Option<bool>,
+    /// ICMP checks only: % of echo requests without reply in the burst.
+    pub packet_loss_pct: Option<f64>,
+    /// ICMP checks only: round-trip time deviation (ping `mdev`).
+    pub jitter_ms: Option<f64>,
     pub observed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -591,8 +595,8 @@ impl CheckResultWriter {
             INSERT INTO check_results (
                 id, entity_id, entity_type, target, protocol, success, latency_ms,
                 error, consecutive_failures, consecutive_successes, last_state_change,
-                previous_state, observed_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                previous_state, packet_loss_pct, jitter_ms, observed_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&cr.id)
@@ -607,6 +611,8 @@ impl CheckResultWriter {
         .bind(cr.consecutive_successes as i64)
         .bind(cr.last_state_change)
         .bind(cr.previous_state)
+        .bind(cr.packet_loss_pct)
+        .bind(cr.jitter_ms)
         .bind(cr.observed_at.to_rfc3339())
         .bind(cr.created_at.to_rfc3339())
         .execute(&self.pool)
@@ -1387,6 +1393,8 @@ pub struct CheckResultRow {
     pub consecutive_successes: i64,
     pub last_state_change: bool,
     pub previous_state: Option<bool>,
+    pub packet_loss_pct: Option<f64>,
+    pub jitter_ms: Option<f64>,
     pub observed_at: String,
     pub created_at: String,
 }
@@ -1406,6 +1414,8 @@ impl CheckResultRow {
             consecutive_successes: self.consecutive_successes as u32,
             last_state_change: self.last_state_change,
             previous_state: self.previous_state,
+            packet_loss_pct: self.packet_loss_pct,
+            jitter_ms: self.jitter_ms,
             observed_at: self.observed_at.parse()?,
             created_at: self.created_at.parse()?,
         })

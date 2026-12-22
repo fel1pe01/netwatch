@@ -273,6 +273,8 @@ impl SnmpPoller {
             consecutive_successes: transition.consecutive_successes,
             last_state_change: transition.should_emit_event,
             previous_state: transition.previous_state,
+            packet_loss_pct: None,
+            jitter_ms: None,
             observed_at,
             created_at: Utc::now(),
         };

@@ -446,7 +446,7 @@ synthetic_checks:
 |-------|------|----------|-------------|
 | `id` | string | Yes | Unique check identifier |
 | `name` | string | Yes | Human-readable name |
-| `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls` |
+| `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls`, `icmp` |
 | `target` | string | Yes | Target hostname/IP |
 | `port` | Option<u16> | No | Port (for tcp, tls) |
 | `expected_status` | Option<u16> | No | Expected HTTP status |
@@ -457,6 +457,9 @@ synthetic_checks:
 | `check_expiry_days` | Option<u64> | No | TLS cert expiry warning days |
 | `verify_hostname` | Option<bool> | No | TLS hostname verification |
 | `enabled` | bool | Yes | Enable/disable this check |
+| `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
+
+`icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 
 ### Telegram Configuration
 

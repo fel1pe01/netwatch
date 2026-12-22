@@ -260,7 +260,14 @@ pub struct SyntheticCheck {
     pub check_expiry_days: Option<u64>,
     pub verify_hostname: Option<bool>,
     pub enabled: bool,
+    /// `icmp` only: echo requests per run (1-20, default 5); loss and jitter are
+    /// computed over this burst.
+    #[serde(default)]
+    pub count: Option<u32>,
 }
+
+/// Default echo requests per `icmp` check run.
+pub const DEFAULT_ICMP_COUNT: u32 = 5;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -270,6 +277,9 @@ pub enum SyntheticCheckType {
     Dns,
     Tcp,
     Tls,
+    /// Burst of ICMP echo requests (system `ping`): availability, average RTT,
+    /// packet loss and jitter.
+    Icmp,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

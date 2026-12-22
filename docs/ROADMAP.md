@@ -45,15 +45,15 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Retention policies for raw observations vs. aggregates
 
 ### Acceptance Criteria
-- [x] Scheduler persists every check result to `observations` table
+- [x] Scheduler persists every check result (`check_results`, through the single writer; exposed to the observation consumers by the `metric_observations` view)
 - [x] Availability % matches formula: `successful_checks / total_checks` per window
 - [x] p50/p95/p99 computed via `percentile_cont` or equivalent on raw latency_ms (`Storage::compute_percentile`)
-- [~] Packet loss & jitter measurement: ad-hoc burst via `netwatch monitor ping --count N` and `POST /api/v1/monitor/ping {"count": N}` (parser unit-tested, loopback verified); **scheduled checks do not persist loss/jitter, so SLO reports do not include them**
+- [x] Packet loss & jitter measurement: synthetic check type `icmp` (`count` echo requests per run) stores `packet_loss_pct` / `jitter_ms` in `check_results`; `GET /api/v1/slo` reports their mean and latency p50/p95/p99 per window (`test_scheduled_icmp_check_persists_loss_and_jitter`, loopback). Ad-hoc bursts: `netwatch monitor ping --count N`, `POST /api/v1/monitor/ping`
 - [x] Error budget: `consumed = (1 - availability) / (1 - target)` (standard SRE form; the older `1 - actual/target` formula was dropped because it is not a budget ratio) — `src/slo.rs`, `GET /api/v1/slo`
 - [x] Burn rate alert fires when budget consumed faster than threshold (`slo.objectives` config, `SloMonitor` emits `ThresholdBreached`/`ThresholdRecovered`; thresholds are fixed at 14.4 / 6)
 - [x] Planned maintenance windows exclude checks from SLO math (`exclude_maintenance`, default true; cancelled silences only count until cancellation)
 - [x] Unit tests with synthetic data verify all formulas (`src/slo.rs` tests, `tests/slo_tests.rs`)
-- [ ] Integration test: 24h simulated run produces correct SLO dashboard values
+- [x] Integration test: 24h simulated run produces correct SLO dashboard values (`a_simulated_day_produces_the_expected_slo_values`: 1440 checks through the writer, outage, maintenance exclusion, ongoing degradation; availability, budget, burn 1h/6h, percentiles, loss and jitter checked against hand-computed values)
 
 ### Risks
 - High-frequency observations → SQLite write contention; consider batching or separate metrics DB

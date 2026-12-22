@@ -112,6 +112,45 @@ pub struct SloReport {
     pub status: &'static str,
     pub availability: Option<f64>,
     pub error_budget: Option<ErrorBudget>,
+    /// Latency of the successful checks counted in the window (`None` without samples).
+    pub latency_ms: Option<LatencyPercentiles>,
+    /// Mean packet loss (%) of the counted checks that measured it (ICMP bursts).
+    pub packet_loss_pct: Option<f64>,
+    /// Mean jitter (ms) of the counted checks that measured it (ICMP bursts).
+    pub jitter_ms: Option<f64>,
+}
+
+/// Percentiles of raw latency samples (linear interpolation between closest ranks,
+/// like SQL `percentile_cont`), never averages of percentiles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LatencyPercentiles {
+    pub samples: u64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+}
+
+/// `percentile_cont` over `sorted` (ascending) for `p` in 0..=100.
+pub fn percentile_cont(sorted: &[f64], p: f64) -> Option<f64> {
+    let last = sorted.len().checked_sub(1)?;
+    let rank = (p.clamp(0.0, 100.0) / 100.0) * last as f64;
+    let (lower, upper) = (rank.floor() as usize, rank.ceil() as usize);
+    let fraction = rank - lower as f64;
+    Some(sorted[lower] + (sorted[upper] - sorted[lower]) * fraction)
+}
+
+fn latency_percentiles(mut values: Vec<f64>) -> Option<LatencyPercentiles> {
+    values.sort_by(f64::total_cmp);
+    Some(LatencyPercentiles {
+        samples: values.len() as u64,
+        p50: percentile_cont(&values, 50.0)?,
+        p95: percentile_cont(&values, 95.0)?,
+        p99: percentile_cont(&values, 99.0)?,
+    })
+}
+
+fn mean(values: &[f64]) -> Option<f64> {
+    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
 /// Parameters for [`compute_slo`].
@@ -131,9 +170,18 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
 
     // Coarse date-prefix filter in SQL; exact filtering happens below on parsed timestamps.
     let day_floor = (start - Duration::days(1)).format("%Y-%m-%d").to_string();
-    let rows: Vec<(String, String, bool, String)> = sqlx::query_as(
-        "SELECT entity_type, observed_at, success, protocol FROM check_results \
-         WHERE entity_id = ? AND observed_at >= ?",
+    type Row = (
+        String,
+        String,
+        bool,
+        String,
+        Option<i64>,
+        Option<f64>,
+        Option<f64>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT entity_type, observed_at, success, protocol, latency_ms, packet_loss_pct, \
+         jitter_ms FROM check_results WHERE entity_id = ? AND observed_at >= ?",
     )
     .bind(q.entity_id)
     .bind(&day_floor)
@@ -149,7 +197,8 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
     };
 
     let (mut total, mut ok, mut excluded) = (0u64, 0u64, 0u64);
-    for (entity_type, observed_at, success, protocol) in rows {
+    let (mut latencies, mut losses, mut jitters) = (Vec::new(), Vec::new(), Vec::new());
+    for (entity_type, observed_at, success, protocol, latency_ms, loss, jitter) in rows {
         if q.protocol.is_some_and(|p| p != protocol) {
             continue;
         }
@@ -171,7 +220,12 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         total += 1;
         if success {
             ok += 1;
+            if let Some(ms) = latency_ms {
+                latencies.push(ms as f64);
+            }
         }
+        losses.extend(loss);
+        jitters.extend(jitter);
     }
 
     let avail = availability(ok, total);
@@ -186,6 +240,9 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         status: if total == 0 { "no_data" } else { "ok" },
         availability: avail,
         error_budget: budget,
+        latency_ms: latency_percentiles(latencies),
+        packet_loss_pct: mean(&losses),
+        jitter_ms: mean(&jitters),
     })
 }
 
@@ -407,6 +464,16 @@ mod tests {
         // 1.44% failures against a 0.1% allowance = 14.4x
         let r = burn_rate(0.999, 1.0 - 0.0144).unwrap();
         assert!((r - 14.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn percentile_cont_interpolates_between_ranks() {
+        let v: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(percentile_cont(&v, 50.0), Some(50.5));
+        assert!((percentile_cont(&v, 95.0).unwrap() - 95.05).abs() < 1e-9);
+        assert!((percentile_cont(&v, 99.0).unwrap() - 99.01).abs() < 1e-9);
+        assert_eq!(percentile_cont(&[7.0], 99.0), Some(7.0));
+        assert_eq!(percentile_cont(&[], 50.0), None);
     }
 
     #[test]

@@ -96,7 +96,7 @@ pub async fn register_monitoring_jobs(
                     let entity_type = entity_type.clone();
                     let entity_type_str = entity_type_str.clone();
                     Box::pin(async move {
-                        let (res, proto, phase_timings) = match check.check_type {
+                        let (res, proto, phase_timings, quality) = match check.check_type {
                             SyntheticCheckType::Http | SyntheticCheckType::Https => {
                                 let url = if check.check_type == SyntheticCheckType::Https {
                                     format!("https://{}", check.target)
@@ -128,7 +128,7 @@ pub async fn register_monitoring_jobs(
                                             HttpPhaseTimings::default(),
                                         )
                                     });
-                                (res, proto_str.to_string(), Some(phases))
+                                (res, proto_str.to_string(), Some(phases), None)
                             }
                             SyntheticCheckType::Dns => {
                                 let timeout = check.timeout_ms.unwrap_or(5000);
@@ -144,7 +144,7 @@ pub async fn register_monitoring_jobs(
                                 .unwrap_or_else(|e| {
                                     validation_error_result(&check.target, "dns", timeout, e)
                                 });
-                                (res, "dns".to_string(), None)
+                                (res, "dns".to_string(), None, None)
                             }
                             SyntheticCheckType::Tcp => {
                                 let port = check.port.unwrap_or(80);
@@ -164,7 +164,7 @@ pub async fn register_monitoring_jobs(
                                         e,
                                     )
                                 });
-                                (res, "tcp".to_string(), None)
+                                (res, "tcp".to_string(), None, None)
                             }
                             SyntheticCheckType::Tls => {
                                 let port = check.port.unwrap_or(443);
@@ -188,7 +188,17 @@ pub async fn register_monitoring_jobs(
                                         e,
                                     )
                                 });
-                                (res, "tls".to_string(), None)
+                                (res, "tls".to_string(), None, None)
+                            }
+                            SyntheticCheckType::Icmp => {
+                                let count = check
+                                    .count
+                                    .unwrap_or(crate::config::DEFAULT_ICMP_COUNT)
+                                    .clamp(1, 20);
+                                let timeout = check.timeout_ms.unwrap_or(2000);
+                                let (res, quality) =
+                                    icmp_check(&policy, &check.target, count, timeout).await;
+                                (res, "icmp".to_string(), None, quality)
                             }
                         };
 
@@ -255,6 +265,8 @@ pub async fn register_monitoring_jobs(
                             consecutive_successes: transition.consecutive_successes,
                             last_state_change: transition.should_emit_event,
                             previous_state: transition.previous_state,
+                            packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
+                            jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
                             observed_at: res.observed_at,
                             created_at: Utc::now(),
                         };
@@ -377,6 +389,8 @@ pub async fn register_monitoring_jobs(
                         consecutive_successes: transition.consecutive_successes,
                         last_state_change: transition.should_emit_event,
                         previous_state: transition.previous_state,
+                        packet_loss_pct: None,
+                        jitter_ms: None,
                         observed_at: res.observed_at,
                         created_at: Utc::now(),
                     };
@@ -621,4 +635,48 @@ async fn upsert_device(
     .await?;
 
     Ok(())
+}
+
+/// Runs an `icmp` synthetic check: a burst of `count` echo requests to a target
+/// validated by the SSRF policy. Up while at least one reply arrives; the latency is
+/// the average RTT. Loss and jitter are returned for the check result row.
+async fn icmp_check(
+    policy: &SsrfPolicy,
+    target: &str,
+    count: u32,
+    timeout_ms: u64,
+) -> (
+    crate::monitoring::HealthCheckResult,
+    Option<crate::monitoring::icmp::PingQuality>,
+) {
+    match crate::monitoring::icmp::ping_quality(Some(policy), target, count, timeout_ms).await {
+        Ok(quality) => {
+            let now = Utc::now();
+            let success = quality.received > 0;
+            let result = crate::monitoring::HealthCheckResult {
+                target: target.to_string(),
+                protocol: "icmp".to_string(),
+                timestamp: now,
+                success,
+                latency_ms: quality
+                    .rtt_avg_ms
+                    .filter(|_| success)
+                    .map(|ms| ms.round().max(0.0) as u128),
+                error: (!success).then(|| {
+                    format!(
+                        "no reply to {} echo requests (100% packet loss)",
+                        quality.sent
+                    )
+                }),
+                observed_at: now,
+                timeout_ms,
+                evidence: format!(
+                    "icmp_burst sent={} received={}",
+                    quality.sent, quality.received
+                ),
+            };
+            (result, Some(quality))
+        }
+        Err(e) => (validation_error_result(target, "icmp", timeout_ms, e), None),
+    }
 }

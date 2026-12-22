@@ -143,6 +143,7 @@ fn create_test_config_with_checks() -> Config {
                 check_expiry_days: None,
                 verify_hostname: None,
                 enabled: true,
+                count: None,
             },
             SyntheticCheck {
                 id: "test-tcp-success".to_string(),
@@ -158,6 +159,7 @@ fn create_test_config_with_checks() -> Config {
                 check_expiry_days: None,
                 verify_hostname: None,
                 enabled: true,
+                count: None,
             },
         ],
     };
@@ -371,6 +373,8 @@ async fn test_writer_actor_persists_check_results_and_events() {
         consecutive_successes: 1,
         last_state_change: true,
         previous_state: Some(false),
+        packet_loss_pct: None,
+        jitter_ms: None,
         observed_at: chrono::Utc::now(),
         created_at: chrono::Utc::now(),
     };
@@ -462,6 +466,8 @@ async fn test_retention_pruning_removes_old_rows_only() {
             consecutive_successes: 1,
             last_state_change: true,
             previous_state: Some(false),
+            packet_loss_pct: None,
+            jitter_ms: None,
             observed_at: old_time,
             created_at: old_time,
         };
@@ -486,6 +492,8 @@ async fn test_retention_pruning_removes_old_rows_only() {
             consecutive_successes: 1,
             last_state_change: true,
             previous_state: Some(false),
+            packet_loss_pct: None,
+            jitter_ms: None,
             observed_at: now,
             created_at: now,
         };
@@ -758,6 +766,8 @@ async fn test_api_reads_checks_paginated() {
             consecutive_successes: 1,
             last_state_change: true,
             previous_state: Some(false),
+            packet_loss_pct: None,
+            jitter_ms: None,
             observed_at: chrono::Utc::now(),
             created_at: chrono::Utc::now(),
         };
@@ -956,4 +966,80 @@ async fn test_api_negative_cases() {
         .as_str()
         .unwrap()
         .contains("limit must be between 1 and 500"));
+}
+
+#[tokio::test]
+async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(
+        Storage::connect(dir.path().join("test.sqlite").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let mut config = create_test_config_with_checks();
+    config.synthetic_checks.interval = Some(30);
+    config.synthetic_checks.checks = vec![SyntheticCheck {
+        id: "loopback-icmp".to_string(),
+        name: "Loopback ICMP".to_string(),
+        check_type: SyntheticCheckType::Icmp,
+        target: "127.0.0.1".to_string(),
+        port: None,
+        timeout_ms: Some(1000),
+        expected_status: None,
+        expected_body: None,
+        headers: None,
+        record_type: None,
+        check_expiry_days: None,
+        verify_hostname: None,
+        enabled: true,
+        count: Some(3),
+    }];
+    let event_bus = Arc::new(netwatch::events::EventBus::new());
+    let (writer, check_result_tx) =
+        netwatch::storage::CheckResultWriter::new(storage.pool.clone(), 100);
+    let writer_handle = tokio::spawn(writer.run());
+    let mut scheduler = netwatch::scheduler::Scheduler::new(2);
+    let ssrf_state = Arc::new(SsrfState::new(config.ssrf.clone()).unwrap());
+    let ssrf_policy = Arc::new((*ssrf_state.policy()).clone());
+    netwatch::monitoring_jobs::register_monitoring_jobs(
+        &mut scheduler,
+        storage.clone(),
+        event_bus,
+        check_result_tx.clone(),
+        &config,
+        ssrf_policy,
+    )
+    .await
+    .unwrap();
+    let scheduler_handle = tokio::spawn(async move { scheduler.run().await });
+
+    // One burst of 3 echo requests 0.2 s apart (the first tick fires immediately).
+    let mut row = None;
+    for _ in 0..50 {
+        sleep(Duration::from_millis(100)).await;
+        row = sqlx::query(
+            "SELECT success, latency_ms, packet_loss_pct, jitter_ms, protocol \
+             FROM check_results WHERE entity_id = 'loopback-icmp'",
+        )
+        .fetch_optional(&storage.pool)
+        .await
+        .unwrap();
+        if row.is_some() {
+            break;
+        }
+    }
+    scheduler_handle.abort();
+    check_result_tx
+        .send(CheckResultMessage::Shutdown)
+        .await
+        .unwrap();
+    writer_handle.await.unwrap();
+
+    let row = row.expect("the icmp check ran and was stored");
+    assert_eq!(row.get::<String, _>("protocol"), "icmp");
+    assert!(row.get::<bool, _>("success"), "loopback answers ping");
+    assert_eq!(row.get::<Option<f64>, _>("packet_loss_pct"), Some(0.0));
+    assert!(row
+        .get::<Option<f64>, _>("jitter_ms")
+        .is_some_and(|j| j >= 0.0));
 }

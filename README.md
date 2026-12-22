@@ -91,7 +91,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
 | Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y calendarios semanales en UTC, alertas aplazadas persistentes, aviso de silencios olvidados; sin coincidencia por subred/etiqueta) | ✅ |
-| SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`); pérdida y jitter solo ad-hoc (`monitor ping --count`) | ⚠️ |
+| SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (dashboards vistos en Grafana 11.1.0 con datos reales el 2026-12-22; reglas no probadas en un Prometheus real) | ⚠️ |
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
@@ -139,7 +139,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 
 | # | Objetivo | Estado |
 |---|----------|--------|
-| 1 | Monitorización continua y SLA/SLO | Parcial (disponibilidad, percentiles, presupuesto, burn rate y alertas listos; faltan pérdida/jitter) |
+| 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, burn rate y alertas; test de un día simulado) |
 | 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
