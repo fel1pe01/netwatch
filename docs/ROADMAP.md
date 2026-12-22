@@ -478,7 +478,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Gaps Remaining
 - [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error; the older latency-based planner still has no intervals and its `confidence_level` config is unused)
-- [ ] Exponential fit alternative to linear regression
+- [x] Exponential fit alternative to linear regression — `fit_exponential` in `capacity_planning.rs`; chosen (`model: exponential`) only when it at least halves the squared error of the line; `tests/capacity_tests.rs::exponential_growth_uses_the_exponential_model` (projection within 10 %)
 - [~] SNMP utilization data: interface utilization trends done; CPU/memory are only stored as latest values (no history), so no CPU/memory trend
 
 ### Risks

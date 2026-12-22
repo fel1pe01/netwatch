@@ -713,25 +713,36 @@ Generate a capacity planning report. Requires authentication (Operator role mini
 }
 ```
 
-**Response (markdown):**
+**Response (markdown)** — real output for two synthetic 30-day series, one doubling weekly and one linear (trimmed):
 ```markdown
 # Capacity Planning Report
 
-## Summary
-- Generated: 2024-01-15T10:30:00Z
-- Analysis window: 30 days
+**Generated:** 2026-12-22 21:07:00 UTC
+**Analysis Period:** 30 days
+**Trends Analyzed:** 2
+**Critical Resources:** 0
+**Insufficient Data:** 2
 
-## Resources
-| Resource | Current Usage | Projected Saturation |
-|----------|---------------|----------------------|
-| cpu | 45% | 2024-06-15 |
-| memory | 62% | 2024-04-20 |
-| disk | 38% | 2025-01-10 |
+## All Trends
 
-## Recommendations
-- Monitor memory growth rate
-- Plan disk expansion by Q4 2024
+| Resource | Entity | Trend | R² | Samples | Capacity Source | Warning |
+|----------|--------|-------|-----|---------|-----------------|--------|
+| icmp_latency_ms | router-1 | exponential, x2 every 168.0 h | 1.000 | 29 | max_observed_proxy |  |
+| icmp_latency_ms | switch-1 | linear, 0.000046/s | 1.000 | 29 | max_observed_proxy |  |
 ```
+
+Resources with a time to saturation are also listed, most urgent first, under `## Critical Resources (Time to Saturation)`.
+
+**Response (json):** `{ generated_at, analysis_period_days, trends, critical_resources, insufficient_data, config_used }`. Each trend:
+
+| Field | Description |
+|-------|-------------|
+| `model` | Model used for `time_to_saturation`: `linear`, or `exponential` when the exponential fit at least halves the squared error of the line (so a linear series keeps `linear`) |
+| `slope`, `intercept`, `r_squared`, `std_error` | Linear regression over the window (x in seconds since `window_start`) |
+| `exponential` | Fit of `y = initial_value · e^(growth_rate · x)` on ln(y): `initial_value`, `growth_rate` (per second), `r_squared` (on the original values, comparable with the linear one), `sse`, `doubling_time_seconds`; `null` when a sample is not positive |
+| `time_to_saturation` | When the chosen model reaches `saturation_threshold` from `current_value`; `null` if it is not growing, is already above the threshold or the date is out of range |
+| `saturation_threshold`, `capacity_source` | `saturation_threshold_pct` of `nominal_capacity`, or of the maximum observed value (`max_observed_proxy`) |
+| `insufficient_data_warning` | Fewer than 10 samples, R² of the chosen model below 0.3, or unordered samples |
 
 **Request Fields:**
 | Field | Type | Default | Description |

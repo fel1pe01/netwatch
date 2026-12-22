@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{Duration, Utc};
-use netwatch::capacity_planning::{CapacityConfig, CapacityPlanner};
+use netwatch::capacity_planning::{CapacityConfig, CapacityPlanner, TrendModel};
 use netwatch::storage::Storage;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -109,7 +109,12 @@ async fn test_linear_regression_increasing_regular_intervals() -> Result<()> {
     let trend = &report.trends[0];
     assert!(trend.slope > 0.0); // Positive slope
     assert!(trend.r_squared > 0.95); // Strong linear fit
-                                     // Sample count may vary slightly due to window boundaries; accept 29-30
+    assert_eq!(
+        trend.model,
+        TrendModel::Linear,
+        "a line keeps the linear model"
+    );
+    // Sample count may vary slightly due to window boundaries; accept 29-30
     assert!(trend.sample_count >= 29 && trend.sample_count <= 30);
     assert_eq!(trend.capacity_source, "nominal_capacity");
     assert_eq!(trend.saturation_threshold, 800.0); // 80% of 1000ms
@@ -467,5 +472,89 @@ async fn test_multiple_protocols_separate_analysis() -> Result<()> {
     let protocols: Vec<String> = report.trends.iter().map(|t| t.protocol.clone()).collect();
     assert!(protocols.contains(&"icmp".to_string()));
     assert!(protocols.contains(&"http".to_string()));
+    Ok(())
+}
+
+fn planner_config(nominal_capacity: f64) -> CapacityConfig {
+    CapacityConfig {
+        min_samples: 10,
+        lookback_window_seconds: 30 * 24 * 3600,
+        saturation_threshold_pct: 80.0,
+        confidence_level: 0.95,
+        enabled: true,
+        nominal_capacity: Some(nominal_capacity),
+    }
+}
+
+/// Daily samples ending now, value = f(days since the first sample).
+async fn insert_daily(storage: &Storage, days: i64, f: impl Fn(f64) -> f64) {
+    ensure_device_exists(storage, "test-device").await;
+    let now = Utc::now();
+    for i in 0..days {
+        let obs = netwatch::storage::Observation {
+            id: Uuid::new_v4().to_string(),
+            device_id: "test-device".to_string(),
+            metric: "icmp_latency_ms".to_string(),
+            value: f(i as f64),
+            source: "test".to_string(),
+            confidence: "high".to_string(),
+            observed_at: now - Duration::days(days - 1 - i),
+            created_at: now,
+            updated_at: now,
+        };
+        storage.insert_observation(&obs).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn exponential_growth_uses_the_exponential_model() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let storage = setup_test_storage(&dir).await;
+    // Doubles every week: 10 → ~177 over 29 days; threshold 80 % of 1000.
+    let k = std::f64::consts::LN_2 / 7.0;
+    insert_daily(&storage, 30, |day| 10.0 * (k * day).exp()).await;
+
+    let report = CapacityPlanner::new(storage.clone(), planner_config(1000.0))
+        .analyze_capacity()
+        .await?;
+    let trend = &report.trends[0];
+    assert_eq!(trend.model, TrendModel::Exponential, "{trend:?}");
+    let fit = trend.exponential.as_ref().unwrap();
+    assert!(fit.r_squared > 0.999 && fit.r_squared > trend.r_squared);
+    let doubling_days = fit.doubling_time_seconds.unwrap() / 86400.0;
+    assert!((doubling_days - 7.0).abs() < 0.01, "{doubling_days}");
+
+    // Truth: 10·e^(k·t) = 800 at t = ln(80)/k days after the first sample.
+    let first = Utc::now() - Duration::days(29);
+    let expected = first + Duration::seconds((80f64.ln() / k * 86400.0) as i64);
+    let projected = trend.time_to_saturation.unwrap();
+    let horizon = (expected - Utc::now()).num_seconds() as f64;
+    let error = (projected - expected).num_seconds().abs() as f64;
+    assert!(
+        error < 0.1 * horizon,
+        "projected {projected}, expected {expected}"
+    );
+
+    // The linear model would have been far off on this series.
+    let linear =
+        Utc::now() + Duration::seconds(((800.0 - trend.current_value) / trend.slope) as i64);
+    assert!((linear - expected).num_seconds().abs() as f64 > 0.1 * horizon);
+    assert!(report.to_markdown().contains("exponential, x2 every"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tiny_slope_does_not_project_beyond_the_calendar() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let storage = setup_test_storage(&dir).await;
+    // Rises by a billionth per day: the old code panicked adding ~1e22 s to now.
+    insert_daily(&storage, 30, |day| 100.0 + day * 1e-9).await;
+
+    let report = CapacityPlanner::new(storage.clone(), planner_config(1e9))
+        .analyze_capacity()
+        .await?;
+    let trend = &report.trends[0];
+    assert!(trend.slope > 0.0, "{trend:?}");
+    assert_eq!(trend.time_to_saturation, None);
     Ok(())
 }

@@ -60,6 +60,98 @@ impl std::fmt::Display for ResourceType {
     }
 }
 
+/// The exponential model is used only when it at least halves the squared
+/// error of the linear one, so a linear series keeps the linear model.
+const EXPONENTIAL_SSE_RATIO: f64 = 0.5;
+
+/// Model used to project the time to saturation.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrendModel {
+    #[default]
+    Linear,
+    Exponential,
+}
+
+/// Exponential trend `y = initial_value · e^(growth_rate · x)`, with x in
+/// seconds since the window start.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExponentialFit {
+    /// Fitted value at the window start (`a`)
+    pub initial_value: f64,
+    /// Growth rate per second (`b`)
+    pub growth_rate: f64,
+    /// R² on the original values, comparable with the linear `r_squared`
+    pub r_squared: f64,
+    /// Sum of squared residuals on the original values
+    pub sse: f64,
+    /// `ln 2 / growth_rate`, when the series grows
+    pub doubling_time_seconds: Option<f64>,
+}
+
+/// Least-squares fit of `ln(y) = ln(a) + b·x`. `None` with fewer than three
+/// samples, a value that is not positive, identical x values or an overflow.
+pub fn fit_exponential(x: &[f64], y: &[f64]) -> Option<ExponentialFit> {
+    let n = x.len();
+    if n < 3 || n != y.len() || !y.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    let n_f = n as f64;
+    // Centred x keeps the sums small (x is up to millions of seconds).
+    let mean_x = x.iter().sum::<f64>() / n_f;
+    let ln_y: Vec<f64> = y.iter().map(|v| v.ln()).collect();
+    let mean_ln = ln_y.iter().sum::<f64>() / n_f;
+    let sxx: f64 = x.iter().map(|xi| (xi - mean_x).powi(2)).sum();
+    if sxx <= f64::EPSILON {
+        return None;
+    }
+    let sxy: f64 = x
+        .iter()
+        .zip(&ln_y)
+        .map(|(xi, li)| (xi - mean_x) * (li - mean_ln))
+        .sum();
+    let growth_rate = sxy / sxx;
+    let ln_a = mean_ln - growth_rate * mean_x;
+
+    let mut sse = 0.0;
+    for (xi, yi) in x.iter().zip(y) {
+        let predicted = (ln_a + growth_rate * xi).exp();
+        if !predicted.is_finite() {
+            return None;
+        }
+        sse += (yi - predicted).powi(2);
+    }
+    let initial_value = ln_a.exp();
+    if !initial_value.is_finite() || !sse.is_finite() {
+        return None;
+    }
+    let mean_y = y.iter().sum::<f64>() / n_f;
+    let ss_tot: f64 = y.iter().map(|yi| (yi - mean_y).powi(2)).sum();
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - sse / ss_tot
+    } else if sse < f64::EPSILON {
+        1.0
+    } else {
+        0.0
+    };
+    Some(ExponentialFit {
+        initial_value,
+        growth_rate,
+        r_squared,
+        sse,
+        doubling_time_seconds: (growth_rate > 0.0).then(|| std::f64::consts::LN_2 / growth_rate),
+    })
+}
+
+/// `from + seconds`; `None` unless `seconds` is positive and finite and the
+/// result is a representable date (a tiny slope projects far beyond it).
+fn projected_at(from: DateTime<Utc>, seconds: f64) -> Option<DateTime<Utc>> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    from.checked_add_signed(Duration::try_seconds(seconds as i64)?)
+}
+
 /// Capacity trend analysis result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrendAnalysis {
@@ -68,12 +160,18 @@ pub struct TrendAnalysis {
     pub entity_id: String,
     pub metric: String,
     pub protocol: String,
+    /// Model used for `time_to_saturation`
+    #[serde(default)]
+    pub model: TrendModel,
     /// Linear regression slope (rate of change per second)
     pub slope: f64,
     /// Linear regression intercept
     pub intercept: f64,
-    /// Coefficient of determination (R²)
+    /// Coefficient of determination (R²) of the linear regression
     pub r_squared: f64,
+    /// Exponential fit, when every sample is positive
+    #[serde(default)]
+    pub exponential: Option<ExponentialFit>,
     /// Standard error of the estimate
     pub std_error: f64,
     /// Number of samples used
@@ -96,6 +194,27 @@ pub struct TrendAnalysis {
     pub insufficient_data_warning: bool,
     /// Source of capacity reference: "nominal_capacity" or "max_observed_proxy"
     pub capacity_source: String,
+}
+
+impl TrendAnalysis {
+    /// R² of the model used for the projection.
+    pub fn model_r_squared(&self) -> f64 {
+        match (self.model, &self.exponential) {
+            (TrendModel::Exponential, Some(fit)) => fit.r_squared,
+            _ => self.r_squared,
+        }
+    }
+
+    /// Growth of the model used: slope per second, or doubling time.
+    pub fn trend_summary(&self) -> String {
+        match (self.model, &self.exponential) {
+            (TrendModel::Exponential, Some(fit)) => match fit.doubling_time_seconds {
+                Some(seconds) => format!("exponential, x2 every {:.1} h", seconds / 3600.0),
+                None => "exponential".to_string(),
+            },
+            _ => format!("linear, {:.6}/s", self.slope),
+        }
+    }
 }
 
 /// Capacity planning report
@@ -369,20 +488,37 @@ impl CapacityPlanner {
                 )
             };
 
-        // Calculate time to saturation if slope > 0 and current_value < threshold
-        let time_to_saturation = if slope > 0.0 && current_value < saturation_threshold {
-            let seconds_to_saturation = (saturation_threshold - current_value) / slope;
-            if seconds_to_saturation > 0.0 {
-                Some(window_end + Duration::seconds(seconds_to_saturation as i64))
-            } else {
-                None
+        // Exponential model only when it clearly fits better than the line.
+        let exponential = fit_exponential(&x, &y);
+        let model = match &exponential {
+            Some(fit) if fit.growth_rate > 0.0 && fit.sse < EXPONENTIAL_SSE_RATIO * ss_res => {
+                TrendModel::Exponential
             }
-        } else {
+            _ => TrendModel::Linear,
+        };
+
+        // Time to saturation from the current value, with the chosen model
+        let time_to_saturation = if current_value >= saturation_threshold {
             None
+        } else {
+            match (model, &exponential) {
+                (TrendModel::Exponential, Some(fit)) if current_value > 0.0 => projected_at(
+                    window_end,
+                    (saturation_threshold / current_value).ln() / fit.growth_rate,
+                ),
+                _ if slope > 0.0 => {
+                    projected_at(window_end, (saturation_threshold - current_value) / slope)
+                }
+                _ => None,
+            }
+        };
+        let model_r_squared = match (model, &exponential) {
+            (TrendModel::Exponential, Some(fit)) => fit.r_squared,
+            _ => r_squared,
         };
 
         // Determine if data is sufficient for reliable projection
-        let insufficient_data_warning = n < 10 || r_squared < 0.3 || !is_ordered;
+        let insufficient_data_warning = n < 10 || model_r_squared < 0.3 || !is_ordered;
 
         // Determine resource type from metric
         let resource_type = if metric.contains("latency") {
@@ -397,9 +533,11 @@ impl CapacityPlanner {
             entity_id: entity_id.to_string(),
             metric: metric.to_string(),
             protocol: protocol.to_string(),
+            model,
             slope,
             intercept,
             r_squared,
+            exponential,
             std_error,
             sample_count: n,
             window_start,
@@ -440,21 +578,22 @@ impl CapacityReport {
 
         if !self.critical_resources.is_empty() {
             md.push_str("## Critical Resources (Time to Saturation)\n\n");
-            md.push_str("| Resource | Entity | Current Value | Saturation Threshold | Capacity Source | Time to Saturation | R² |\n");
-            md.push_str("|----------|--------|---------------|---------------------|-----------------|-------------------|----|\n");
+            md.push_str("| Resource | Entity | Current Value | Saturation Threshold | Capacity Source | Time to Saturation | Model | R² |\n");
+            md.push_str("|----------|--------|---------------|---------------------|-----------------|-------------------|-------|----|\n");
             for trend in &self.critical_resources {
                 let time_to_sat = trend.time_to_saturation.map_or("N/A".to_string(), |t| {
                     t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
                 });
                 md.push_str(&format!(
-                    "| {} | {} | {:.2} | {:.2} | {} | {} | {:.3} |\n",
+                    "| {} | {} | {:.2} | {:.2} | {} | {} | {} | {:.3} |\n",
                     trend.metric,
                     trend.entity_id,
                     trend.current_value,
                     trend.saturation_threshold,
                     trend.capacity_source,
                     time_to_sat,
-                    trend.r_squared
+                    trend.trend_summary(),
+                    trend.model_r_squared()
                 ));
             }
             md.push('\n');
@@ -463,7 +602,7 @@ impl CapacityReport {
         if !self.trends.is_empty() {
             md.push_str("## All Trends\n\n");
             md.push_str(
-                "| Resource | Entity | Slope | R² | Samples | Capacity Source | Warning |\n",
+                "| Resource | Entity | Trend | R² | Samples | Capacity Source | Warning |\n",
             );
             md.push_str(
                 "|----------|--------|-------|-----|---------|-----------------|--------|\n",
@@ -475,11 +614,11 @@ impl CapacityReport {
                     ""
                 };
                 md.push_str(&format!(
-                    "| {} | {} | {:.6} | {:.3} | {} | {} | {} |\n",
+                    "| {} | {} | {} | {:.3} | {} | {} | {} |\n",
                     trend.metric,
                     trend.entity_id,
-                    trend.slope,
-                    trend.r_squared,
+                    trend.trend_summary(),
+                    trend.model_r_squared(),
                     trend.sample_count,
                     trend.capacity_source,
                     warning
@@ -523,7 +662,7 @@ impl CapacityReport {
         md.push_str(&format!("- **Enabled:** {}\n", self.config_used.enabled));
 
         md.push_str("\n---\n");
-        md.push_str("*This report is generated automatically. Projections are based on linear regression and should be validated with domain expertise.*\n");
+        md.push_str("*This report is generated automatically. Projections are based on linear regression, or on an exponential fit when it at least halves the squared error of the line, and should be validated with domain expertise.*\n");
         md.push_str("*Note: When nominal capacity is not configured, saturation threshold is calculated as a percentage of the maximum observed value, which may underestimate true capacity.*\n");
 
         md
@@ -534,5 +673,41 @@ impl CapacityReport {
     /// Generate JSON report
     pub fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_exponential_recovers_rate_and_doubling_time() {
+        let rate = 1e-5;
+        let x: Vec<f64> = (0..50).map(|i| f64::from(i) * 3600.0).collect();
+        let y: Vec<f64> = x.iter().map(|xi| 20.0 * (rate * xi).exp()).collect();
+        let fit = fit_exponential(&x, &y).unwrap();
+        assert!((fit.growth_rate - rate).abs() < 1e-12, "{fit:?}");
+        assert!((fit.initial_value - 20.0).abs() < 1e-6, "{fit:?}");
+        assert!(fit.r_squared > 0.999_999, "{fit:?}");
+        let doubling = fit.doubling_time_seconds.unwrap();
+        assert!((doubling - std::f64::consts::LN_2 / rate).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fit_exponential_needs_positive_values_and_distinct_times() {
+        assert!(fit_exponential(&[0.0, 1.0, 2.0], &[1.0, 0.0, 2.0]).is_none());
+        assert!(fit_exponential(&[0.0, 1.0, 2.0], &[1.0, -1.0, 2.0]).is_none());
+        assert!(fit_exponential(&[5.0, 5.0, 5.0], &[1.0, 2.0, 3.0]).is_none());
+        assert!(fit_exponential(&[0.0, 1.0], &[1.0, 2.0]).is_none());
+    }
+
+    #[test]
+    fn projections_beyond_the_calendar_are_none() {
+        let now = Utc::now();
+        assert!(projected_at(now, 3600.0).is_some());
+        assert!(projected_at(now, 1e15).is_none());
+        assert!(projected_at(now, f64::INFINITY).is_none());
+        assert!(projected_at(now, -1.0).is_none());
+        assert!(projected_at(now, f64::NAN).is_none());
     }
 }
