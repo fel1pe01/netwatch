@@ -370,7 +370,14 @@ async fn main() -> Result<()> {
         }
         Some(NetwatchCommand::Capacity { kind }) => match kind {
             CapacityKind::Report { format } => {
-                let storage = Storage::connect(&Config::default().storage.path).await?;
+                // Same database as `serve` with this config; never create an empty one.
+                if !std::path::Path::new(&config.storage.path).exists() {
+                    anyhow::bail!(
+                        "database not found at {} (use --config or NETWATCH_STORAGE_PATH)",
+                        config.storage.path
+                    );
+                }
+                let storage = Storage::connect(&config.storage.path).await?;
                 let config = CapacityConfig::default();
                 let mut planner = CapacityPlanner::new(Arc::new(storage), config);
                 let report = planner.analyze_capacity().await?;
@@ -533,7 +540,7 @@ async fn main() -> Result<()> {
     });
 
     // Persist every bus event in events_v2 (history for /api/v1/events and incident reports)
-    let _event_recorder_handle = tokio::spawn(netwatch::event_recorder::run(
+    let event_recorder_handle = tokio::spawn(netwatch::event_recorder::run(
         event_bus.subscribe(),
         check_result_tx.clone(),
     ));
@@ -783,24 +790,6 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Set up graceful shutdown
-    let check_result_tx_shutdown = check_result_tx.clone();
-    let bot_shutdown_signal = bot_shutdown.clone();
-    let shutdown_signal = async move {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-        tracing::info!("Shutdown signal received");
-        // Signal check result writer to shutdown
-        let _ = check_result_tx_shutdown
-            .send(CheckResultMessage::Shutdown)
-            .await;
-        // Cancel Telegram bot
-        bot_shutdown_signal.cancel();
-        // Give scheduler time to finish current jobs
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    };
-
     // Initialize auth state
     let auth_state = Arc::new(AuthState::new(config.auth.clone()));
 
@@ -850,20 +839,71 @@ async fn main() -> Result<()> {
         result = serve(listener, app.into_make_service()) => {
             result?;
         }
-        _ = shutdown_signal => {
-            tracing::info!("Shutting down gracefully...");
+        _ = shutdown_requested() => {
+            tracing::info!("Shutdown signal received; shutting down gracefully...");
         }
     }
 
-    // Shutdown scheduler
+    // Stop producing new work first, then let the writer drain what is queued.
     scheduler_handle.abort();
+    bot_shutdown.cancel();
+    // Jobs already running get a moment to hand their results to the writer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     incident_engine_handle.abort();
-    // Wait for check result writer to finish
-    let _ = check_result_writer_handle.await;
+    event_recorder_handle.abort();
+    // The writer processes everything sent before Shutdown (FIFO) and exits. Bounded
+    // wait: if SQLite is unavailable the writer keeps retrying and would never finish.
+    let flush = async {
+        let _ = check_result_tx.send(CheckResultMessage::Shutdown).await;
+        let _ = check_result_writer_handle.await;
+    };
+    if tokio::time::timeout(WRITER_FLUSH_TIMEOUT, flush)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "Storage writer did not finish within {} s; queued writes are lost",
+            WRITER_FLUSH_TIMEOUT.as_secs()
+        );
+    }
     // Wait for Telegram bot to finish (with timeout)
     if let Some(handle) = telegram_bot_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
     }
 
     Ok(())
+}
+
+/// Upper bound for flushing queued writes at shutdown (Docker's default stop grace
+/// period is 10 s before SIGKILL).
+const WRITER_FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Resolves on Ctrl+C (SIGINT) or SIGTERM. `docker stop` and systemd send SIGTERM:
+/// without it the process was killed after the grace period without flushing the
+/// writer queue.
+async fn shutdown_requested() {
+    let interrupt = async {
+        if let Err(e) = signal::ctrl_c().await {
+            tracing::error!("Failed to listen for Ctrl+C: {}", e);
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("Failed to listen for SIGTERM: {}", e);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
 }

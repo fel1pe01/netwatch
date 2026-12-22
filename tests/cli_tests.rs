@@ -259,3 +259,149 @@ fn cli_serve_refuses_empty_auth_token() {
         .failure()
         .stderr(predicates::str::contains("empty token"));
 }
+
+/// Example config with the database at `db` (the file's own path, not the cwd's).
+fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path::PathBuf {
+    let example = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml"),
+    )
+    .unwrap();
+    let yaml = example.replacen(
+        "path: \"netwatch.sqlite\"",
+        &format!("path: \"{}\"", db.display()),
+        1,
+    );
+    assert_ne!(
+        yaml, example,
+        "storage path line not found in config.example.yaml"
+    );
+    let config = dir.join("netwatch.yaml");
+    std::fs::write(&config, yaml).unwrap();
+    config
+}
+
+#[test]
+fn cli_capacity_report_reads_the_database_of_the_config() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let db = work.path().join("custom.sqlite");
+    let config = config_with_storage(work.path(), &db);
+
+    // Missing database: an explicit error instead of an empty report from a new file.
+    Command::cargo_bin("netwatch")
+        .unwrap()
+        .current_dir(cwd.path())
+        .args(["--config", config.to_str().unwrap(), "capacity", "report"])
+        .args(["--format", "json"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("database not found"));
+
+    // 12 daily samples of a check stored by `serve` in the configured database.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let storage = netwatch::storage::Storage::connect(db.to_str().unwrap())
+            .await
+            .unwrap();
+        for day in 0..12i64 {
+            let at = chrono::Utc::now() - chrono::Duration::days(12 - day);
+            sqlx::query(
+                "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, \
+                 success, latency_ms, consecutive_failures, consecutive_successes, \
+                 last_state_change, observed_at, created_at) \
+                 VALUES (?, 'web', 'Service', 'web:443', 'http', 1, ?, 0, 1, 0, ?, ?)",
+            )
+            .bind(format!("cr-{day}"))
+            .bind(100 + day * 10)
+            .bind(at.to_rfc3339())
+            .bind(at.to_rfc3339())
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        }
+    });
+
+    let output = Command::cargo_bin("netwatch")
+        .unwrap()
+        .current_dir(cwd.path())
+        .env_remove("NETWATCH_STORAGE_PATH")
+        .args(["--config", config.to_str().unwrap(), "capacity", "report"])
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let trends = report["trends"].as_array().unwrap();
+    assert_eq!(trends.len(), 1, "{report}");
+    assert_eq!(trends[0]["entity_id"], "web");
+    assert!(
+        !cwd.path().join("netwatch.sqlite").exists(),
+        "must not create a database in the working directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_exits_cleanly_on_sigterm() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let work = tempfile::tempdir().unwrap();
+    let config = config_with_storage(work.path(), &work.path().join("db.sqlite"));
+    let port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+        .arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NETWATCH_LOG_LEVEL", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut healthy = false;
+    while Instant::now() < deadline && !healthy {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("netwatch exited early with {status}");
+        }
+        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut body = String::new();
+            let _ = stream.read_to_string(&mut body);
+            healthy = body.contains("200 OK");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(healthy, "netwatch did not become healthy");
+
+    // What `docker stop` and systemd send. It used to kill the process (only
+    // Ctrl+C was handled), losing the writer queue.
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("netwatch did not stop within 15 s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "expected a clean exit, got {status}");
+}
