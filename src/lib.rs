@@ -21,6 +21,8 @@ mod config_file_test;
 pub mod discovery;
 #[path = "drift.rs"]
 pub mod drift;
+#[path = "event_recorder.rs"]
+pub mod event_recorder;
 #[path = "events.rs"]
 pub mod events;
 #[path = "incident_report.rs"]

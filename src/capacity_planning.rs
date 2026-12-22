@@ -155,8 +155,8 @@ impl CapacityPlanner {
         let window_end = Utc::now();
         let window_start = window_end - Duration::seconds(self.config.lookback_window_seconds);
 
-        // Get all unique device/metric combinations from observations
-        let resource_ids = self.get_resource_ids().await?;
+        // Get all unique device/metric combinations observed inside the window
+        let resource_ids = self.get_resource_ids(window_start).await?;
 
         let mut trends = Vec::new();
         let mut insufficient_data = Vec::new();
@@ -252,14 +252,16 @@ impl CapacityPlanner {
         })
     }
 
-    /// Get all unique resource IDs (entity_id:metric:protocol) from observations
-    async fn get_resource_ids(&self) -> Result<Vec<String>> {
+    /// Get all unique resource IDs (entity_id:metric:protocol) observed since `since`
+    /// (stored observations and check results, through the `metric_observations` view).
+    /// Bound as RFC 3339 like `observed_at`: `datetime('now')` has another format and
+    /// string comparison against it matched rows outside the window.
+    async fn get_resource_ids(&self, since: DateTime<Utc>) -> Result<Vec<String>> {
+        let since = since.to_rfc3339();
         let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT device_id, metric FROM observations
-            WHERE observed_at >= datetime('now', '-30 days')
-            "#,
+            "SELECT DISTINCT device_id, metric FROM metric_observations WHERE observed_at >= ?",
         )
+        .bind(since)
         .fetch_all(&self.storage.pool)
         .await?;
 

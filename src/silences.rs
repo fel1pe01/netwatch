@@ -392,15 +392,10 @@ impl SilenceStore {
         Ok(())
     }
 
-    /// Drops deferred events of an entity whose condition has cleared.
-    pub async fn discard_deferred(
-        &self,
-        entity_id: &str,
-        entity_type: &str,
-    ) -> Result<(), SilenceError> {
-        sqlx::query("DELETE FROM deferred_alerts WHERE entity_id = ? AND entity_type = ?")
-            .bind(entity_id)
-            .bind(entity_type)
+    /// Drops the deferred firing event with this dedup key: its condition has cleared.
+    pub async fn discard_deferred(&self, dedup_key: &str) -> Result<(), SilenceError> {
+        sqlx::query("DELETE FROM deferred_alerts WHERE dedup_key = ?")
+            .bind(dedup_key)
             .execute(&self.pool)
             .await?;
         Ok(())

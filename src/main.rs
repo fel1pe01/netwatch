@@ -532,6 +532,12 @@ async fn main() -> Result<()> {
         check_result_writer.run().await;
     });
 
+    // Persist every bus event in events_v2 (history for /api/v1/events and incident reports)
+    let _event_recorder_handle = tokio::spawn(netwatch::event_recorder::run(
+        event_bus.subscribe(),
+        check_result_tx.clone(),
+    ));
+
     // Register health check jobs from config
     register_monitoring_jobs(
         &mut scheduler,

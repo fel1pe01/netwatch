@@ -26,7 +26,9 @@ impl Storage {
     pub async fn connect_with_options(path: &str, busy_timeout_ms: u32) -> Result<Self> {
         let file = PathBuf::from(path);
         if !file.exists() {
-            std::fs::create_dir_all(file.parent().unwrap()).with_context(|| "create data dir")?;
+            if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).with_context(|| "create data dir")?;
+            }
         }
         let opts = SqliteConnectOptions::new()
             .filename(path)
@@ -118,7 +120,7 @@ impl Storage {
         limit: Option<i64>,
     ) -> Result<Vec<Observation>> {
         let mut query = String::from(
-            "SELECT * FROM observations WHERE device_id = ? AND metric = ? AND observed_at >= ?",
+            "SELECT * FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?",
         );
         let mut args: Vec<String> = vec![
             device_id.to_string(),
@@ -155,7 +157,7 @@ impl Storage {
     ) -> Result<Vec<f64>> {
         let metric = format!("{}_latency_ms", protocol);
         let mut query = String::from(
-            "SELECT value FROM observations WHERE device_id = ? AND metric = ? AND observed_at >= ? AND value > 0"
+            "SELECT value FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ? AND value > 0"
         );
         let mut args: Vec<String> = vec![device_id.to_string(), metric, since.to_rfc3339()];
 
@@ -183,7 +185,7 @@ impl Storage {
     ) -> Result<Vec<Observation>> {
         let metric = format!("{}_latency_ms", protocol);
         let mut query = String::from(
-            "SELECT id, device_id, metric, value, source, confidence, observed_at, created_at, updated_at FROM observations WHERE device_id = ? AND metric = ? AND observed_at >= ? AND value > 0"
+            "SELECT id, device_id, metric, value, source, confidence, observed_at, created_at, updated_at FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ? AND value > 0"
         );
         let mut args: Vec<String> = vec![device_id.to_string(), metric, since.to_rfc3339()];
 
@@ -198,8 +200,7 @@ impl Storage {
             q = q.bind(arg);
         }
         let rows = q.fetch_all(&self.pool).await?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|r| {
                 ObservationRow {
                     id: r.get("id"),
@@ -213,9 +214,8 @@ impl Storage {
                     updated_at: r.get("updated_at"),
                 }
                 .into_observation()
-                .unwrap()
             })
-            .collect())
+            .collect()
     }
 
     /// Compute percentile from observations (uses SQLite's percentile approximation via ORDER BY + LIMIT)
@@ -234,7 +234,7 @@ impl Storage {
             return Ok(None);
         }
         let mut sorted = values;
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sorted.sort_by(|a, b| a.total_cmp(b));
         let idx = ((percentile / 100.0) * (sorted.len() - 1) as f64).round() as usize;
         Ok(Some(sorted[idx.min(sorted.len() - 1)]))
     }
@@ -249,7 +249,7 @@ impl Storage {
     ) -> Result<AvailabilityStats> {
         let metric = format!("{}_latency_ms", protocol);
         let mut query = String::from(
-            "SELECT COUNT(*) as total, SUM(CASE WHEN value > 0 THEN 1 ELSE 0 END) as successful FROM observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
+            "SELECT COUNT(*) as total, SUM(CASE WHEN value > 0 THEN 1 ELSE 0 END) as successful FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
         );
         let mut args: Vec<String> = vec![device_id.to_string(), metric, since.to_rfc3339()];
 
@@ -263,8 +263,9 @@ impl Storage {
             q = q.bind(arg);
         }
         let row = q.fetch_one(&self.pool).await?;
-        let total: i64 = row.get("total");
-        let successful: i64 = row.get("successful");
+        let total: i64 = row.try_get("total")?;
+        // SUM() over no rows is NULL
+        let successful: i64 = row.try_get::<Option<i64>, _>("successful")?.unwrap_or(0);
 
         Ok(AvailabilityStats {
             total_checks: total as u64,
@@ -286,7 +287,7 @@ impl Storage {
         until: Option<DateTime<Utc>>,
     ) -> Result<u64> {
         let mut query = String::from(
-            "SELECT COUNT(*) as count FROM observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
+            "SELECT COUNT(*) as count FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
         );
         let mut args: Vec<String> = vec![
             device_id.to_string(),
@@ -448,6 +449,67 @@ pub enum CheckResultMessage {
     Shutdown,
 }
 
+impl CheckResultMessage {
+    /// Short name for logs.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            CheckResultMessage::WriteCheckResult(_) => "check result",
+            CheckResultMessage::WriteEvent(_) => "event",
+            CheckResultMessage::UpsertInterface(_) => "interface",
+            CheckResultMessage::UpsertRoute(_) => "route",
+            CheckResultMessage::Shutdown => "shutdown",
+        }
+    }
+}
+
+const WRITE_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const WRITE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+
+/// Writes retried because SQLite was unavailable (locked, full, read-only...).
+pub static STORAGE_WRITE_RETRIES_TOTAL: once_cell::sync::Lazy<prometheus::IntCounter> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter!(
+            "netwatch_storage_write_retries_total",
+            "Writes retried by the single writer because SQLite was unavailable"
+        )
+        .expect("failed to create counter")
+    });
+
+/// Writes dropped after a permanent error (constraint violation, malformed row).
+pub static STORAGE_WRITE_FAILURES_TOTAL: once_cell::sync::Lazy<prometheus::IntCounter> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter!(
+            "netwatch_storage_write_failures_total",
+            "Writes dropped by the single writer after a permanent error"
+        )
+        .expect("failed to create counter")
+    });
+
+/// SQLite failures that end once the database is usable again: busy/locked by
+/// another connection or process, read-only, I/O error, disk full, cannot open,
+/// or the connection pool timing out. Codes are SQLite primary result codes.
+pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
+    const BUSY: i32 = 5;
+    const LOCKED: i32 = 6;
+    const READONLY: i32 = 8;
+    const IOERR: i32 = 10;
+    const FULL: i32 = 13;
+    const CANTOPEN: i32 = 14;
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::PoolTimedOut) | Some(sqlx::Error::Io(_)) => true,
+        Some(sqlx::Error::Database(db)) => db
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| {
+                matches!(
+                    code & 0xff,
+                    BUSY | LOCKED | READONLY | IOERR | FULL | CANTOPEN
+                )
+            }),
+        _ => false,
+    }
+}
+
 /// Check result writer actor - single writer for check_results and events_v2 tables
 pub struct CheckResultWriter {
     pool: SqlitePool,
@@ -463,30 +525,61 @@ impl CheckResultWriter {
 
     pub async fn run(mut self) {
         while let Some(msg) = self.rx.recv().await {
-            match msg {
-                CheckResultMessage::WriteCheckResult(cr) => {
-                    if let Err(e) = self.write_check_result(&cr).await {
-                        tracing::error!("Failed to write check result: {}", e);
+            if matches!(msg, CheckResultMessage::Shutdown) {
+                tracing::info!("CheckResultWriter shutting down");
+                break;
+            }
+            self.write_with_retry(&msg).await;
+        }
+    }
+
+    async fn write_once(&self, msg: &CheckResultMessage) -> Result<()> {
+        match msg {
+            CheckResultMessage::WriteCheckResult(cr) => self.write_check_result(cr).await,
+            CheckResultMessage::WriteEvent(ev) => self.write_event(ev).await,
+            CheckResultMessage::UpsertInterface(m) => self.upsert_interface(m).await,
+            CheckResultMessage::UpsertRoute(m) => self.upsert_route(m).await,
+            CheckResultMessage::Shutdown => Ok(()),
+        }
+    }
+
+    /// Writes one message, retrying while the database is unavailable instead of
+    /// dropping it. Meanwhile the bounded channel fills up and producers wait in
+    /// `send().await`, so the scheduler slows down until SQLite is back (no data
+    /// loss). Permanent errors (constraints, malformed rows) are logged and dropped.
+    async fn write_with_retry(&self, msg: &CheckResultMessage) {
+        let mut delay = WRITE_RETRY_INITIAL_DELAY;
+        let mut retries: u32 = 0;
+        loop {
+            match self.write_once(msg).await {
+                Ok(()) => {
+                    if retries > 0 {
+                        tracing::info!(
+                            "Storage available again: {} written after {} retries",
+                            msg.kind(),
+                            retries
+                        );
                     }
+                    return;
                 }
-                CheckResultMessage::WriteEvent(ev) => {
-                    if let Err(e) = self.write_event(&ev).await {
-                        tracing::error!("Failed to write event: {}", e);
+                Err(e) if is_transient_storage_error(&e) => {
+                    retries += 1;
+                    STORAGE_WRITE_RETRIES_TOTAL.inc();
+                    if retries == 1 || retries.is_multiple_of(10) {
+                        tracing::warn!(
+                            "Storage unavailable writing {} (retry {}): {}; producers wait meanwhile",
+                            msg.kind(),
+                            retries,
+                            e
+                        );
                     }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(WRITE_RETRY_MAX_DELAY);
                 }
-                CheckResultMessage::UpsertInterface(msg) => {
-                    if let Err(e) = self.upsert_interface(&msg).await {
-                        tracing::error!("Failed to upsert interface: {}", e);
-                    }
-                }
-                CheckResultMessage::UpsertRoute(msg) => {
-                    if let Err(e) = self.upsert_route(&msg).await {
-                        tracing::error!("Failed to upsert route: {}", e);
-                    }
-                }
-                CheckResultMessage::Shutdown => {
-                    tracing::info!("CheckResultWriter shutting down");
-                    break;
+                Err(e) => {
+                    STORAGE_WRITE_FAILURES_TOTAL.inc();
+                    tracing::error!("Failed to write {}: {}", msg.kind(), e);
+                    return;
                 }
             }
         }

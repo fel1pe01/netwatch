@@ -305,7 +305,9 @@ async fn test_identical_timestamps_error() -> Result<()> {
     };
     let mut planner = CapacityPlanner::new(storage.clone(), config);
 
-    let base_time = Utc::now() - Duration::days(30);
+    // Inside the 30-day window (exactly 30 days ago is the window edge and the rows
+    // would fall out of it before the planner runs, testing "0 samples" instead).
+    let base_time = Utc::now() - Duration::days(1);
     // All observations at the same timestamp (will cause regression error)
     ensure_device_exists(&storage, "test-device").await;
     for _ in 0..15 {
@@ -332,7 +334,7 @@ async fn test_identical_timestamps_error() -> Result<()> {
     let msg = &report.insufficient_data[0];
     eprintln!("Insufficient data message: {}", msg);
     assert!(
-        msg.contains("regression") || msg.contains("test-device"),
+        msg.contains("test-device") && msg.contains("all timestamps are identical"),
         "Message: {}",
         msg
     );

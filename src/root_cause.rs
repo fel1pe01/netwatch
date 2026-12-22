@@ -169,7 +169,7 @@ impl RootCauseAnalyzer {
         let rows = sqlx::query(
             r#"
             SELECT id, device_id, metric, value, source, confidence, observed_at, created_at, updated_at
-            FROM observations
+            FROM metric_observations
             WHERE observed_at >= ? AND observed_at <= ? AND confidence = 'low'
             ORDER BY observed_at DESC
             "#,
