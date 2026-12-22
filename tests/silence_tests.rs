@@ -540,7 +540,6 @@ fn selector(subnet: Option<&str>, tag: Option<&str>) -> NewSilence {
 async fn subnet_and_tag_silences_match_addresses_and_labels() {
     let dir = tempdir().unwrap();
     let store = SilenceStore::new(storage(&dir).await.pool.clone());
-    let now = Utc::now();
 
     // Host bits are cleared and a bare IP becomes /32.
     let subnet = store
@@ -564,6 +563,9 @@ async fn subnet_and_tag_silences_match_addresses_and_labels() {
             Err(SilenceError::Invalid(_))
         ));
     }
+    // A silence starts when it is created, stored to the millisecond: an instant
+    // taken before the insert can fall before that start.
+    let now = Utc::now();
 
     // The id gives the address of discovered devices and gateways.
     for (entity, kind, silenced) in [
