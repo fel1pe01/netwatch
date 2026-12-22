@@ -204,7 +204,19 @@ step() {
 
 show_tail() { printf '%s\n' "${DIM}--- últimas líneas de $STEP_LOG ---${RESET}"; tail -n 15 "$STEP_LOG"; echo; }
 
-# --- 0. limpieza inicial ------------------------------------------------------
+# --- 0. bit de ejecución de los scripts ----------------------------------------
+# La CI ejecuta ./scripts/*.sh directamente desde su checkout, así que el bit que
+# cuenta es el registrado en git. Con core.fileMode=false (habitual en WSL) git
+# ignora el del disco: aquí funcionaría y en la CI daría "Permission denied".
+mapfile -t NOEXEC < <(git ls-files -s -- 'scripts/*.sh' 'scripts/*.py' | awk '$1 != "100755" {print $4}')
+if [ "${#NOEXEC[@]}" -eq 0 ]; then
+  record exec-bits PASS 0
+else
+  record exec-bits FAIL 0 "sin +x en git: ${NOEXEC[*]} (git update-index --chmod=+x <archivo>)"
+  ANY_FAIL=1
+fi
+
+# --- 1. limpieza inicial ------------------------------------------------------
 if [ "$NO_CLEAN" -eq 1 ]; then
   record clean SKIP 0 "omitido"
 else
@@ -212,7 +224,7 @@ else
   if [ "$STEP_RC" -eq 0 ]; then set_note "$(tail -n 1 "$STEP_LOG" | sed 's/^ *//')"; else show_tail; fi
 fi
 
-# --- 1. comprobaciones de código ---------------------------------------------
+# --- 2. comprobaciones de código ---------------------------------------------
 step fmt cargo fmt --all -- --check
 [ "$STEP_RC" -gt 0 ] && show_tail
 
@@ -281,7 +293,7 @@ else
   missing script-test "falta python3"
 fi
 
-# --- 2. seguridad de dependencias --------------------------------------------
+# --- 3. seguridad de dependencias --------------------------------------------
 if [ "$QUICK" -eq 1 ]; then
   record audit SKIP 0 "--quick"; record deny SKIP 0 "--quick"
 elif [ "$SKIP_AUDIT" -eq 1 ]; then
@@ -320,7 +332,7 @@ else
   fi
 fi
 
-# --- 3. E2E (la CI lo ejecuta como ./scripts/e2e_smoke.sh) ---------------------
+# --- 4. E2E (la CI lo ejecuta como ./scripts/e2e_smoke.sh) ---------------------
 if [ "$QUICK" -eq 1 ]; then
   record e2e SKIP 0 "--quick"
 elif [ "$SKIP_E2E" -eq 1 ]; then
@@ -353,7 +365,7 @@ else
   fi
 fi
 
-# --- 4. Docker ----------------------------------------------------------------
+# --- 5. Docker ----------------------------------------------------------------
 if [ "$QUICK" -eq 1 ]; then
   record docker SKIP 0 "--quick"
 elif [ "$SKIP_DOCKER" -eq 1 ]; then
