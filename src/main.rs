@@ -116,13 +116,18 @@ enum CapacityKind {
     },
 }
 
-/// Run service checks for all services due for checking
-async fn run_service_checks(service_store: &ServiceStore, event_bus: &Arc<EventBus>) -> Result<()> {
+/// Run service checks for all services due for checking. Every probe goes
+/// through the SSRF policy, like the synthetic checks.
+async fn run_service_checks(
+    service_store: &ServiceStore,
+    event_bus: &Arc<EventBus>,
+    ssrf_policy: &netwatch::ssrf::SsrfPolicy,
+) -> Result<()> {
     use netwatch::events::{CheckEvidence, EntityType};
     use netwatch::monitoring::metrics::{
         HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
     };
-    use netwatch::monitoring::{check_tcp, ping, HealthCheckResult};
+    use netwatch::monitoring::HealthCheckResult;
 
     let services = service_store.get_due_for_check().await?;
 
@@ -137,57 +142,71 @@ async fn run_service_checks(service_store: &ServiceStore, event_bus: &Arc<EventB
                     service.protocol, service.device_id, service.port
                 );
                 let timeout = 5000;
-                let res =
-                    netwatch::monitoring::http::check_http(&url, timeout, Some(200), None, None)
-                        .await
-                        .unwrap_or_else(|e| HealthCheckResult {
-                            target: url.clone(),
-                            protocol: service.protocol.clone(),
-                            timestamp: Utc::now(),
-                            success: false,
-                            latency_ms: None,
-                            error: Some(e.to_string()),
-                            observed_at: Utc::now(),
-                            timeout_ms: timeout,
-                            evidence: "http_probe".to_string(),
-                        });
+                let res = netwatch::monitoring::http::check_http_with_ssrf(
+                    ssrf_policy,
+                    &url,
+                    timeout,
+                    Some(200),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| HealthCheckResult {
+                    target: url.clone(),
+                    protocol: service.protocol.clone(),
+                    timestamp: Utc::now(),
+                    success: false,
+                    latency_ms: None,
+                    error: Some(e.to_string()),
+                    observed_at: Utc::now(),
+                    timeout_ms: timeout,
+                    evidence: "http_probe".to_string(),
+                });
                 (res, service.protocol.clone())
             }
             "tcp" => {
                 // For TCP services, we need the host/IP
                 // This would require looking up the device
                 let timeout = 5000;
-                let res = check_tcp(&service.device_id, service.port as u16, timeout)
-                    .await
-                    .unwrap_or_else(|e| HealthCheckResult {
-                        target: format!("{}:{}", service.device_id, service.port),
-                        protocol: "tcp".to_string(),
-                        timestamp: Utc::now(),
-                        success: false,
-                        latency_ms: None,
-                        error: Some(e.to_string()),
-                        observed_at: Utc::now(),
-                        timeout_ms: timeout,
-                        evidence: "tcp_probe".to_string(),
-                    });
+                let res = netwatch::monitoring::tcp::check_tcp_with_ssrf(
+                    ssrf_policy,
+                    &service.device_id,
+                    service.port as u16,
+                    timeout,
+                )
+                .await
+                .unwrap_or_else(|e| HealthCheckResult {
+                    target: format!("{}:{}", service.device_id, service.port),
+                    protocol: "tcp".to_string(),
+                    timestamp: Utc::now(),
+                    success: false,
+                    latency_ms: None,
+                    error: Some(e.to_string()),
+                    observed_at: Utc::now(),
+                    timeout_ms: timeout,
+                    evidence: "tcp_probe".to_string(),
+                });
                 (res, "tcp".to_string())
             }
             "icmp" => {
                 let timeout = 5000;
-                let res =
-                    ping(&service.device_id, timeout)
-                        .await
-                        .unwrap_or_else(|e| HealthCheckResult {
-                            target: service.device_id.clone(),
-                            protocol: "icmp".to_string(),
-                            timestamp: Utc::now(),
-                            success: false,
-                            latency_ms: None,
-                            error: Some(e.to_string()),
-                            observed_at: Utc::now(),
-                            timeout_ms: timeout,
-                            evidence: "icmp".to_string(),
-                        });
+                let res = netwatch::monitoring::icmp::ping_with_ssrf(
+                    ssrf_policy,
+                    &service.device_id,
+                    timeout,
+                )
+                .await
+                .unwrap_or_else(|e| HealthCheckResult {
+                    target: service.device_id.clone(),
+                    protocol: "icmp".to_string(),
+                    timestamp: Utc::now(),
+                    success: false,
+                    latency_ms: None,
+                    error: Some(e.to_string()),
+                    observed_at: Utc::now(),
+                    timeout_ms: timeout,
+                    evidence: "icmp".to_string(),
+                });
                 (res, "icmp".to_string())
             }
             _ => {
@@ -749,6 +768,7 @@ async fn main() -> Result<()> {
     if config.synthetic_checks.enabled.unwrap_or(true) {
         let service_store = service_store.clone();
         let event_bus = event_bus.clone();
+        let ssrf_policy = ssrf_policy.clone();
         let interval = Duration::from_secs(config.synthetic_checks.interval.unwrap_or(60));
         let job = netwatch::scheduler::Job {
             name: "service_check".to_string(),
@@ -756,9 +776,12 @@ async fn main() -> Result<()> {
             task: Arc::new(move || {
                 let service_store = service_store.clone();
                 let event_bus = event_bus.clone();
+                let ssrf_policy = ssrf_policy.clone();
                 Box::pin(async move {
                     tracing::info!("Running service checks...");
-                    if let Err(e) = run_service_checks(&service_store, &event_bus).await {
+                    if let Err(e) =
+                        run_service_checks(&service_store, &event_bus, &ssrf_policy).await
+                    {
                         tracing::error!("Service checks failed: {}", e);
                     }
                     Ok(())

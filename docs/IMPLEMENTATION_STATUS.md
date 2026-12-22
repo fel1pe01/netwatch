@@ -355,7 +355,7 @@ Verified 2026-12-22: 348 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 | TLS (expiry, chain, OCSP, ciphers) | ⚠️ | `check_tls()` in `src/monitoring/tls.rs`; expiry check, hostname verification, cert details; **integrated with scheduler via config** (no integration tests) |
 | Per-phase latency (DNS, TCP, TLS, TTFB, total) | ⚠️ | `check_http_with_phases()` returns `HttpPhaseTimings`; metrics `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` in `src/monitoring/metrics.rs`; emitted in `register_monitoring_jobs()` (no tests) |
 | Configurable endpoints (headers, auth, expected) | ✅ | HTTP collector supports headers, expected status/body; **integrated with scheduler via config** |
-| Service status independent of host | ✅ | `Service` model in `src/service.rs` with independent status (up/down/degraded/unknown), last check time, latency; `ServiceStore` for persistence; scheduler job `service_check` runs periodic checks |
+| Service status independent of host | ✅ | `Service` model in `src/service.rs` with independent status (up/down/degraded/unknown), last check time, latency; `ServiceStore` for persistence; scheduler job `service_check` checks the rows of the `services` table through the SSRF policy (since 2026-12-22; before it called the raw probes). Nothing in production fills that table yet (only tests do), so the job has nothing to check: the configured checks are the synthetic checks |
 
 **Tests:** Integration tests in `tests/http_integration_tests.rs` for HTTP/TCP (via monitor endpoints); DNS/TLS collectors NOT integration tested (no E2E tests); Service model tested in `src/service.rs` unit test; per-phase latency metrics NOT tested.
 
