@@ -72,6 +72,7 @@ fn query<'a>(entity: &'a str, exclude: bool) -> SloQuery<'a> {
         window: Duration::hours(24),
         now: Utc::now(),
         exclude_maintenance: exclude,
+        labels: None,
     }
 }
 
@@ -136,6 +137,62 @@ async fn maintenance_window_is_excluded_when_requested() {
         .unwrap();
     assert_eq!(without.excluded_maintenance_checks, 0);
     assert_eq!((without.total_checks, without.successful_checks), (100, 90));
+}
+
+#[tokio::test]
+async fn subnet_and_tag_silences_exclude_maintenance_of_the_entities_they_match() {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    seed(&st).await;
+    // Same window as above, but selected by tag (labels come from the config).
+    let f = |m: i64| {
+        (Utc::now() - Duration::seconds(m * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true)
+    };
+    sqlx::query(
+        "INSERT INTO silences (id, tag, reason, created_by, created_at, starts_at, expires_at) \
+         VALUES ('s1', 'rack-4', 'planned work', 'ops', ?, ?, ?)",
+    )
+    .bind(f(27))
+    .bind(f(22))
+    .bind(f(8))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
+    let mut labels = netwatch::silences::EntityLabels::default();
+    labels.insert("device-1", vec![], vec!["rack-4".to_string()]);
+    let with_labels = SloQuery {
+        labels: Some(&labels),
+        ..query("device-1", true)
+    };
+    let r = compute_slo(&st.pool, with_labels).await.unwrap();
+    assert_eq!(r.excluded_maintenance_checks, 14);
+    // Without the labels the tag is unknown and nothing is excluded.
+    let r = compute_slo(&st.pool, query("device-1", true))
+        .await
+        .unwrap();
+    assert_eq!(r.excluded_maintenance_checks, 0);
+
+    // A subnet silence matches a device whose id is its IP: the checks 5-9
+    // minutes ago failed during the maintenance and are excluded.
+    for i in 0..10 {
+        insert_check(&st, "10.7.0.9", "icmp", i < 5, i).await;
+    }
+    sqlx::query(
+        "INSERT INTO silences (id, subnet, reason, created_by, created_at, starts_at, expires_at) \
+         VALUES ('s2', '10.7.0.0/16', 'planned work', 'ops', ?, ?, ?)",
+    )
+    .bind(f(15))
+    .bind(f(10))
+    .bind(f(4))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let r = compute_slo(&st.pool, query("10.7.0.9", true))
+        .await
+        .unwrap();
+    assert_eq!(r.excluded_maintenance_checks, 5);
+    assert_eq!((r.total_checks, r.successful_checks), (5, 5));
 }
 
 #[tokio::test]

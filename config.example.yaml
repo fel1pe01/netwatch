@@ -194,6 +194,7 @@ synthetic_checks:
     #   timeout_ms: 2000            # per reply
     #   enabled: true
     #   # depends_on: "gateway-192.0.2.254"  # topology node; default: gateway of the route
+    #   # tags: ["edge", "rack-4"]           # for silences by tag (POST /api/v1/silences)
 
 # Telegram notifications (credentials from environment variables TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 telegram:

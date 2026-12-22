@@ -464,6 +464,7 @@ synthetic_checks:
 | `enabled` | bool | Yes | Enable/disable this check |
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
 | `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency |
+| `tags` | Vec<string> | No | Labels for selective silences (`tag` of `POST /api/v1/silences`); at most 16, each 1-64 printable characters (startup fails otherwise). SNMP targets have the same `tags` field |
 
 `icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 

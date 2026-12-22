@@ -413,7 +413,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Silence expiry → alerts resume if condition persists (within ~5 s; deferred events are persisted and survive a restart)
 - [x] Audit log: who created silence, when, for what, expiry (`silences` table, cancel keeps the row)
 - [x] Recurring weekly calendars (UTC) and alert on forgotten one-off silences (`netwatch_silences_stale` + `NetwatchStaleSilence`)
-- [ ] Matching by subnet/tag; calendars in other time zones; monthly recurrence
+- [x] Matching by subnet/tag; calendars in other time zones; monthly recurrence — `subnet`/`tag` selectors (addresses from the entity id, IP-literal check/SNMP targets and failed-check evidence; tags from `synthetic_checks[].tags` and `snmp.targets[].tags`), `days_of_month`, `weeks_of_month` (n-th/last weekday) and IANA `timezone` (DST-aware) — `tests/silence_tests.rs`, `tests/slo_tests.rs::subnet_and_tag_silences_exclude_maintenance_of_the_entities_they_match`
 
 ### Risks
 - Forgotten silences: alert on silences older than N days

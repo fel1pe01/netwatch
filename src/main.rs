@@ -255,6 +255,10 @@ async fn main() -> Result<()> {
         .apply_env_overrides(|key| std::env::var(key).ok());
     config.observability.validate()?;
     config.auth.validate().map_err(anyhow::Error::msg)?;
+    config
+        .synthetic_checks
+        .validate()
+        .map_err(anyhow::Error::msg)?;
 
     match cli.command {
         Some(NetwatchCommand::Monitor { kind }) => {
@@ -413,6 +417,7 @@ async fn main() -> Result<()> {
                 let options = netwatch::incident_report::ReportOptions {
                     before: chrono::Duration::minutes(before_minutes),
                     after: chrono::Duration::minutes(after_minutes),
+                    labels: netwatch::silences::EntityLabels::from_config(&config),
                 };
                 let report = netwatch::incident_report::build_report(
                     &storage,
@@ -511,6 +516,9 @@ async fn main() -> Result<()> {
         .with_topology_store(topology_store.clone())
         .with_silence_store(Arc::new(netwatch::silences::SilenceStore::new(
             storage.pool.clone(),
+        )))
+        .with_entity_labels(Arc::new(netwatch::silences::EntityLabels::from_config(
+            &config,
         )))
         .with_notification_manager(notification_manager.clone());
 
@@ -692,10 +700,10 @@ async fn main() -> Result<()> {
 
     // Register SLO burn-rate job
     if config.slo.enabled && !config.slo.objectives.is_empty() {
-        let monitor = Arc::new(tokio::sync::Mutex::new(netwatch::slo::SloMonitor::new(
-            storage.pool.clone(),
-            event_bus.clone(),
-        )));
+        let monitor = Arc::new(tokio::sync::Mutex::new(
+            netwatch::slo::SloMonitor::new(storage.pool.clone(), event_bus.clone())
+                .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
+        ));
         let objectives = Arc::new(config.slo.objectives.clone());
         let job = netwatch::scheduler::Job {
             name: "slo_burn_rate".to_string(),

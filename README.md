@@ -90,7 +90,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
 | Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
-| Silencios de mantenimiento (puntuales y calendarios semanales en UTC, alertas aplazadas persistentes, aviso de silencios olvidados; sin coincidencia por subred/etiqueta) | ✅ |
+| Silencios de mantenimiento (puntuales y recurrentes: semanales, mensuales por fecha o por enésimo día de la semana, en cualquier zona horaria IANA; selección por entidad, tipo, subred o etiqueta; alertas aplazadas persistentes, aviso de silencios olvidados) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (dashboards vistos en Grafana 11.1.0 con datos reales el 2026-12-22; reglas no probadas en un Prometheus real) | ⚠️ |
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
@@ -151,7 +151,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 9 | Multi-sitio | Planificado |
 | 10 | Análisis de causa raíz | Implementado |
 | 11 | Auditoría de cambios / drift | Implementado (los cambios de topología aparecen en la línea temporal del incidente como «T-5min») |
-| 12 | Mantenimiento y silencios | Implementado (puntuales y semanales; faltan tags/subredes y otras zonas horarias) |
+| 12 | Mantenimiento y silencios | Implementado (puntuales y recurrentes con zona horaria; por entidad, tipo, subred o etiqueta) |
 | 13 | Monitorización sintética | Implementado |
 | 14 | Planificación de capacidad | Implementado |
 | 15 | Informes de incidentes reproducibles | Implementado (`netwatch incident report`) |

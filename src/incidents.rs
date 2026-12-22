@@ -668,6 +668,8 @@ pub struct IncidentEngine {
     /// Firing events held back by a silence are kept in the store (latest per dedup_key) and
     /// re-evaluated once the silence ends, so a condition that persists still alerts.
     silence_store: Option<Arc<SilenceStore>>,
+    /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
+    entity_labels: Arc<crate::silences::EntityLabels>,
 }
 
 impl IncidentEngine {
@@ -683,7 +685,14 @@ impl IncidentEngine {
             topology_store: None,
             notification_manager: None,
             silence_store: None,
+            entity_labels: Arc::new(crate::silences::EntityLabels::default()),
         }
+    }
+
+    /// Addresses and tags of configured entities, used to match `subnet`/`tag` silences.
+    pub fn with_entity_labels(mut self, labels: Arc<crate::silences::EntityLabels>) -> Self {
+        self.entity_labels = labels;
+        self
     }
 
     /// Enable maintenance silences: matching firing events create no incident/notification.
@@ -767,10 +776,13 @@ impl IncidentEngine {
         let kind = entity_type_str.to_lowercase();
 
         if let Some(silences) = &self.silence_store {
-            if let Some(silence) = silences
-                .find_active_for(&event.entity_id, &entity_type_str, Utc::now())
-                .await?
-            {
+            let mut target = self
+                .entity_labels
+                .target(&event.entity_id, &entity_type_str);
+            if let Some(check) = &event.evidence.check_result {
+                target.add_address_of(&check.target);
+            }
+            if let Some(silence) = silences.find_active_for(&target, Utc::now()).await? {
                 tracing::debug!(
                     "Silenced {} ({}) by silence {} until {}",
                     event.entity_id,

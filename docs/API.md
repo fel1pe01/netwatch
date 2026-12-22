@@ -503,14 +503,35 @@ Requires **Operator** role. Body:
 
 | Field | Description |
 |-------|-------------|
-| `entity_id` | Exact entity id (e.g. `device-1`). Optional if `entity_type` is given |
-| `entity_type` | `device`, `interface`, `service`, `subnet`, `gateway`... (case-insensitive). Optional if `entity_id` is given |
+| `entity_id` | Exact entity id (e.g. `device-1`) |
+| `entity_type` | `device`, `interface`, `service`, `subnet`, `gateway`... (case-insensitive) |
+| `subnet` | CIDR, IPv4 or IPv6 (a bare IP means /32 or /128; host bits are cleared, `10.1.2.3/16` is stored as `10.1.0.0/16`). Matches entities with an address inside it, see below |
+| `tag` | Matches entities carrying this tag (case-insensitive; max 64 printable chars): `tags` of a synthetic check or of an SNMP target |
 | `reason` | Required, max 500 chars |
 | `duration_minutes` **or** `expires_at` | Exactly one (RFC 3339 for `expires_at`); max window 30 days. With `recurrence`, only `expires_at` is accepted and it is the end of the validity (max 365 days) |
-| `recurrence` | Optional weekly schedule, evaluated in UTC: `{"days": ["sat","sun"], "start": "02:00", "duration_minutes": 180}` (days `mon`..`sun`, `HH:MM`, 1-1440 minutes; a window may run past midnight). The silence is only active inside those windows between `starts_at` and `expires_at` |
+| `recurrence` | Optional schedule, see below. The silence is only active inside its windows between `starts_at` and `expires_at` |
 | `starts_at` | Optional, RFC 3339; defaults to now (use it to schedule a future window) |
 
-`201` with the silence (`id`, matchers, `reason`, `created_by`, `created_at`, `starts_at`, `expires_at`, `cancelled_at`, `cancelled_by`); `400` on invalid input.
+At least one of `entity_id`, `entity_type`, `subnet` or `tag` is required, and every one given must match (AND).
+
+**Addresses of an entity** (for `subnet`): its id when it is an IP (discovered devices) or `gateway-<ip>`; the target of a synthetic check or the address of an SNMP target, when written as an IP literal (`10.0.0.5`, `10.0.0.5:443`, `[2001:db8::1]:443`, `https://10.0.0.5/health`); and the target in the event of a failed check. Host names are not resolved, so a check against `example.com` only matches a `subnet` silence through its id or a `tag`.
+
+**`recurrence`**: on each matching day the silence is active from `start` (`HH:MM`) for `duration_minutes` (1-1440; a window may run past midnight).
+
+| Field | Description |
+|-------|-------------|
+| `days` | Weekly: `mon`..`sun` |
+| `weeks_of_month` | With `days`: only these occurrences of the weekday in its month, 1-5 or `-1` for the last one (`{"days": ["tue"], "weeks_of_month": [2]}` = second Tuesday) |
+| `days_of_month` | Monthly by date, 1-31, instead of `days` (a day a month lacks, such as the 31st in April, does not occur) |
+| `timezone` | IANA name of `days` and `start`, e.g. `Europe/Madrid`; default UTC. Windows keep their local time across daylight-saving changes: a start inside the skipped hour begins when the clock resumes, and in the repeated hour the first occurrence is used |
+
+```json
+{"entity_type": "device", "reason": "monthly patching", "expires_at": "2027-06-30T00:00:00Z",
+ "recurrence": {"days": ["tue"], "weeks_of_month": [2], "start": "22:00",
+                "duration_minutes": 180, "timezone": "Europe/Madrid"}}
+```
+
+`201` with the silence (`id`, matchers, `reason`, `created_by`, `created_at`, `starts_at`, `expires_at`, `cancelled_at`, `cancelled_by`, `recurrence`); `400` on invalid input.
 
 #### GET /api/v1/silences
 
@@ -526,7 +547,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   http://127.0.0.1:8080/api/v1/silences
 ```
 
-One-off silences active for more than 3 days are counted in `netwatch_silences_stale` (alert `NetwatchStaleSilence`). SLO calculations exclude only the instants a silence actually covered (recurrence and early cancellation included). Not implemented yet: matching by subnet/tag and time zones other than UTC.
+One-off silences active for more than 3 days are counted in `netwatch_silences_stale` (alert `NetwatchStaleSilence`). SLO calculations and incident reports use the same matching (subnet and tag included) and exclude only the instants a silence actually covered (recurrence and early cancellation included).
 
 ---
 

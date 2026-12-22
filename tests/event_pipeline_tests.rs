@@ -561,6 +561,7 @@ async fn a_recovery_discards_only_the_matching_silenced_event() {
             starts_at: Some(Utc::now() - ChronoDuration::minutes(1)),
             expires_at: Utc::now() + ChronoDuration::hours(1),
             recurrence: None,
+            ..Default::default()
         })
         .await
         .unwrap();

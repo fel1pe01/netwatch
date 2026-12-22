@@ -161,6 +161,8 @@ pub struct SloQuery<'a> {
     pub window: Duration,
     pub now: DateTime<Utc>,
     pub exclude_maintenance: bool,
+    /// Addresses and tags of configured entities, for `subnet`/`tag` silences
+    pub labels: Option<&'a crate::silences::EntityLabels>,
 }
 
 pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport, SloError> {
@@ -208,12 +210,16 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         if at < start || at > q.now {
             continue;
         }
-        if q.exclude_maintenance
-            && windows
+        if q.exclude_maintenance && !windows.is_empty() && {
+            let target = q.labels.map_or_else(
+                || crate::silences::SilenceTarget::new(q.entity_id, &entity_type),
+                |labels| labels.target(q.entity_id, &entity_type),
+            );
+            windows
                 .iter()
-                .filter(|s| s.matches(q.entity_id, &entity_type))
+                .filter(|s| s.matches_target(&target))
                 .any(|s| s.covers(at))
-        {
+        } {
             excluded += 1;
             continue;
         }
@@ -310,6 +316,7 @@ pub struct SloMonitor {
     pool: SqlitePool,
     bus: Arc<EventBus>,
     last: HashMap<String, BurnStatus>,
+    labels: crate::silences::EntityLabels,
 }
 
 impl SloMonitor {
@@ -318,7 +325,14 @@ impl SloMonitor {
             pool,
             bus,
             last: HashMap::new(),
+            labels: crate::silences::EntityLabels::default(),
         }
+    }
+
+    /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
+    pub fn with_labels(mut self, labels: crate::silences::EntityLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     pub async fn evaluate(
@@ -338,6 +352,7 @@ impl SloMonitor {
                         window,
                         now,
                         exclude_maintenance: true,
+                        labels: Some(&self.labels),
                     },
                 )
             };

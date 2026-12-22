@@ -261,6 +261,23 @@ pub struct SyntheticChecksConfig {
     pub checks: Vec<SyntheticCheck>,
 }
 
+impl SyntheticChecksConfig {
+    /// Tags follow the SNMP target rule: at most 16, each 1-64 printable characters.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for check in &self.checks {
+            let tag_ok =
+                |t: &String| !t.is_empty() && t.len() <= 64 && !t.chars().any(char::is_control);
+            if check.tags.len() > 16 || !check.tags.iter().all(tag_ok) {
+                return Err(format!(
+                    "synthetic check {}: tags must be at most 16, each 1-64 printable characters",
+                    check.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyntheticCheck {
     pub id: String,
@@ -284,6 +301,9 @@ pub struct SyntheticCheck {
     /// and the target is an IPv4 address, the gateway of its route is used.
     #[serde(default)]
     pub depends_on: Option<String>,
+    /// Free-form labels; a silence with `tag` matches checks carrying it.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// Default echo requests per `icmp` check run.

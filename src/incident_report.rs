@@ -25,6 +25,8 @@ const REDACTED: &str = "[REDACTED]";
 pub struct ReportOptions {
     pub before: Duration,
     pub after: Duration,
+    /// Addresses and tags of configured entities, for `subnet`/`tag` silences
+    pub labels: crate::silences::EntityLabels,
 }
 
 impl Default for ReportOptions {
@@ -32,6 +34,7 @@ impl Default for ReportOptions {
         Self {
             before: Duration::minutes(30),
             after: Duration::minutes(15),
+            labels: crate::silences::EntityLabels::default(),
         }
     }
 }
@@ -366,7 +369,13 @@ pub async fn build_report(
         .list_overlapping(window_from, window_to)
         .await?
         .into_iter()
-        .filter(|s| s.matches(&incident.entity_id, &incident.entity_type))
+        .filter(|s| {
+            s.matches_target(
+                &options
+                    .labels
+                    .target(&incident.entity_id, &incident.entity_type),
+            )
+        })
         .collect();
 
     let mut timeline = vec![TimelineEntry {

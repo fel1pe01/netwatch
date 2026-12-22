@@ -1370,6 +1370,8 @@ pub async fn topology_handler(State(state): State<AppState>) -> Result<Json<Valu
 pub struct SilenceCreateRequest {
     entity_id: Option<String>,
     entity_type: Option<String>,
+    subnet: Option<String>,
+    tag: Option<String>,
     reason: String,
     starts_at: Option<DateTime<Utc>>,
     expires_at: Option<DateTime<Utc>>,
@@ -1439,6 +1441,8 @@ pub async fn silence_create_handler(
         .create(crate::silences::NewSilence {
             entity_id: req.entity_id,
             entity_type: req.entity_type,
+            subnet: req.subnet,
+            tag: req.tag,
             reason: req.reason,
             created_by: actor,
             starts_at,
@@ -1539,6 +1543,7 @@ pub async fn slo_handler(
     let exclude = params.exclude_maintenance.unwrap_or(true);
     let now = Utc::now();
     let pool = &state.storage.pool;
+    let labels = crate::silences::EntityLabels::from_config(&state.config);
     let run = |window: chrono::Duration| {
         compute_slo(
             pool,
@@ -1549,6 +1554,7 @@ pub async fn slo_handler(
                 window,
                 now,
                 exclude_maintenance: exclude,
+                labels: Some(&labels),
             },
         )
     };
