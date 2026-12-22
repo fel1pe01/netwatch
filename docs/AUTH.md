@@ -10,9 +10,133 @@ ningún token, todas esas rutas responden `401`.
 > petición. Los tokens se leen al arrancar: cualquier alta, baja o cambio
 > requiere reiniciar el servidor (no hay hot-reload).
 
-Para probar la interfaz en local no necesitas nada de esto:
-`./scripts/web_demo.sh` genera un token temporal (o usa `NETWATCH_WEB_TOKEN`
-del `.env`) y lo imprime. Ver [WEB.md](WEB.md).
+Para entrar en la interfaz web con un token propio, sigue
+[Crear un token y usarlo en la web](#crear-un-token-y-usarlo-en-la-web). Para
+una prueba rápida no necesitas nada: `./scripts/web_demo.sh` genera un token
+temporal (o usa `NETWATCH_WEB_TOKEN` del `.env`) y lo imprime. Ver
+[WEB.md](WEB.md).
+
+## Crear un token y usarlo en la web
+
+Todo desde la raíz del repositorio. Comprobado el 2026-12-22 con el binario
+release, `scripts/web_demo.sh` y Chromium (en Docker Compose se comprobó la
+configuración resultante con `docker compose config`).
+
+### 1. Crear el token
+
+```bash
+./scripts/api_token.py create web --role operator
+```
+
+```text
+✓ Token creado: NETWATCH_WEB_TOKEN (usuario web, rol operator)
+  .env:   /ruta/netwatch/.env
+  config: /ruta/netwatch/config.yaml (auth.tokens → "${NETWATCH_WEB_TOKEN}")
+  Valor:  nw_…
+  Reinicia Netwatch para que lo acepte; después: verify web
+```
+
+- El nombre `web` da la variable `NETWATCH_WEB_TOKEN`, la misma que usa
+  `scripts/web_demo.sh`. El valor queda en `.env` (permisos `600`) y en
+  `config.yaml` solo la referencia `"${NETWATCH_WEB_TOKEN}"`.
+- Elige el rol según lo que vayas a hacer en la web:
+
+  | Rol | En la web puede |
+  |-----|-----------------|
+  | `viewer` (por defecto) | Ver todo: resumen, topología, inventario, checks, incidentes, Grafana/Prometheus, ping y TCP |
+  | `operator` | Además reconocer, resolver y cerrar incidentes, crear y cancelar silencios y enviar mensajes a Telegram |
+  | `administrator` | Lo mismo que `operator` (no hay operaciones solo de administrador) |
+
+- Si ya existe, `create` se niega: usa `rotate web` para cambiar el valor o
+  `revoke web --yes` para borrarlo.
+
+### 2. Arrancar (o reiniciar) Netwatch
+
+Netwatch lee los tokens **al arrancar**: si ya estaba en marcha, páralo y
+vuelve a arrancarlo. Elige una forma:
+
+| Forma | Comando | Abre |
+|-------|---------|------|
+| Binario local (usa tu `config.yaml`; el `.env` se carga automáticamente) | `cargo build --release && ./target/release/netwatch --config config.yaml` | `http://127.0.0.1:8080/` |
+| Demo (`scripts/web_demo.sh`; config temporal propia, coge `NETWATCH_WEB_TOKEN` del `.env`) | `./scripts/web_demo.sh` | `http://127.0.0.1:18080/` |
+| Docker Compose | ver más abajo | `http://localhost:8085/` |
+
+En la demo el rol lo fija `--role` (por defecto `operator`), no `config.yaml`.
+
+**Docker Compose.** El contenedor no lee tu `.env` ni tu `config.yaml` por sí
+solo. Una sola vez:
+
+```bash
+echo 'NETWATCH_CONFIG_FILE=./config.yaml' >> .env   # montar tu config en vez del ejemplo
+cat > compose.override.yaml <<'EOF'
+services:
+  netwatch:
+    environment:
+      - NETWATCH_WEB_TOKEN=${NETWATCH_WEB_TOKEN:?falta NETWATCH_WEB_TOKEN en .env (./scripts/api_token.py create web --role operator)}
+EOF
+```
+
+Compose fusiona `compose.override.yaml` automáticamente con `compose.yaml`; el
+archivo solo contiene la referencia, no el valor. Después, y cada vez que
+crees o rotes el token:
+
+```bash
+docker compose --profile core up -d netwatch   # recrea el contenedor si cambió el valor
+```
+
+### 3. Comprobarlo
+
+```bash
+./scripts/api_token.py verify web                               # binario local (8080)
+./scripts/api_token.py verify web --url http://127.0.0.1:18080  # demo
+./scripts/api_token.py verify web --url http://localhost:8085   # Docker Compose
+```
+
+```text
+✓ NETWATCH_WEB_TOKEN: aceptado por http://127.0.0.1:8080. Rol: operator o administrator (lectura y escritura)
+```
+
+Si responde `401`, Netwatch no se ha reiniciado desde que creaste el token (o,
+en Docker, falta alguno de los dos pasos de arriba).
+
+### 4. Copiar el valor
+
+`create` lo imprime una vez. Para volver a verlo:
+
+```bash
+grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-
+```
+
+En WSL puedes copiarlo al portapapeles de Windows sin mostrarlo en pantalla:
+
+```bash
+grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2- | tr -d '\n' | clip.exe
+```
+
+`./scripts/api_token.py list` solo muestra los 4 últimos caracteres, útil para
+comprobar cuál tienes sin revelarlo.
+
+### 5. Entrar en la web
+
+1. Abre la dirección del paso 2.
+2. Pega el valor en **Token de API** (deja **Cabecera** en `Authorization`) y
+   pulsa **Conectar**. Arriba a la derecha pasa de *Error de consulta* (HTTP
+   401) a **Conectado**.
+3. Opcional: **Recordar en esta pestaña** lo conserva al recargar, hasta cerrar
+   la pestaña (`sessionStorage`). No lo marques en equipos compartidos.
+
+Con el mismo valor puedes llamar a la API:
+`curl -H "Authorization: Bearer $(grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-)" http://127.0.0.1:8080/api/v1/devices`.
+
+### Cambiarlo o quitarlo
+
+```bash
+./scripts/api_token.py rotate web        # nuevo valor; el anterior vale hasta reiniciar
+./scripts/api_token.py revoke web --yes  # lo borra de .env y config.yaml
+```
+
+Después reinicia Netwatch (en Docker, `docker compose --profile core up -d
+netwatch`) y, tras rotar, vuelve a pegar el valor nuevo en la web.
 
 ## Forma rápida: `scripts/api_token.py`
 
@@ -145,17 +269,22 @@ Con `token_header` personalizado (por ejemplo `X-Netwatch-Token`) el valor
 
 ### Docker Compose
 
-`compose.yaml` solo pasa al contenedor las variables que enumera. Añade las tuyas
-en `services.netwatch.environment` y monta tu configuración con
-`NETWATCH_CONFIG_FILE=./config.yaml`:
+`compose.yaml` solo pasa al contenedor las variables que enumera. Para cada
+token, añade su variable a `compose.override.yaml` (sin tocar `compose.yaml`) y
+monta tu configuración con `NETWATCH_CONFIG_FILE=./config.yaml` en `.env`.
+Ejemplo completo en [Crear un token y usarlo en la web](#crear-un-token-y-usarlo-en-la-web):
 
 ```yaml
+services:
+  netwatch:
     environment:
-      - NETWATCH_ADMIN_TOKEN=${NETWATCH_ADMIN_TOKEN:?define NETWATCH_ADMIN_TOKEN en .env}
+      - NETWATCH_WEB_TOKEN=${NETWATCH_WEB_TOKEN:?falta NETWATCH_WEB_TOKEN en .env}
+      - NETWATCH_ADMIN_TOKEN=${NETWATCH_ADMIN_TOKEN:?falta NETWATCH_ADMIN_TOKEN en .env}
 ```
 
 La forma `${VAR:?mensaje}` hace que Compose falle si la variable no existe, en
-lugar de pasar un valor vacío.
+lugar de pasar un valor vacío (Netwatch tampoco arrancaría: un token vacío se
+rechaza).
 
 ## Roles
 

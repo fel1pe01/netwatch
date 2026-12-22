@@ -20,7 +20,10 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 
 ## Interfaz web
 
-Abre `http://127.0.0.1:8080/` e introduce el token de la API. El panel muestra
+Abre `http://127.0.0.1:8080/` e introduce el token de la API. Para crearlo:
+`./scripts/api_token.py create web --role operator`, reinicia Netwatch y pega el
+valor (`grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`); paso a paso, también
+con Docker, en [docs/AUTH.md](docs/AUTH.md#crear-un-token-y-usarlo-en-la-web). El panel muestra
 topología, inventario, checks, incidentes, tráfico y capacidad; permite ejecutar
 las operaciones disponibles, enviar mensajes personalizados y alertas de
 Alertmanager al canal de Telegram mediante el bot, y ver Grafana y Prometheus

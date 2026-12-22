@@ -107,7 +107,9 @@ telegram:
 ## Autenticación (API REST)
 
 Guía completa (generar, registrar, usar, rotar y diagnosticar tokens):
-**[AUTH.md](AUTH.md)**. De forma automática:
+**[AUTH.md](AUTH.md)**; para entrar en la interfaz web, su sección
+[Crear un token y usarlo en la web](AUTH.md#crear-un-token-y-usarlo-en-la-web).
+De forma automática:
 
 ```bash
 ./scripts/api_token.py create admin --role administrator
