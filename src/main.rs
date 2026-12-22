@@ -448,7 +448,9 @@ async fn main() -> Result<()> {
     let topology_store = Arc::new(topology_store);
 
     // Initialize topology builder
-    let topology_builder = TopologyBuilder::new(topology_store.clone());
+    let topology_builder = TopologyBuilder::new(topology_store.clone()).with_services(
+        netwatch::topology_builder::ServiceSpec::from_checks(&config.synthetic_checks.checks),
+    );
 
     // Initialize anomaly detector
     let anomaly_config: AnomalyDetectorConfig = config.anomaly.clone().into();
@@ -593,10 +595,12 @@ async fn main() -> Result<()> {
     };
     scheduler.add_job(job);
 
-    // Register topology discovery job
+    // Register topology discovery job: incremental reconciliation; a snapshot and a
+    // topology_changed event (event history, incident reports) only on change.
     if config.discovery.enabled && config.discovery.interval > 0 {
         let topology_builder = topology_builder.clone();
         let interval = Duration::from_secs(config.discovery.interval);
+        let bus = event_bus.clone();
         let job = netwatch::scheduler::Job {
             name: "topology_discovery".to_string(),
             interval,
@@ -604,12 +608,24 @@ async fn main() -> Result<()> {
                 let builder = topology_builder.clone();
                 Arc::new(move || {
                     let builder = builder.clone();
+                    let bus = bus.clone();
                     Box::pin(async move {
-                        if let Err(e) = builder.build_from_discovery().await {
-                            tracing::error!("Topology discovery failed: {}", e);
-                        }
-                        if let Err(e) = builder.create_snapshot().await {
-                            tracing::error!("Failed to create topology snapshot: {}", e);
+                        match builder.build_from_discovery().await {
+                            Ok(outcome) if outcome.changed() => {
+                                tracing::info!(
+                                    "Topology changed: +{} -{} ~{} nodes, +{} -{} edges",
+                                    outcome.diff.added_nodes.len(),
+                                    outcome.diff.removed_nodes.len(),
+                                    outcome.diff.changed_nodes.len(),
+                                    outcome.diff.added_edges.len(),
+                                    outcome.diff.removed_edges.len()
+                                );
+                                if let Err(e) = bus.emit(outcome.to_event()).await {
+                                    tracing::warn!("Topology change event not published: {}", e);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::error!("Topology discovery failed: {}", e),
                         }
                         Ok(())
                     })

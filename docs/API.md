@@ -678,22 +678,25 @@ Persisted topology graph built by the discovery/topology job. Requires authentic
 
 **Response:** `{ "nodes": [...], "edges": [...] }`. Nodes carry `id`, `node_type` (device, interface, subnet, gateway, service), `label`, `state` (online, degraded, offline, unknown) and `properties`; edges carry `source`, `target`, `edge_type`, `provenance`, `confidence` and `observed_at`. Both arrays are empty until the first topology cycle has run.
 
+The discovery job reconciles the graph incrementally (deterministic ids: `device-<if>`, `iface-<if>`, `subnet-<cidr>`, `gateway-<ip>`, services by check id; edges `nw:<type>:<source>-><target>`): vanished interfaces, routes and checks are removed, nodes of other sources (SNMP) are kept, and a snapshot plus a `topology_changed` event are written only when the structure changes. Gateways of default routes get `gateway_of` edges to the device they serve; synthetic checks get `depends_on` edges (explicit `depends_on`, or the gateway of the route of an IPv4 target). States: gateways and services from their latest check; anything depending on an offline gateway/upstream is `degraded`.
+
+#### GET /api/v1/subnets
+
+Viewer role. Subnets of the local interfaces: `{ "total": 1, "items": [ { "id": "subnet-192-168-1-0-24", "cidr": "192.168.1.0/24", "evidence": "routing_table", "confidence": 1.0, "interfaces": ["iface-eth0"], "observed_at": "..." } ] }`. The prefix comes from the connected route of the interface (`evidence: routing_table`, confidence 1.0); without one it is assumed (`/24` IPv4, `/64` IPv6, `evidence: assumed_prefix`, confidence 0.5).
+
+#### GET /api/v1/gateways
+
+Viewer role. Next hops of the routing table: `{ "total": 1, "items": [ { "id": "gateway-192.168.1.1", "ip": "192.168.1.1", "interface": "eth0", "default": true, "state": "online", "serves": ["device-eth0"], "dependents": ["web"], "observed_at": "...", "last_check": { "success": true, "latency_ms": 1, "packet_loss_pct": 0.0, "observed_at": "..." } } ] }`. `last_check` comes from the gateway check (`discovery.monitor_gateways`), `null` until it has run.
+
 ---
 
 ### Placeholder Endpoints
 
-These endpoints are placeholders (not yet implemented, return an empty JSON array):
+Not implemented (returns an empty JSON array `[]`):
 
 | Endpoint | Description | Status |
 |----------|-------------|--------|
-| `GET /api/v1/vlans` | VLAN inventory | Placeholder |
-| `GET /api/v1/subnets` | Subnet inventory | Placeholder |
-| `GET /api/v1/gateways` | Gateway inventory | Placeholder |
-
-**Response for placeholders** (verificado 2026-12-18):
-```json
-[]
-```
+| `GET /api/v1/vlans` | VLAN inventory | Placeholder (no VLAN model: SNMP Q-BRIDGE-MIB is not collected) |
 
 ---
 

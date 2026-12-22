@@ -144,6 +144,7 @@ fn create_test_config_with_checks() -> Config {
                 verify_hostname: None,
                 enabled: true,
                 count: None,
+                depends_on: None,
             },
             SyntheticCheck {
                 id: "test-tcp-success".to_string(),
@@ -160,6 +161,7 @@ fn create_test_config_with_checks() -> Config {
                 verify_hostname: None,
                 enabled: true,
                 count: None,
+                depends_on: None,
             },
         ],
     };
@@ -993,6 +995,7 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         verify_hostname: None,
         enabled: true,
         count: Some(3),
+        depends_on: None,
     }];
     let event_bus = Arc::new(netwatch::events::EventBus::new());
     let (writer, check_result_tx) =

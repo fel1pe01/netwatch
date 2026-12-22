@@ -42,6 +42,10 @@ pub struct TopologyStore {
 }
 
 impl TopologyStore {
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
@@ -154,6 +158,40 @@ impl TopologyStore {
         rows.into_iter().map(|row| self.row_to_edge(row)).collect()
     }
 
+    /// Deletes a node; its edges go with it (`ON DELETE CASCADE`).
+    pub async fn delete_node(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM topology_edges WHERE source = ? OR target = ?")
+            .bind(id)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM topology_nodes WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_edge(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM topology_edges WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps the newest `keep` snapshots (one is written per structural change).
+    pub async fn prune_snapshots(&self, keep: u32) -> Result<u64> {
+        let deleted = sqlx::query(
+            "DELETE FROM topology_snapshots WHERE id NOT IN \
+             (SELECT id FROM topology_snapshots ORDER BY timestamp DESC LIMIT ?)",
+        )
+        .bind(i64::from(keep))
+        .execute(&self.pool)
+        .await?;
+        Ok(deleted.rows_affected())
+    }
+
     pub async fn create_snapshot(&self, snapshot: &TopologySnapshot) -> Result<()> {
         use sqlx::query;
 
@@ -225,13 +263,14 @@ impl TopologyStore {
     fn row_to_node(&self, row: NodeRow) -> Result<TopologyNode> {
         use crate::topology::{NodeState, TopologyNodeType};
 
-        let node_type = match row.node_type.as_str() {
-            "device" => TopologyNodeType::Device,
-            "interface" => TopologyNodeType::Interface,
-            "subnet" => TopologyNodeType::Subnet,
-            "gateway" => TopologyNodeType::Gateway,
-            _ => TopologyNodeType::Device,
-        };
+        // Every type round-trips (services used to come back as devices).
+        let node_type = row
+            .node_type
+            .parse::<TopologyNodeType>()
+            .unwrap_or_else(|_| {
+                tracing::warn!("Unknown topology node type {:?}", row.node_type);
+                TopologyNodeType::Device
+            });
 
         let state = match row.state.as_str() {
             "online" => NodeState::Online,

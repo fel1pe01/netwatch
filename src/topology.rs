@@ -224,9 +224,17 @@ impl TopologyGraph {
         }
     }
 
+    /// Adds a node, or replaces the one with the same id (no duplicates).
     pub fn add_node(&mut self, node: TopologyNode) -> NodeIndex {
-        let idx = self.graph.add_node(node.clone());
-        self.node_indices.insert(node.id, idx);
+        if let Some(&idx) = self.node_indices.get(&node.id) {
+            if let Some(weight) = self.graph.node_weight_mut(idx) {
+                *weight = node;
+            }
+            return idx;
+        }
+        let id = node.id.clone();
+        let idx = self.graph.add_node(node);
+        self.node_indices.insert(id, idx);
         idx
     }
 
@@ -242,7 +250,18 @@ impl TopologyGraph {
             .copied()
             .ok_or_else(|| anyhow::anyhow!("Target node not found: {}", edge.target))?;
 
-        self.graph.add_edge(source_idx, target_idx, edge);
+        // Same endpoints and type: replace instead of adding a parallel edge.
+        let existing = self
+            .graph
+            .edges_connecting(source_idx, target_idx)
+            .find(|e| e.weight().edge_type == edge.edge_type)
+            .map(|e| petgraph::visit::EdgeRef::id(&e));
+        match existing.and_then(|id| self.graph.edge_weight_mut(id)) {
+            Some(weight) => *weight = edge,
+            None => {
+                self.graph.add_edge(source_idx, target_idx, edge);
+            }
+        }
         Ok(())
     }
 
@@ -322,14 +341,16 @@ impl TopologyGraph {
         }
 
         for edge in other.edges() {
-            if self
-                .graph
-                .find_edge(
-                    self.node_indices[&edge.source],
-                    self.node_indices[&edge.target],
-                )
-                .is_none()
-            {
+            // Endpoints missing here (new nodes) mean the edge is new too; indexing
+            // `node_indices` directly panicked in that case.
+            let known = match (
+                self.node_indices.get(&edge.source),
+                self.node_indices.get(&edge.target),
+            ) {
+                (Some(&s), Some(&t)) => self.graph.find_edge(s, t).is_some(),
+                _ => false,
+            };
+            if !known {
                 added_edges.push(edge.clone());
             }
         }

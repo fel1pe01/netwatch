@@ -241,6 +241,86 @@ async fn all_checks(
     }
 }
 
+/// Event types that describe a change of configuration or topology (not of the
+/// monitored entity), shown in the timeline whatever entity they concern.
+const CHANGE_EVENT_TYPES: [&str; 6] = [
+    "topology_changed",
+    "config_changed",
+    "interface_changed",
+    "route_changed",
+    "device_discovered",
+    "device_lost",
+];
+
+/// Changes recorded in the event history between `from` and `to`:
+/// (time, event type, human summary).
+async fn config_changes(
+    storage: &Storage,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<(DateTime<Utc>, String, String)>> {
+    let placeholders = vec!["?"; CHANGE_EVENT_TYPES.len()].join(", ");
+    let sql = format!(
+        "SELECT event_ts, event_type, evidence, metadata FROM events_v2 \
+         WHERE event_type IN ({placeholders}) AND event_ts >= ? AND event_ts <= ? \
+         ORDER BY event_ts LIMIT ?"
+    );
+    // The IN list is built from the constant above; values are bound.
+    let mut q =
+        sqlx::query_as::<_, (String, String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()));
+    for t in CHANGE_EVENT_TYPES {
+        q = q.bind(t);
+    }
+    let rows = q
+        .bind(from.to_rfc3339())
+        .bind(to.to_rfc3339())
+        .bind(PAGE)
+        .fetch_all(&storage.pool)
+        .await?;
+    let list = |v: &Value, key: &str| -> Option<String> {
+        let items: Vec<&str> = v
+            .get(key)?
+            .as_array()?
+            .iter()
+            .filter_map(|i| i.as_str())
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        let shown = items.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        Some(if items.len() > 5 {
+            format!("{key}: {shown} (+{} more)", items.len() - 5)
+        } else {
+            format!("{key}: {shown}")
+        })
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|(ts, event_type, evidence, metadata)| {
+            let at = ts.parse::<DateTime<Utc>>().ok()?;
+            let evidence: Value = serde_json::from_str(&evidence).unwrap_or(Value::Null);
+            let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
+            let diff = evidence
+                .get("topology_diff")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut parts: Vec<String> = metadata
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .into_iter()
+                .collect();
+            parts.extend(
+                ["added_nodes", "removed_nodes"]
+                    .iter()
+                    .filter_map(|k| list(&diff, k)),
+            );
+            parts.extend(list(&metadata, "changed_nodes"));
+            Some((at, event_type, parts.join("; ")))
+        })
+        .collect())
+}
+
 pub async fn build_report(
     storage: &Storage,
     incident_id: &str,
@@ -337,6 +417,32 @@ pub async fn build_report(
                     .as_deref()
                     .map(|e| format!(": {}", redact_str(e)))
                     .unwrap_or_default()
+            ),
+        });
+    }
+    let changes = config_changes(storage, window_from, window_to).await?;
+    if changes.len() as i64 >= PAGE {
+        truncated.push("config_changes");
+    }
+    for (at, event_type, detail) in changes {
+        let minutes = (at - incident.created_at).num_minutes();
+        let offset = if minutes < 0 {
+            format!("T{}min", minutes)
+        } else {
+            format!("T+{}min", minutes)
+        };
+        timeline.push(TimelineEntry {
+            timestamp: at,
+            kind: "config_change",
+            summary: format!(
+                "Configuration change detected at {} ({}){}",
+                offset,
+                event_type,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", redact_str(&detail))
+                }
             ),
         });
     }

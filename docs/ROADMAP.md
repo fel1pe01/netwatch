@@ -83,10 +83,10 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Every edge has `source_of_information`, `observed_at`, `confidence`
 - [x] Mermaid export renders valid diagram in GitHub/GitLab
 - [x] Diff between snapshots shows added/removed devices and edges
-- [x] Visual state derived from: device check + gateway dependency (if gateway down → dependent devices "degraded" not "offline")
+- [x] Visual state derived from: device check + gateway dependency (if gateway down → dependent devices "degraded" not "offline") — implemented in the reconciliation (`apply_states`); before 2026-12-22 nothing set it in production
 - [x] Service nodes with DependsOn edges to devices (for service dependency tracking)
 - [x] Integration test: known topology fixture → export matches expected Mermaid and DOT (`tests/topology_export_tests.rs`, golden strings; ids are sanitised and labels quoted. The output was **not** rendered by a Mermaid parser here)
-- [ ] Incremental discovery (not full rebuild)
+- [x] Incremental discovery (not full rebuild): deterministic ids, reconciliation adds/removes/updates only the difference, keeps nodes of other sources, snapshot + `topology_changed` event only on structural change (`tests/topology_reconcile_tests.rs`)
 
 ### Risks
 - Graph cycles in dependency logic; need clear DAG for "depends on" edges
@@ -386,7 +386,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Discovery runs record every interface/route/device with timestamp
 - [x] Diff between two discovery snapshots shows all changes
 - [x] Drift detection: expected inventory (from config) vs. discovered → report
-- [ ] Incident timeline includes "configuration change detected at T-5min"
+- [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`/`config_changed`/`route_changed`... events of the window, any entity; `timeline_includes_configuration_changes_before_the_incident`)
 - [x] Export produces valid JSON + human-readable Markdown
 
 ### Risks

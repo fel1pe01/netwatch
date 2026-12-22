@@ -197,7 +197,7 @@ pub async fn register_monitoring_jobs(
                                     .clamp(1, 20);
                                 let timeout = check.timeout_ms.unwrap_or(2000);
                                 let (res, quality) =
-                                    icmp_check(&policy, &check.target, count, timeout).await;
+                                    icmp_check(Some(&policy), &check.target, count, timeout).await;
                                 (res, "icmp".to_string(), None, quality)
                             }
                         };
@@ -298,6 +298,127 @@ pub async fn register_monitoring_jobs(
             };
             scheduler.add_job(job);
         }
+    }
+
+    // Gateways of the default routes (entity type Gateway, id gateway-<ip>, the
+    // topology node of the gateway): their incidents suppress those of what depends on
+    // them (topology GatewayOf / DependsOn edges).
+    if config.discovery.enabled && config.discovery.monitor_gateways {
+        let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
+        let storage = storage.clone();
+        let event_bus = event_bus.clone();
+        let check_result_tx = check_result_tx.clone();
+        let state_tracker = state_tracker.clone();
+        let loaded = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        scheduler.add_job(Job {
+            name: "gateway_checks".to_string(),
+            interval,
+            task: Arc::new(move || {
+                let storage = storage.clone();
+                let event_bus = event_bus.clone();
+                let check_result_tx = check_result_tx.clone();
+                let state_tracker = state_tracker.clone();
+                let loaded = loaded.clone();
+                Box::pin(async move {
+                    let routes = match crate::discovery::routing::discover_routes().await {
+                        Ok(routes) => routes,
+                        Err(e) => {
+                            tracing::warn!(
+                                "Gateway checks skipped: routing table unreadable: {}",
+                                e
+                            );
+                            return Ok(());
+                        }
+                    };
+                    let gateways: std::collections::BTreeSet<String> = routes
+                        .iter()
+                        .filter(|r| r.destination == "0.0.0.0" && r.mask.is_none())
+                        .filter_map(|r| r.gateway.clone())
+                        .collect();
+                    let entity_type = EntityType::Gateway;
+                    let entity_type_str = format!("{:?}", entity_type);
+                    for gateway in gateways {
+                        let entity_id = crate::topology_builder::gateway_node_id(&gateway);
+                        if loaded.lock().await.insert(entity_id.clone()) {
+                            if let Some((last, failures, successes)) =
+                                load_last_check_state(&storage.pool, &entity_id, &entity_type_str)
+                                    .await?
+                            {
+                                state_tracker.lock().await.load_state(
+                                    crate::state_tracker::EntityState::from_db(
+                                        entity_id.clone(),
+                                        entity_type_str.clone(),
+                                        Some(last),
+                                        failures,
+                                        successes,
+                                    ),
+                                );
+                            }
+                        }
+                        // No SSRF policy: the address is the kernel's next hop for the
+                        // default route, not user input (the policy refuses private
+                        // addresses, which gateways usually are).
+                        let (res, quality) = icmp_check(None, &gateway, 3, 1000).await;
+                        HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc();
+                        if !res.success {
+                            HEALTH_CHECK_FAILURES_TOTAL
+                                .with_label_values(&["icmp"])
+                                .inc();
+                        }
+                        let evidence = CheckEvidence {
+                            target: res.target.clone(),
+                            protocol: res.protocol.clone(),
+                            success: res.success,
+                            latency_ms: res.latency_ms,
+                            error: res.error.clone(),
+                        };
+                        let transition = state_tracker.lock().await.process_check(
+                            evidence.clone(),
+                            &entity_id,
+                            &entity_type_str,
+                        );
+                        let row = CheckResult {
+                            id: Uuid::new_v4().to_string(),
+                            entity_id: entity_id.clone(),
+                            entity_type: entity_type_str.clone(),
+                            target: res.target.clone(),
+                            protocol: res.protocol.clone(),
+                            success: res.success,
+                            latency_ms: res.latency_ms,
+                            error: res.error.clone(),
+                            consecutive_failures: transition.consecutive_failures,
+                            consecutive_successes: transition.consecutive_successes,
+                            last_state_change: transition.should_emit_event,
+                            previous_state: transition.previous_state,
+                            packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
+                            jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
+                            observed_at: res.observed_at,
+                            created_at: Utc::now(),
+                        };
+                        if let Err(e) = check_result_tx
+                            .send(CheckResultMessage::WriteCheckResult(row))
+                            .await
+                        {
+                            tracing::error!("Failed to send check result to writer: {}", e);
+                        }
+                        if transition.should_emit_event {
+                            if let Err(e) = event_bus
+                                .emit_check_state_change(
+                                    entity_id.clone(),
+                                    entity_type.clone(),
+                                    evidence,
+                                    transition.previous_state,
+                                )
+                                .await
+                            {
+                                tracing::error!("Failed to emit gateway state change: {}", e);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }),
+        });
     }
 
     // Backward compatibility: register legacy health check jobs if no synthetic checks configured
@@ -641,7 +762,7 @@ async fn upsert_device(
 /// validated by the SSRF policy. Up while at least one reply arrives; the latency is
 /// the average RTT. Loss and jitter are returned for the check result row.
 async fn icmp_check(
-    policy: &SsrfPolicy,
+    policy: Option<&SsrfPolicy>,
     target: &str,
     count: u32,
     timeout_ms: u64,
@@ -649,7 +770,7 @@ async fn icmp_check(
     crate::monitoring::HealthCheckResult,
     Option<crate::monitoring::icmp::PingQuality>,
 ) {
-    match crate::monitoring::icmp::ping_quality(Some(policy), target, count, timeout_ms).await {
+    match crate::monitoring::icmp::ping_quality(policy, target, count, timeout_ms).await {
         Ok(quality) => {
             let now = Utc::now();
             let success = quality.received > 0;

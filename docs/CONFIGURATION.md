@@ -221,13 +221,17 @@ discovery:
   enabled: true
   interval: 300
   absence_multiplier: 3
+  monitor_gateways: true
+  gateway_check_interval: 30
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable network discovery |
-| `interval` | u64 | `300` | Discovery interval in seconds |
+| `interval` | u64 | `300` | Discovery interval in seconds (topology reconciliation runs at the same interval) |
 | `absence_multiplier` | u64 | `3` | Absence detection threshold multiplier. An element is considered absent if `last_seen > interval * absence_multiplier` |
+| `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and suppresses the incidents of what depends on it. The address comes from the kernel routing table, so it is not checked against `ssrf` |
+| `gateway_check_interval` | u64 | `30` | Seconds between gateway checks (minimum 5) |
 
 ### Health Check Configuration (Legacy)
 
@@ -458,6 +462,7 @@ synthetic_checks:
 | `verify_hostname` | Option<bool> | No | TLS hostname verification |
 | `enabled` | bool | Yes | Enable/disable this check |
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
+| `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency |
 
 `icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 

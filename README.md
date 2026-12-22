@@ -96,7 +96,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
-| `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |
+| Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, pasarelas de la ruta por defecto vigiladas con ping, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ |
+| `/api/v1/vlans` | ⚠️ placeholder (devuelve `[]`) |
 | SNMP v1/v2c/v3: sistema, CPU/memoria, interfaces, tasas, utilización, histórico de tráfico, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); sin traps | ⚠️ |
 | TLS en la API | ❌ no implementado (el servidor se niega a arrancar si `tls.enabled: true`) |
 | Recarga de config en caliente | ❌ |
@@ -140,7 +141,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | # | Objetivo | Estado |
 |---|----------|--------|
 | 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, burn rate y alertas; test de un día simulado) |
-| 2 | Mapa de topología | Parcial (grafo + exports Mermaid/DOT/JSON; `GET /api/v1/topology` devuelve el grafo persistido) |
+| 2 | Mapa de topología | Implementado con descubrimiento local (incremental, pasarelas, dependencias de servicios, exports Mermaid/DOT/JSON); sin vecinos LLDP/ARP |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Implementado salvo traps y modelo de VLAN |
@@ -149,7 +150,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
 | 9 | Multi-sitio | Planificado |
 | 10 | Análisis de causa raíz | Implementado |
-| 11 | Auditoría de cambios / drift | Implementado |
+| 11 | Auditoría de cambios / drift | Implementado (los cambios de topología aparecen en la línea temporal del incidente como «T-5min») |
 | 12 | Mantenimiento y silencios | Implementado (puntuales y semanales; faltan tags/subredes y otras zonas horarias) |
 | 13 | Monitorización sintética | Implementado |
 | 14 | Planificación de capacidad | Implementado |

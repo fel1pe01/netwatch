@@ -25,6 +25,9 @@ logging:
 discovery:
   enabled: true
   interval: 300
+  # Ping the gateways of the default routes (incident root cause for what depends on them)
+  monitor_gateways: true
+  gateway_check_interval: 30
 
 health:
   interval: 15
@@ -190,6 +193,7 @@ synthetic_checks:
     #   count: 5                    # echo requests per run (1-20)
     #   timeout_ms: 2000            # per reply
     #   enabled: true
+    #   # depends_on: "gateway-192.0.2.254"  # topology node; default: gateway of the route
 
 # Telegram notifications (credentials from environment variables TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 telegram:

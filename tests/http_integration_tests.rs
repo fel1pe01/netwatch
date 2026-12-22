@@ -339,10 +339,18 @@ async fn http_placeholder_endpoints() {
     let (base_url, _handle) = spawn_test_server().await;
     let client = Client::new();
 
-    // These endpoints return empty arrays
-    let array_endpoints = ["/api/v1/vlans", "/api/v1/subnets", "/api/v1/gateways"];
+    // Still a placeholder: empty array
+    let resp = client
+        .get(format!("{}/api/v1/vlans", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, serde_json::json!([]));
 
-    for endpoint in array_endpoints {
+    // Served from the topology: { items, total }, empty before any discovery run
+    for endpoint in ["/api/v1/subnets", "/api/v1/gateways"] {
         let resp = client
             .get(format!("{}{}", base_url, endpoint))
             .send()
@@ -350,8 +358,8 @@ async fn http_placeholder_endpoints() {
             .unwrap();
         assert_eq!(resp.status(), 200);
         let body: Value = resp.json().await.unwrap();
-        assert!(body.is_array());
-        assert_eq!(body.as_array().unwrap().len(), 0);
+        assert_eq!(body["total"], 0, "{endpoint}: {body}");
+        assert_eq!(body["items"], serde_json::json!([]), "{endpoint}");
     }
 
     // Events endpoint returns paginated response object with items array

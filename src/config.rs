@@ -60,10 +60,26 @@ pub struct DiscoveryConfig {
     /// An element is considered absent if last_seen > interval * multiplier
     #[serde(default = "default_absence_multiplier")]
     pub absence_multiplier: u64,
+    /// Ping the gateways of the default routes (entity type `gateway`, id
+    /// `gateway-<ip>`), so a gateway outage opens one incident and suppresses those
+    /// of what depends on it (default: true).
+    #[serde(default = "default_true")]
+    pub monitor_gateways: bool,
+    /// Seconds between gateway checks (default: 30).
+    #[serde(default = "default_gateway_check_interval")]
+    pub gateway_check_interval: u64,
 }
 
 fn default_absence_multiplier() -> u64 {
     3
+}
+
+fn default_gateway_check_interval() -> u64 {
+    30
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -264,6 +280,10 @@ pub struct SyntheticCheck {
     /// computed over this burst.
     #[serde(default)]
     pub count: Option<u32>,
+    /// Topology node this service depends on (e.g. `gateway-192.168.1.1`). When unset
+    /// and the target is an IPv4 address, the gateway of its route is used.
+    #[serde(default)]
+    pub depends_on: Option<String>,
 }
 
 /// Default echo requests per `icmp` check run.
@@ -503,6 +523,8 @@ impl Default for Config {
                 enabled: true,
                 interval: 300,
                 absence_multiplier: 3,
+                monitor_gateways: true,
+                gateway_check_interval: default_gateway_check_interval(),
             },
             health: HealthConfig { interval: 15 },
             snmp: SnmpConfig {
