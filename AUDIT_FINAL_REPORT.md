@@ -9,6 +9,11 @@
 
 ---
 
+> **Estado a 2026-12-22:** la tabla de hallazgos (sección B) tiene el estado actual
+> de cada uno, comprobado en el código; el estado verificado del proyecto está en la
+> sección M. El resto del informe (secciones A, C a L) es el registro histórico de
+> la auditoría del 2026-11-09 y su seguimiento, con las cifras de entonces.
+
 ## A. Estado Inicial (Phase 1 - Auditoría Inicial)
 
 > **Nota:** Este informe documenta tanto la auditoría inicial (Phase 1) como el trabajo de hardening de seguridad (Phase 2) realizado posteriormente.
@@ -34,23 +39,23 @@
 
 | Prioridad | ID | Problema | Archivo/Módulo | Impacto | Estado |
 |-----------|----|----------|----------------|---------|--------|
-| **CRITICAL** | SEC-001 | Sin autenticación en API HTTP | `api.rs`, `main.rs` | Cualquier acceso a red expone endpoints de monitorización, configuración, métricas | **OPEN** |
-| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **OPEN** |
-| **HIGH** | SEC-003 | SSRF - Sin validación de destinos | `monitoring/http.rs`, `monitoring/tls.rs` | Posible acceso a metadata cloud (169.254.169.254), localhost, redes privadas | **OPEN** |
-| **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **OPEN** |
-| **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **OPEN** |
-| **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **OPEN** |
-| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **OPEN** |
+| **CRITICAL** | SEC-001 | Sin autenticación en API HTTP | `api.rs`, `main.rs` | Cualquier acceso a red expone endpoints de monitorización, configuración, métricas | **RESOLVED** (Bearer con roles administrator/operator/viewer, `src/auth.rs`; tests de API por rol, p. ej. `tests/incident_api_tests.rs`) |
+| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **OPEN, mitigado** (sin TLS propio: con TLS configurado el servidor no arranca; se publica tras un proxy HTTPS, `docs/AUTH.md`) |
+| **HIGH** | SEC-003 | SSRF - Sin validación de destinos | `monitoring/http.rs`, `monitoring/tls.rs` | Posible acceso a metadata cloud (169.254.169.254), localhost, redes privadas | **RESOLVED** (`SsrfPolicy` en los checks HTTP, DNS, TCP, TLS, ICMP y SNMP cuyo destino viene de la configuración o de la API; el job `service_check` la esquivaba hasta el 2026-12-22: `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy`. Excepciones deliberadas: el ping a los gateways de la ruta por defecto, que es una dirección del kernel y no una entrada, y los comandos CLI `monitor ping\|tcp`, que lanza el usuario local) |
+| **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **RESOLVED** (`${VAR}` y `${VAR:-default}` en todo el YAML, `src/config.rs`; secretos por entorno o `.env`) |
+| **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **RESOLVED** (checks sintéticos desde la configuración; el ping a 127.0.0.1 solo se programa sin checks y con loopback permitido) |
+| **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **RESOLVED** (sondeo SNMP v1/v2c/v3 por objetivo, con historial e inventario; `tests/snmp_tests.rs` contra un agente en proceso). Sin traps ni modelo de VLAN |
+| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED salvo `/vlans`** (`/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
 | **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **OPEN** |
-| **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **OPEN** |
-| **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **OPEN** |
-| **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **OPEN** |
-| **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **OPEN** |
-| **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **OPEN** |
+| **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **RESOLVED** (`netwatch_scheduler_{jobs,errors,skipped}_total{job}`) |
+| **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **RESOLVED** (reconciliación incremental; snapshot solo si hay cambios, `tests/topology_reconcile_tests.rs`) |
+| **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **RESOLVED** (`src/rate_limit.rs`, sección `rate_limit`) |
+| **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **RESOLVED** (ninguna de esas claves existe ya en `config.rs` ni en `config.example.yaml`) |
+| **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **RESOLVED** (`GET /api/v1/capacity/report`) |
 | **MEDIUM** | CODE-003 | Alertmanager webhook: el endpoint existía pero esperaba claves snake_case y rechazaba el payload real (camelCase) de Alertmanager | `api.rs`, `alertmanager.rs`, `alertmanager/alertmanager.yml` | Webhooks fallaban con 422 | **RESOLVED** (2026-12-22, `tests/telegram_api_tests.rs`) |
-| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** |
+| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** (quedan cifras viejas en `docs/DEVELOPMENT.md`, `docs/PROJECT_STRUCTURE.md` y las secciones antiguas de `docs/IMPLEMENTATION_STATUS.md`; `CLAUDE.md` las marca como históricas) |
 | **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **OPEN** |
-| **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **OPEN** |
+| **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **RESOLVED** (`docs/CONFIGURATION.md`, `docs/API.md`, `docs/OPERATIONS.md`, `CONTRIBUTING.md`, `SECURITY.md`) |
 | **INFO** | DEP-001 | Dependencias duplicadas en Cargo.lock | `Cargo.lock` (base64, block-buffer, syn, etc.) | Normal en árbol grande; solo warnings | **ACKNOWLEDGED** |
 
 ---

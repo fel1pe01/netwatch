@@ -87,8 +87,9 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   a Mermaid, DOT o JSON), `drift.rs` y `ssrf.rs`.
 - **Métricas:** `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs` (gauges calculados a partir
   de la BD) y `observability.rs` (enlaces de Grafana y Prometheus para la UI).
-- **Endpoints de relleno:** `/api/v1/vlans`, `/subnets` y `/gateways` devuelven listas vacías. El E2E los
-  marca como NOT IMPLEMENTED; no los documentes como funcionalidad.
+- **Endpoint de relleno:** `/api/v1/vlans` devuelve una lista vacía (no hay modelo de VLAN). El E2E lo
+  marca como NOT IMPLEMENTED; no lo documentes como funcionalidad. `/subnets` y `/gateways` sirven
+  datos reales desde el 2026-12-22.
 
 Los tests de integración están en `tests/*.rs`, la UI se prueba con `tests/web_ui.test.cjs` y los
 scripts con `tests/*_test.py`. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador

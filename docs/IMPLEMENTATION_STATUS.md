@@ -2,6 +2,21 @@
 
 This document provides a verifiable, code-referenced status for each of the 16 strategic objectives and their constituent functionalities.
 
+## Update 2026-12-22 (supersedes everything below where they disagree)
+
+| Objective | Change | Evidence |
+|-----------|--------|----------|
+| 1 SLO | Packet loss and jitter from `icmp` synthetic checks (`count` echo requests per run); percentiles and loss/jitter per window in `GET /api/v1/slo` | `tests/core_wiring_tests.rs::test_scheduled_icmp_check_persists_loss_and_jitter`, `tests/slo_tests.rs` |
+| 2 Topology | Incremental reconcile with deterministic ids, derived states, gateway pings, `GET /api/v1/subnets` and `/gateways` | `tests/topology_reconcile_tests.rs` |
+| 3 Incidents | Notifications through a queue with retries (429 `retry_after`, 5xx), ack/resolve/close notified, event loss counted | `tests/notification_delivery_tests.rs`, `tests/event_pipeline_tests.rs` |
+| 4 Stack | Compose stack validated on an isolated copy; rules unit-tested with promtool (CI docker job); alerts for storage, event loss and notifications | `scripts/compose_smoke.sh`, `scripts/check_observability.sh`, `prometheus/tests/netwatch_rules_test.yml` |
+| 8 Engineering | Load test (p99 17.5 ms, peak RSS 39.3 MB with 1000 checks); `service_check` now goes through the SSRF policy; synthetic check histograms labelled by `protocol` instead of `target` | `scripts/load_test.sh`, `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
+| 12 Maintenance | Subnet and tag selectors; monthly (`days_of_month`) and n-th weekday recurrences; IANA time zones with DST | `tests/silence_tests.rs` |
+| 14 Capacity | Exponential trend model when it fits much better than the linear one; saturation dates without overflow | `tests/capacity_tests.rs` |
+| 16 DR | Drill with the binary: the API serves the restored data; RTO ≈ 10 s for a 342 MB database | `scripts/backup_restore_drill.sh` (`NETWATCH_BIN`), `docs/OPERATIONS.md` |
+
+Verified 2026-12-22: 395 Rust tests pass (0 failed, 0 ignored), 18 web UI tests, 9 Python script tests, `clippy -D warnings` and `fmt` clean, E2E 56 passed / 0 failed / 1 not implemented (`/api/v1/vlans`).
+
 ## Update 2026-12-18 (supersedes the per-objective tables below where they disagree)
 
 | Objective | Change | Evidence |
@@ -15,7 +30,6 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
 | 16 DR | SQLite backup/restore scripts with verification + drill in CI, also against the running API after a restore; SQLite RTO measured (≈ 10 s for 342 MB). **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, Prometheus RPO/RTO | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
 
-Verified 2026-12-22: 348 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
 
 **Status Definitions:**
 - **Implemented** — Connected to execution flow, behavior verifiable, tests exist
@@ -29,22 +43,22 @@ Verified 2026-12-22: 348 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 
 | # | Objective | Global Status | Key Gaps |
 |---|-----------|---------------|----------|
-| 1 | Continuous Monitoring & SLA/SLO | **Partial** (P0 complete; SLO math pending) | Availability/percentile queries, SLO config, error budget, burn rate, maintenance windows |
-| 2 | Live Topology Map | **Partial** (graph built, exports work, Service nodes + DependsOn edges) | Incremental discovery, visual state derivation from dependency, integration test with fixture |
+| 1 | Continuous Monitoring & SLA/SLO | **Implemented** (availability, error budget, burn-rate alerts, p50/p95/p99, ICMP loss/jitter, maintenance exclusion; simulated-day test) | Burn-rate thresholds fixed at 14.4/6 |
+| 2 | Live Topology Map | **Implemented** (incremental reconcile, Mermaid/DOT/JSON exports, derived states, gateway checks, `/topology`, `/subnets`, `/gateways`) | — |
 | 3 | Event & Incident Engine | **Implemented** (typed events, state machine, persistence, alert rules, deduplication, cooldown, auto-resolve, correlation, Telegram/Alertmanager notifiers, root cause tracking) | — |
-| 4 | Deployable Observability Stack | **Partial** (Dockerfile, compose, configs exist; stack deployment untested — Docker not available in CI) | Stack integration test, backup/restore procedures |
-| 5 | Inventory & SNMP Monitoring | **Partial** | SNMP v2c/v3 polling, rates, history, vendor, API and check pipeline implemented; no inventory model |
+| 4 | Deployable Observability Stack | **Partial** (stack validated with `scripts/compose_smoke.sh`; rules unit-tested with promtool in CI) | Device-detail/topology dashboards; Telegram verified only against a mock |
+| 5 | Inventory & SNMP Monitoring | **Partial** (SNMP v1/v2c/v3 polling, rates, history, vendor and inventory metadata, API) | Traps/informs, VLAN model (`/api/v1/vlans` returns `[]`), UCD-SNMP MIB |
 | 6 | Traffic Analysis & Consumption | **Partial** (SNMP interface ranking only) | No NetFlow/sFlow, no PCAP, no baselines |
 | 7 | Intelligent Anomaly Detection | **Implemented** (spike/drift/pattern break detection, baselines, EventBus, scheduler, incident correlation, deduplication, constant-series handling; unit tests passing) | Detector registry, false positive tracking, pattern break config exposure |
-| 8 | Professional Software Engineering | **Partial** | CI passes, tests pass (196); CD, SBOM, signing, load/resilience tests missing |
+| 8 | Professional Software Engineering | **Partial** (CI with fmt/clippy/tests/E2E/Docker/promtool/audit/deny; load test and resilience test) | Release/SBOM/signing workflow written but never run; objectives 6 and 9 have no tests (not implemented) |
 | 9 | Distributed & Multi-site Monitoring | **Planned** | No agent protocol, no central collector |
 | 10 | Root Cause Analysis | **Implemented** (RootCauseAnalyzer, Hypothesis model, operator confirmation API, DependsOn edges implemented, 8/8 tests passing) | Symptom grouping, unified timeline query |
 | 11 | Change Audit & Drift Detection | **Implemented** (drift detection complete, JSON/Markdown export) | Expected inventory config, drift→incident correlation |
-| 12 | Maintenance & Change Management | **Partial** (silence fields exist) | No silence engine, no calendars, no auto-expiry |
+| 12 | Maintenance & Change Management | **Implemented** (silence engine, auto-expiry, entity/type/subnet/tag selectors, weekly/monthly/n-th weekday calendars in IANA time zones, deferred alerts) | — |
 | 13 | Synthetic Service Monitoring | **Implemented** (HTTP/HTTPS/DNS/TCP/TLS collectors with per-phase latency metrics, integrated with scheduler via config; Service model for decoupled status tracking) | — |
 | 14 | Capacity Planning | **Implemented** (linear regression with timestamps, time-to-saturation, markdown/JSON reports, scheduler job, CLI/API exposed, nominal_capacity config, capacity_source tracking; unit tests passing) | Confidence intervals, exponential fit, SNMP utilization |
-| 15 | Reproducible Incident Reports | **Planned** | No incident data, no report generator |
-| 16 | Verified Disaster Recovery | **Planned** | No backup/restore scripts, no drill |
+| 15 | Reproducible Incident Reports | **Implemented** (`netwatch incident report`, markdown/json, redacted, topology change timeline) | — |
+| 16 | Verified Disaster Recovery | **Partial** (SQLite backup/restore verified, also against the API; RTO measured) | Prometheus/Grafana restore scripts, full-stack restore, Prometheus RPO/RTO |
 
 ---
 

@@ -94,7 +94,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 14 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
-| Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
+| Backup/restore de SQLite con verificación + simulacro en CI, también con el binario (la API sirve lo restaurado; RTO medido ≈ 10 s con 342 MB); Prometheus/Grafana a mano | ⚠️ |
+| Prueba de carga (`scripts/load_test.sh`: 1000 checks y 16 clientes de la API; p99 17.5 ms y RSS máximo 39.3 MB el 2026-12-22) | ✅ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, pasarelas de la ruta por defecto vigiladas con ping, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ |
 | `/api/v1/vlans` | ⚠️ placeholder (devuelve `[]`) |
@@ -105,7 +106,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-22:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 348 tests pasan, 0 fallan; `npm run test:web` → 18 pasan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK; `./scripts/check.sh` completo (incl. Docker) APTO.
+**Verificado el 2026-12-22:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 395 tests pasan, 0 fallan, 0 ignorados; `npm run test:web` → 18 pasan; tests de scripts Python → 9 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 56 passed, 0 failed, 1 not implemented (`/vlans`); `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` OK; `cargo audit` sin vulnerabilidades (2 avisos permitidos: `chrono` y `rustls-pemfile` sin mantenimiento) y `cargo deny` ok; `./scripts/compose_smoke.sh` OK. Los tests con `sleep` fijo (p. ej. `discovery_persist_*`, `inventory_empty_db_*`) pueden fallar con la máquina cargada: repítelos aislados.
 
 ## Documentación
 
@@ -164,7 +165,7 @@ Detalle y criterios de aceptación: [docs/ROADMAP.md](docs/ROADMAP.md) · eviden
 <details>
 <summary>Seguridad y dependencias</summary>
 
-Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 0.14, rustls 0.23.46, `yaml_serde` en lugar de `serde_yaml`, etc.). Excepción documentada: RUSTSEC-2023-0071 (`rsa` vía `sqlx-mysql`, con la feature mysql desactivada). Comprobación: `cargo audit` y `cargo deny` (incluidos en `./scripts/check.sh`).
+Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 0.14, rustls 0.23.46, `yaml_serde` en lugar de `serde_yaml`, etc.). Sin excepciones de vulnerabilidad desde el 2026-12-22 (`.cargo/audit.toml` no ignora nada; `rustls-webpki` 0.103.17 y `webpki-root-certs` 1.0.12 corrigen RUSTSEC-2026-0382/0383). `cargo audit` solo avisa de dos crates sin mantenimiento (`chrono`, `rustls-pemfile`), que `.cargo/deny.toml` ignora con comentario. Comprobación: `cargo audit` y `cargo deny` (incluidos en `./scripts/check.sh`).
 
 </details>
 

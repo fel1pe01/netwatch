@@ -96,10 +96,11 @@ Desde `src/incidents.rs` (`IncidentEngine::process_event` + `notification_manage
 |--------|------------------------------|-------------------|
 | Incidente **abierto** (nuevo) | `notify_incident_opened` | `EventType::CheckFailed`, `ThresholdBreached`, `AnomalyDetected` crean incidente nuevo |
 | Incidente **resuelto** (auto) | `notify_incident_resolved` | `EventType::CheckCompleted`, `ThresholdRecovered` resuelven incidente abierto/acknowledged |
-| Incidente **reconocido** (ack) | `notify_incident_acknowledged` | ⚠️ **Método existe** pero **no se llama** desde `IncidentEngine` actual |
-| Incidente **cerrado** | `notify_incident_closed` | ⚠️ **Método existe** pero **no se llama** desde `IncidentEngine` actual |
+| Incidente **reconocido**, **resuelto** o **cerrado** a mano | `notify_incident_acknowledged` / `_resolved` / `_closed` | `POST /api/v1/incidents/:id/acknowledge\|resolve\|close` (`src/api.rs`), con el actor del token y el motivo |
 
-> **Discrepancia detectada**: `NotificationManager` tiene 4 métodos (`opened`, `acknowledged`, `resolved`, `closed`) pero `IncidentEngine` solo llama a `opened` (línea 689-694) y `resolved` (línea 714-719). No hay llamadas para `acknowledged` ni `closed` en el código actual.
+Los `notify_*` solo dan formato al mensaje y lo encolan; un worker lo entrega (ver
+"Rate limiting y reintentos"). Así una API de Telegram lenta o caída nunca bloquea el
+motor de incidentes ni la respuesta de la API.
 
 ---
 
@@ -131,7 +132,7 @@ Todos los mensajes usan `parse_mode: "HTML"` (configurable en `telegram.parse_mo
 
 ---
 
-### 2. Incidente RECONOCIDO (`format_incident_acknowledged`) — **NO SE USA**
+### 2. Incidente RECONOCIDO (`format_incident_acknowledged`)
 
 ```html
 <b>✋ INCIDENT ACKNOWLEDGED</b>
@@ -161,7 +162,7 @@ Todos los mensajes usan `parse_mode: "HTML"` (configurable en `telegram.parse_mo
 
 ---
 
-### 4. Incidente CERRADO (`format_incident_closed`) — **NO SE USA**
+### 4. Incidente CERRADO (`format_incident_closed`)
 
 ```html
 <b>🔒 INCIDENT CLOSED</b>
@@ -229,9 +230,11 @@ pub fn from_env() -> Option<Self> {
 |-----------|----------------|
 | `telegram.enabled: false` | No se inicializa notifier; `Ok(())` silencioso |
 | `enabled: true` pero `TELEGRAM_BOT_TOKEN` no seteado | `from_env()` → `None` → notifier no creado; logs **no** errores |
-| `enabled: true`, token seteado, **red caída** | Reintentos con backoff exponencial (5s, 10s, 20s...); tras `max_retries+1` fallos: log `error` y devuelve `Err` |
-| `enabled: true`, token seteado, **API Telegram 4xx** | No reintenta (error cliente); log `error` inmediato |
+| `enabled: true`, token seteado, **red caída** | Reintentos con backoff exponencial (5s, 10s, 20s...); tras `max_retries+1` intentos: log `error`, `netwatch_notifications_total{outcome="failed"}` |
+| `enabled: true`, token seteado, **API Telegram 429** | Espera el `retry_after` que pide Telegram (cuerpo o cabecera `Retry-After`) y reintenta |
+| `enabled: true`, token seteado, **API Telegram 4xx** (no 429) | No reintenta (error cliente); log `error` inmediato |
 | `enabled: true`, token seteado, **API Telegram 5xx** | Reintenta con backoff |
+| Cola llena (256 mensajes pendientes) | El mensaje nuevo se descarta y se cuenta (`outcome="dropped"`); nunca bloquea |
 | Rate limit interno (20 msg/s) | `TokenBucket` en `TelegramNotifier` (ver `notifications.rs:45-80`) |
 
 > **No hay pánico** (`panic!`) en ningún camino. Todo retorna `Result` y se loggea con `tracing::error!`/`warn!`/`info!`.
@@ -241,8 +244,15 @@ pub fn from_env() -> Option<Self> {
 ## Rate limiting y reintentos
 
 - **Rate limiter**: Token bucket 20 tokens/seg (hardcoded en `notifications.rs:91`). Conservador vs límite real de Telegram (~30/s).
-- **Reintentos**: `max_retries` (default 3) → total intentos = 4.
-- **Backoff**: Exponencial `retry_backoff_seconds * 2^attempt` (default 5s → 5s, 10s, 20s, 40s).
+- **Cola**: las notificaciones de incidentes pasan por una cola de 256 mensajes; un worker
+  las entrega de una en una y en orden. Si está llena, el mensaje se descarta y se cuenta.
+- **Reintentos**: `max_retries` (default 3) → total intentos = 4. Tras un 429 se espera el
+  `retry_after` indicado; tras un 5xx o un error de red, backoff exponencial
+  `retry_backoff_seconds * 2^n` (default 5s → 5s, 10s, 20s). Ninguna espera pasa de 5 minutos.
+  Los demás 4xx no se reintentan.
+- **Métricas**: `netwatch_notifications_total{channel, outcome}` (`sent`, `failed`, `dropped`) y
+  `netwatch_notification_retries_total{channel}`; la regla `NetwatchNotificationsFailing` avisa
+  de fallos y descartes.
 - **Timeout HTTP**: `timeout_seconds` (default 10s) en `reqwest::Client`.
 
 ---
@@ -313,6 +323,7 @@ telegram:
 | `src/notifications.rs` | 5 tests | Rate limiter, serialización `TelegramMessage`, `from_central_config`, `TelegramNotifierConfig::default()`, chat enmascarado |
 | `src/alertmanager.rs` | 8 tests | Payload real (camelCase) y legado, escape, resueltas, límite de 4096 caracteres, truncado UTF-8, buffer acotado |
 | `tests/telegram_api_tests.rs` | 14 tests | Endpoints `/api/v1/telegram/*` y webhook contra un **mock local** de la Bot API: roles, validación, escape, errores 400/502 sin token, vista previa, reenvío |
+| `tests/notification_delivery_tests.rs` | 4 tests | Contra un mock de la Bot API: 429 con `retry_after`, 5xx reintentado y 400 no, un Telegram lento no bloquea el motor de incidentes (aperturas, con escape HTML), y ack/resolve/close desde la API se notifican en orden |
 | `tests/telegram_bot_tests.rs` | — | Comandos del bot |
 | `tests/web_ui.test.cjs` | 5 tests de Telegram | Página Telegram de la interfaz (Playwright, API simulada) |
 
@@ -322,19 +333,17 @@ No hay tests contra la API real de Telegram (requeriría token y red).
 
 ## Resumen de discrepancias / limitaciones conocidas
 
-1. **Solo 2 de 4 tipos de notificación se usan**: `opened` y `resolved` son llamados desde `IncidentEngine`; `acknowledged` y `closed` tienen métodos en `NotificationManager` pero **no se invocan** en ningún lado.
+1. **No hay notificaciones para alertas directas** (`AlertEngine` emite `ThresholdBreached`/`ThresholdRecovered` que `IncidentEngine` consume y convierte en incidentes — así que indirectamente sí notifican, pero no hay camino directo `AlertEngine → NotificationManager`).
 
-2. **No hay notificaciones para alertas directas** (`AlertEngine` emite `ThresholdBreached`/`ThresholdRecovered` que `IncidentEngine` consume y convierte en incidentes — así que indirectamente sí notifican, pero no hay camino directo `AlertEngine → NotificationManager`).
+2. **Comandos de bot** — existen (`src/telegram_bot.rs`), pero solo por long-polling y para usuarios de la lista blanca.
 
-3. **Comandos de bot** — existen (`src/telegram_bot.rs`), pero solo por long-polling y para usuarios de la lista blanca.
+3. **No hay hot-reload** de credenciales — requiere reinicio.
 
-4. **No hay hot-reload** de credenciales — requiere reinicio.
+4. **Rate limiter hardcoded a 20 msg/s** — no configurable via YAML.
 
-5. **Rate limiter hardcoded a 20 msg/s** — no configurable via YAML.
+5. **Mensajes silenciosos** — solo los mensajes personalizados admiten `disable_notification`; las notificaciones de incidentes y alertas suenan siempre.
 
-6. **Mensajes silenciosos** — solo los mensajes personalizados admiten `disable_notification`; las notificaciones de incidentes y alertas suenan siempre.
-
-7. **`chat_id` único** — no soporta múltiples chats/destinatarios; `NotificationManager` tiene un solo `TelegramNotifier`.
+6. **`chat_id` único** — no soporta múltiples chats/destinatarios; `NotificationManager` tiene un solo `TelegramNotifier`.
 
 ---
 

@@ -12,7 +12,7 @@ Netwatch uses a multi-layered testing approach:
 | Integration tests | `tests/*.rs` | ~146 | API, database, workflows |
 | E2E smoke tests | `scripts/e2e_smoke.sh` | 52 checks | Full system validation |
 
-**Total: 348 automated tests (measured 2026-12-22, `cargo test --locked --all-targets --all-features --no-fail-fast`: 348 passed, 0 failed) + 18 web UI tests + 9 Python script tests + 55 E2E checks (52 PASS, 0 FAIL, 3 NOT IMPLEMENTED; 2026-12-22) + `scripts/backup_restore_drill.sh`**
+**Total: 395 automated Rust tests (measured 2026-12-22, `cargo test --locked --all-targets --all-features --no-fail-fast`: 395 passed, 0 failed, 0 ignored) + 18 web UI tests + 9 Python script tests + 57 E2E checks (56 PASS, 0 FAIL, 1 NOT IMPLEMENTED; 2026-12-22) + `scripts/backup_restore_drill.sh` (also against the API with `NETWATCH_BIN`)**
 
 ## Running Tests
 
@@ -229,19 +229,16 @@ Run: `cargo test --tests`
 ### E2E Smoke Tests (`scripts/e2e_smoke.sh`)
 
 Bash script that:
-1. Starts netwatch server on random port
-2. Runs 48 checks against live server
-3. Verifies CLI, HTTP API, and metrics
-4. Cleans up on exit
+1. Starts the release binary on `127.0.0.1:8080` with its own temporary database
+   (it fails if the port is taken)
+2. Checks the CLI commands, the HTTP API (inventory, events, topology, incidents,
+   subnets, gateways, monitor endpoints, error handling) and the Prometheus metrics
+   (counters, histograms, bounded labels)
+3. Cleans up on exit (`E2E_KEEP_LOGS=1` keeps the logs)
 
-**Checks (48 total = 44 PASS + 4 NOT IMPLEMENTED):**
-- CLI: version, help, ping, tcp, discover (5)
-- HTTP: health, interfaces, routes, hosts, monitor/ping, monitor/tcp (success/failure), placeholders (vlans, subnets, gateways, topology - 4 NOT IMPLEMENTED), events, devices, invalid Content-Type (13 total = 9 PASS + 4 NOT IMPLEMENTED)
-- Metrics: before/after checks, cardinality, labels (10)
-- Metrics: ICMP/TCP counters and histograms (10)
-- Metrics: AppMetrics (2)
-- Metrics: Scheduler metrics (2)
-- Metrics: Synthetic check metrics (11)
+Result on 2026-12-22: **57 checks: 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED** (`/api/v1/vlans`,
+which still returns `[]`). `/api/v1/events` is not required to be empty: the first
+discovery records a `topology_changed` event.
 
 ---
 

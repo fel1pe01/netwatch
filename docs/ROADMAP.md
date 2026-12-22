@@ -7,11 +7,11 @@ This document maps the 16 strategic objectives to implementation phases, depende
 | Phase | Theme | Objectives | Status | Target |
 |-------|-------|------------|--------|--------|
 | P0 | Foundation | 8, 1 | ✅ Complete | Core wiring: config, storage, scheduler, basic monitoring persistence |
-| P1 | Operational Observability | 3, 4, 13 | ⚠️ **Partial** | Events, incidents, alerts, Prometheus/Grafana stack, synthetic checks |
-| P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology, SNMP, inventory |
-| P3 | Operational Reliability | 11, 12, 15, 16 | 🔄 In Progress | Drift detection ✅; Silences/maintenance ✅ (no recurring calendars); Incident reports ✅; Disaster recovery ⚠️ SQLite only (no full-stack restore, no RPO/RTO measured) |
+| P1 | Operational Observability | 3, 4, 13 | ⚠️ **Almost complete** | Events/incidents ✅, synthetic checks ✅; stack validated (`compose_smoke.sh`); missing: device-detail/topology dashboards, Telegram checked only against a mock |
+| P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology ✅; SNMP polling and inventory ✅; missing: SNMP traps, VLAN model, UCD-SNMP MIB |
+| P3 | Operational Reliability | 11, 12, 15, 16 | ⚠️ **Almost complete** | Drift detection ✅; Silences/maintenance ✅ (subnet/tag selectors, weekly/monthly calendars in any time zone); Incident reports ✅; Disaster recovery ⚠️ SQLite verified end to end (API after restore, RTO measured), Prometheus restore manual |
 | P4 | Intelligence & Capacity | 7, 10, 14 | ✅ **Complete** | Anomaly detection ✅, root cause ✅, capacity planning ✅ |
-| P5 | Scale & Advanced Analysis | 9, 6 | Planned | Distributed agents, traffic analysis |
+| P5 | Scale & Advanced Analysis | 9, 6 | Planned (not started) | Distributed agents, traffic analysis (only the SNMP-based ranking exists) |
 
 **Objective 8 (Engineering Quality) is transversal** — CI/CD, testing, security, documentation apply to every phase.
 
@@ -19,11 +19,11 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
-- **P1**: ⚠️ **Partial** — Events, incidents, alerts, synthetic checks with per-phase metrics ✅; Incident correlation & auto-resolve ✅; Telegram/Alertmanager notifiers (unit tests only); Alert engine with 6 rule types (incident creation tests only; no alert rule evaluation tests); **Docker/Compose stack deployment untested (Docker not available in CI)**
-- **P2**: 🔄 In Progress — Topology builder with Mermaid/DOT/JSON exports complete; `GET /api/v1/topology` serves the persisted graph; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources implemented; traps and VLAN model pending
-- **P3**: 🔄 In Progress — Drift detection ✅ Complete; Maintenance silences ✅ (API + engine + SLO exclusion; no recurring calendars/tag matching); Incident reports ✅ (`netwatch incident report`); Disaster recovery ⚠️ (SQLite backup/restore scripts + CI drill; Prometheus/Grafana/Kafka manual)
+- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks with per-phase metrics ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 14 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Missing: device-detail and topology dashboards
+- **P2**: 🔄 In Progress — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅. Pending: traps/informs, VLAN model (`/api/v1/vlans` still returns `[]`), UCD-SNMP MIB
+- **P3**: ⚠️ **Almost complete** — Drift detection ✅; Maintenance silences ✅ (API + engine + SLO exclusion; entity/type/subnet/tag selectors; weekly, monthly and n-th weekday calendars in IANA time zones); Incident reports ✅ (`netwatch incident report`, with the topology change timeline); Disaster recovery ⚠️ (SQLite backup/restore verified against the API in CI, RTO measured; Prometheus/Grafana restore manual)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
-- **P5**: Planned — Distributed agents, traffic analysis
+- **P5**: Planned, not started — distributed agents (objective 9) and NetFlow/PCAP/scan detection (objective 6) need their own design (agent protocol and ingest auth; collector and capture privileges)
 
 ---
 
@@ -117,8 +117,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Incident state machine enforces valid transitions (tested)
 - [x] Deduplication: same dedup_key within cooldown → no new incident
 - [x] Correlation: gateway failure suppresses downstream device/service incidents via topology `DependsOn`/`GatewayOf` edges (tested)
-- [ ] Telegram: message sent on open/ack/resolve; retry on 429/5xx; no blocking on failure (unit tests only; no integration test)
-- [ ] No silent event loss: broadcast channel bounded, backpressure handled (no test)
+- [x] Telegram: message sent on open/ack/resolve; retry on 429/5xx; no blocking on failure — against a mock Bot API in `tests/notification_delivery_tests.rs`: `a_429_is_retried_after_the_requested_delay`, `server_errors_are_retried_and_bad_requests_are_not`, `a_slow_telegram_does_not_block_the_incident_engine` (opened incidents), `api_transitions_are_notified` (acknowledge/resolve/close). Not verified against the real Telegram API
+- [x] No silent event loss: broadcast channel bounded, backpressure handled — the broadcast channel holds 1000 events; a subscriber that falls behind loses the oldest ones, and the loss is counted (`netwatch_eventbus_dropped_events_total{subscriber}`, `tests/event_pipeline_tests.rs::events_lost_by_a_slow_subscriber_are_counted`) and alerted (`NetwatchEventsDropped`). Writes to SQLite go through a bounded queue whose producers wait when it is full (`the_writer_keeps_every_row_while_the_database_is_locked`)
 - [x] Unit tests for state machine, dedup, correlation logic
 - [x] HTTP API: list/get incidents, acknowledge/resolve/close (operator role, actor from token, 409 on invalid transition) — `tests/incident_api_tests.rs`
 - [x] Root cause hypothesis tracking with operator confirmation API
@@ -154,7 +154,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] `docker compose --profile observability up` → Prometheus scrapes netwatch, Grafana loads dashboards — verified 2026-12-22 with `./scripts/compose_smoke.sh` (isolated copy, `--profile full`: netwatch itself is in the `core`/`full` profiles): target `netwatch` up, 14 rules loaded, 2/2 dashboards provisioned, Grafana queries Prometheus
 - [x] `docker compose --profile full up` → all services healthy, Kafka optional for core — 6/6 running, netwatch healthy; netwatch has no Kafka code at all. The Kafka scrape job was removed: neither the broker nor kafka-ui exposes Prometheus metrics (needs a JMX exporter)
 - [x] Stop/start containers → Prometheus/Grafana/SQLite data intact — `compose_smoke.sh`: a silence, the pre-stop Prometheus samples and a Grafana folder survive
-- [~] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) are provisioned in Grafana 11.1.0 (`compose_smoke.sh`); a test checks that every metric they use is exported. Device-detail and topology dashboards do not exist
+- [~] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) are provisioned in Grafana 11.1.0 (`compose_smoke.sh`); a test checks that every metric they use is exported. Device-detail and topology dashboards do not exist: a per-device dashboard needs per-device series, which the cardinality policy rules out, and Grafana has no data source for the topology API; both views are in the web UI and the API
 - [~] Alertmanager routes netwatch alerts to Telegram (test with mock) — in the stack an alert posted to Alertmanager reaches `/api/v1/alerts/webhook` (`compose_smoke.sh`; the webhook needs a token in `credentials_file` or the path in `auth.public_paths`); the forward to Telegram is tested against a mock only in process (`tests/telegram_api_tests.rs`), since the Telegram API base cannot be configured. Rules (incidents, SNMP, SLO burn, storage, event loss, notifications) pass `promtool check` and the unit tests in `prometheus/tests/netwatch_rules_test.yml` (`scripts/check_observability.sh`, CI docker job)
 - [x] `docker compose down -v` → volumes removed; `up` → clean slate — `compose_smoke.sh`
 - [x] Resource limits defined (CPU/memory) for each service — `deploy.resources` limits and reservations for all six services in `compose.yaml`
@@ -163,7 +163,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Kafka adds significant resource overhead; keep optional
 - Grafana provisioning requires writable volume for dashboard updates
 
-> **Note:** Docker/Compose stack validation is **pending** — Docker Desktop not available in CI environment. This does not block P1 completion per updated criteria (core functionality complete). Objective 3 (Event & Incident Engine) and Objective 13 (Synthetic Service Monitoring) are complete.
+> **Note:** the Docker/Compose stack was validated locally on 2026-12-22 with `scripts/compose_smoke.sh`; the CI docker job builds the image and validates the Prometheus and Alertmanager configuration (`scripts/check_observability.sh`), it does not start the stack. Objective 3 (Event & Incident Engine) and Objective 13 (Synthetic Service Monitoring) are complete.
 
 ---
 
@@ -300,8 +300,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [~] SBOM (SPDX via syft/anchore) attached to the release and attested to the image — same workflow, **never run**
 - [x] Load test: 1000 concurrent checks, <100ms p99 API latency, <500MB RSS — `./scripts/load_test.sh` (manual, not in CI): 1000 TCP checks every 10 s (50 at a time) and 16 API clients for 60 s; on 2026-12-22 (i7-9750H, WSL2) p99 17.5 ms over 160 012 requests, 0 errors, peak RSS 39.3 MB, 0 skipped runs. The target was local; slow targets need a larger `scheduler.concurrency` (`docs/TESTING.md`)
 - [x] Resilience test: kill DB → scheduler pauses, resumes on recovery; no data loss — `tests/event_pipeline_tests.rs::the_writer_keeps_every_row_while_the_database_is_locked`: another connection holds the write lock, the writer retries (`netwatch_storage_write_retries_total`), producers block on the bounded queue, and after the lock is released every row is written. A blocked job never overlaps with itself, its ticks are skipped (`scheduler::tests::a_slow_job_never_overlaps_with_itself`). Not covered: a deleted database file or a full disk
-- [ ] `cargo audit` / `cargo deny` clean on main
-- [ ] All 16 objectives have at least one automated test verifying acceptance criteria
+- [~] `cargo audit` / `cargo deny` clean on main — clean on the `feat/roadmap-completion` branch on 2026-12-22: `cargo audit` exit 0 (no vulnerabilities; 2 warnings, `chrono` and `rustls-pemfile` unmaintained, which `cargo audit` reports without failing and `.cargo/deny.toml` ignores with a comment), `cargo deny check advisories bans licenses sources` ok; main gets it when the branch is merged (the CI security job checks it)
+- [ ] All 16 objectives have at least one automated test verifying acceptance criteria — objectives 6 (only the SNMP ranking exists) and 9 have no implementation and so no tests
 
 ### Risks
 - CI time: parallelize, cache cargo target
@@ -508,8 +508,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] `netwatch incident report <incident-id> --format markdown` → valid report (`src/incident_report.rs`)
 - [x] Report includes all timeline events with timestamps (incident transitions, events, check state changes, silences; capped at 5000 rows per section and flagged when truncated)
 - [x] Metrics section shows pre-incident baseline vs. incident window (before / during / after)
-- [x] Diagnostic commands are copy-paste runnable (ping, traceroute, dig, curl, `netwatch monitor tcp`; hostile targets are dropped; no `snmpwalk` because SNMP is not implemented)
-- [x] Redaction test: Telegram tokens, bearer tokens and secret-named fields absent from output (SNMP credentials are covered by key names; SNMP collection itself is not implemented)
+- [x] Diagnostic commands are copy-paste runnable (ping, traceroute, dig, curl, `netwatch monitor tcp`; hostile targets are dropped; no `snmpwalk`: the report has no SNMP section)
+- [x] Redaction test: Telegram tokens, bearer tokens and secret-named fields absent from output (SNMP credentials are covered by key names; the report includes no SNMP data)
 
 ### Risks
 - Large incidents → large reports; add pagination/section filtering

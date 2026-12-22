@@ -150,8 +150,8 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 348 tests (measured 2026-12-22) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier, telegram API + Alertmanager webhook, Grafana/Prometheus observability API, embedded migrations)
-- **E2E smoke**: `./scripts/e2e_smoke.sh` — 55 checks against release binary; 52 PASS, 0 FAIL, 3 NOT IMPLEMENTED (placeholders: vlans, subnets, gateways)
+- **Unit/integration**: `cargo test` — 395 tests (measured 2026-12-22) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier, telegram API + Alertmanager webhook, Grafana/Prometheus observability API, embedded migrations)
+- **E2E smoke**: `./scripts/e2e_smoke.sh` — 57 checks against release binary; 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED (placeholder: vlans) (measured 2026-12-22)
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
 - **Test DB isolation**: each test uses `tempfile::tempdir()` for SQLite
@@ -226,7 +226,7 @@ Key sections:
 
 ## ⚠️ Estado actual (2026-11-22)
 
-**BUILD VERIFICADO** — 348 tests pass (medido 2026-12-22), 52/55 E2E checks pass (3 NOT IMPLEMENTED), build clean.
+**BUILD VERIFICADO** — 395 tests pass (medido 2026-12-22), 56/57 E2E checks pass (1 NOT IMPLEMENTED: `/vlans`), build clean.
 
 | Component | Status |
 |-----------|--------|
