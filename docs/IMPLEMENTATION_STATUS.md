@@ -13,7 +13,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 3/10 Hypotheses | Routes with path parameters were unreachable (`{id}` syntax on axum 0.7); fixed to `:id` | `hypothesis_routes_with_path_params_are_reachable` |
 | 12 Maintenance | One-off and weekly recurring (UTC) silences (API, engine suppression, deferred re-evaluation, audit trail, stale-silence alert). **Not done:** subnet/tag matching, other time zones | `src/silences.rs`, `tests/silence_tests.rs` |
 | 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
-| 16 DR | SQLite backup/restore scripts with verification + drill in CI. **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, RPO/RTO measurement | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
+| 16 DR | SQLite backup/restore scripts with verification + drill in CI, also against the running API after a restore; SQLite RTO measured (≈ 10 s for 342 MB). **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, Prometheus RPO/RTO | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
 
 Verified 2026-12-22: 348 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
 

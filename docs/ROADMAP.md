@@ -533,10 +533,10 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [~] `scripts/backup.sh` produces timestamped, verified archives — **SQLite only**; Prometheus/Grafana/Kafka are manual (see `docs/OPERATIONS.md`)
-- [~] `scripts/restore.sh <archive>` restores and verifies SQLite (sha256, integrity, row counts); it does not bring up a stack
-- [ ] Post-restore: API serves data, Prometheus has metrics, Grafana has dashboards (only the SQLite part is verified by the drill)
+- [~] `scripts/restore.sh <archive>` restores and verifies SQLite (sha256, integrity, row counts); it does not bring up a stack (the drill with `NETWATCH_BIN` starts netwatch on the restored database)
+- [~] Post-restore: API serves data, Prometheus has metrics, Grafana has dashboards — API verified: `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` (CI e2e job, `check.sh`) lets netwatch write check results, creates a silence through the API, backs up hot, deletes the database, restores and checks that the API serves both. Grafana dashboards are provisioned from `grafana/`, so a fresh start has them (`compose_smoke.sh`: `down -v` → `up`). Restoring the Prometheus TSDB is neither scripted nor verified
 - [x] CI includes restore test for SQLite (`scripts/backup_restore_drill.sh`, run by `check.sh` and CI)
-- [ ] RPO ≤ 1h for SQLite, ≤ 15m for Prometheus (WAL), RTO ≤ 10min
+- [~] RPO ≤ 1h for SQLite, ≤ 15m for Prometheus (WAL), RTO ≤ 10min — SQLite RTO measured on 2026-12-22 (WSL2): 9.9 s for a 342 MB database with 1 000 001 check results (restore 9.8 s, start 0.1 s, first API answer immediate); the backup took 17.7 s (94 MB archive). The drill prints the RTO of its small database on every run. SQLite RPO is the interval between backups: hourly cron gives ≤ 1 h (`docs/OPERATIONS.md`). Prometheus RPO/RTO not measured
 
 ### Risks
 - Kafka restore complex; document as optional component

@@ -31,7 +31,7 @@ otro y `scripts/check.sh`.
 | Release | `cargo build --locked --release` |
 | UI web (Playwright) | `npm run test:web` (la primera vez: `npm ci && npx playwright install --only-shell chromium`) |
 | Scripts Python | `python3 -m unittest discover -s tests -p '*_test.py' -v` |
-| Backup/restore | `./scripts/backup_restore_drill.sh` |
+| Backup/restore | `./scripts/backup_restore_drill.sh` (el job e2e lo repite con `NETWATCH_BIN=target/release/netwatch`: arranca el binario sobre la base restaurada) |
 | E2E (necesita release) | `./scripts/e2e_smoke.sh` |
 | Validación completa | `./scripts/check.sh` (en WSL sin Docker: `--skip-docker`) |
 

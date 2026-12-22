@@ -274,15 +274,22 @@ fi
 step clippy cargo clippy --locked --all-targets --all-features -- -D warnings
 [ "$STEP_RC" -gt 0 ] && show_tail
 
-step backup-drill ./scripts/backup_restore_drill.sh
-[ "$STEP_RC" -gt 0 ] && show_tail
-
 if [ "$QUICK" -eq 1 ]; then
   record release SKIP 0 "--quick"
 else
   step release cargo build --locked --release
   if [ "$STEP_RC" -gt 0 ]; then RELEASE_FAILED=1; show_tail; fi
 fi
+
+# Simulacro de backup/restore; con el binario release recién compilado, también
+# contra la API (la CI lo hace en el job e2e).
+RELEASE_BIN="${CARGO_TARGET_DIR:-target}/release/netwatch"
+if [ "$QUICK" -eq 0 ] && [ "$RELEASE_FAILED" -eq 0 ] && [ -x "$RELEASE_BIN" ]; then
+  step backup-drill env NETWATCH_BIN="$RELEASE_BIN" ./scripts/backup_restore_drill.sh
+else
+  step backup-drill ./scripts/backup_restore_drill.sh
+fi
+[ "$STEP_RC" -gt 0 ] && show_tail
 
 # Tests de los scripts en Python (scripts/api_token.py); su prueba E2E usa el
 # binario release y se omite si no existe.

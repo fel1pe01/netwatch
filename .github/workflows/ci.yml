@@ -143,6 +143,9 @@ jobs:
       - name: Run E2E smoke test
         run: ./scripts/e2e_smoke.sh
 
+      - name: Backup/restore drill against the API
+        run: NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh
+
   docker:
     name: Docker build validation
     runs-on: ubuntu-24.04
