@@ -16,7 +16,7 @@ cp config.example.yaml config.yaml             # configuración
 curl http://127.0.0.1:8080/health              # {"status":"ok"}
 ```
 
-> Ejecuta el binario **desde la raíz del repo**: las migraciones se leen de `./migrations`.
+> Las migraciones SQL van embebidas en el binario (`sqlx::migrate!`): se puede ejecutar desde cualquier directorio. El `.env` sí se busca en el directorio actual o en uno superior.
 
 ## Interfaz web
 

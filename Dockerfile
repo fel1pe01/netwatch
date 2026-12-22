@@ -20,7 +20,9 @@ RUN cargo build --release
 RUN rm -rf src
 
 # Copy source code
+COPY build.rs ./
 COPY src ./src
+# Embedded into the binary by sqlx::migrate! (not needed at runtime)
 COPY migrations ./migrations
 COPY web ./web
 
@@ -51,8 +53,6 @@ RUN mkdir -p /data && chown netwatch:netwatch /data
 
 # Copy binary from builder
 COPY --from=builder /app/target/release/netwatch /usr/local/bin/netwatch
-COPY --from=builder /app/migrations /app/migrations
-COPY --from=builder /app/migrations /data/migrations
 
 # Switch to non-root user
 USER netwatch

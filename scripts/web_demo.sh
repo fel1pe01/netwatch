@@ -151,7 +151,7 @@ fi
 LOG="${DEMO_DIR}/netwatch.log"
 info "Arrancando Netwatch en ${BASE_URL} (log: ${LOG})"
 (
-  cd "$PROJECT_ROOT"   # el binario resuelve ./migrations desde el directorio actual
+  cd "$PROJECT_ROOT"   # rutas relativas (logs, datos) desde la raíz del repo
   export NETWATCH_DEMO_TOKEN="$WEB_TOKEN"
   export NETWATCH_LISTEN="127.0.0.1:${PORT}"
   export NETWATCH_STORAGE_PATH="${DEMO_DIR}/netwatch.sqlite"

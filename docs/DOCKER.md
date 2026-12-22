@@ -78,7 +78,7 @@ cp .env.example .env
 
 | Volumen | Servicio | Contenido |
 |---------|----------|-----------|
-| `netwatch-data` | netwatch | `/data/netwatch.sqlite` (BD), `/data/migrations` |
+| `netwatch-data` | netwatch | `/data/netwatch.sqlite` (BD). Las migraciones van embebidas en el binario; un `/data/migrations` antiguo en el volumen se ignora |
 | `prometheus-data` | prometheus | `/prometheus` (TSDB) |
 | `grafana-data` | grafana | `/var/lib/grafana` (dashboards, users) |
 | `alertmanager-data` | alertmanager | `/alertmanager` (silences, config) |

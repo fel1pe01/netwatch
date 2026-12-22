@@ -372,8 +372,8 @@ Location: Configured via `storage.path` (default: `netwatch.sqlite`)
 
 Run migrations automatically at startup:
 ```bash
-# Migrations in migrations/ directory
-# Applied automatically on startup
+# migrations/*.sql are embedded in the binary at build time (sqlx::migrate!)
+# and applied automatically on startup, whatever the working directory
 ```
 
 ### Manual Queries

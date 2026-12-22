@@ -199,7 +199,7 @@ netwatch [--config <PATH>]
 Inicia el servidor HTTP API + scheduler + background jobs.
 
 - Lee config de `--config` o default.
-- **Ejecutar desde la raíz del repo**: las migraciones SQL se leen de `./migrations` relativo al directorio actual (`src/storage.rs`).
+- Migraciones SQL embebidas en el binario en compilación (`storage::MIGRATOR`, `sqlx::migrate!`); no dependen del directorio actual.
 - Carga `.env` al inicio (`config::load_env_file()`).
 - Bind por defecto: `127.0.0.1:8080` (config `agent.listen`).
 - Logs via `tracing` (nivel en `logging.level` o `NETWATCH_LOG_LEVEL`).

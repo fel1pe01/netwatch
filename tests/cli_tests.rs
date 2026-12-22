@@ -145,3 +145,88 @@ fn cli_tls_fail_closed() {
         .success()
         .stdout(predicates::str::contains("netwatch"));
 }
+
+/// Regression: migrations are embedded in the binary. Before, they were read
+/// from `./migrations`; in Docker a stale copy in the `/data` volume made the
+/// server crash-loop with "no such table: check_results" after an upgrade.
+#[test]
+fn cli_serve_works_without_migrations_dir_in_cwd() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let work = tempfile::tempdir().unwrap();
+    let config = work.path().join("netwatch.yaml");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml"),
+        &config,
+    )
+    .unwrap();
+    // Stale migrations dir like the old Docker volume had: must be ignored.
+    std::fs::create_dir(work.path().join("migrations")).unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations/20231006000000_initial.sql"),
+        work.path().join("migrations/20231006000000_initial.sql"),
+    )
+    .unwrap();
+
+    let port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+        .arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
+        .env("NETWATCH_LOG_LEVEL", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut body = String::new();
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("netwatch exited early with {status}");
+        }
+        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            body.clear();
+            let _ = stream.read_to_string(&mut body);
+            if body.contains("200 OK") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(body.contains("200 OK"), "no healthy response: {body}");
+
+    // Every embedded migration was applied (check_results comes after the
+    // initial migration, so the stale ./migrations dir was not used).
+    let db = has_check_results_table(&work.path().join("db.sqlite"));
+    assert!(db, "check_results table missing");
+}
+
+fn has_check_results_table(path: &std::path::Path) -> bool {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='check_results'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        row.0 == 1
+    })
+}

@@ -2,7 +2,7 @@
 
 Todo lo que necesitas copiar y pegar. Los comandos de la sección CLI/API se han comprobado contra el binario release (2026-12-18); los de Docker **no** (no hay Docker en el entorno de revisión).
 
-> Ejecuta siempre `netwatch` **desde la raíz del repo**: las migraciones se leen de `./migrations` relativo al directorio actual.
+> Las migraciones van embebidas en el binario, así que `netwatch` arranca desde cualquier directorio. Ejecútalo desde la raíz del repo si quieres que cargue su `.env`.
 
 ## 1. Primer arranque (5 pasos)
 
@@ -155,9 +155,9 @@ Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versi
 
 | Síntoma | Causa / solución |
 |---------|------------------|
-| `creating migrator … No such file or directory` | Ejecutaste desde otro directorio; usa la raíz del repo |
 | `Required environment variable 'X' not set` | Tu YAML usa `${X}` sin valor por defecto: define `X` en `.env` o usa `${X:-}` |
 | `missing field …` al cargar YAML | Config antigua: faltan secciones; parte de `config.example.yaml` |
+| Contenedor `netwatch` reiniciando con `no such table: check_results` | Imagen anterior a las migraciones embebidas, que leía un `/data/migrations` viejo del volumen. Reconstruye: `docker compose --profile core build netwatch && docker compose --profile core up -d netwatch` (los datos se conservan) |
 | `unknown variant 'Administrator'` / `missing field permissions` | `role` en minúsculas y añade `permissions` |
 | `401 Unauthorized` | Sin token en `auth.tokens` o cabecera `Authorization: Bearer …` ausente |
 | `SSRF validation failed` | Destino privado/loopback bloqueado; ajusta `ssrf.*` |

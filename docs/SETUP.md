@@ -159,7 +159,7 @@ cp .env.example .env
 # 3. Copiar la config de ejemplo y añadir un token en auth.tokens
 cp config.example.yaml config.yaml
 
-# 4. Ejecutar DESDE LA RAÍZ DEL REPO (las migraciones se leen de ./migrations)
+# 4. Ejecutar (desde la raíz del repo para que cargue el .env; las migraciones van embebidas)
 ./target/release/netwatch --config config.yaml
 ```
 

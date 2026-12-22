@@ -9,6 +9,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// SQL migrations from `migrations/`, embedded at compile time.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 pub struct Storage {
     pub pool: SqlitePool,
 }
@@ -36,11 +39,10 @@ impl Storage {
             .connect_with(opts)
             .await?;
 
-        // Run migrations from the migrations directory
-        let migrator = sqlx::migrate::Migrator::new(std::path::Path::new("./migrations"))
-            .await
-            .context("creating migrator")?;
-        migrator.run(&pool).await.context("running migrations")?;
+        // Migrations are embedded in the binary at compile time (see build.rs),
+        // so they never depend on the working directory or on a stale copy in
+        // a Docker volume.
+        MIGRATOR.run(&pool).await.context("running migrations")?;
 
         let storage = Storage { pool };
         // Ensure the local device exists for legacy health check jobs

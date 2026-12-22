@@ -146,7 +146,7 @@ class ApiTokenEndToEnd(unittest.TestCase):
     def test_tokens_work_against_real_server(self):
         work = Path(tempfile.mkdtemp(prefix="api-token-e2e-"))
         self.addCleanup(shutil.rmtree, work, True)
-        shutil.copytree(ROOT / "migrations", work / "migrations")
+        # No migrations/ here: they are embedded in the binary.
         base = [sys.executable, str(SCRIPT), "--config", str(work / "config.yaml"),
                 "--env-file", str(work / ".env")]
         for args in (["create", "viewer"], ["create", "ops", "--role", "operator"]):

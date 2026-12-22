@@ -38,7 +38,7 @@ src/
   lib.rs               # Re-exports
   config.rs            # Config structs, env var overrides, YAML loading
   logging.rs           # tracing init
-  storage.rs           # SQLite + sqlx migrations
+  storage.rs           # SQLite + sqlx migrations (embedded via sqlx::migrate!)
   api.rs               # Axum router, REST endpoints
   metrics.rs           # Prometheus metrics (AppMetrics + health check metrics)
   scheduler.rs         # Async job scheduler with concurrency limit
@@ -190,7 +190,7 @@ Key sections:
 - **Toolchain drift**: CI may use newer `stable` than local; pin `RUST_TOOLCHAIN` in CI if needed.
 - **`.env` is auto-loaded** (`dotenvy`, from the working directory or a parent) at startup; variables already set in the process environment win.
 - **`${VAR}` is expanded in the whole YAML text, comments included**: a commented `"${X}"` without default makes startup fail if `X` is unset.
-- **Run the binary from the repo root**: migrations are read from `./migrations`.
+- **Migrations are embedded** (`storage::MIGRATOR` = `sqlx::migrate!`, `build.rs` reruns on `migrations/` changes): the binary works from any directory; a stale `/data/migrations` in an old Docker volume is ignored.
 - **Default bind is 0.0.0.0:8080** — binds to all interfaces; change to 127.0.0.1 in production or use firewall.
 
 ---
