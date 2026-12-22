@@ -156,6 +156,7 @@ Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versi
 | Síntoma | Causa / solución |
 |---------|------------------|
 | `Required environment variable 'X' not set` | Tu YAML usa `${X}` sin valor por defecto: define `X` en `.env` o usa `${X:-}` |
+| `attempt to write a readonly database` al arrancar | `storage.path` apunta a un fichero o carpeta que tu usuario no puede escribir, típicamente `/data/netwatch.sqlite` de root (configs copiadas de `config.example.yaml` antes del 2026-12-22). Usa `path: "netwatch.sqlite"` o `NETWATCH_STORAGE_PATH=./netwatch.sqlite` |
 | `missing field …` al cargar YAML | Config antigua: faltan secciones; parte de `config.example.yaml` |
 | Contenedor `netwatch` reiniciando con `no such table: check_results` | Imagen anterior a las migraciones embebidas, que leía un `/data/migrations` viejo del volumen. Reconstruye: `docker compose --profile core build netwatch && docker compose --profile core up -d netwatch` (los datos se conservan) |
 | `unknown variant 'Administrator'` / `missing field permissions` | `role` en minúsculas y añade `permissions` |

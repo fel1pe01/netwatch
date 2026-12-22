@@ -6,7 +6,11 @@ agent:
   listen: "127.0.0.1:8080"
 
 storage:
-  path: "/data/netwatch.sqlite"
+  # Relative to the working directory: ./netwatch.sqlite when run from the repo
+  # root. In Docker it ends up in /data/netwatch.sqlite (WORKDIR /data, and
+  # compose.yaml sets NETWATCH_STORAGE_PATH). An absolute /data path outside a
+  # container needs a /data your user can write to.
+  path: "netwatch.sqlite"
   busy_timeout_ms: 5000
 
 metrics:

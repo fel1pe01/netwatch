@@ -77,7 +77,7 @@ agent:
   name: "netwatch"
   listen: "127.0.0.1:8080"          # Bind por defecto: solo localhost (seguro)
 storage:
-  path: "/data/netwatch.sqlite"     # En contenedor: volumen persistente
+  path: "netwatch.sqlite"           # Relativa al directorio actual; en Docker, /data (volumen)
 metrics:
   enabled: true                     # Expone /metrics (Prometheus)
 api:
