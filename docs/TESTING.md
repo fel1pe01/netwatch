@@ -8,11 +8,11 @@ Netwatch uses a multi-layered testing approach:
 
 | Layer | Location | Count | Purpose |
 |-------|----------|-------|---------|
-| Unit tests | `src/*_test.rs`, inline `#[cfg(test)]` | ~50 | Module-level logic |
-| Integration tests | `tests/*.rs` | ~146 | API, database, workflows |
-| E2E smoke tests | `scripts/e2e_smoke.sh` | 52 checks | Full system validation |
+| Unit tests | `src/*_test.rs`, inline `#[cfg(test)]` | 105 | Module-level logic |
+| Integration tests | `tests/*.rs` (30 files) | 293 | API, database, workflows |
+| E2E smoke tests | `scripts/e2e_smoke.sh` | 57 checks | Full system validation |
 
-**Total: 395 automated Rust tests (measured 2026-12-22, `cargo test --locked --all-targets --all-features --no-fail-fast`: 395 passed, 0 failed, 0 ignored) + 18 web UI tests + 9 Python script tests + 57 E2E checks (56 PASS, 0 FAIL, 1 NOT IMPLEMENTED; 2026-12-22) + `scripts/backup_restore_drill.sh` (also against the API with `NETWATCH_BIN`)**
+**Total: 398 automated Rust tests (measured 2026-12-22, `cargo test --locked --all-targets --all-features --no-fail-fast`: 398 passed, 0 failed, 0 ignored; the unit and integration counts above come from the same run) + 18 web UI tests + 9 Python script tests + 57 E2E checks (56 PASS, 0 FAIL, 1 NOT IMPLEMENTED; 2026-12-22) + `scripts/backup_restore_drill.sh` (also against the API with `NETWATCH_BIN`)**
 
 ## Running Tests
 

@@ -450,5 +450,59 @@ cargo build --workspace --release
 
 ---
 
+## M. Estado verificado a 2026-12-22
+
+Rama `feat/roadmap-completion` (WSL2, `rustc` 1.100.1, el mismo que fija la CI). Las cifras
+salen de ejecuciones de ese día; lo que no se pudo ejecutar está en M.3.
+
+### M.1 Comprobaciones
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 398 pasan, 0 fallan, 0 ignorados (105 unitarios y 293 de integración en 30 archivos de `tests/`) |
+| `cargo test --locked --doc --all-features` | 0 doc tests |
+| `cargo fmt --all -- --check` y `cargo clippy ... -D warnings` | limpios |
+| `cargo build --locked --release` | correcto |
+| `npm run test:web` | 18 pasan |
+| Tests de scripts Python | 9 pasan |
+| `./scripts/e2e_smoke.sh` | 57 checks: 56 pasan, 0 fallan, 1 NOT IMPLEMENTED (`/api/v1/vlans`) |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto: tras restaurar, la API sirve los resultados y el silencio de antes del backup. RTO medido con una BD de 342 MB: 9,9 s |
+| `./scripts/load_test.sh` | 1000 checks TCP y 16 clientes durante 60 s: p99 17,5 ms, RSS máximo 39,3 MB, 0 errores |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 2 avisos de crates sin mantenimiento (`chrono`, `rustls-pemfile`), ignorados con comentario en `.cargo/deny.toml` |
+| `./scripts/check_observability.sh` | `promtool check config`, tests unitarios de las reglas y `amtool check-config` correctos |
+| `./scripts/compose_smoke.sh` | correcto sobre una copia aislada del stack (`--profile full`) |
+
+### M.2 Hallazgos nuevos, corregidos en esta rama
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-006 | El job `service_check` llamaba a las sondas sin pasar por `SsrfPolicy` | `ac5df98`; `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy` |
+| SEC-007 | Los histogramas de checks sintéticos llevaban la etiqueta `target` con la URL completa, query incluida (`?key=...`) | `36a2424`; `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
+| SEC-008 | Dos avisos de seguridad ignorados (RUSTSEC-2026-0382 y 0383, `rustls-webpki`) | `088e1a3`: versiones corregidas; `.cargo/audit.toml` ya no ignora nada |
+| OBS-001 | Las fases HTTP (DNS, TCP, TLS y TTFB) eran fracciones fijas del total que se presentaban como medidas | `a4001f1`: se quitan esos histogramas y queda el total por `protocol`. La latencia por fase sigue sin implementar |
+| OBS-002 | Paneles que agrupaban por etiquetas que la serie no tiene: `target`, y `job`, que Prometheus guarda como `exported_job` | `aab0a82`; `tests/observability_assets_tests.rs` comprueba cada etiqueta de `by`/`without`. El mensaje de `36a2424` dice que ningún dashboard usaba `target`, y no era cierto |
+| CODE-004 | `find_shortest_path` (causa raíz) reconstruía el camino comparando `f64` con `==` y podía quedarse en un bucle infinito. Con las confianzas que asigna hoy la topología no se alcanza | `405cb34`; el test unitario nuevo se colgaba con el código anterior |
+| CODE-005 | El check TLS entraba en pánico si fallaba la carga de cualquier archivo del almacén de confianza del sistema | `0937993` |
+| CODE-006 | `unwrap()`/`expect()` fuera de los tests, entre ellos el 429 del rate limiter, que no tenía test | `01c40e5`; solo quedan los `expect` del registro estático de métricas con `Lazy` |
+
+### M.3 Pendiente
+
+- **Sin implementar:**
+  - TLS en la API: con TLS configurado el servidor no arranca (SEC-002).
+  - Recarga en caliente de la configuración (ARCH-004).
+  - Latencia HTTP por fase.
+  - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.
+  - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
+  - Objetivo 9: la monitorización distribuida y multi-sitio.
+  - Los dashboards de detalle de dispositivo y de topología.
+- **Sin verificar:**
+  - El envío a la API real de Telegram: solo se ha probado contra un mock.
+  - Telegram dentro del stack de Compose.
+  - La restauración de Prometheus y Grafana, que es manual.
+  - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
+- **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
+
+---
+
 **Fin del Informe**  
 *Auditoría Phase 1 completada 2026-11-09. Phase 2 Security Hardening completada 2026-11-09. Código implementado, pendiente validación en entorno de build nativo.*
