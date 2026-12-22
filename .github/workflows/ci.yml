@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# Runner fijado (no ubuntu-latest): ubuntu-latest pasó a Ubuntu 26.04 y Playwright
+# 1.57 no tiene navegadores para esa versión ("does not support
+# chromium-headless-shell on ubuntu26.04-x64"). Para cambiar de imagen, sube
+# antes Playwright a una versión que la soporte (package.json + package-lock.json).
+
 # Cancela ejecuciones anteriores de la misma rama/PR.
 concurrency:
   group: ci-${{ github.ref }}
@@ -20,14 +25,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # Fija aquí la versión exacta que imprime check.sh ("Toolchain: rustc X.Y.Z")
-  # para que local y CI usen los mismos lints de clippy.
-  RUST_TOOLCHAIN: stable
+  # Versión exacta que imprime check.sh ("Toolchain: rustc X.Y.Z"): local y CI
+  # usan los mismos lints de clippy. check.sh avisa si tu rustc no coincide.
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   check:
     name: Check (fmt, clippy, test, release)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -84,7 +89,7 @@ jobs:
 
   security:
     name: Security audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -110,7 +115,7 @@ jobs:
 
   e2e:
     name: E2E smoke test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: check
     steps:
@@ -138,7 +143,7 @@ jobs:
 
   docker:
     name: Docker build validation
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout
