@@ -459,7 +459,7 @@ async fn main() -> Result<()> {
     }
 
     // Initialize logging from config
-    init_logging(&config.logging.level);
+    init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
     config.slo.validate()?;
     config.snmp.validate()?;
 

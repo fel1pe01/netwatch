@@ -1,7 +1,8 @@
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
 
-pub fn init_logging(level: &str) {
+/// Installs the global tracing subscriber. Fails if one is already installed.
+pub fn init_logging(level: &str) -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
     let level = match level {
         "debug" => Level::DEBUG,
         "info" => Level::INFO,
@@ -10,5 +11,5 @@ pub fn init_logging(level: &str) {
         _ => Level::INFO,
     };
     let subscriber = FmtSubscriber::builder().with_max_level(level).finish();
-    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
+    tracing::subscriber::set_global_default(subscriber)
 }

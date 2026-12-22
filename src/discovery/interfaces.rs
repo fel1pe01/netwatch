@@ -31,37 +31,31 @@ pub async fn discover_interfaces() -> Result<Vec<LocalInterface>> {
     let mut map: HashMap<String, LocalInterface> = HashMap::new();
 
     for iface in addrs {
-        let name = iface.name.clone();
-        if !map.contains_key(&name) {
+        let entry = map.entry(iface.name.clone()).or_insert_with(|| {
+            let name = &iface.name;
             let oper = read_file_opt(&format!("/sys/class/net/{}/operstate", name)).unwrap_or(None);
             let mac = read_file_opt(&format!("/sys/class/net/{}/address", name)).unwrap_or(None);
             let mtu = match read_file_opt(&format!("/sys/class/net/{}/mtu", name)) {
                 Ok(opt) => opt.and_then(|s| s.parse::<u32>().ok()),
                 Err(_) => None,
             };
-            map.insert(
-                name.clone(),
-                LocalInterface {
-                    name: name.clone(),
-                    oper_state: oper,
-                    ipv4: None,
-                    ipv6: None,
-                    mac,
-                    mtu,
-                    evidence: "local_interface",
-                },
-            );
-        }
-        let addr_ip = iface.addr.ip();
-        match addr_ip {
+            LocalInterface {
+                name: name.clone(),
+                oper_state: oper,
+                ipv4: None,
+                ipv6: None,
+                mac,
+                mtu,
+                evidence: "local_interface",
+            }
+        });
+        match iface.addr.ip() {
             std::net::IpAddr::V4(ipv4) => {
-                let entry = map.get_mut(&iface.name).unwrap();
                 if entry.ipv4.is_none() {
                     entry.ipv4 = Some(ipv4.to_string());
                 }
             }
             std::net::IpAddr::V6(ipv6) => {
-                let entry = map.get_mut(&iface.name).unwrap();
                 if entry.ipv6.is_none() {
                     entry.ipv6 = Some(ipv6.to_string());
                 }

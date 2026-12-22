@@ -1,10 +1,9 @@
 use anyhow::Result;
 use axum::{
-    body::Body,
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -178,10 +177,7 @@ pub async fn rate_limit_middleware(
         .is_err()
     {
         warn!("Rate limit exceeded for path: {}", path);
-        return Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .body(Body::empty())
-            .unwrap();
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
 
     next.run(request).await
@@ -257,5 +253,33 @@ mod tests {
             .check_rate_limit(&headers, &extensions, "/test")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn middleware_answers_429_with_an_empty_body_once_the_limit_is_hit() {
+        let limiter = Arc::new(RateLimiter::new(RateLimitConfig {
+            enabled: true,
+            max_requests: 1,
+            window_seconds: 60,
+            key_type: "ip".to_string(),
+            excluded_paths: vec![],
+        }));
+        let app = axum::Router::new()
+            .route("/test", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                limiter,
+                rate_limit_middleware,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/test", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let first = reqwest::get(&url).await.unwrap();
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        assert_eq!(first.text().await.unwrap(), "ok");
+
+        let second = reqwest::get(&url).await.unwrap();
+        assert_eq!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(second.text().await.unwrap(), "");
     }
 }

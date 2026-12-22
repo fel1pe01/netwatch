@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use once_cell::sync::OnceCell;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -168,8 +168,12 @@ impl TokenBucket {
     }
 
     fn try_take(&self, tokens: u32) -> bool {
-        let mut tokens_guard = self.tokens.lock().unwrap();
-        let mut last_refill_guard = self.last_refill.lock().unwrap();
+        // A poisoned lock still holds a valid count and instant: keep using them.
+        let mut tokens_guard = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last_refill_guard = self
+            .last_refill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let elapsed = now.duration_since(*last_refill_guard).as_secs_f64();
         *tokens_guard =
@@ -927,7 +931,9 @@ impl TelegramBot {
         let encoder = prometheus::TextEncoder::new();
         let metric_families = registry.gather();
         let mut buffer = String::new();
-        encoder.encode_utf8(&metric_families, &mut buffer).unwrap();
+        encoder
+            .encode_utf8(&metric_families, &mut buffer)
+            .context("failed to encode metrics")?;
         let metrics_text = buffer;
 
         // Extract key metrics

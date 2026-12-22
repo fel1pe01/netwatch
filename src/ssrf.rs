@@ -8,6 +8,12 @@ use std::time::Duration;
 use tokio::net::lookup_host;
 use tracing::{debug, warn};
 
+// Networks blocked unless the configuration allows them. `new_assert` in a const
+// item is checked at compile time, so these cannot fail at run time.
+const METADATA_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 169, 254), 32);
+const LOOPBACK_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8);
+const LINK_LOCAL_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16);
+
 /// SSRF protection configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SsrfConfig {
@@ -126,32 +132,29 @@ impl SsrfPolicy {
         // GCP: 169.254.169.254
         // Azure: 169.254.169.254
         // DigitalOcean: 169.254.169.254
-        let metadata_ip: Ipv4Net = "169.254.169.254/32".parse().unwrap();
         if !blocked_networks
             .iter()
-            .any(|n| n.contains(&Ipv4Addr::new(169, 254, 169, 254)))
+            .any(|n| n.contains(&METADATA_V4.addr()))
         {
-            blocked_networks.push(metadata_ip);
+            blocked_networks.push(METADATA_V4);
         }
 
         // Always block loopback by default unless explicitly allowed
-        let loopback_v4: Ipv4Net = "127.0.0.0/8".parse().unwrap();
         if !config.allow_loopback
             && !allowed_networks
                 .iter()
                 .any(|n| n.contains(&Ipv4Addr::new(127, 0, 0, 1)))
         {
-            blocked_networks.push(loopback_v4);
+            blocked_networks.push(LOOPBACK_V4);
         }
 
         // Always block link-local by default unless explicitly allowed
-        let link_local_v4: Ipv4Net = "169.254.0.0/16".parse().unwrap();
         if !config.allow_link_local
             && !allowed_networks
                 .iter()
                 .any(|n| n.contains(&Ipv4Addr::new(169, 254, 0, 0)))
         {
-            blocked_networks.push(link_local_v4);
+            blocked_networks.push(LINK_LOCAL_V4);
         }
 
         let allowed_hostnames: HashSet<String> = config
