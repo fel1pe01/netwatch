@@ -210,29 +210,29 @@ pub async fn register_monitoring_jobs(
                         if let Some(latency) = res.latency_ms {
                             let latency_seconds = latency as f64 / 1000.0;
                             SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
-                                .with_label_values(&[&check.target])
+                                .with_label_values(&[&proto])
                                 .observe(latency_seconds);
                         }
                         // Record per-phase metrics if available
                         if let Some(phases) = phase_timings {
                             if let Some(dns_ms) = phases.dns_ms {
                                 SYNTHETIC_CHECK_DNS_DURATION_SECONDS
-                                    .with_label_values(&[&check.target])
+                                    .with_label_values(&[&proto])
                                     .observe(dns_ms as f64 / 1000.0);
                             }
                             if let Some(tcp_ms) = phases.tcp_ms {
                                 SYNTHETIC_CHECK_TCP_DURATION_SECONDS
-                                    .with_label_values(&[&check.target])
+                                    .with_label_values(&[&proto])
                                     .observe(tcp_ms as f64 / 1000.0);
                             }
                             if let Some(tls_ms) = phases.tls_ms {
                                 SYNTHETIC_CHECK_TLS_DURATION_SECONDS
-                                    .with_label_values(&[&check.target])
+                                    .with_label_values(&[&proto])
                                     .observe(tls_ms as f64 / 1000.0);
                             }
                             if let Some(ttfb_ms) = phases.ttfb_ms {
                                 SYNTHETIC_CHECK_TTFB_DURATION_SECONDS
-                                    .with_label_values(&[&check.target])
+                                    .with_label_values(&[&proto])
                                     .observe(ttfb_ms as f64 / 1000.0);
                             }
                         }

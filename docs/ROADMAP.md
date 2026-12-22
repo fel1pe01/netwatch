@@ -439,7 +439,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] HTTP check validates status 200 + body contains "OK"
 - [x] DNS check resolves A record, verifies IP in expected range
 - [x] TLS check warns 30/14/7 days before expiry
-- [x] Metrics: `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` histograms with `target` label
+- [x] Metrics: `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` histograms labelled by `protocol` — until 2026-12-22 they used `target`, which exported every configured host/URL; `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`
 - [x] Service status decoupled from host: `Service` model with independent status tracking (up/down/degraded/unknown), last check time, latency
 - [x] Integrated with scheduler via config `synthetic_checks`
 
