@@ -581,18 +581,18 @@ impl DiscoveryPersistTask {
             // Run discovery in spawn_blocking (blocking I/O)
             let interfaces_result = tokio::task::spawn_blocking({
                 let discovery_source = discovery_source.clone();
-                move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
-                    rt.block_on(discovery_source.discover_interfaces())
+                move || match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(rt) => rt.block_on(discovery_source.discover_interfaces()),
+                    Err(e) => Err(e.into()),
                 }
             })
             .await;
 
             let routes_result = tokio::task::spawn_blocking({
                 let discovery_source = discovery_source.clone();
-                move || {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
-                    rt.block_on(discovery_source.discover_routes())
+                move || match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(rt) => rt.block_on(discovery_source.discover_routes()),
+                    Err(e) => Err(e.into()),
                 }
             })
             .await;
@@ -603,7 +603,7 @@ impl DiscoveryPersistTask {
             match interfaces_result {
                 Ok(Ok(interfaces)) => {
                     for iface in interfaces {
-                        let device_id = iface.ipv4.clone().unwrap_or_else(|| iface.name.clone());
+                        let candidate_id = iface.ipv4.clone().unwrap_or_else(|| iface.name.clone());
                         let device_type =
                             if iface.name.starts_with("veth") || iface.name.starts_with("docker") {
                                 "virtual"
@@ -613,9 +613,9 @@ impl DiscoveryPersistTask {
                                 "physical"
                             };
 
-                        if let Err(e) = upsert_device(
+                        let device_id = match upsert_device(
                             &storage,
-                            &device_id,
+                            &candidate_id,
                             &iface.name,
                             &iface.ipv4,
                             &iface.ipv6,
@@ -625,8 +625,12 @@ impl DiscoveryPersistTask {
                         )
                         .await
                         {
-                            tracing::error!("Failed to upsert device {}: {}", device_id, e);
-                        }
+                            Ok(id) => id,
+                            Err(e) => {
+                                tracing::error!("Failed to upsert device {}: {}", candidate_id, e);
+                                candidate_id
+                            }
+                        };
 
                         // Send interface upsert through writer actor
                         let interface_msg = UpsertInterfaceMessage {
@@ -638,7 +642,7 @@ impl DiscoveryPersistTask {
                             state: iface.oper_state.clone(),
                             source: "discovery".to_string(),
                             confidence: "high".to_string(),
-                            observed_at: iface.oper_state.clone(),
+                            observed_at: Some(now_str.clone()),
                             created_at: now_str.clone(),
                             updated_at: now_str.clone(),
                             last_seen: now_str.clone(),
@@ -709,7 +713,12 @@ pub fn create_discovery_persist_task(
     };
     Arc::new(move || task.run())
 }
-/// Upsert device with last_seen
+/// Upserts the device of a discovered interface and returns the id it is
+/// stored under. `devices.ip` is unique: a device already registered with the
+/// interface's IPv4 (the built-in `local` device holds 127.0.0.1, SNMP adds
+/// its targets) is reused, and an interface without IPv4 stores NULL, not "".
+/// Both used to fail on every run, and the interface was then rejected by its
+/// foreign key.
 #[allow(clippy::too_many_arguments, unused_variables)]
 async fn upsert_device(
     storage: &Storage,
@@ -720,10 +729,28 @@ async fn upsert_device(
     mac: &Option<String>,
     device_type: &str,
     now: &DateTime<Utc>,
-) -> Result<()> {
-    let ip = ipv4.as_deref().unwrap_or("");
+) -> Result<String> {
+    let ip = ipv4.as_deref().filter(|ip| !ip.is_empty());
     let mac = mac.as_deref().unwrap_or("");
     let now_str = now.to_rfc3339();
+
+    if let Some(ip) = ip {
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT id FROM devices WHERE ip = ? AND id != ?")
+                .bind(ip)
+                .bind(device_id)
+                .fetch_optional(&storage.pool)
+                .await?;
+        if let Some(existing) = existing {
+            sqlx::query("UPDATE devices SET last_seen = ?, updated_at = ? WHERE id = ?")
+                .bind(&now_str)
+                .bind(&now_str)
+                .bind(&existing)
+                .execute(&storage.pool)
+                .await?;
+            return Ok(existing);
+        }
+    }
 
     sqlx::query(
         r#"
@@ -755,7 +782,7 @@ async fn upsert_device(
     .execute(&storage.pool)
     .await?;
 
-    Ok(())
+    Ok(device_id.to_string())
 }
 
 /// Runs an `icmp` synthetic check: a burst of `count` echo requests to a target
