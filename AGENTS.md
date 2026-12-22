@@ -25,8 +25,9 @@ Run these yourself — don't ask the user.
 | Skip Docker (WSL w/o Docker Desktop) | `./scripts/check.sh --skip-docker` |
 | Skip security tools | `./scripts/check.sh --skip-audit` |
 | Skip E2E | `./scripts/check.sh --skip-e2e` |
+| Dirty working tree | `./scripts/check.sh --allow-dirty` (otherwise it exits 3, INCOMPLETE) |
 
-**A task is not done until `fmt`, `clippy`, `test`, and `build --release` all pass.**
+**A task is not done until `fmt`, `clippy`, `test`, and `build --release` all pass.** CI also runs `npm run test:web`, the Python script tests and `./scripts/backup_restore_drill.sh`: run them too when you touch `web/`, `scripts/*.py` or storage/backup code.
 
 ---
 
@@ -64,10 +65,21 @@ src/
   tls.rs               # TLS config loading (rustls)
   monitoring/          # ICMP, TCP, DNS, HTTP, TLS check implementations
   discovery/           # Linux /sys/class/net + /proc/net/route parsing
-tests/                 # Integration tests (93 tests)
+  monitoring_jobs.rs   # Registers check jobs from config; discovery persist task
+  state_tracker.rs     # Hysteresis: down after N failures, up after M successes
+  service.rs           # Service status tracked independently from hosts
+  event_recorder.rs    # Persists every EventBus event in events_v2
+  root_cause.rs        # Root-cause hypotheses for incident correlation
+  alertmanager.rs      # Alertmanager webhook payloads and Telegram formatting
+  telegram_bot.rs      # Telegram bot client (sanitized errors, no token in URLs)
+  telegram_config.rs   # Telegram settings, from env/.env only
+  traffic.rs           # Interface traffic ranking from SNMP history
+  capacity_interfaces.rs # Per-interface capacity trend from SNMP history
+web/                   # Static UI (index.html, app.js, style.css), embedded with include_str!
+tests/                 # Rust integration tests, web UI tests (web_ui.test.cjs), script tests (*_test.py)
 scripts/
   check.sh             # Full CI replica (fmt, check, test, doc-test, clippy, release, audit, deny, e2e, docker)
-  e2e_smoke.sh         # 42 checks against release binary (CLI, HTTP, metrics, topology)
+  e2e_smoke.sh         # Smoke checks against the release binary (CLI, HTTP, metrics, topology)
   web_demo.sh          # Local web UI + Telegram demo; reads TELEGRAM_*/NETWATCH_WEB_TOKEN from .env
   api_token.py         # API tokens: value in .env, "${VAR}" reference in auth.tokens (docs/AUTH.md)
   known-failures.txt   # Allowlisted flaky tests
@@ -112,9 +124,9 @@ Dockerfile             # Multi-stage, non-root, healthcheck
 
 ## Configuration
 
-- File: `config.yaml` (or `netwatch.yaml` in `$XDG_CONFIG_HOME/netwatch/`)
+- File: pass it with `--config <PATH>` (usually `--config config.yaml`; `config.yaml` is local and gitignored). Without `--config` the binary uses built-in defaults and reads no YAML: there is no automatic lookup of `config.yaml` or `netwatch.yaml`.
 - Example: `config.example.yaml`
-- Env overrides: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN`
+- Env overrides: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` — applied only with `--config` (`Config::from_path`); without it they are ignored. Known bug: `README.md`, `docs/CONFIGURATION.md` and the `capacity report` error message suggest they always apply.
 - `${VAR:-default}` expansion in YAML
 - **Secrets via env vars** — never hardcode in config (see `config.example.yaml` for Telegram, SNMPv3)
 
@@ -193,7 +205,7 @@ Key sections:
 - **`${VAR}` is expanded in the whole YAML text, comments included**: a commented `"${X}"` without default makes startup fail if `X` is unset.
 - **Migrations are embedded** (`storage::MIGRATOR` = `sqlx::migrate!`, `build.rs` reruns on `migrations/` changes): the binary works from any directory; a stale `/data/migrations` in an old Docker volume is ignored.
 - **Grafana in the web UI needs `GF_SECURITY_ALLOW_EMBEDDING=true`** (set in `compose.yaml`); a Grafana container created before that keeps `X-Frame-Options: deny` until recreated.
-- **Default bind is 0.0.0.0:8080** — binds to all interfaces; change to 127.0.0.1 in production or use firewall.
+- **Default bind is 127.0.0.1:8080** (`config.rs`, `config.example.yaml`); `compose.yaml` sets `0.0.0.0:8080` inside the container.
 
 ---
 
