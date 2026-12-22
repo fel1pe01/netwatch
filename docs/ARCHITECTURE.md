@@ -17,7 +17,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer), `rate_limit.rs`, `tls.rs` (TLS configured → refuses to start), `observability.rs` (Grafana/Prometheus links for the UI) |
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `service.rs` |
-| Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP with per-phase timing, TLS), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
+| Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; only the total duration is measured: reqwest exposes no DNS/connect/TLS/TTFB timings), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `traffic.rs`, `capacity_interfaces.rs`, `capacity_planning.rs`, `anomaly.rs` |
@@ -105,7 +105,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_health_checks_total`, `netwatch_health_check_failures_total` | counter | `protocol` |
 | `netwatch_health_check_latency_seconds` | histogram | `protocol` |
 | `netwatch_synthetic_checks_total` | counter | `protocol`, `result` |
-| `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` | histogram | `protocol` |
+| `netwatch_synthetic_check_total_duration_seconds` | histogram | `protocol` |
 | `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`, `netwatch_scheduler_skipped_total` | counter | `job` |
 | `netwatch_storage_write_retries_total`, `netwatch_storage_write_failures_total` | counter | — |
 | `netwatch_eventbus_dropped_events_total` | counter | `subscriber` |

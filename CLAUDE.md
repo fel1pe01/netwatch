@@ -73,7 +73,7 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 - **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter`, poda de datos antiguos y
   `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
-  TLS, con latencia por fase). `state_tracker.rs` aplica la histéresis (caído tras N fallos, recuperado
+  TLS; solo se mide la duración total, sin fases). `state_tracker.rs` aplica la histéresis (caído tras N fallos, recuperado
   tras M éxitos). `service.rs` hace los checks por servicio.
 - **Eventos e incidentes:** `events.rs` (EventBus broadcast) → `event_recorder.rs` (persiste los
   eventos) → `incidents.rs`, que hace la correlación con `root_cause.rs` y las aristas de topología.

@@ -209,15 +209,9 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     HEALTH_CHECK_LATENCY_SECONDS
         .with_label_values(&["icmp"])
         .observe(0.1);
-    for h in [
-        &SYNTHETIC_CHECK_DNS_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TCP_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TLS_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TTFB_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
-    ] {
-        h.with_label_values(&["example.com"]).observe(0.1);
-    }
+    SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
+        .with_label_values(&["http"])
+        .observe(0.1);
     SYNTHETIC_CHECK_TOTAL
         .with_label_values(&["http", "success"])
         .inc();

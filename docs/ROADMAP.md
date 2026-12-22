@@ -19,7 +19,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
-- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks with per-phase metrics ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 14 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Missing: device-detail and topology dashboards
+- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks (total duration by protocol) ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 14 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Missing: device-detail and topology dashboards; per-phase HTTP latency (DNS/TCP/TLS/TTFB)
 - **P2**: 🔄 In Progress — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅. Pending: traps/informs, VLAN model (`/api/v1/vlans` still returns `[]`), UCD-SNMP MIB
 - **P3**: ⚠️ **Almost complete** — Drift detection ✅; Maintenance silences ✅ (API + engine + SLO exclusion; entity/type/subnet/tag selectors; weekly, monthly and n-th weekday calendars in IANA time zones); Incident reports ✅ (`netwatch incident report`, with the topology change timeline); Disaster recovery ⚠️ (SQLite backup/restore verified against the API in CI, RTO measured; Prometheus/Grafana restore manual)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
@@ -163,7 +163,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Kafka adds significant resource overhead; keep optional
 - Grafana provisioning requires writable volume for dashboard updates
 
-> **Note:** the Docker/Compose stack was validated locally on 2026-12-22 with `scripts/compose_smoke.sh`; the CI docker job builds the image and validates the Prometheus and Alertmanager configuration (`scripts/check_observability.sh`), it does not start the stack. Objective 3 (Event & Incident Engine) and Objective 13 (Synthetic Service Monitoring) are complete.
+> **Note:** the Docker/Compose stack was validated locally on 2026-12-22 with `scripts/compose_smoke.sh`; the CI docker job builds the image and validates the Prometheus and Alertmanager configuration (`scripts/check_observability.sh`), it does not start the stack. Objective 3 (Event & Incident Engine) is complete; Objective 13 (Synthetic Service Monitoring) lacks per-phase HTTP latency.
 
 ---
 
@@ -439,7 +439,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] HTTP check validates status 200 + body contains "OK"
 - [x] DNS check resolves A record, verifies IP in expected range
 - [x] TLS check warns 30/14/7 days before expiry
-- [x] Metrics: `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` histograms labelled by `protocol` — until 2026-12-22 they used `target`, which exported every configured host/URL; `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`
+- [~] Metrics: `netwatch_synthetic_check_total_duration_seconds` histogram and `netwatch_synthetic_checks_total` counter, labelled by `protocol` — until 2026-12-22 the histograms used `target`, which exported every configured host/URL (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`). **Per-phase latency is not measured:** until 2026-12-22 the HTTP check also exported DNS/TCP/TLS/TTFB histograms, but their values were fixed fractions of the total (10/15/35/40 % for HTTPS), not measurements, so they were removed. Measuring them needs an HTTP client that exposes connection phases; reqwest does not. For DNS, TCP and TLS checks the total is the duration of that operation
 - [x] Service status decoupled from host: `Service` model with independent status tracking (up/down/degraded/unknown), last check time, latency
 - [x] Integrated with scheduler via config `synthetic_checks`
 

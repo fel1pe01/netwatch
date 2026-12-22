@@ -3,12 +3,9 @@ use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
 use crate::events::{CheckEvidence, EntityType, EventBus};
 use crate::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-    SYNTHETIC_CHECK_DNS_DURATION_SECONDS, SYNTHETIC_CHECK_TCP_DURATION_SECONDS,
-    SYNTHETIC_CHECK_TLS_DURATION_SECONDS, SYNTHETIC_CHECK_TOTAL,
-    SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS, SYNTHETIC_CHECK_TTFB_DURATION_SECONDS,
+    SYNTHETIC_CHECK_TOTAL, SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
 };
 use crate::monitoring::validation::validation_error_result;
-use crate::monitoring::HttpPhaseTimings;
 use crate::scheduler::{Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
 use crate::state_tracker::{StateTracker, StateTrackerConfig};
@@ -96,7 +93,7 @@ pub async fn register_monitoring_jobs(
                     let entity_type = entity_type.clone();
                     let entity_type_str = entity_type_str.clone();
                     Box::pin(async move {
-                        let (res, proto, phase_timings, quality) = match check.check_type {
+                        let (res, proto, quality) = match check.check_type {
                             SyntheticCheckType::Http | SyntheticCheckType::Https => {
                                 let url = if check.check_type == SyntheticCheckType::Https {
                                     format!("https://{}", check.target)
@@ -112,7 +109,7 @@ pub async fn register_monitoring_jobs(
                                 } else {
                                     "http"
                                 };
-                                let (res, phases) =
+                                let (res, _timings) =
                                     crate::monitoring::http::check_http_with_phases_ssrf(
                                         &policy,
                                         &url,
@@ -125,10 +122,10 @@ pub async fn register_monitoring_jobs(
                                     .unwrap_or_else(|e| {
                                         (
                                             validation_error_result(&url, proto_str, timeout, e),
-                                            HttpPhaseTimings::default(),
+                                            crate::monitoring::HttpPhaseTimings::default(),
                                         )
                                     });
-                                (res, proto_str.to_string(), Some(phases), None)
+                                (res, proto_str.to_string(), None)
                             }
                             SyntheticCheckType::Dns => {
                                 let timeout = check.timeout_ms.unwrap_or(5000);
@@ -144,7 +141,7 @@ pub async fn register_monitoring_jobs(
                                 .unwrap_or_else(|e| {
                                     validation_error_result(&check.target, "dns", timeout, e)
                                 });
-                                (res, "dns".to_string(), None, None)
+                                (res, "dns".to_string(), None)
                             }
                             SyntheticCheckType::Tcp => {
                                 let port = check.port.unwrap_or(80);
@@ -164,7 +161,7 @@ pub async fn register_monitoring_jobs(
                                         e,
                                     )
                                 });
-                                (res, "tcp".to_string(), None, None)
+                                (res, "tcp".to_string(), None)
                             }
                             SyntheticCheckType::Tls => {
                                 let port = check.port.unwrap_or(443);
@@ -188,7 +185,7 @@ pub async fn register_monitoring_jobs(
                                         e,
                                     )
                                 });
-                                (res, "tls".to_string(), None, None)
+                                (res, "tls".to_string(), None)
                             }
                             SyntheticCheckType::Icmp => {
                                 let count = check
@@ -198,7 +195,7 @@ pub async fn register_monitoring_jobs(
                                 let timeout = check.timeout_ms.unwrap_or(2000);
                                 let (res, quality) =
                                     icmp_check(Some(&policy), &check.target, count, timeout).await;
-                                (res, "icmp".to_string(), None, quality)
+                                (res, "icmp".to_string(), quality)
                             }
                         };
 
@@ -213,30 +210,6 @@ pub async fn register_monitoring_jobs(
                                 .with_label_values(&[&proto])
                                 .observe(latency_seconds);
                         }
-                        // Record per-phase metrics if available
-                        if let Some(phases) = phase_timings {
-                            if let Some(dns_ms) = phases.dns_ms {
-                                SYNTHETIC_CHECK_DNS_DURATION_SECONDS
-                                    .with_label_values(&[&proto])
-                                    .observe(dns_ms as f64 / 1000.0);
-                            }
-                            if let Some(tcp_ms) = phases.tcp_ms {
-                                SYNTHETIC_CHECK_TCP_DURATION_SECONDS
-                                    .with_label_values(&[&proto])
-                                    .observe(tcp_ms as f64 / 1000.0);
-                            }
-                            if let Some(tls_ms) = phases.tls_ms {
-                                SYNTHETIC_CHECK_TLS_DURATION_SECONDS
-                                    .with_label_values(&[&proto])
-                                    .observe(tls_ms as f64 / 1000.0);
-                            }
-                            if let Some(ttfb_ms) = phases.ttfb_ms {
-                                SYNTHETIC_CHECK_TTFB_DURATION_SECONDS
-                                    .with_label_values(&[&proto])
-                                    .observe(ttfb_ms as f64 / 1000.0);
-                            }
-                        }
-
                         // Process through state tracker for hysteresis
                         let check_evidence = CheckEvidence {
                             target: res.target.clone(),

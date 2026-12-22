@@ -127,11 +127,11 @@
 | **EventBus** | IMPLEMENTED | IMPLEMENTED | Broadcast channel (1000), typed events |
 | **Incident Engine** | IMPLEMENTED | IMPLEMENTED | State machine, dedup, cooldown, auto-resolve, correlation |
 | **Alert Engine** | IMPLEMENTED | IMPLEMENTED | 5 rule types, cooldown, dedup, ThresholdBreached/Recovered events |
-| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Per-phase metrics, scheduler integration |
+| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Total-duration metrics by protocol, scheduler integration (the per-phase metrics were estimates and were removed on 2026-12-22, see section M) |
 | **Monitoring ICMP** | IMPLEMENTED | IMPLEMENTED | System `ping`, regex parsing |
 | **Monitoring TCP** | IMPLEMENTED | IMPLEMENTED | Tokio `TcpStream` + timeout |
 | **Monitoring DNS** | IMPLEMENTED | IMPLEMENTED | Hickory resolver, A/AAAA/CNAME/MX/TXT/NS |
-| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects, phase timing |
+| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects; no phase timing (section M) |
 | **Monitoring TLS** | IMPLEMENTED | IMPLEMENTED | Cert expiry, chain, hostname verify, OCSP |
 | **Discovery (interfaces/routes)** | IMPLEMENTED | IMPLEMENTED | Linux `/sys/class/net`, `/proc/net/route` |
 | **Topology Builder** | IMPLEMENTED | IMPLEMENTED | Graph from discovery, Mermaid/DOT/JSON export |

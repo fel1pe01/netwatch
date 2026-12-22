@@ -12,6 +12,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 4 Stack | Compose stack validated on an isolated copy; rules unit-tested with promtool (CI docker job); alerts for storage, event loss and notifications | `scripts/compose_smoke.sh`, `scripts/check_observability.sh`, `prometheus/tests/netwatch_rules_test.yml` |
 | 8 Engineering | Load test (p99 17.5 ms, peak RSS 39.3 MB with 1000 checks); `service_check` now goes through the SSRF policy; synthetic check histograms labelled by `protocol` instead of `target` | `scripts/load_test.sh`, `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
 | 12 Maintenance | Subnet and tag selectors; monthly (`days_of_month`) and n-th weekday recurrences; IANA time zones with DST | `tests/silence_tests.rs` |
+| 13 Synthetic | The DNS/TCP/TLS/TTFB histograms of HTTP checks are gone: they were fixed fractions of the total, not measurements. Only the total duration by `protocol` is exported; the dashboard panel that plotted the phases shows the measured total p50/p95/p99 | `src/monitoring/http.rs` (`HttpPhaseTimings`), `tests/observability_assets_tests.rs` |
 | 14 Capacity | Exponential trend model when it fits much better than the linear one; saturation dates without overflow | `tests/capacity_tests.rs` |
 | 16 DR | Drill with the binary: the API serves the restored data; RTO ≈ 10 s for a 342 MB database | `scripts/backup_restore_drill.sh` (`NETWATCH_BIN`), `docs/OPERATIONS.md` |
 
@@ -55,7 +56,7 @@ Verified 2026-12-22: 395 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | 10 | Root Cause Analysis | **Implemented** (RootCauseAnalyzer, Hypothesis model, operator confirmation API, DependsOn edges implemented, 8/8 tests passing) | Symptom grouping, unified timeline query |
 | 11 | Change Audit & Drift Detection | **Implemented** (drift detection complete, JSON/Markdown export) | Expected inventory config, drift→incident correlation |
 | 12 | Maintenance & Change Management | **Implemented** (silence engine, auto-expiry, entity/type/subnet/tag selectors, weekly/monthly/n-th weekday calendars in IANA time zones, deferred alerts) | — |
-| 13 | Synthetic Service Monitoring | **Implemented** (HTTP/HTTPS/DNS/TCP/TLS collectors with per-phase latency metrics, integrated with scheduler via config; Service model for decoupled status tracking) | — |
+| 13 | Synthetic Service Monitoring | **Implemented except per-phase latency** (HTTP/HTTPS/DNS/TCP/TLS collectors with total-duration metrics by protocol, integrated with scheduler via config; Service model for decoupled status tracking) | Per-phase HTTP latency (DNS, TCP, TLS, TTFB) |
 | 14 | Capacity Planning | **Implemented** (linear regression with timestamps, time-to-saturation, markdown/JSON reports, scheduler job, CLI/API exposed, nominal_capacity config, capacity_source tracking; unit tests passing) | Confidence intervals, exponential fit, SNMP utilization |
 | 15 | Reproducible Incident Reports | **Implemented** (`netwatch incident report`, markdown/json, redacted, topology change timeline) | — |
 | 16 | Verified Disaster Recovery | **Partial** (SQLite backup/restore verified, also against the API; RTO measured) | Prometheus/Grafana restore scripts, full-stack restore, Prometheus RPO/RTO |
@@ -359,7 +360,7 @@ Verified 2026-12-22: 395 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 
 ### Objective 13: Synthetic Service Monitoring
 
-**Global Status:** Partial (P1 — HTTP/HTTPS/TCP collectors integrated with scheduler; DNS/TLS collectors code exists but no integration tests; per-phase latency metrics code exists but no tests; Service model implemented)
+**Global Status:** Partial (P1 — HTTP/HTTPS/TCP collectors integrated with scheduler; DNS/TLS collectors code exists but no integration tests; per-phase latency not measured; Service model implemented)
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
@@ -367,11 +368,11 @@ Verified 2026-12-22: 395 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | DNS (resolution, record types, DNSSEC) | ⚠️ | `check_dns()` in `src/monitoring/dns.rs`; supports A, AAAA, CNAME, MX, TXT, NS; **integrated with scheduler via config** (no integration tests) |
 | TCP (connect, banner, STARTTLS) | ✅ | `check_tcp` exists; banner/STARTTLS not yet implemented; **integrated with scheduler via config** (tested via monitor/tcp endpoint) |
 | TLS (expiry, chain, OCSP, ciphers) | ⚠️ | `check_tls()` in `src/monitoring/tls.rs`; expiry check, hostname verification, cert details; **integrated with scheduler via config** (no integration tests) |
-| Per-phase latency (DNS, TCP, TLS, TTFB, total) | ⚠️ | `check_http_with_phases()` returns `HttpPhaseTimings`; metrics `netwatch_synthetic_check_{dns,tcp,tls,ttfb,total}_duration_seconds` in `src/monitoring/metrics.rs`; emitted in `register_monitoring_jobs()`, labelled by `protocol` only (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` runs an HTTP check and reads them) |
+| Per-phase latency (DNS, TCP, TLS, TTFB, total) | ⚠️ | Only the total: `netwatch_synthetic_check_total_duration_seconds` in `src/monitoring/metrics.rs`, emitted in `register_monitoring_jobs()`, labelled by `protocol` only (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` runs an HTTP check and reads it). The DNS/TCP/TLS/TTFB histograms were fixed fractions of the total and were removed on 2026-12-22; reqwest exposes no phase timings |
 | Configurable endpoints (headers, auth, expected) | ✅ | HTTP collector supports headers, expected status/body; **integrated with scheduler via config** |
 | Service status independent of host | ✅ | `Service` model in `src/service.rs` with independent status (up/down/degraded/unknown), last check time, latency; `ServiceStore` for persistence; scheduler job `service_check` checks the rows of the `services` table through the SSRF policy (since 2026-12-22; before it called the raw probes). Nothing in production fills that table yet (only tests do), so the job has nothing to check: the configured checks are the synthetic checks |
 
-**Tests:** Integration tests in `tests/http_integration_tests.rs` for HTTP/TCP (via monitor endpoints); DNS/TLS collectors NOT integration tested (no E2E tests); Service model tested in `src/service.rs` unit test; per-phase latency metrics NOT tested.
+**Tests:** Integration tests in `tests/http_integration_tests.rs` for HTTP/TCP (via monitor endpoints); DNS/TLS collectors NOT integration tested (no E2E tests); Service model tested in `src/service.rs` unit test; the total-duration histogram is tested by `tests/metrics_cardinality_test.rs`.
 
 **Next Verifiable Step:** Add DNS/TLS integration tests; add STARTTLS to TCP collector.
 
@@ -451,14 +452,14 @@ Verified 2026-12-22: 395 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | **Scheduler** | **Implemented** | `Scheduler` instantiated in `main()` via `Scheduler::new()`; registers health check jobs (ICMP, HTTP, DNS, TLS), **synthetic checks (HTTP/HTTPS/DNS/TCP/TLS)**, topology, SNMP, anomaly detection, capacity planning, **alert evaluation**, **service checks**, **retention pruning**; runs in background with semaphore pool; graceful shutdown on SIGINT; **hysteresis via StateTracker** (down after N failures, up after M successes from confirmed down); **loads last state from DB on startup** |
 | **EventBus** | **Partial** | Broadcast channel (1000); topology changes emit events; check events emitted **only on state transitions** (up→down after N failures, down→up after M successes from confirmed down); anomaly events emitted; **alert events emitted**; `IncidentEngine` consumes events and manages incidents (limited integration tests) |
 | **Metrics** | **Partial** | AppMetrics + health check metrics + **scheduler metrics** (`netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`); **synthetic check metrics** (5 histograms with `target` label); cardinality enforced; uptime works (scheduler/synthetic metrics code exists but no tests) |
-| **Synthetic Checks** | **Partial** | HTTP/HTTPS/TCP checks integrated with scheduler via config `synthetic_checks`; configurable targets, headers, expected status/body, TLS cert validation (DNS/TLS no integration tests; per-phase metrics no tests) |
+| **Synthetic Checks** | **Partial** | HTTP/HTTPS/TCP checks integrated with scheduler via config `synthetic_checks`; configurable targets, headers, expected status/body, TLS cert validation (DNS/TLS no integration tests; no per-phase latency) |
 | **Alert Engine** | **Partial** | `AlertEngine` with 6 rule types (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation); cooldown/dedup; emits ThresholdBreached/ThresholdRecovered events (incident creation tests only; no alert rule evaluation tests) |
 | **Notifications** | **Partial** | `NotificationManager` with `TelegramNotifier` (rate limiting, retry with exponential backoff, HTML formatting); `Alertmanager` webhook endpoint `/api/v1/alerts/webhook` with optional Telegram forwarding; custom/Alertmanager messages from the web UI via `/api/v1/telegram/*` (integration tests with a mock Telegram API) |
 | **Discovery** | **Implemented** | Interfaces + routes; Linux-only; one-shot (not incremental) |
 | **ICMP Monitoring** | **Implemented** | System `ping`; regex parsing; 2000ms default timeout |
 | **TCP Monitoring** | **Implemented** | Tokio `TcpStream` + timeout; latency measured |
 | **DNS Monitoring** | **Partial** | Hickory resolver; A/AAAA/CNAME/MX/TXT/NS (no integration tests) |
-| **HTTP Monitoring** | **Partial** | Status, body match, headers, redirects, per-phase timing (no integration tests) |
+| **HTTP Monitoring** | **Partial** | Status, body match, headers, redirects; total duration only, no per-phase timing |
 | **TLS Monitoring** | **Partial** | Cert expiry, chain, hostname verification, OCSP (no integration tests) |
 | **CLI** | **Implemented** | `monitor ping`, `monitor tcp`, `discover local`, `capacity report`, server mode |
 | **HTTP API (Core)** | **Implemented** | `/health`, `/metrics`, `/interfaces`, `/routes`, `/monitor/ping`, `/monitor/tcp` |
@@ -550,7 +551,7 @@ cargo build --release
 | No symptom grouping for root cause | `src/root_cause.rs` |
 | Health checks limited to localhost | `src/main.rs` hardcoded targets in `register_monitoring_jobs()` |
 | Single `health.interval` for all protocols | `src/main.rs` no per-protocol interval config |
-| Per-phase latency metrics for HTTP/DNS/TLS | Not implemented in HTTP collector |
+| Per-phase latency metrics for HTTP/DNS/TLS | Not measured: reqwest exposes no phase timings; the estimated histograms were removed on 2026-12-22 |
 | Service model for decoupling service from host | Implemented in `src/service.rs` |
 | SNMP collector not implemented | `src/snmp.rs` placeholder only |
 

@@ -28,44 +28,9 @@ pub static HEALTH_CHECK_LATENCY_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     .expect("failed to create histogram")
 });
 
-/// Synthetic check per-phase latency metrics, labelled by `protocol` only: a
-/// target label would export every configured host/URL (bounded cardinality rule).
-pub static SYNTHETIC_CHECK_DNS_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
-    register_histogram_vec!(
-        "netwatch_synthetic_check_dns_duration_seconds",
-        "DNS resolution duration for synthetic checks in seconds",
-        &["protocol"]
-    )
-    .expect("failed to create histogram")
-});
-
-pub static SYNTHETIC_CHECK_TCP_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
-    register_histogram_vec!(
-        "netwatch_synthetic_check_tcp_duration_seconds",
-        "TCP connection duration for synthetic checks in seconds",
-        &["protocol"]
-    )
-    .expect("failed to create histogram")
-});
-
-pub static SYNTHETIC_CHECK_TLS_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
-    register_histogram_vec!(
-        "netwatch_synthetic_check_tls_duration_seconds",
-        "TLS handshake duration for synthetic checks in seconds",
-        &["protocol"]
-    )
-    .expect("failed to create histogram")
-});
-
-pub static SYNTHETIC_CHECK_TTFB_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
-    register_histogram_vec!(
-        "netwatch_synthetic_check_ttfb_duration_seconds",
-        "Time to first byte for synthetic checks in seconds",
-        &["protocol"]
-    )
-    .expect("failed to create histogram")
-});
-
+/// Synthetic check duration, labelled by `protocol` only: a target label would
+/// export every configured host/URL (bounded cardinality rule). There are no
+/// per-phase histograms: HTTP checks only measure the total (see `HttpPhaseTimings`).
 pub static SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "netwatch_synthetic_check_total_duration_seconds",
