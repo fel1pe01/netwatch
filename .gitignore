@@ -11,3 +11,5 @@
 netwatch.sqlite*
 rustup.sh
 __pycache__/
+# Local config (template: config.example.yaml; secrets stay in .env)
+/config.yaml
