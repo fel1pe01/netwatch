@@ -1,0 +1,302 @@
+//! Incident notification delivery against a local mock of the Telegram Bot API:
+//! retries on 429 (honouring `retry_after`) and 5xx, no retry on other 4xx, HTML
+//! escaping, a queue that never blocks the incident engine, and notifications for
+//! acknowledge/resolve/close done through the REST API.
+
+use axum::{extract::State, routing::post, Json, Router};
+use netwatch::api::{router, AppState};
+use netwatch::auth::{AuthConfig, AuthState, AuthUser, Role};
+use netwatch::config::{Config, TelegramNotifierConfig};
+use netwatch::events::{CheckEvidence, EntityType, EventBus};
+use netwatch::incidents::{IncidentEngine, IncidentState, IncidentStore};
+use netwatch::notifications::{NotificationManager, TelegramNotifier};
+use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
+use netwatch::ssrf::{SsrfConfig, SsrfState};
+use netwatch::storage::Storage;
+use netwatch::telegram_config::TelegramConfig;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+
+const OPERATOR: &str = "tok-operator";
+
+/// One scripted answer of the mock; when the script is empty it answers OK.
+#[derive(Clone)]
+enum Reply {
+    Ok,
+    TooManyRequests {
+        retry_after: u64,
+    },
+    BadGatewayHtml,
+    BadRequest,
+    /// Answers OK after this long (a slow Telegram).
+    Slow(Duration),
+}
+
+#[derive(Clone, Default)]
+struct Mock {
+    script: Arc<Mutex<VecDeque<Reply>>>,
+    received: Arc<Mutex<Vec<(Instant, String)>>>,
+}
+
+impl Mock {
+    fn texts(&self) -> Vec<String> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect()
+    }
+
+    async fn wait_for(&self, count: usize, within: Duration) -> Vec<String> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if self.received.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.texts()
+    }
+}
+
+async fn send_message(
+    State(mock): State<Mock>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let text = body["text"].as_str().unwrap_or_default().to_string();
+    mock.received.lock().unwrap().push((Instant::now(), text));
+    let reply = mock.script.lock().unwrap().pop_front().unwrap_or(Reply::Ok);
+    match reply {
+        Reply::Ok => Json(json!({"ok": true, "result": {}})).into_response(),
+        Reply::Slow(delay) => {
+            tokio::time::sleep(delay).await;
+            Json(json!({"ok": true, "result": {}})).into_response()
+        }
+        Reply::TooManyRequests { retry_after } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error_code": 429,
+                "description": format!("Too Many Requests: retry after {retry_after}"),
+                "parameters": {"retry_after": retry_after}})),
+        )
+            .into_response(),
+        Reply::BadGatewayHtml => (
+            StatusCode::BAD_GATEWAY,
+            [("content-type", "text/html")],
+            "<html><body>502 Bad Gateway</body></html>",
+        )
+            .into_response(),
+        Reply::BadRequest => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error_code": 400,
+                "description": "Bad Request: can't parse entities"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn spawn_mock(script: Vec<Reply>) -> (String, Mock) {
+    let mock = Mock::default();
+    mock.script.lock().unwrap().extend(script);
+    let app = Router::new()
+        .route("/:bot/sendMessage", post(send_message))
+        .with_state(mock.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    (base, mock)
+}
+
+fn notifier(base: &str, max_retries: u32) -> TelegramNotifier {
+    TelegramNotifier::with_api_base(
+        TelegramConfig {
+            bot_token: "123:secret".to_string(),
+            chat_id: "-100123".to_string(),
+            enabled: true,
+        },
+        TelegramNotifierConfig {
+            enabled: true,
+            max_retries,
+            retry_backoff_seconds: 0,
+            timeout_seconds: 10,
+            ..Default::default()
+        },
+        base,
+    )
+}
+
+#[tokio::test]
+async fn a_429_is_retried_after_the_requested_delay() {
+    let (base, mock) = spawn_mock(vec![Reply::TooManyRequests { retry_after: 1 }]).await;
+    notifier(&base, 3).send_message("hello").await.unwrap();
+    let received = mock.received.lock().unwrap().clone();
+    assert_eq!(received.len(), 2, "one retry after the 429");
+    let waited = received[1].0 - received[0].0;
+    assert!(
+        waited >= Duration::from_millis(950),
+        "retry_after ignored: retried after {waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_errors_are_retried_and_bad_requests_are_not() {
+    let (base, mock) = spawn_mock(vec![Reply::BadGatewayHtml, Reply::BadGatewayHtml]).await;
+    notifier(&base, 3).send_message("hello").await.unwrap();
+    assert_eq!(mock.texts().len(), 3, "502 (HTML body) retried until OK");
+
+    let (base, mock) = spawn_mock(vec![Reply::BadRequest]).await;
+    let err = notifier(&base, 3).send_message("hello").await.unwrap_err();
+    assert!(err.to_string().contains("can't parse entities"), "{err}");
+    assert_eq!(mock.texts().len(), 1, "a 400 is not retried");
+
+    let (base, mock) = spawn_mock(vec![Reply::BadGatewayHtml; 5]).await;
+    assert!(notifier(&base, 2).send_message("hello").await.is_err());
+    assert_eq!(mock.texts().len(), 3, "gives up after max_retries");
+}
+
+fn failure() -> CheckEvidence {
+    CheckEvidence {
+        target: "web.example:443".to_string(),
+        protocol: "http".to_string(),
+        success: false,
+        latency_ms: None,
+        error: Some("timeout".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn a_slow_telegram_does_not_block_the_incident_engine() {
+    let (base, mock) = spawn_mock(vec![Reply::Slow(Duration::from_secs(3))]).await;
+    let mut manager = NotificationManager::new();
+    manager.set_telegram(notifier(&base, 0));
+    let manager = Arc::new(manager);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::connect(dir.path().join("t.sqlite").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let mut engine =
+        IncidentEngine::new(store.clone(), bus.subscribe(), 0).with_notification_manager(manager);
+
+    for (entity, previous) in [("<web>", true), ("db", true)] {
+        bus.emit_check_state_change(
+            entity.into(),
+            EntityType::Service,
+            failure(),
+            Some(previous),
+        )
+        .await
+        .unwrap();
+    }
+    let started = Instant::now();
+    while let Ok(event) = rx.try_recv() {
+        engine.process_event(event).await.unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the engine waited for Telegram: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(store.list_open().await.unwrap().len(), 2);
+
+    // Both are delivered later, in order, with the entity id escaped.
+    let texts = mock.wait_for(2, Duration::from_secs(10)).await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("INCIDENT OPENED"));
+    assert!(texts[0].contains("&lt;web&gt;"), "{}", texts[0]);
+    assert!(!texts[0].contains("<web>"));
+    assert!(texts[1].contains("db"));
+}
+
+#[tokio::test]
+async fn api_transitions_are_notified() {
+    let (base, mock) = spawn_mock(vec![]).await;
+    let mut manager = NotificationManager::new();
+    manager.set_telegram(notifier(&base, 0));
+    let manager = Arc::new(manager);
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        Storage::connect(dir.path().join("t.sqlite").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let store = IncidentStore::new(storage.pool.clone());
+    let incident = netwatch::incidents::Incident::new(
+        "check_failed:web".to_string(),
+        "web".to_string(),
+        "Service".to_string(),
+        netwatch::incidents::IncidentSeverity::Warning,
+        "Check failed: web".to_string(),
+        None,
+        vec![],
+        HashMap::new(),
+        None,
+    );
+    store.create(&incident).await.unwrap();
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        OPERATOR.to_string(),
+        AuthUser::new("ops".to_string(), Role::Operator),
+    );
+    let state = AppState::new(
+        storage,
+        Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+        Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            tokens,
+            public_paths: vec!["/health".to_string()],
+            token_header: "Authorization".to_string(),
+        })),
+        Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        Arc::new(Config::default()),
+    )
+    .with_notifications(Some(manager));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, router(state).into_make_service())
+            .await
+            .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    for (action, reason) in [
+        ("acknowledge", "looking <now>"),
+        ("resolve", "restarted"),
+        ("close", "done"),
+    ] {
+        let response = client
+            .post(format!("{api}/api/v1/incidents/{}/{action}", incident.id))
+            .bearer_auth(OPERATOR)
+            .json(&json!({"reason": reason}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{action}");
+    }
+    let closed = store.find_by_id(&incident.id).await.unwrap().unwrap();
+    assert_eq!(closed.state, IncidentState::Closed);
+
+    let texts = mock.wait_for(3, Duration::from_secs(10)).await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[0].contains("INCIDENT ACKNOWLEDGED"));
+    assert!(texts[0].contains("looking &lt;now&gt;"), "{}", texts[0]);
+    assert!(texts[0].contains("ops"));
+    assert!(texts[1].contains("INCIDENT RESOLVED"));
+    assert!(texts[1].contains("restarted"));
+    assert!(texts[2].contains("INCIDENT CLOSED"));
+    assert!(texts.iter().all(|t| t.contains(&incident.id)));
+}

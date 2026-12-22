@@ -140,6 +140,8 @@ pub struct AppState {
     pub received_alerts: Arc<ReceivedAlerts>,
     /// Client for Grafana/Prometheus health probes (`None` if it failed to build).
     pub observability_client: Option<reqwest::Client>,
+    /// Incident notifications for transitions made through the API (ack/resolve/close).
+    pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
 }
 
 impl AppState {
@@ -161,7 +163,17 @@ impl AppState {
             observability_client: crate::observability::probe_client()
                 .map_err(|e| tracing::warn!("observability probe client unavailable: {e}"))
                 .ok(),
+            notifications: None,
         }
+    }
+
+    /// Attaches the notification manager used for incident transitions.
+    pub fn with_notifications(
+        mut self,
+        notifications: Option<Arc<crate::notifications::NotificationManager>>,
+    ) -> Self {
+        self.notifications = notifications;
+        self
     }
 
     /// Attaches the Telegram notifier (from `NotificationManager::telegram_notifier`).
@@ -1150,7 +1162,7 @@ async fn incident_transition(
             ));
         }
     };
-    match incident.transition(to, Some(actor), reason) {
+    match incident.transition(to.clone(), Some(actor), reason) {
         Ok(()) => {}
         Err(IncidentError::InvalidTransition { from, to }) => {
             return Err(api_error(
@@ -1172,6 +1184,20 @@ async fn incident_transition(
             StatusCode::SERVICE_UNAVAILABLE,
             "Internal server error",
         ));
+    }
+    // Same notifications as the engine's automatic transitions (queued, never blocks).
+    if let Some(nm) = &state.notifications {
+        use crate::incidents::IncidentState;
+        let notification = crate::incidents::notification_for(&incident);
+        let sent = match to {
+            IncidentState::Acknowledged => nm.notify_incident_acknowledged(&notification).await,
+            IncidentState::Resolved => nm.notify_incident_resolved(&notification).await,
+            IncidentState::Closed => nm.notify_incident_closed(&notification).await,
+            IncidentState::Open => Ok(()),
+        };
+        if let Err(e) = sent {
+            tracing::error!("Failed to queue incident notification: {}", e);
+        }
     }
     Ok(Json(json!(incident)))
 }

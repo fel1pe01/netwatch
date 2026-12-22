@@ -613,6 +613,51 @@ pub fn firing_dedup_key(event: &crate::events::Event) -> String {
     }
 }
 
+/// Notification payload of an incident (engine transitions and API actions).
+pub fn notification_for(incident: &Incident) -> IncidentNotification {
+    // Extract protocol from evidence if available
+    let protocol = incident
+        .evidence
+        .first()
+        .and_then(|e| e.get("protocol"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    IncidentNotification {
+        id: incident.id.clone(),
+        title: incident.title.clone(),
+        severity: incident.severity.to_string().to_string(),
+        entity_id: incident.entity_id.clone(),
+        entity_type: incident.entity_type.clone(),
+        protocol,
+        description: incident.description.clone(),
+        timestamp: incident.created_at,
+        acknowledged_by: incident.acknowledged_by.clone(),
+        acknowledged_reason: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Acknowledged)
+            .and_then(|t| t.reason.clone()),
+        resolved_by: incident.resolved_by.clone(),
+        resolved_reason: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Resolved)
+            .and_then(|t| t.reason.clone()),
+        closed_by: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Closed)
+            .and_then(|t| t.actor.clone()),
+        closed_reason: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Closed)
+            .and_then(|t| t.reason.clone()),
+    }
+}
+
 /// Incident Engine - consumes events from EventBus and manages incident lifecycle
 pub struct IncidentEngine {
     pub store: Arc<IncidentStore>,
@@ -876,47 +921,7 @@ impl IncidentEngine {
 
     /// Convert an Incident to an IncidentNotification for Telegram
     fn incident_to_notification(&self, incident: &Incident) -> IncidentNotification {
-        // Extract protocol from evidence if available
-        let protocol = incident
-            .evidence
-            .first()
-            .and_then(|e| e.get("protocol"))
-            .and_then(|p| p.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        IncidentNotification {
-            id: incident.id.clone(),
-            title: incident.title.clone(),
-            severity: incident.severity.to_string().to_string(),
-            entity_id: incident.entity_id.clone(),
-            entity_type: incident.entity_type.clone(),
-            protocol,
-            description: incident.description.clone(),
-            timestamp: incident.created_at,
-            acknowledged_by: incident.acknowledged_by.clone(),
-            acknowledged_reason: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Acknowledged)
-                .and_then(|t| t.reason.clone()),
-            resolved_by: incident.resolved_by.clone(),
-            resolved_reason: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Resolved)
-                .and_then(|t| t.reason.clone()),
-            closed_by: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Closed)
-                .and_then(|t| t.actor.clone()),
-            closed_reason: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Closed)
-                .and_then(|t| t.reason.clone()),
-        }
+        notification_for(incident)
     }
 
     /// Find all downstream entities that depend on the given entity via topology

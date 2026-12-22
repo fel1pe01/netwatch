@@ -809,7 +809,8 @@ async fn main() -> Result<()> {
         rate_limiter.clone(),
         config.clone().into(),
     )
-    .with_telegram(notification_manager.telegram_notifier());
+    .with_telegram(notification_manager.telegram_notifier())
+    .with_notifications(Some(notification_manager.clone()));
 
     let app = api_router(app_state).merge(Router::new().route(
         "/metrics",
