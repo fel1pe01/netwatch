@@ -241,8 +241,15 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `netwatch_health_checks_total` | counter | Total checks by protocol | N/A |
 | `netwatch_health_check_failures_total` | counter | Failed checks by protocol | Rate > 0.1 |
 | `netwatch_health_check_latency_seconds` | histogram | Check latency | p95 > 1s |
-| `netwatch_scheduler_jobs_total` | counter | Jobs started by job name | N/A |
-| `netwatch_scheduler_errors_total` | counter | Job errors by job name | Rate > 0 |
+| `netwatch_scheduler_jobs_total` | counter | Jobs started, by job name (see the note below) | N/A |
+| `netwatch_scheduler_errors_total` | counter | Job errors, by job name | Rate > 0 |
+| `netwatch_scheduler_skipped_total` | counter | Ticks skipped because the job's previous run was still going, by job name | N/A |
+| `netwatch_synthetic_checks_total` | counter | Synthetic checks by `protocol` and `result` | N/A |
+| `netwatch_synthetic_check_total_duration_seconds` | histogram | Synthetic check duration by `protocol`; only the total is measured, there are no DNS/TCP/TLS/TTFB phases | N/A |
+
+The scheduler counters label the job name `job`. The scrape also sets `job` (to
+`netwatch`), so Prometheus stores netwatch's label as `exported_job`: group with
+`by (exported_job)`, since `by (job)` yields a single `netwatch` series.
 
 Gauges refreshed every 30 s from the database (fixed enumeration labels only, so cardinality is bounded; no entity, host or target labels):
 
