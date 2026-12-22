@@ -71,6 +71,9 @@ futures = "0.3"
 predicates = "3.1.4"
 # reqwest with query feature for tests using RequestBuilder::query()
 reqwest = { version = "0.13", features = ["json", "rustls", "gzip", "query"] }
+# Real root CA certificates for the trust-store test in src/monitoring/tls.rs, so it
+# does not depend on the host's store. Already in Cargo.lock (rustls-platform-verifier).
+webpki-root-certs = "1.0"
 
 [profile.dev]
 debug = "line-tables-only"

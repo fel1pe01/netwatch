@@ -3,7 +3,7 @@ use crate::monitoring::HealthCheckResult;
 use crate::ssrf::SsrfPolicy;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::RootCertStore;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
@@ -26,12 +26,7 @@ pub async fn check_tls(
     let addr = format!("{}:{}", hostname, port);
     let server_name = ServerName::try_from(hostname)?.to_owned();
 
-    // Load native CA certificates
-    let mut root_store = RootCertStore::empty();
-    let certs = rustls_native_certs::load_native_certs().expect("failed to load native certs");
-    for cert in certs {
-        root_store.add(cert)?;
-    }
+    let root_store = system_root_store()?;
 
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
@@ -149,12 +144,7 @@ pub async fn check_tls_with_ssrf(
 
     let server_name = ServerName::try_from(hostname)?.to_owned();
 
-    // Load native CA certificates
-    let mut root_store = RootCertStore::empty();
-    let certs = rustls_native_certs::load_native_certs().expect("failed to load native certs");
-    for cert in certs {
-        root_store.add(cert)?;
-    }
+    let root_store = system_root_store()?;
 
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
@@ -238,4 +228,57 @@ pub async fn check_tls_with_ssrf(
         timeout_ms,
         evidence: "tls_probe".to_string(),
     })
+}
+
+/// Root store built from the system trust store. A file of the store that cannot be
+/// read, or a certificate that does not parse, is skipped (logged at debug level):
+/// `CertificateResult::expect` used to panic on the first, and `RootCertStore::add`
+/// failed the whole check on the second. Only an empty store is an error.
+fn system_root_store() -> Result<RootCertStore> {
+    let loaded = rustls_native_certs::load_native_certs();
+    for e in &loaded.errors {
+        tracing::debug!(error = %e, "skipped part of the system trust store");
+    }
+    root_store_from(loaded.certs)
+}
+
+fn root_store_from(certs: Vec<CertificateDer<'static>>) -> Result<RootCertStore> {
+    let mut store = RootCertStore::empty();
+    let (added, ignored) = store.add_parsable_certificates(certs);
+    if ignored > 0 {
+        tracing::debug!(
+            ignored,
+            "skipped unparsable certificates of the system trust store"
+        );
+    }
+    if added == 0 {
+        anyhow::bail!("no usable CA certificate in the system trust store");
+    }
+    Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unparsable_certificates_are_skipped_and_an_empty_store_is_an_error() {
+        let garbage = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        let mut certs = vec![garbage.clone()];
+        certs.extend(
+            webpki_root_certs::TLS_SERVER_ROOT_CERTS
+                .iter()
+                .take(2)
+                .cloned(),
+        );
+        let store = root_store_from(certs).expect("two usable roots");
+        assert_eq!(store.len(), 2);
+
+        let err = root_store_from(vec![garbage]).expect_err("no usable root");
+        assert!(
+            err.to_string().contains("no usable CA certificate"),
+            "{err}"
+        );
+        assert!(root_store_from(Vec::new()).is_err());
+    }
 }
