@@ -116,13 +116,12 @@ externo.
 
 ## Configuración y entorno (verificado en el código)
 
-- **Sin `--config` no se lee ningún YAML.** El binario usa `Config::default()` y no busca `config.yaml`
+- **Sin `--config` no se lee ningún YAML.** El binario usa `Config::default()` (más los overrides de entorno) y no busca `config.yaml`
   ni `netwatch.yaml`. Arranca siempre con `./target/release/netwatch --config config.yaml`.
   `config.yaml` es local y está en `.gitignore`; la plantilla es `config.example.yaml`.
-- **`NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL` y `NETWATCH_LISTEN` solo se aplican con `--config`**,
-  porque viven en `Config::from_path`. Sin `--config` se ignoran. Es un bug pendiente: el README, la
-  tabla de `docs/CONFIGURATION.md` y el error de `capacity report` («use --config or
-  NETWATCH_STORAGE_PATH») dan a entender que funcionan siempre.
+- **`NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL` y `NETWATCH_LISTEN` se aplican con y sin `--config`**
+  (`Config::apply_env_overrides`; sin `--config`, sobre los valores por defecto). Hasta el 2026-12-22
+  solo se aplicaban con `--config`.
 - `.env` se carga siempre al arrancar (`config::load_env_file`, con dotenvy, buscándolo desde el
   directorio de trabajo hacia arriba). Si una variable ya está en el entorno del proceso, gana esa.
 - `${VAR}` y `${VAR:-default}` se expanden en todo el texto del YAML, comentarios incluidos: un

@@ -342,6 +342,23 @@ fn cli_capacity_report_reads_the_database_of_the_config() {
         !cwd.path().join("netwatch.sqlite").exists(),
         "must not create a database in the working directory"
     );
+
+    // Without --config the built-in defaults are used, but NETWATCH_STORAGE_PATH
+    // still applies (it used to be ignored).
+    let output = Command::cargo_bin("netwatch")
+        .unwrap()
+        .current_dir(cwd.path())
+        .env("NETWATCH_STORAGE_PATH", &db)
+        .args(["capacity", "report", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["trends"].as_array().unwrap().len(), 1, "{report}");
 }
 
 #[cfg(unix)]

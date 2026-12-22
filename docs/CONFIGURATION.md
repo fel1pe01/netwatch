@@ -4,19 +4,20 @@ This guide explains all configuration options for Netwatch, how to create config
 
 ## Configuration Files
 
-Netwatch uses YAML configuration files with the following priority (highest to lowest):
+Netwatch reads one YAML file, the one given with `--config`. Values are taken with this priority (highest to lowest):
 
-1. **CLI `--config` flag** - Explicit path provided at startup
-2. **Environment variables** - Override specific fields
+1. **Environment variables** - `NETWATCH_*` overrides and the Telegram credentials (see [Environment Variable Overrides](#environment-variable-overrides)); applied with and without `--config`
+2. **The `--config` file** - Explicit path provided at startup
 3. **Default values** - Built-in defaults for all options
 
 ### File Locations
 
-| Context | Default Path |
-|---------|--------------|
-| Local development | `./netwatch.yaml` (current directory) |
-| Docker container | `/data/netwatch.yaml` (mounted volume) |
-| CLI default | `./netwatch.yaml` |
+No file is looked up automatically: without `--config` no YAML is read and the built-in defaults are used (plus the environment overrides).
+
+| Context | Path |
+|---------|------|
+| Local development | `--config config.yaml` (a copy of `config.example.yaml`; local and gitignored) |
+| Docker container | `/data/netwatch.yaml` (mounted by `compose.yaml`; the image runs `--config /data/netwatch.yaml`) |
 
 ### Example Files
 
@@ -669,7 +670,7 @@ The following environment variables override configuration file values:
 | `NETWATCH_PROMETHEUS_URL` | `observability.prometheus.url` | Prometheus URL for the browser |
 | `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
 
-These are applied after YAML parsing, so they take precedence over file values.
+These are applied after YAML parsing, so they take precedence over file values. Without `--config` they apply on top of the built-in defaults (until 2026-12-22 they were ignored in that case).
 
 ## Configuration Loading
 
@@ -677,8 +678,8 @@ The application loads configuration in this order:
 
 1. Parse CLI arguments (`--config` flag)
 2. If `--config` provided, load that file
-3. Otherwise use `Config::default()`
-4. Apply environment variable overrides
+3. Otherwise use `Config::default()` (no YAML is looked up)
+4. Apply environment variable overrides (in both cases)
 5. Validate and use
 
 ## Creating a Custom Configuration

@@ -126,7 +126,7 @@ Dockerfile             # Multi-stage, non-root, healthcheck
 
 - File: pass it with `--config <PATH>` (usually `--config config.yaml`; `config.yaml` is local and gitignored). Without `--config` the binary uses built-in defaults and reads no YAML: there is no automatic lookup of `config.yaml` or `netwatch.yaml`.
 - Example: `config.example.yaml`
-- Env overrides: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` — applied only with `--config` (`Config::from_path`); without it they are ignored. Known bug: `README.md`, `docs/CONFIGURATION.md` and the `capacity report` error message suggest they always apply.
+- Env overrides: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` — applied after the YAML with `--config`, and on top of the built-in defaults without it (`Config::apply_env_overrides`).
 - `${VAR:-default}` expansion in YAML
 - **Secrets via env vars** — never hardcode in config (see `config.example.yaml` for Telegram, SNMPv3)
 

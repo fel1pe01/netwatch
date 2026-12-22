@@ -576,30 +576,40 @@ impl Config {
 
         let mut cfg: Config = yaml_serde::from_str(&expanded_content)
             .with_context(|| format!("Failed to parse YAML at {}", path.display()))?;
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
 
-        // Override with environment variables if present
+    /// Built-in defaults plus the environment overrides: what runs without `--config`.
+    /// The overrides used to be applied only when a YAML file was given.
+    pub fn from_env_defaults() -> Self {
+        load_env_file();
+        let mut cfg = Config::default();
+        cfg.apply_env_overrides();
+        cfg
+    }
+
+    /// `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` and the
+    /// Telegram bot credentials (never read from YAML).
+    pub fn apply_env_overrides(&mut self) {
         if let Ok(path) = std::env::var("NETWATCH_STORAGE_PATH") {
-            cfg.storage.path = path;
+            self.storage.path = path;
         }
         if let Ok(level) = std::env::var("NETWATCH_LOG_LEVEL") {
-            cfg.logging.level = level;
+            self.logging.level = level;
         }
         if let Ok(listen) = std::env::var("NETWATCH_LISTEN") {
-            cfg.agent.listen = listen;
+            self.agent.listen = listen;
         }
-
-        // Telegram bot credentials (never from YAML)
         if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
-            cfg.telegram_bot.bot_token = token;
+            self.telegram_bot.bot_token = token;
         }
         if let Ok(chat_id) = std::env::var("TELEGRAM_CHAT_ID") {
-            cfg.telegram_bot.chat_id = chat_id;
+            self.telegram_bot.chat_id = chat_id;
         }
         if let Ok(allowed) = std::env::var("TELEGRAM_ALLOWED_USER_IDS") {
-            cfg.telegram_bot.allowed_user_ids = Some(allowed);
+            self.telegram_bot.allowed_user_ids = Some(allowed);
         }
-
-        Ok(cfg)
     }
 }
 

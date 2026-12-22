@@ -246,7 +246,8 @@ async fn main() -> Result<()> {
     let mut config = if let Some(config_path) = cli.config {
         Config::from_path(&config_path)?
     } else {
-        Config::default()
+        // No YAML is read without --config; the NETWATCH_* overrides still apply.
+        Config::from_env_defaults()
     };
     // NETWATCH_{GRAFANA,PROMETHEUS}_{URL,INTERNAL_URL}; invalid URLs fail startup.
     config
