@@ -22,7 +22,9 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 
 Abre `http://127.0.0.1:8080/` e introduce el token de la API. El panel muestra
 topología, inventario, checks, incidentes, tráfico y capacidad; permite ejecutar
-las operaciones disponibles e integrar Grafana y Prometheus en marcos.
+las operaciones disponibles, enviar mensajes personalizados y alertas de
+Alertmanager al canal de Telegram mediante el bot, e integrar Grafana y
+Prometheus en marcos.
 La interfaz arranca junto al servidor, sin otro proceso. Para una demo aislada
 con token temporal, sigue [docs/WEB.md](docs/WEB.md).
 
@@ -78,12 +80,12 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Área | Estado |
 |------|--------|
 | CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/interfaces`, `traffic/top`, `capacity/interfaces`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook` | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/interfaces`, `traffic/top`, `capacity/interfaces`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
-| Notificaciones Telegram | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
+| Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y calendarios semanales en UTC, alertas aplazadas persistentes, aviso de silencios olvidados; sin coincidencia por subred/etiqueta) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`); pérdida y jitter solo ad-hoc (`monitor ping --count`) | ⚠️ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (cargados solo como JSON/YAML; no probados en un Grafana real) | ⚠️ |
@@ -97,7 +99,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-18:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 310 tests pasan, 0 fallan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK.
+**Verificado el 2026-12-22:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 334 tests pasan, 0 fallan; `npm run test:web` → 13 pasan (en máquina compartida con carga alta, algunos tests con `sleep` fijo —p. ej. `discovery_persist_*`, `inventory_empty_db_*`— fallaron de forma intermitente en ejecuciones completas y pasan solos 25/25); `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 52 passed, 0 failed, 3 not implemented; `./scripts/backup_restore_drill.sh` OK; `./scripts/check.sh` completo (incl. Docker) APTO.
 
 ## Documentación
 

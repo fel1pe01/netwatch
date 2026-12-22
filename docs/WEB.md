@@ -8,7 +8,10 @@
 2. Introduce el token en **Token de API** y pulsa **Conectar**. La cabecera por
    defecto es `Authorization`; si has configurado `auth.token_header`, indica
    su nombre. El token se envía como `Bearer`, únicamente a la API del mismo
-   origen, y permanece en memoria hasta cerrar o recargar la página.
+   origen, y permanece en memoria hasta cerrar o recargar la página. Si marcas
+   **Recordar en esta pestaña**, se guarda en `sessionStorage`: sobrevive a las
+   recargas de esa pestaña y se borra al cerrarla (o al desmarcar la casilla).
+   No lo actives en equipos compartidos.
 3. La actualización automática consulta cada 15 segundos mientras la pestaña
    está visible. Puedes desactivarla o pulsar **Actualizar**. No es streaming:
    los datos dependen también del intervalo de los trabajos configurados. Una
@@ -78,18 +81,30 @@ manualmente cuando ya no lo necesites.
 
 ## Navegación
 
-- **Resumen**: estado HTTP del agente, totales, incidentes recientes y latencia
-  de los últimos resultados con medición. El total de incidentes incluye todos
-  los estados; no es un contador exclusivo de incidentes abiertos.
+Cada categoría tiene su propia dirección (`/#topology`, `/#telegram`,
+`/#incidents`…): puedes recargar, usar favoritos o compartir el enlace (el
+token nunca forma parte de la URL). La categoría activa se marca con
+`aria-current` para lectores de pantalla.
+
+- **Resumen**: estado HTTP del agente, dispositivos, checks totales y
+  **fallidos** (`success=false`), incidentes totales y **abiertos**
+  (`state=open`); las tarjetas con valores problemáticos se resaltan. Incluye
+  los cinco incidentes más recientes y la latencia de los últimos resultados
+  (los puntos rojos son checks fallidos).
 - **Topología**: grafo dirigido del último ciclo persistido. Selecciona un nodo
   con ratón o teclado para ver sus propiedades. Los colores representan el
   estado; las flechas y sus descripciones representan las relaciones. El grafo
   está vacío hasta que se descubre y persiste la topología.
 - **Inventario**, **Monitorización**, **Incidentes**, **SNMP y tráfico** y
   **Capacidad y SLO**: selecciona un recurso y, si hace falta, introduce los
-  parámetros de consulta como `limit=50&offset=0`. Las tablas muestran la
-  respuesta de la API y su paginación; usa `offset` para ver otras páginas.
-  Consulta [API.md](API.md) para filtros, límites y significado de los campos.
+  parámetros de consulta como `limit=50&offset=0`. Hay accesos directos a
+  **Checks fallidos** e **Incidentes abiertos**. En las respuestas paginadas,
+  **Anterior**/**Siguiente** ajustan `offset` según `limit`. **Filtrar filas**
+  busca texto solo en las filas ya cargadas (no consulta la API). Las fechas
+  ISO se muestran en hora local (la original aparece al pasar el ratón), y los
+  booleanos y estados (`state`, `status`, `severity`, `success`…) como
+  etiquetas de color. Consulta [API.md](API.md) para filtros, límites y
+  significado de los campos.
 - Para el histórico SNMP usa, por ejemplo,
   `target_id=router1&if_index=2`; la gráfica muestra la tasa de **entrada** en
   bps. La tabla incluye también la salida. Requiere histórico SNMP habilitado y
@@ -103,6 +118,37 @@ manualmente cuando ya no lo necesites.
   permisos; los errores aparecen en pantalla. El campo `actor` de confirmación
   de hipótesis lo recibe la API en el propio cuerpo de la petición.
   Para silencios recurrentes y demás campos, consulta [API.md](API.md).
+
+## Telegram
+
+Envía mensajes al chat o canal de Telegram configurado mediante el bot de
+Netwatch. Requiere `telegram.enabled: true` y las variables
+`TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID` en el servidor (ver
+[TELEGRAM.md](TELEGRAM.md)); la cabecera indica si está **Configurado** y
+muestra el destino enmascarado. Si no lo está, los botones de envío aparecen
+deshabilitados (la vista previa sigue funcionando). Enviar requiere un token
+de operador o administrador, y cada envío pide confirmación.
+
+- **Mensaje personalizado**: escribe el texto (máximo 4096 caracteres, con
+  contador) o parte de una plantilla. En **Texto plano** se envía literalmente;
+  en **HTML de Telegram** se admiten `<b>`, `<i>`, `<u>`, `<s>`, `<code>`,
+  `<pre>`, `<blockquote>`, `<a href>`, etc. **Sin sonido** entrega el mensaje
+  sin notificación sonora.
+- **Alerta de Alertmanager**: compón una alerta (nombre, severidad, estado,
+  instancia, resumen y descripción). **Vista previa** muestra el mensaje con el
+  mismo formato que el reenvío del webhook, sin enviarlo.
+- **Vista previa**: representa el mensaje como lo verá el canal. Solo se
+  representan las etiquetas de formato de Telegram; los enlaces se muestran
+  como texto y nada se carga ni se ejecuta.
+- **Recibidas de Alertmanager**: últimas notificaciones del webhook
+  `/api/v1/alerts/webhook` desde el arranque (en memoria), con su estado y si se
+  reenviaron automáticamente. Cada una puede previsualizarse o enviarse al
+  canal.
+- **Envíos de esta sesión**: resultado de cada envío desde esta página
+  (se pierde al recargar). Los errores de Telegram, como HTML no válido,
+  aparecen aquí y en el aviso superior.
+
+## Limitaciones
 
 La interfaz no configura trabajos, reglas, destinos, Telegram ni el agente:
 estas opciones siguen estando en YAML/variables de entorno o en el CLI. No
@@ -154,7 +200,11 @@ npm run test:web
 
 Las pruebas abren Chromium en modo headless contra un servidor local con
 respuestas de API simuladas: comprueban autenticación, gráficas, topología,
-consultas, operaciones y marcos. No sustituyen una prueba de integración con
+navegación por URL, formato/paginación/filtro de tablas, consultas,
+operaciones, marcos y la página de Telegram (escape del texto plano, vista
+previa HTML segura, confirmación, alertas en formato Alertmanager, reenvío de
+recibidas, errores y estado no configurado). Los endpoints reales de Telegram
+se prueban en Rust en `tests/telegram_api_tests.rs` contra una Bot API simulada. No sustituyen una prueba de integración con
 una instancia real de Netwatch ni comprueban una instalación real de Grafana o
 Prometheus. En Linux puede ser necesario instalar las dependencias de Chromium
 con `npx playwright install-deps chromium`.

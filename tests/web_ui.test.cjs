@@ -21,6 +21,14 @@ const fixture = {
   ],
   edges: [{ source: "router", target: "interface", edge_type: "contains", provenance: "discovery" }],
 };
+const receivedFixture = {
+  items: [{
+    id: 7, received_at: "2026-01-01T00:00:00Z", status: "firing", alertname: "NetwatchDown", receiver: "critical-alerts", alerts: 1, forwarded: null,
+    payload: { status: "firing", groupLabels: { alertname: "NetwatchDown" }, alerts: [{ status: "firing", labels: { alertname: "NetwatchDown" }, annotations: {} }] },
+  }],
+  total: 1, limit: 20, offset: 0,
+};
+const mock = { telegramConfigured: true, failSend: false, sent: [] };
 let server;
 let browser;
 let base;
@@ -50,6 +58,32 @@ before(async () => {
     if (url.pathname === "/health") return reply(res, 200, { status: "ok" });
     if (req.headers.authorization !== `Bearer ${token}`) return reply(res, 401, { error: "Unauthorized" });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
+    if (url.pathname === "/api/v1/telegram/status") {
+      return reply(res, 200, mock.telegramConfigured
+        ? { configured: true, chat: "••••7890", parse_mode: "HTML", forward_alertmanager: false, max_chars: 4096 }
+        : { configured: false, forward_alertmanager: false, max_chars: 4096 });
+    }
+    if (url.pathname === "/api/v1/alerts/received") return reply(res, 200, receivedFixture);
+    if (url.pathname.startsWith("/api/v1/telegram/") && req.method === "POST") {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        const body = JSON.parse(raw);
+        const dryRun = url.searchParams.get("dry_run") === "true";
+        if (!dryRun) mock.sent.push({ path: url.pathname, body });
+        if (!dryRun && mock.failSend) return reply(res, 502, { error: "Telegram API error: Bad Gateway" });
+        if (url.pathname === "/api/v1/telegram/alertmanager") {
+          const name = body.alerts?.[0]?.labels?.alertname || "alert";
+          return reply(res, 200, { status: dryRun ? "preview" : "sent", text: `🔔 <b>[FIRING:1] ${name}</b>\n<i>vista</i>` });
+        }
+        return reply(res, 200, { status: "sent", chars: body.text.length });
+      });
+      return;
+    }
+    if (url.pathname === "/api/v1/devices" && url.searchParams.get("limit") === "2") {
+      const offset = Number(url.searchParams.get("offset") || 0);
+      return reply(res, 200, { items: [{ id: `dev-${offset}`, present: true, observed_at: "2026-01-01T00:00:00Z" }, { id: `dev-${offset + 1}`, present: false }], total: 5, limit: 2, offset });
+    }
     if (url.pathname === "/api/v1/checks") return reply(res, 200, { items: [{ entity_id: "router", latency_ms: 12, observed_at: "2026-01-01T00:00:00Z" }], total: 1 });
     if (url.pathname === "/api/v1/snmp/interfaces/history") return reply(res, 200, { items: [{ observed_at: "2026-01-01T00:00:00Z", in_bps: 42, out_bps: 24 }], total: 1 });
     if (url.pathname === "/api/v1/silences" && req.method === "POST") return reply(res, 201, { id: "silence-1", reason: "mantenimiento" });
@@ -87,7 +121,7 @@ test("login rejects a missing token and displays authenticated summary", async (
   await page.locator("#connect").click();
   await page.getByText(/HTTP 401/).waitFor();
   await connect(page);
-  assert.equal(await page.locator("#summary .metric").count(), 4);
+  assert.equal(await page.locator("#summary .metric").count(), 6);
   assert.equal(await page.locator("#latency-chart svg circle").count(), 1);
   assert.equal(await page.locator("#notice").isHidden(), true);
 });
@@ -173,4 +207,114 @@ test("external frames reject unsafe URLs and load a separate origin", async (t) 
   assert.equal(await page.getByRole("link", { name: "Abrir en otra pestaña" }).isVisible(), true);
   await page.getByRole("button", { name: "Prometheus", exact: true }).click();
   assert.equal(await page.locator("#external-url").inputValue(), "");
+});
+
+async function openTelegram(t) {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Telegram", exact: true }).click();
+  await page.getByText("Configurado", { exact: true }).waitFor();
+  return page;
+}
+
+test("hash navigation opens a category and marks it as current", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.goto(`${base}/#incidents`);
+  assert.equal(await page.locator("#page-title").textContent(), "Incidentes");
+  assert.equal(await page.getByRole("button", { name: "Incidentes", exact: true }).getAttribute("aria-current"), "page");
+  await page.getByRole("button", { name: "Topología", exact: true }).click();
+  assert.equal(new URL(page.url()).hash, "#topology");
+});
+
+test("tables format values, paginate and filter rows", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Inventario", exact: true }).click();
+  await page.locator("#query").fill("limit=2&offset=0");
+  await page.getByRole("button", { name: "Consultar" }).click();
+  await page.locator("#data-result").getByText("dev-0").waitFor();
+  assert.equal(await page.locator("#data-result .badge.ok").first().textContent(), "sí");
+  assert.equal(await page.locator("#page-prev").isDisabled(), true);
+  await page.locator("#page-next").click();
+  await page.locator("#data-result").getByText("dev-2").waitFor();
+  assert.match(await page.locator("#query").inputValue(), /offset=2/);
+  assert.match(await page.locator("#data-meta").textContent(), /5 en total/);
+  await page.locator("#table-filter").fill("dev-3");
+  assert.equal(await page.locator("#data-result tbody tr:not([hidden])").count(), 1);
+});
+
+test("telegram custom message escapes plain text, confirms and records the send", async (t) => {
+  mock.sent.length = 0;
+  const page = await openTelegram(t);
+  assert.match(await page.locator("#tg-status-text").textContent(), /••••7890/);
+  await page.locator("#tg-text").fill("Aviso <b>importante</b> <img src=x onerror=alert(1)>");
+  assert.equal(await page.locator("#tg-preview b").count(), 0);
+  assert.match(await page.locator("#tg-preview").textContent(), /<b>importante<\/b>/);
+  assert.match(await page.locator("#tg-count").textContent(), /^\d+ \/ 4096$/);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Enviar a Telegram" }).click();
+  assert.equal(mock.sent.length, 0);
+  await page.locator("#tg-silent").check();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram" }).click();
+  await page.locator("#tg-history li.ok").waitFor();
+  assert.deepEqual(mock.sent[0], { path: "/api/v1/telegram/messages", body: { text: "Aviso <b>importante</b> <img src=x onerror=alert(1)>", format: "text", disable_notification: true } });
+  assert.equal(await page.locator("#tg-text").inputValue(), "");
+});
+
+test("telegram HTML preview renders only Telegram tags", async (t) => {
+  const page = await openTelegram(t);
+  await page.getByRole("button", { name: "Mantenimiento" }).click();
+  assert.match(await page.locator("#tg-text").inputValue(), /Mantenimiento programado/);
+  await page.locator("#tg-format").selectOption("html");
+  await page.locator("#tg-text").fill('<b>Negrita</b> <a href="javascript:alert(1)">enlace</a><img src=x onerror=alert(1)><script>alert(1)</script>');
+  await page.locator("#tg-preview b").waitFor();
+  assert.equal(await page.locator("#tg-preview img, #tg-preview a, #tg-preview script").count(), 0);
+  assert.match(await page.locator("#tg-preview").textContent(), /enlace/);
+});
+
+test("telegram alert can be previewed and sent in Alertmanager format", async (t) => {
+  mock.sent.length = 0;
+  const page = await openTelegram(t);
+  await page.locator("#tg-alertname").fill("WanLoss");
+  await page.locator("#tg-severity").selectOption("critical");
+  await page.locator("#tg-instance").fill("router-1");
+  await page.locator("#tg-summary").fill("Pérdida en WAN");
+  await page.getByRole("button", { name: "Vista previa", exact: true }).click();
+  await page.locator("#tg-preview").getByText("[FIRING:1] WanLoss").waitFor();
+  assert.equal(mock.sent.length, 0);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar alerta" }).click();
+  await page.locator("#tg-history li.ok").waitFor();
+  const { path, body } = mock.sent[0];
+  assert.equal(path, "/api/v1/telegram/alertmanager");
+  assert.equal(body.status, "firing");
+  assert.deepEqual(body.alerts[0].labels, { alertname: "WanLoss", severity: "critical", instance: "router-1" });
+  assert.deepEqual(body.alerts[0].annotations, { summary: "Pérdida en WAN" });
+});
+
+test("received Alertmanager notifications can be resent and errors are shown", async (t) => {
+  mock.sent.length = 0;
+  mock.failSend = true;
+  t.after(() => { mock.failSend = false; });
+  const page = await openTelegram(t);
+  await page.locator("#tg-received").getByText("NetwatchDown").waitFor();
+  assert.equal(await page.locator("#tg-received-count").textContent(), "1 recibidas");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar NetwatchDown a Telegram" }).click();
+  await page.locator("#tg-history li.bad").waitFor();
+  assert.match(await page.locator("#notice").textContent(), /Bad Gateway/);
+  assert.equal(mock.sent[0].body.groupLabels.alertname, "NetwatchDown");
+});
+
+test("telegram sending is disabled when the bot is not configured", async (t) => {
+  mock.telegramConfigured = false;
+  t.after(() => { mock.telegramConfigured = true; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Telegram", exact: true }).click();
+  await page.getByText("No configurado", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Enviar a Telegram" }).isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "Enviar alerta" }).isDisabled(), true);
 });

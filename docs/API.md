@@ -730,16 +730,90 @@ Generate a capacity planning report. Requires authentication (Operator role mini
 
 #### POST /api/v1/alerts/webhook
 
-Receive alerts from Alertmanager. **Public endpoint - no authentication required.**
+Receives notifications from Alertmanager (webhook payload version 4, camelCase:
+`groupKey`, `groupLabels`, `commonLabels`, `commonAnnotations`, `externalURL`,
+`truncatedAlerts`, `alerts[].startsAt`, `alerts[].generatorURL`...). snake_case
+keys are still accepted for compatibility; missing fields default to empty.
+At most 200 alerts per payload are kept (the rest is counted in
+`truncatedAlerts`).
 
-**Request:** Alertmanager webhook payload
+**Authentication:** like any `/api/v1/*` path. With `auth.enabled: true`
+configure Alertmanager with `http_config.authorization.credentials` (or
+`credentials_file`) holding a Netwatch token, or add the path to
+`auth.public_paths` on a trusted network.
 
-**Response:**
+The notification is stored in memory (last 50, lost on restart). With
+`telegram.forward_alertmanager: true` it is also formatted and sent to Telegram.
+
+**Response 200:**
+```json
+{ "status": "ok", "id": 3, "alerts": 1, "forwarded": false }
+```
+
+**502** when forwarding to Telegram fails (Alertmanager will retry).
+
+#### GET /api/v1/alerts/received
+
+Last notifications received on the webhook, newest first.
+
+| Param | Default | Description |
+|-------|---------|-------------|
+| `limit` | `20` | 1–50 |
+
 ```json
 {
-  "status": "ok"
+  "items": [{
+    "id": 3, "received_at": "2026-12-22T09:40:00Z", "status": "firing",
+    "alertname": "NetwatchDown", "receiver": "critical-alerts", "alerts": 1,
+    "forwarded": null, "payload": { "...": "original Alertmanager payload" }
+  }],
+  "total": 1, "limit": 20, "offset": 0
 }
 ```
+
+`forwarded`: `null` = forwarding disabled, `true`/`false` = Telegram result.
+
+---
+
+### Telegram
+
+Sending requires `telegram.enabled: true` plus `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_CHAT_ID`; otherwise send endpoints return **503**. Sends are a single
+attempt (no retry). Errors: **400** Telegram rejected the message (e.g. invalid
+HTML; Telegram's description is included), **502** Telegram/network failure.
+Error bodies never contain the bot token. See [TELEGRAM.md](TELEGRAM.md).
+
+#### GET /api/v1/telegram/status
+
+```json
+{ "configured": true, "chat": "••••••••7890", "parse_mode": "HTML",
+  "forward_alertmanager": false, "max_chars": 4096 }
+```
+
+When not configured: `{"configured": false, "forward_alertmanager": false, "max_chars": 4096}`.
+
+#### POST /api/v1/telegram/messages
+
+Custom message to the configured chat/channel. **Role: Operator.**
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `text` | string | — | Required; 1–4096 characters after trimming |
+| `format` | string | `"text"` | `text` (HTML-escaped, delivered literally) or `html` (Telegram HTML subset, sent as is) |
+| `disable_notification` | bool | `false` | Deliver silently |
+
+**Response:** `{"status": "sent", "chars": 42}`
+
+#### POST /api/v1/telegram/alertmanager
+
+Body: an Alertmanager webhook payload (same schema as the webhook, at least
+one alert). Formats it exactly like webhook forwarding and sends it.
+**Role: Operator.**
+
+With `?dry_run=true` nothing is sent and any authenticated user may call it;
+works without Telegram configured.
+
+**Response:** `{"status": "sent" | "preview", "text": "🔥 <b>[FIRING:1] NetwatchDown</b>\n..."}`
 
 ---
 

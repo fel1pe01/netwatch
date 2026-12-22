@@ -136,6 +136,9 @@ pub struct TelegramNotifierConfig {
     pub max_retries: u32,
     #[serde(default = "default_retry_backoff")]
     pub retry_backoff_seconds: u64,
+    /// Forward notifications received on `/api/v1/alerts/webhook` to Telegram.
+    #[serde(default)]
+    pub forward_alertmanager: bool,
 }
 
 fn default_parse_mode() -> String {
@@ -162,6 +165,7 @@ impl Default for TelegramNotifierConfig {
             timeout_seconds: 10,
             max_retries: 3,
             retry_backoff_seconds: 5,
+            forward_alertmanager: false,
         }
     }
 }

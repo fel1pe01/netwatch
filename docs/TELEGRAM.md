@@ -1,6 +1,6 @@
 # Telegram Bot — Funcionalidades
 
-> **Estado**: Documentación generada **exclusivamente** desde código: `src/telegram_config.rs`, `src/notifications.rs`, `src/incidents.rs`, `config.example.yaml`. **NO hay comandos de bot implementados** — el bot es **solo emisor de notificaciones** (one-way). Marcas: ✅ = existe en código, ❌ = no verificado en runtime.
+> **Estado**: documentación contrastada con el código: `src/telegram_config.rs`, `src/notifications.rs`, `src/telegram_bot.rs`, `src/alertmanager.rs`, `src/api.rs`, `config.example.yaml`.
 
 ---
 
@@ -8,13 +8,83 @@
 
 | Característica | Estado |
 |----------------|--------|
-| Envía notificaciones a chat/grupo/canal | ✅ Implementado |
-| Recibe comandos de usuarios (`/start`, `/help`, etc.) | ❌ **NO IMPLEMENTADO** |
-| Webhook / long-polling para mensajes entrantes | ❌ **NO IMPLEMENTADO** |
-| Bot interactivo (menús, botones, callbacks) | ❌ **NO IMPLEMENTADO** |
-| Responde a mensajes | ❌ **NO IMPLEMENTADO** |
+| Notificaciones automáticas de incidentes (abierto/resuelto) | ✅ Implementado |
+| Envío de **mensajes personalizados** al chat/canal desde la interfaz web o la API | ✅ Implementado (`POST /api/v1/telegram/messages`) |
+| Envío de **alertas con formato Alertmanager** (compuestas o recibidas) | ✅ Implementado (`POST /api/v1/telegram/alertmanager`) |
+| Reenvío automático del webhook de Alertmanager a Telegram | ✅ Opcional (`telegram.forward_alertmanager`) |
+| Comandos de usuario (`/status`, `/hosts`, `/incidents`…) por long-polling | ✅ Implementado en `src/telegram_bot.rs` (`telegram_bot.commands_enabled`, lista blanca `TELEGRAM_ALLOWED_USER_IDS`) |
+| Webhook de entrada de Telegram, menús, botones, callbacks | ❌ No implementado |
+| Varios chats de destino | ❌ No: un único `TELEGRAM_CHAT_ID` |
 
-> **Aclaración explícita**: El bot **NO acepta comandos del usuario**. Es un **emisor unidireccional** (fire-and-forget) para alertas e incidentes. No hay handler de updates, no hay `getUpdates` ni webhook de entrada.
+---
+
+## Envío desde la interfaz web y la API
+
+La categoría **Telegram** de la interfaz web (ver [WEB.md](WEB.md)) usa estos
+endpoints (detalle en [API.md](API.md)):
+
+| Endpoint | Rol | Uso |
+|----------|-----|-----|
+| `GET /api/v1/telegram/status` | cualquiera autenticado | ¿Se puede enviar? Chat enmascarado (`••••7890`), `parse_mode`, reenvío. Nunca devuelve token ni chat completo |
+| `POST /api/v1/telegram/messages` | operador | Mensaje libre: `{"text": "...", "format": "text"\|"html", "disable_notification": false}` |
+| `POST /api/v1/telegram/alertmanager` | operador | Payload de Alertmanager → mensaje formateado y enviado |
+| `POST /api/v1/telegram/alertmanager?dry_run=true` | cualquiera autenticado | Solo devuelve el texto (vista previa); funciona sin Telegram configurado |
+| `GET /api/v1/alerts/received` | cualquiera autenticado | Últimas 50 notificaciones del webhook (memoria; se pierden al reiniciar) |
+
+Requisitos para enviar: `telegram.enabled: true` y `TELEGRAM_BOT_TOKEN` +
+`TELEGRAM_CHAT_ID` en el entorno. Si falta algo, el envío responde `503` y la
+interfaz deshabilita los botones. Para un canal, el bot debe ser
+administrador con permiso para publicar.
+
+Comportamiento:
+
+- `format: "text"` (por defecto) escapa `<`, `>`, `&` y `"`: el texto llega tal
+  cual. `format: "html"` envía el subconjunto HTML de Telegram sin modificar;
+  si Telegram lo rechaza (etiquetas no válidas) la API responde `400` con la
+  descripción de Telegram.
+- Máximo 4096 caracteres (límite de Telegram) tras recortar espacios.
+- **Un solo intento**, sin reintentos ni backoff (a diferencia de las
+  notificaciones de incidentes): el resultado se muestra al momento. Errores:
+  `400` rechazo de Telegram, `502` error del servidor de Telegram/red. Los
+  errores no incluyen el token.
+- Se registra en log el actor y el número de caracteres, no el contenido.
+
+### Formato de alertas de Alertmanager
+
+El mismo formateador (`src/alertmanager.rs`) se usa para la vista previa, el
+envío manual y el reenvío del webhook:
+
+```html
+🔥 <b>[FIRING:1] NetwatchDown</b>
+<b>Severity:</b> critical
+<b>Receiver:</b> critical-alerts
+
+• <b>Netwatch is down</b>
+<i>instance: <code>netwatch:8080</code> · since: 2026-12-01 10:00 UTC</i>
+```
+
+Icono según severidad (`🔥` critical, `⚠️` warning, `🔔` resto) y `✅ [RESOLVED]`
+para grupos resueltos. Todos los valores se escapan y se recortan a 300
+caracteres; se listan como máximo 10 alertas (`… and N more alert(s)`) y el
+mensaje nunca supera 4096 caracteres. Se aceptan hasta 200 alertas por payload.
+
+### Reenvío automático del webhook
+
+```yaml
+telegram:
+  enabled: true
+  forward_alertmanager: true   # por defecto false
+```
+
+Con el reenvío activo, cada `POST /api/v1/alerts/webhook` se formatea y se envía.
+Si Telegram falla, el webhook responde `502` para que Alertmanager reintente
+(la notificación queda registrada como no reenviada). Si usas el reenvío,
+**no** configures además `telegram_configs` en `alertmanager.yml`, o recibirás
+cada alerta dos veces.
+
+Con `auth.enabled: true` el webhook requiere token: configura en Alertmanager
+`http_config.authorization.credentials` (o `credentials_file`) con un token de
+Netwatch.
 
 ---
 
@@ -235,14 +305,18 @@ telegram:
 
 ---
 
-## Tests existentes (unitarios)
+## Tests existentes
 
 | Archivo | Tests | Qué cubren |
 |---------|-------|------------|
 | `src/telegram_config.rs` | 6 tests | `from_env()` con/sin vars, vacíos, `disabled()`, `for_testing()`, `api_url()` |
-| `src/notifications.rs` | 4 tests | Rate limiter, serialización `TelegramMessage`, `from_central_config`, `TelegramNotifierConfig::default()` |
+| `src/notifications.rs` | 5 tests | Rate limiter, serialización `TelegramMessage`, `from_central_config`, `TelegramNotifierConfig::default()`, chat enmascarado |
+| `src/alertmanager.rs` | 8 tests | Payload real (camelCase) y legado, escape, resueltas, límite de 4096 caracteres, truncado UTF-8, buffer acotado |
+| `tests/telegram_api_tests.rs` | 14 tests | Endpoints `/api/v1/telegram/*` y webhook contra un **mock local** de la Bot API: roles, validación, escape, errores 400/502 sin token, vista previa, reenvío |
+| `tests/telegram_bot_tests.rs` | — | Comandos del bot |
+| `tests/web_ui.test.cjs` | 5 tests de Telegram | Página Telegram de la interfaz (Playwright, API simulada) |
 
-**No hay tests de integración** que verifiquen envío real a Telegram API (requeriría token real y red). Los tests usan `for_testing()` con valores dummy (`"test_bot_token"`, `"test_chat_id"`).
+No hay tests contra la API real de Telegram (requeriría token y red).
 
 ---
 
@@ -252,13 +326,13 @@ telegram:
 
 2. **No hay notificaciones para alertas directas** (`AlertEngine` emite `ThresholdBreached`/`ThresholdRecovered` que `IncidentEngine` consume y convierte en incidentes — así que indirectamente sí notifican, pero no hay camino directo `AlertEngine → NotificationManager`).
 
-3. **No hay comandos de bot** — es emisor unidireccional puro.
+3. **Comandos de bot** — existen (`src/telegram_bot.rs`), pero solo por long-polling y para usuarios de la lista blanca.
 
 4. **No hay hot-reload** de credenciales — requiere reinicio.
 
 5. **Rate limiter hardcoded a 20 msg/s** — no configurable via YAML.
 
-6. **`disable_notification: null`** — no se usa el parámetro `disable_notification` de Telegram API (silent messages).
+6. **Mensajes silenciosos** — solo los mensajes personalizados admiten `disable_notification`; las notificaciones de incidentes y alertas suenan siempre.
 
 7. **`chat_id` único** — no soporta múltiples chats/destinatarios; `NotificationManager` tiene un solo `TelegramNotifier`.
 
@@ -268,6 +342,6 @@ telegram:
 
 | Test | Estado |
 |------|--------|
-| `cargo test telegram_config` | ❌ no verificado |
-| `cargo test notifications` | ❌ no verificado |
+| `cargo test --test telegram_api_tests` | ✅ 14 passed (2026-12-22) |
+| `cargo test --lib -- alertmanager notifications` | ✅ 2026-12-22 |
 | Envío real a Telegram (manual) | ❌ no verificado |

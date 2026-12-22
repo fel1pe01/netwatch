@@ -807,7 +807,8 @@ async fn main() -> Result<()> {
         auth_state.clone(),
         rate_limiter.clone(),
         config.clone().into(),
-    );
+    )
+    .with_telegram(notification_manager.telegram_notifier());
 
     let app = api_router(app_state).merge(Router::new().route(
         "/metrics",

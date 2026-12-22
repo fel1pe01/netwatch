@@ -9,11 +9,12 @@ const categories = [
     ["Interfaces", "/api/v1/interfaces", "limit=50&offset=0"], ["Rutas", "/api/v1/routes", "limit=50&offset=0"]
   ] },
   { id: "monitoring", name: "Monitorización", description: "Resultados de checks y eventos persistidos.", resources: [
-    ["Checks", "/api/v1/checks", "limit=50&offset=0"], ["Eventos", "/api/v1/events", "limit=50&offset=0"]
+    ["Checks", "/api/v1/checks", "limit=50&offset=0"], ["Checks fallidos", "/api/v1/checks", "limit=50&offset=0&success=false"],
+    ["Eventos", "/api/v1/events", "limit=50&offset=0"]
   ] },
   { id: "incidents", name: "Incidentes", description: "Incidentes, causas probables y mantenimiento.", resources: [
-    ["Incidentes", "/api/v1/incidents", "limit=50&offset=0"], ["Hipótesis", "/api/v1/incidents/hypotheses", ""],
-    ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
+    ["Incidentes", "/api/v1/incidents", "limit=50&offset=0"], ["Incidentes abiertos", "/api/v1/incidents", "limit=50&offset=0&state=open"],
+    ["Hipótesis", "/api/v1/incidents/hypotheses", ""], ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
   ] },
   { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP y estadísticas de interfaces.", resources: [
     ["Dispositivos SNMP", "/api/v1/snmp/devices", ""], ["Interfaces SNMP", "/api/v1/snmp/interfaces", ""],
@@ -22,6 +23,7 @@ const categories = [
   { id: "capacity", name: "Capacidad y SLO", description: "Proyecciones y objetivos de disponibilidad.", resources: [
     ["Capacidad de interfaces", "/api/v1/capacity/interfaces", ""], ["SLO", "/api/v1/slo", "entity_id=&target=99.9&window=24h"]
   ] },
+  { id: "telegram", name: "Telegram", description: "Envía mensajes y alertas de Alertmanager al canal mediante el bot." },
   { id: "actions", name: "Operaciones", description: "Consultas ad hoc y gestión de incidentes y silencios." },
   { id: "grafana", name: "Grafana", description: "Abre Grafana dentro del centro de control." },
   { id: "prometheus", name: "Prometheus", description: "Consulta Prometheus dentro del centro de control." }
@@ -41,10 +43,20 @@ const operations = [
   ["Informe de capacidad", "POST", "/api/v1/capacity/report", { format: "json" }]
 ];
 
+const templates = {
+  maintenance: "🛠 Mantenimiento programado\nHoy de 22:00 a 23:00 puede haber cortes breves en la red. Avisaremos al terminar.",
+  resolved: "✅ Servicio restablecido\nLa incidencia está resuelta y los checks vuelven a estar en verde.",
+  investigating: "🔎 Investigando una degradación\nEstamos analizando un aumento de latencia. Próxima actualización en 30 minutos."
+};
+
+const TELEGRAM_MAX = 4096;
+const STORAGE_KEY = "netwatch.session";
 let current = categories[0];
 let generation = 0;
 let token = "";
 let tokenHeader = "Authorization";
+let lastRows = [];
+let telegramConfigured = false;
 const services = { grafana: "", prometheus: "" };
 
 function option(select, label, value) {
@@ -52,6 +64,13 @@ function option(select, label, value) {
   item.value = value;
   item.textContent = label;
   select.append(item);
+}
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
 function showNotice(message) {
@@ -68,7 +87,7 @@ async function request(path, method = "GET", body) {
   const headers = {};
   if (token) headers[tokenHeader] = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000), cache: "no-store" });
+  const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000), cache: "no-store" });
   const text = await response.text();
   let result;
   try { result = JSON.parse(text); } catch { throw new Error(`Respuesta no válida (${response.status}): ${text.slice(0, 200)}`); }
@@ -89,53 +108,104 @@ function rowsOf(data) {
   return [data];
 }
 
-function table(container, rows) {
+// ---- Cell formatting -------------------------------------------------------
+
+const toneByValue = {
+  ok: ["true", "up", "online", "ok", "resolved", "closed", "success", "active", "sent"],
+  warn: ["warning", "degraded", "acknowledged", "pending", "expired"],
+  bad: ["false", "down", "offline", "critical", "open", "firing", "error", "failed", "cancelled"]
+};
+const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|oper_status|admin_status)$/;
+const dateKeys = /(_at|_ts|timestamp|last_seen|first_seen|observed|_time)$/;
+
+function tone(value) {
+  const text = String(value).toLowerCase();
+  return Object.keys(toneByValue).find((name) => toneByValue[name].includes(text)) || "";
+}
+
+function formatDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toLocaleString();
+}
+
+function fillCell(cell, key, value) {
+  if (value === null || value === undefined || value === "") { cell.append(element("span", "muted", "—")); return; }
+  if (typeof value === "boolean" || (badgeKeys.test(key) && typeof value !== "object")) {
+    const text = typeof value === "boolean" ? (value ? "sí" : "no") : String(value);
+    cell.append(element("span", `badge ${tone(value)}`.trim(), text));
+    return;
+  }
+  const date = dateKeys.test(key) ? formatDate(value) : null;
+  if (date) { cell.textContent = date; cell.title = value; return; }
+  if (typeof value === "object") { cell.append(element("code", "", JSON.stringify(value))); return; }
+  cell.textContent = String(value);
+}
+
+function table(container, rows, columns) {
   container.replaceChildren();
   if (!rows.length) {
-    const empty = document.createElement("p");
-    empty.className = "empty";
-    empty.textContent = "Sin datos para esta consulta.";
-    container.append(empty);
+    container.append(element("p", "empty", "Sin datos para esta consulta."));
     return;
   }
   const objects = rows.map((row) => row && typeof row === "object" && !Array.isArray(row) ? row : { valor: row });
-  const keys = [...new Set(objects.flatMap(Object.keys))];
-  const element = document.createElement("table");
-  const head = element.createTHead().insertRow();
-  keys.forEach((key) => { const th = document.createElement("th"); th.textContent = key; head.append(th); });
-  const body = element.createTBody();
+  const keys = columns || [...new Set(objects.flatMap(Object.keys))];
+  const result = document.createElement("table");
+  const head = result.createTHead().insertRow();
+  keys.forEach((key) => { const th = element("th", "", key); th.scope = "col"; head.append(th); });
+  const body = result.createTBody();
   objects.forEach((object) => {
     const row = body.insertRow();
-    keys.forEach((key) => { row.insertCell().textContent = display(object[key]); });
+    keys.forEach((key) => fillCell(row.insertCell(), key, object[key]));
   });
-  container.append(element);
+  container.append(result);
 }
 
+function applyFilter() {
+  const needle = $("table-filter").value.trim().toLowerCase();
+  const rows = $("data-result").querySelectorAll("tbody tr");
+  let visible = 0;
+  rows.forEach((row) => {
+    const match = !needle || row.textContent.toLowerCase().includes(needle);
+    row.hidden = !match;
+    if (match) visible++;
+  });
+  $("data-result").dataset.visible = String(visible);
+}
+
+// ---- Charts and topology --------------------------------------------------
+
 function svgElement(name, attrs = {}) {
-  const element = document.createElementNS("http://www.w3.org/2000/svg", name);
-  Object.entries(attrs).forEach(([key, value]) => element.setAttribute(key, value));
-  return element;
+  const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+  Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, value));
+  return node;
 }
 
 function lineChart(container, series, unit) {
   container.replaceChildren();
   const valid = series.filter((point) => Number.isFinite(point.value));
-  if (!valid.length) { container.textContent = "Sin muestras disponibles."; return; }
+  if (!valid.length) { container.append(element("p", "empty", "Sin muestras disponibles.")); return; }
   const width = 700, height = 190, pad = 30;
   const max = Math.max(...valid.map((point) => point.value), 1);
   const svg = svgElement("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Serie de valores en ${unit}` });
+  [0.5, 1].forEach((fraction) => {
+    const y = height - pad - fraction * (height - 2 * pad);
+    svg.append(svgElement("line", { x1: pad, y1: y, x2: width - pad, y2: y, stroke: "#1d2e40", "stroke-dasharray": "3 4" }));
+  });
   svg.append(svgElement("line", { x1: pad, y1: height - pad, x2: width - pad, y2: height - pad, stroke: "#34516a" }));
   const points = valid.map((point, index) => {
     const x = valid.length === 1 ? width / 2 : pad + index * (width - 2 * pad) / (valid.length - 1);
     const y = height - pad - (point.value / max) * (height - 2 * pad);
-    const circle = svgElement("circle", { cx: x, cy: y, r: 3, fill: "#55d9c0" });
+    const circle = svgElement("circle", { cx: x, cy: y, r: 3, fill: point.failed ? "#f07878" : "#55d9c0" });
     const title = svgElement("title"); title.textContent = `${point.label}: ${point.value} ${unit}`; circle.append(title);
     svg.append(circle);
     return `${x},${y}`;
   });
-  svg.prepend(svgElement("polyline", { points: points.join(" "), fill: "none", stroke: "#36c8b0", "stroke-width": 2 }));
+  svg.insertBefore(svgElement("polyline", { points: points.join(" "), fill: "none", stroke: "#36c8b0", "stroke-width": 2 }), svg.querySelector("circle"));
+  const values = valid.map((point) => point.value);
+  const average = values.reduce((sum, value) => sum + value, 0) / values.length;
   const label = svgElement("text", { x: pad, y: 15, fill: "#91a5b8", "font-size": 11 });
-  label.textContent = `Máx. ${max.toFixed(2)} ${unit} · ${valid.length} muestras`;
+  label.textContent = `Máx. ${max.toFixed(2)} ${unit} · media ${average.toFixed(2)} ${unit} · ${valid.length} muestras`;
   svg.append(label);
   container.append(svg);
 }
@@ -145,7 +215,7 @@ function graph(data) {
   container.replaceChildren();
   const nodes = data.nodes || [], edges = data.edges || [];
   $("topology-count").textContent = `${nodes.length} nodos · ${edges.length} relaciones`;
-  if (!nodes.length) { container.textContent = "No hay topología disponible todavía."; return; }
+  if (!nodes.length) { container.append(element("p", "empty", "No hay topología disponible todavía.")); return; }
   const columns = Math.max(2, Math.ceil(Math.sqrt(nodes.length)));
   const width = Math.max(700, columns * 190);
   const height = Math.max(300, Math.ceil(nodes.length / columns) * 145 + 60);
@@ -162,14 +232,18 @@ function graph(data) {
     const line = svgElement("line", { x1: a.x, y1: a.y, x2: b.x - dx / distance * 27, y2: b.y - dy / distance * 27, stroke: "#60829b", "stroke-width": 1.5, "marker-end": "url(#arrow)" });
     const title = svgElement("title"); title.textContent = `${edge.edge_type}: ${edge.source} → ${edge.target} (${edge.provenance})`; line.append(title); svg.append(line);
   });
+  const colors = { online: "#45d6b3", degraded: "#e9b55b", offline: "#f07878", unknown: "#8397a7" };
   nodes.forEach((node) => {
     const pos = positions.get(node.id);
     const group = svgElement("g", { class: "node", tabindex: 0, role: "button", "aria-label": `${node.label} (${node.node_type})` });
-    const colors = { online: "#45d6b3", degraded: "#e9b55b", offline: "#f07878", unknown: "#8397a7" };
     group.append(svgElement("circle", { cx: pos.x, cy: pos.y, r: 23, fill: "#142d3c", stroke: colors[node.state] || colors.unknown, "stroke-width": 2 }));
     const label = svgElement("text", { x: pos.x, y: pos.y + 42, "text-anchor": "middle" });
     label.textContent = String(node.label || node.id).slice(0, 24); group.append(label);
-    const select = () => { $("topology-detail").textContent = JSON.stringify(node, null, 2); };
+    const select = () => {
+      svg.querySelectorAll(".node.selected").forEach((item) => item.classList.remove("selected"));
+      group.classList.add("selected");
+      $("topology-detail").textContent = JSON.stringify(node, null, 2);
+    };
     group.addEventListener("click", select);
     group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); } });
     svg.append(group);
@@ -177,14 +251,22 @@ function graph(data) {
   container.append(svg);
 }
 
-function setCategory(category) {
+// ---- Navigation -------------------------------------------------------------
+
+function setCategory(category, updateHash = true) {
   current = category;
   generation++;
   showNotice("");
-  document.querySelectorAll("nav button").forEach((button) => button.classList.toggle("active", button.dataset.id === category.id));
+  document.querySelectorAll("nav button").forEach((button) => {
+    const active = button.dataset.id === category.id;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
+  });
   $("page-title").textContent = category.name;
   $("breadcrumb").textContent = category.name.toUpperCase();
   $("page-description").textContent = category.description;
+  document.title = `Netwatch | ${category.name}`;
+  if (updateHash && location.hash !== `#${category.id}`) history.replaceState(null, "", `#${category.id}`);
   document.querySelectorAll(".page").forEach((page) => { page.hidden = true; });
   const page = category.resources ? "data" : (["grafana", "prometheus"].includes(category.id) ? "external" : category.id);
   $(page).hidden = false;
@@ -203,6 +285,11 @@ function setCategory(category) {
   refresh();
 }
 
+function categoryFromHash() {
+  const id = decodeURIComponent(location.hash.replace(/^#/, ""));
+  return categories.find((category) => category.id === id);
+}
+
 function resourceChanged() {
   const resource = current.resources[Number($("resource").value)];
   $("data-title").textContent = resource[0];
@@ -210,55 +297,247 @@ function resourceChanged() {
   $("query").value = resource[2];
   $("data-result").replaceChildren();
   $("data-meta").textContent = "";
+  $("table-filter").value = "";
   $("history-card").hidden = true;
+  updatePager(null);
   generation++;
+}
+
+function queryParams() {
+  return new URLSearchParams($("query").value.trim().replace(/^\?/, ""));
+}
+
+function updatePager(data) {
+  const paged = data && Number.isFinite(data.total) && Number.isFinite(data.limit);
+  const offset = paged ? Number(data.offset || 0) : 0;
+  $("page-prev").disabled = !paged || offset <= 0;
+  $("page-next").disabled = !paged || offset + Number(data.limit) >= data.total;
+}
+
+function movePage(direction) {
+  const params = queryParams();
+  const limit = Number(params.get("limit")) || 50;
+  const offset = Math.max(0, (Number(params.get("offset")) || 0) + direction * limit);
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  $("query").value = params.toString();
+  refresh();
+}
+
+// ---- Refresh ----------------------------------------------------------------
+
+function metricCard(name, value, label, state) {
+  const card = element("article", `metric ${state || ""}`.trim());
+  card.append(element("span", "", name), element("strong", "", display(value)), element("small", "", label));
+  return card;
+}
+
+async function refreshOverview(version) {
+  const urls = ["/health", "/api/v1/devices?limit=1", "/api/v1/checks?limit=50", "/api/v1/checks?limit=1&success=false", "/api/v1/incidents?limit=5", "/api/v1/incidents?limit=1&state=open"];
+  const results = await Promise.allSettled(urls.map((url) => request(url)));
+  if (version !== generation) return [];
+  const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason.message);
+  const value = (i) => results[i].status === "fulfilled" ? results[i].value : null;
+  const failed = value(3)?.total, open = value(5)?.total;
+  $("summary").replaceChildren(
+    metricCard("Agente", value(0)?.status || "Sin conexión", "Estado HTTP", value(0)?.status === "ok" ? "good" : "alert"),
+    metricCard("Dispositivos", value(1)?.total ?? "—", "Inventario"),
+    metricCard("Checks", value(2)?.total ?? "—", "Resultados registrados"),
+    metricCard("Checks fallidos", failed ?? "—", "Resultados con error", failed > 0 ? "alert" : ""),
+    metricCard("Incidentes", value(4)?.total ?? "—", "Todos los estados"),
+    metricCard("Abiertos", open ?? "—", "Incidentes sin reconocer", open > 0 ? "alert" : "")
+  );
+  table($("recent-incidents"), value(4)?.items || [], ["title", "severity", "state", "created_at"]);
+  lineChart($("latency-chart"), (value(2)?.items || []).slice().reverse().map((item) => ({ value: item.latency_ms == null ? NaN : Number(item.latency_ms), label: `${item.target || item.entity_id} · ${item.observed_at || ""}`, failed: item.success === false })), "ms");
+  return errors;
+}
+
+async function refreshData(version) {
+  const resource = current.resources[Number($("resource").value)];
+  const query = $("query").value.trim().replace(/^\?/, "");
+  const data = await request(resource[1] + (query ? `?${query}` : ""));
+  if (version !== generation) return;
+  lastRows = rowsOf(data);
+  table($("data-result"), lastRows);
+  applyFilter();
+  updatePager(data);
+  $("data-meta").textContent = data.total === undefined
+    ? `${lastRows.length} filas.`
+    : `${data.total} en total · mostrando ${lastRows.length} desde ${data.offset ?? 0} (límite ${data.limit ?? "—"})`;
+  const history = resource[1].endsWith("/history");
+  $("history-card").hidden = !history;
+  if (history) lineChart($("history-chart"), lastRows.slice().reverse().map((item) => ({ value: item.in_bps == null ? NaN : Number(item.in_bps), label: item.observed_at })), "bps de entrada");
 }
 
 async function refresh() {
   if (current.id === "actions" || current.id === "grafana" || current.id === "prometheus") return;
   const version = ++generation;
   $("connection").textContent = "Consultando…";
+  $("connection").className = "status";
   try {
     if (current.id === "overview") {
-      const results = await Promise.allSettled(["/health", "/api/v1/devices?limit=1", "/api/v1/checks?limit=50", "/api/v1/incidents?limit=5"].map((url) => request(url)));
-      if (version !== generation) return;
-      const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason.message);
-      const value = (i) => results[i].status === "fulfilled" ? results[i].value : null;
-      $("summary").replaceChildren();
-      [["Agente", value(0)?.status || "Sin conexión", "Estado HTTP"], ["Dispositivos", value(1)?.total ?? "—", "Inventario"], ["Checks", value(2)?.total ?? "—", "Resultados registrados"], ["Incidentes", value(3)?.total ?? "—", "Todos los estados"]].forEach(([name, count, label]) => {
-        const card = document.createElement("article"); card.className = "metric";
-        const title = document.createElement("span"); title.textContent = name;
-        const number = document.createElement("strong"); number.textContent = count;
-        const description = document.createElement("small"); description.textContent = label;
-        card.append(title, number, description); $("summary").append(card);
-      });
-      table($("recent-incidents"), value(3)?.items || []);
-      lineChart($("latency-chart"), (value(2)?.items || []).slice().reverse().map((item) => ({ value: item.latency_ms == null ? NaN : Number(item.latency_ms), label: item.observed_at || item.entity_id })), "ms");
+      const errors = await refreshOverview(version);
       if (errors.length) throw new Error([...new Set(errors)].join("\n"));
     } else if (current.id === "topology") {
       const data = await request("/api/v1/topology");
       if (version !== generation) return;
       graph(data);
+    } else if (current.id === "telegram") {
+      await refreshTelegram(version);
     } else {
-      const resource = current.resources[Number($("resource").value)];
-      const query = $("query").value.trim().replace(/^\?/, "");
-      const data = await request(resource[1] + (query ? `?${query}` : ""));
-      if (version !== generation) return;
-      table($("data-result"), rowsOf(data));
-      $("data-meta").textContent = data.total === undefined ? "Respuesta recibida." : `Total: ${data.total} · página: ${data.offset ?? 0} · límite: ${data.limit ?? "—"}`;
-      const history = resource[1].endsWith("/history");
-      $("history-card").hidden = !history;
-      if (history) lineChart($("history-chart"), rowsOf(data).slice().reverse().map((item) => ({ value: item.in_bps == null ? NaN : Number(item.in_bps), label: item.observed_at })), "bps de entrada");
+      await refreshData(version);
     }
+    if (version !== generation) return;
     $("connection").textContent = "Conectado";
+    $("connection").className = "status ok";
     $("updated").textContent = `Última consulta: ${new Date().toLocaleTimeString()}`;
     showNotice("");
   } catch (error) {
     if (version !== generation) return;
     $("connection").textContent = "Error de consulta";
+    $("connection").className = "status bad";
     showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
   }
 }
+
+// ---- Telegram ---------------------------------------------------------------
+
+const telegramTags = new Set(["B", "STRONG", "I", "EM", "U", "INS", "S", "STRIKE", "DEL", "CODE", "PRE", "BLOCKQUOTE", "TG-SPOILER"]);
+
+/** Renders Telegram's HTML subset without executing or loading anything. */
+function renderTelegram(container, html) {
+  const parsed = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+  const copy = (source, target) => {
+    source.childNodes.forEach((node) => {
+      if (node.nodeType === Node.TEXT_NODE) { target.append(node.textContent); return; }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (node.tagName === "BR") { target.append("\n"); return; }
+      if (telegramTags.has(node.tagName)) {
+        const tag = node.tagName === "TG-SPOILER" ? "span" : node.tagName.toLowerCase();
+        const clone = document.createElement(tag);
+        if (tag === "span") clone.className = "spoiler";
+        copy(node, clone);
+        target.append(clone);
+      } else {
+        copy(node, target); // Unsupported tags (including links) are shown as text only.
+      }
+    });
+  };
+  container.replaceChildren();
+  copy(parsed.body, container);
+}
+
+function escapeHtml(text) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function previewCustom() {
+  const text = $("tg-text").value.trim();
+  const length = [...$("tg-text").value.trim()].length;
+  $("tg-count").textContent = `${length} / ${TELEGRAM_MAX}`;
+  $("tg-count").classList.toggle("over", length > TELEGRAM_MAX);
+  if (!text) return;
+  renderTelegram($("tg-preview"), $("tg-format").value === "html" ? text : escapeHtml(text));
+}
+
+function alertPayload() {
+  const now = new Date().toISOString();
+  const status = $("tg-alert-status").value;
+  const alertname = $("tg-alertname").value.trim();
+  const severity = $("tg-severity").value;
+  const labels = { alertname, severity };
+  if ($("tg-instance").value.trim()) labels.instance = $("tg-instance").value.trim();
+  const annotations = {};
+  if ($("tg-summary").value.trim()) annotations.summary = $("tg-summary").value.trim();
+  if ($("tg-description").value.trim()) annotations.description = $("tg-description").value.trim();
+  return {
+    version: "4", status, receiver: "netwatch-ui", groupLabels: { alertname }, commonLabels: { alertname, severity },
+    commonAnnotations: {}, externalURL: "", truncatedAlerts: 0,
+    alerts: [{ status, labels, annotations, startsAt: now, endsAt: status === "resolved" ? now : "0001-01-01T00:00:00Z", generatorURL: "", fingerprint: "" }]
+  };
+}
+
+function addHistory(kind, summary, ok, detail) {
+  const list = $("tg-history");
+  list.querySelector(".hint")?.remove();
+  const item = element("li", ok ? "ok" : "bad");
+  item.append(element("span", "badge " + (ok ? "ok" : "bad"), ok ? "enviado" : "error"), element("strong", "", kind), element("span", "", summary));
+  if (detail) item.append(element("small", "", detail));
+  item.append(element("time", "", new Date().toLocaleTimeString()));
+  list.prepend(item);
+  while (list.children.length > 20) list.lastElementChild.remove();
+}
+
+async function previewAlert(payload) {
+  const result = await request("/api/v1/telegram/alertmanager?dry_run=true", "POST", payload);
+  renderTelegram($("tg-preview"), result.text);
+  return result.text;
+}
+
+async function sendAlert(payload, label) {
+  if (!confirm(`¿Enviar la alerta «${label}» al canal de Telegram?`)) return;
+  try {
+    const result = await request("/api/v1/telegram/alertmanager", "POST", payload);
+    renderTelegram($("tg-preview"), result.text);
+    addHistory("Alerta", label, true);
+    showNotice("");
+  } catch (error) {
+    addHistory("Alerta", label, false, error.message);
+    showNotice(`No se pudo enviar la alerta: ${error.message}`);
+  }
+}
+
+function renderReceived(data) {
+  const container = $("tg-received");
+  container.replaceChildren();
+  const items = data.items || [];
+  $("tg-received-count").textContent = `${items.length} recibidas`;
+  if (!items.length) {
+    container.append(element("p", "empty", "No se ha recibido ninguna notificación desde el arranque."));
+    return;
+  }
+  const result = document.createElement("table");
+  const head = result.createTHead().insertRow();
+  ["Recibida", "Estado", "Alerta", "Receptor", "Alertas", "Reenviada", ""].forEach((name) => head.append(element("th", "", name)));
+  const body = result.createTBody();
+  items.forEach((item) => {
+    const row = body.insertRow();
+    fillCell(row.insertCell(), "received_at", item.received_at);
+    fillCell(row.insertCell(), "status", item.status);
+    fillCell(row.insertCell(), "alertname", item.alertname);
+    fillCell(row.insertCell(), "receiver", item.receiver);
+    fillCell(row.insertCell(), "alerts", item.alerts);
+    fillCell(row.insertCell(), "forwarded", item.forwarded);
+    const actions = row.insertCell();
+    actions.className = "cell-actions";
+    const preview = element("button", "small", "Vista previa");
+    preview.type = "button";
+    preview.setAttribute("aria-label", `Vista previa de ${item.alertname}`);
+    preview.addEventListener("click", () => previewAlert(item.payload).catch((error) => showNotice(error.message)));
+    const send = element("button", "small primary", "Enviar");
+    send.type = "button";
+    send.setAttribute("aria-label", `Enviar ${item.alertname} a Telegram`);
+    send.addEventListener("click", () => sendAlert(item.payload, item.alertname));
+    actions.append(preview, send);
+  });
+  container.append(result);
+}
+
+async function refreshTelegram(version) {
+  const [status, received] = await Promise.all([request("/api/v1/telegram/status"), request("/api/v1/alerts/received?limit=20")]);
+  if (version !== generation) return;
+  const pill = $("tg-status");
+  pill.textContent = status.configured ? "Configurado" : "No configurado";
+  pill.className = `pill ${status.configured ? "ok" : "bad"}`;
+  $("tg-status-text").textContent = status.configured
+    ? `Destino ${status.chat} · formato ${status.parse_mode} · reenvío automático de Alertmanager ${status.forward_alertmanager ? "activado" : "desactivado"}.`
+    : "Define TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID y activa telegram.enabled para enviar. La vista previa funciona igualmente.";
+  telegramConfigured = Boolean(status.configured);
+  ["tg-send", "tg-alert-send"].forEach((id) => { $(id).disabled = !telegramConfigured; });
+  renderReceived(received);
+}
+
+// ---- Wiring -------------------------------------------------------------------
 
 function loadExternal() {
   let url;
@@ -276,6 +555,26 @@ function loadExternal() {
   $("external-link").href = url.href;
   $("external-link").hidden = false;
   showNotice("");
+}
+
+function saveSession() {
+  try {
+    if ($("remember-token").checked && token) sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ token, tokenHeader }));
+    else sessionStorage.removeItem(STORAGE_KEY);
+  } catch { /* Storage may be unavailable (privacy mode). */ }
+}
+
+function restoreSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null");
+    if (saved && typeof saved.token === "string") {
+      token = saved.token;
+      tokenHeader = saved.tokenHeader || "Authorization";
+      $("token").value = token;
+      $("token-header").value = tokenHeader;
+      $("remember-token").checked = true;
+    }
+  } catch { /* Ignore corrupt or unavailable storage. */ }
 }
 
 categories.forEach((category) => {
@@ -310,12 +609,67 @@ $("connect").addEventListener("click", () => {
   token = $("token").value;
   tokenHeader = $("token-header").value.trim();
   if (!tokenHeader) { showNotice("Introduce el nombre de la cabecera de autenticación."); return; }
+  saveSession();
   refresh();
+});
+$("token").addEventListener("keydown", (event) => { if (event.key === "Enter") $("connect").click(); });
+$("remember-token").addEventListener("change", () => {
+  $("token-hint").textContent = $("remember-token").checked
+    ? "El token se guarda en esta pestaña hasta cerrarla (sessionStorage)."
+    : "El token solo se mantiene en esta página.";
+  saveSession();
 });
 $("resource").addEventListener("change", () => { resourceChanged(); refresh(); });
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
+$("table-filter").addEventListener("input", applyFilter);
+$("page-prev").addEventListener("click", () => movePage(-1));
+$("page-next").addEventListener("click", () => movePage(1));
 $("external-form").addEventListener("submit", (event) => { event.preventDefault(); loadExternal(); });
 $("refresh").addEventListener("click", refresh);
+
+$("tg-text").addEventListener("input", previewCustom);
+$("tg-format").addEventListener("change", previewCustom);
+document.querySelectorAll("[data-template]").forEach((button) => button.addEventListener("click", () => {
+  $("tg-text").value = templates[button.dataset.template];
+  $("tg-format").value = "text";
+  previewCustom();
+  $("tg-text").focus();
+}));
+$("tg-message-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const text = $("tg-text").value.trim();
+  if (!text) { showNotice("Escribe el mensaje antes de enviarlo."); return; }
+  if ([...text].length > TELEGRAM_MAX) { showNotice(`El mensaje supera ${TELEGRAM_MAX} caracteres.`); return; }
+  if (!confirm("¿Enviar este mensaje al canal de Telegram?")) return;
+  const summary = text.split("\n")[0].slice(0, 80);
+  $("tg-send").disabled = true;
+  try {
+    await request("/api/v1/telegram/messages", "POST", { text, format: $("tg-format").value, disable_notification: $("tg-silent").checked });
+    addHistory("Mensaje", summary, true);
+    $("tg-text").value = "";
+    previewCustom();
+    showNotice("");
+  } catch (error) {
+    addHistory("Mensaje", summary, false, error.message);
+    showNotice(`No se pudo enviar el mensaje: ${error.message}`);
+  } finally {
+    $("tg-send").disabled = !telegramConfigured;
+  }
+});
+$("tg-alert-preview").addEventListener("click", () => {
+  if (!$("tg-alertname").value.trim()) { showNotice("Indica el nombre de la alerta."); return; }
+  previewAlert(alertPayload()).then(() => showNotice("")).catch((error) => showNotice(`No se pudo generar la vista previa: ${error.message}`));
+});
+$("tg-alert-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  sendAlert(alertPayload(), $("tg-alertname").value.trim());
+});
+
+window.addEventListener("hashchange", () => {
+  const category = categoryFromHash();
+  if (category && category !== current) setCategory(category, false);
+});
 setInterval(() => { if ($("auto-refresh").checked && !document.hidden) refresh(); }, 15000);
+restoreSession();
 actionChanged();
-setCategory(current);
+setCategory(categoryFromHash() || current, false);

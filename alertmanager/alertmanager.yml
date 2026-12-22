@@ -29,6 +29,13 @@ route:
       repeat_interval: 24h
 
 receivers:
+  # Netwatch stores these notifications (GET /api/v1/alerts/received) and, with
+  # telegram.forward_alertmanager: true in netwatch's config, forwards them to
+  # Telegram. In that case do NOT also enable telegram_configs below
+  # (duplicates). With auth.enabled in netwatch, add to each webhook_configs:
+  #   http_config:
+  #     authorization:
+  #       credentials_file: /etc/alertmanager/netwatch_token
   - name: 'default'
     # Default receiver - can be configured for email, webhook, etc.
     webhook_configs:

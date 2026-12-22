@@ -107,6 +107,10 @@ fn filter_interface_row(
         present,
     }
 }
+use crate::alertmanager::{
+    format_telegram_message, AlertmanagerPayload, ReceivedAlerts, TELEGRAM_MAX_CHARS,
+};
+use crate::notifications::{SendOptions, TelegramNotifier, TelegramSendError};
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
@@ -129,6 +133,11 @@ pub struct AppState {
     pub auth_state: Arc<AuthState>,
     pub rate_limiter: RateLimitState,
     pub config: Arc<Config>,
+    /// Telegram notifier used by `/api/v1/telegram/*` and webhook forwarding
+    /// (`None` when Telegram is not configured).
+    pub telegram: Option<Arc<TelegramNotifier>>,
+    /// Last notifications received on the Alertmanager webhook (memory only).
+    pub received_alerts: Arc<ReceivedAlerts>,
 }
 
 impl AppState {
@@ -145,7 +154,15 @@ impl AppState {
             auth_state,
             rate_limiter,
             config,
+            telegram: None,
+            received_alerts: Arc::new(ReceivedAlerts::default()),
         }
+    }
+
+    /// Attaches the Telegram notifier (from `NotificationManager::telegram_notifier`).
+    pub fn with_telegram(mut self, telegram: Option<Arc<TelegramNotifier>>) -> Self {
+        self.telegram = telegram;
+        self
     }
 }
 
@@ -653,55 +670,206 @@ pub async fn capacity_report_handler(
     }
 }
 
-/// Alertmanager webhook payload
-#[derive(Debug, Deserialize, Serialize)]
-pub struct AlertmanagerPayload {
-    pub version: String,
-    pub group_key: String,
-    pub status: String,
-    pub receiver: String,
-    pub group_labels: std::collections::HashMap<String, String>,
-    pub common_labels: std::collections::HashMap<String, String>,
-    pub common_annotations: std::collections::HashMap<String, String>,
-    pub external_url: String,
-    pub alerts: Vec<AlertmanagerAlert>,
-}
-
-/// Alertmanager alert
-#[derive(Debug, Deserialize, Serialize)]
-pub struct AlertmanagerAlert {
-    pub status: String,
-    pub labels: std::collections::HashMap<String, String>,
-    pub annotations: std::collections::HashMap<String, String>,
-    pub starts_at: String,
-    pub ends_at: String,
-    pub generator_url: String,
-    pub fingerprint: String,
-}
-
-/// Alertmanager webhook handler
+/// POST /api/v1/alerts/webhook - Alertmanager webhook receiver.
+///
+/// Stores the notification in the in-memory buffer and, when
+/// `telegram.forward_alertmanager` is enabled, forwards it to Telegram. A failed
+/// forward answers 502 so Alertmanager retries the delivery.
 pub async fn alertmanager_webhook_handler(
-    State(_state): State<AppState>,
-    Json(payload): Json<AlertmanagerPayload>,
-) -> Json<Value> {
+    State(state): State<AppState>,
+    Json(mut payload): Json<AlertmanagerPayload>,
+) -> Result<Json<Value>, ApiError> {
+    payload.bound();
     tracing::info!(
-        "Received Alertmanager webhook: status={}, alerts={}, receiver={}",
-        payload.status,
-        payload.alerts.len(),
-        payload.receiver
+        status = %payload.status,
+        alerts = payload.alerts.len(),
+        receiver = %payload.receiver,
+        "Received Alertmanager webhook"
     );
+    let text = format_telegram_message(&payload);
+    let alerts = payload.alerts.len();
+    let id = state.received_alerts.push(payload);
 
-    for alert in &payload.alerts {
-        tracing::info!(
-            "Alert: {} status={} labels={:?} annotations={:?}",
-            alert.fingerprint,
-            alert.status,
-            alert.labels,
-            alert.annotations
-        );
+    let forwarder = state
+        .telegram
+        .as_ref()
+        .filter(|t| t.forwards_alertmanager());
+    let Some(telegram) = forwarder else {
+        return Ok(Json(
+            json!({"status": "ok", "id": id, "alerts": alerts, "forwarded": false}),
+        ));
+    };
+    match telegram.send_once(&text, &SendOptions::default()).await {
+        Ok(()) => {
+            state.received_alerts.set_forwarded(id, true);
+            Ok(Json(
+                json!({"status": "ok", "id": id, "alerts": alerts, "forwarded": true}),
+            ))
+        }
+        Err(e) => {
+            state.received_alerts.set_forwarded(id, false);
+            tracing::error!("Failed to forward Alertmanager notification: {}", e);
+            Err(api_error(
+                StatusCode::BAD_GATEWAY,
+                "failed to forward notification to Telegram",
+            ))
+        }
     }
+}
 
-    Json(json!({"status": "ok"}))
+#[derive(Deserialize)]
+pub struct ReceivedAlertsParams {
+    limit: Option<usize>,
+}
+
+/// GET /api/v1/alerts/received - last notifications received on the webhook.
+pub async fn received_alerts_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<ReceivedAlertsParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(20);
+    if !(1..=crate::alertmanager::DEFAULT_RECEIVED_CAPACITY).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 50",
+        ));
+    }
+    let items = state.received_alerts.recent(limit);
+    Ok(Json(json!({
+        "items": items,
+        "total": state.received_alerts.len(),
+        "limit": limit,
+        "offset": 0
+    })))
+}
+
+/// GET /api/v1/telegram/status - whether messages can be sent (no secrets).
+pub async fn telegram_status_handler(State(state): State<AppState>) -> Json<Value> {
+    match state.telegram.as_ref().filter(|t| t.is_enabled()) {
+        Some(t) => Json(json!({
+            "configured": true,
+            "chat": t.masked_chat_id(),
+            "parse_mode": t.parse_mode(),
+            "forward_alertmanager": t.forwards_alertmanager(),
+            "max_chars": TELEGRAM_MAX_CHARS,
+        })),
+        None => Json(json!({
+            "configured": false,
+            "forward_alertmanager": false,
+            "max_chars": TELEGRAM_MAX_CHARS,
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TelegramMessageRequest {
+    text: String,
+    /// "text" (default, escaped) or "html" (Telegram HTML subset).
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    disable_notification: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub struct TelegramAlertParams {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn telegram_for_send(state: &AppState) -> Result<&Arc<TelegramNotifier>, ApiError> {
+    state
+        .telegram
+        .as_ref()
+        .filter(|t| t.is_enabled())
+        .ok_or_else(|| {
+            api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Telegram is not configured (telegram.enabled, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)",
+        )
+        })
+}
+
+fn telegram_error(e: TelegramSendError) -> ApiError {
+    match e {
+        TelegramSendError::Rejected(_) => api_error(StatusCode::BAD_REQUEST, &e.to_string()),
+        _ => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+    }
+}
+
+/// POST /api/v1/telegram/messages - custom message to the configured chat (Operator).
+pub async fn telegram_message_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(req): Json<TelegramMessageRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let raw = req.text.trim();
+    if raw.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "text must not be empty"));
+    }
+    let chars = raw.chars().count();
+    if chars > TELEGRAM_MAX_CHARS {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "text must be at most 4096 characters",
+        ));
+    }
+    let text = match req.format.as_deref().unwrap_or("text") {
+        "text" => crate::alertmanager::html_escape(raw),
+        "html" => raw.to_string(),
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "format must be one of: text, html",
+            ))
+        }
+    };
+    let telegram = telegram_for_send(&state)?;
+    let opts = SendOptions {
+        parse_mode: Some("HTML".to_string()),
+        disable_notification: req.disable_notification,
+    };
+    telegram
+        .send_once(&text, &opts)
+        .await
+        .map_err(telegram_error)?;
+    tracing::info!(actor = %actor, chars, "Custom Telegram message sent");
+    Ok(Json(json!({"status": "sent", "chars": chars})))
+}
+
+/// POST /api/v1/telegram/alertmanager - format an Alertmanager payload and send
+/// it to Telegram (Operator). With `?dry_run=true` it only returns the text
+/// (any authenticated user, works without Telegram configured).
+pub async fn telegram_alertmanager_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<TelegramAlertParams>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(mut payload): Json<AlertmanagerPayload>,
+) -> Result<Json<Value>, ApiError> {
+    payload.bound();
+    if payload.alerts.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "payload must contain at least one alert",
+        ));
+    }
+    let text = format_telegram_message(&payload);
+    if params.dry_run {
+        return Ok(Json(json!({"status": "preview", "text": text})));
+    }
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let telegram = telegram_for_send(&state)?;
+    let opts = SendOptions {
+        parse_mode: Some("HTML".to_string()),
+        disable_notification: false,
+    };
+    telegram
+        .send_once(&text, &opts)
+        .await
+        .map_err(telegram_error)?;
+    tracing::info!(actor = %actor, alerts = payload.alerts.len(), "Alertmanager message sent to Telegram");
+    Ok(Json(json!({"status": "sent", "text": text})))
 }
 
 /// Query parameters for checks and events pagination
@@ -1589,6 +1757,13 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
+        .route("/api/v1/alerts/received", get(received_alerts_handler))
+        .route("/api/v1/telegram/status", get(telegram_status_handler))
+        .route("/api/v1/telegram/messages", post(telegram_message_handler))
+        .route(
+            "/api/v1/telegram/alertmanager",
+            post(telegram_alertmanager_handler),
+        )
         .layer(axum::middleware::from_fn_with_state(
             app_state.rate_limiter.clone(),
             rate_limit_middleware,

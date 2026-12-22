@@ -47,7 +47,7 @@
 | **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **OPEN** |
 | **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **OPEN** |
 | **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **OPEN** |
-| **MEDIUM** | CODE-003 | Alertmanager webhook endpoint faltante | `api.rs`, `alertmanager/alertmanager.yml` | Webhooks fallan 404 | **OPEN** |
+| **MEDIUM** | CODE-003 | Alertmanager webhook: el endpoint existía pero esperaba claves snake_case y rechazaba el payload real (camelCase) de Alertmanager | `api.rs`, `alertmanager.rs`, `alertmanager/alertmanager.yml` | Webhooks fallaban con 422 | **RESOLVED** (2026-12-22, `tests/telegram_api_tests.rs`) |
 | **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** |
 | **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **OPEN** |
 | **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **OPEN** |

@@ -12,7 +12,7 @@ Netwatch uses a multi-layered testing approach:
 | Integration tests | `tests/*.rs` | ~146 | API, database, workflows |
 | E2E smoke tests | `scripts/e2e_smoke.sh` | 52 checks | Full system validation |
 
-**Total: 310 automated tests (measured 2026-12-18, `cargo test --locked --all-targets --all-features --no-fail-fast`: 310 passed, 0 failed) + 55 E2E checks (52 PASS, 0 FAIL, 3 NOT IMPLEMENTED; 2026-12-18) + `scripts/backup_restore_drill.sh`**
+**Total: 334 automated tests (measured 2026-12-22, `cargo test --locked --all-targets --all-features --no-fail-fast`: 334 passed, 0 failed) + 13 web UI tests + 55 E2E checks (52 PASS, 0 FAIL, 3 NOT IMPLEMENTED; 2026-12-22) + `scripts/backup_restore_drill.sh`**
 
 ## Running Tests
 
@@ -21,7 +21,17 @@ Netwatch uses a multi-layered testing approach:
 Install Node.js 20 or later, then run `npm ci`,
 `npx playwright install chromium`, and `npm run test:web`. These headless
 browser tests use a local mock API; see [WEB.md](WEB.md#pruebas-de-la-interfaz)
-for their scope and the separate authenticated demo.
+for their scope and the separate authenticated demo. If Chromium fails with
+`libasound.so.2: cannot open shared object file`, install the browser's system
+dependencies with `npx playwright install-deps chromium` (needs root).
+
+### Telegram and Alertmanager tests
+
+`tests/telegram_api_tests.rs` starts a local mock of the Telegram Bot API and
+exercises `/api/v1/telegram/*` and `/api/v1/alerts/webhook` (roles,
+validation, escaping, error mapping without leaking the token, preview,
+forwarding). No real Telegram token or network access is needed;
+`src/alertmanager.rs` holds the formatter's unit tests.
 
 ### Unit & Integration Tests
 

@@ -186,6 +186,9 @@ telegram:
   timeout_seconds: 10
   max_retries: 3
   retry_backoff_seconds: 5
+  # Forward notifications received on /api/v1/alerts/webhook to Telegram.
+  # Leave false if alertmanager.yml already uses telegram_configs (avoids duplicates).
+  forward_alertmanager: false
 
 # Telegram bot commands (token/chat/allowed users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALLOWED_USER_IDS)
 telegram_bot:

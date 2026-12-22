@@ -1,3 +1,5 @@
+#[path = "alertmanager.rs"]
+pub mod alertmanager;
 #[path = "alerts.rs"]
 pub mod alerts;
 #[path = "anomaly.rs"]

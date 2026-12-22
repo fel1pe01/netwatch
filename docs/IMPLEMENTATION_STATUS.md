@@ -15,7 +15,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 15 Incident reports | `netwatch incident report <id>` (markdown/json, redacted) | `src/incident_report.rs`, `tests/incident_report_tests.rs` |
 | 16 DR | SQLite backup/restore scripts with verification + drill in CI. **Not done:** Prometheus/Grafana/Kafka scripts, full-stack restore, RPO/RTO measurement | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_restore_drill.sh` |
 
-Verified 2026-12-18: 310 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
+Verified 2026-12-22: 334 tests pass, `clippy -D warnings` and `fmt` clean, E2E 52 passed / 0 failed / 3 not implemented.
 
 **Status Definitions:**
 - **Implemented** — Connected to execution flow, behavior verifiable, tests exist
@@ -113,8 +113,8 @@ Verified 2026-12-18: 310 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 | Cooldowns & deduplication | ✅ | `IncidentEngine` enforces 5-min cooldown via `cooldown_until`; dedup_key prevents duplicates; `AlertEngine` has per-rule cooldown and dedup |
 | ACK with identity/timestamp | ✅ | `Incident::acknowledge(actor, reason)` in `src/incidents.rs:251` |
 | Auto-resolve on recovery | ✅ | `IncidentEngine` resolves incidents on CheckCompleted/ThresholdRecovered events |
-| Telegram adapter | ⚠️ | `TelegramNotifier` in `src/notifications.rs` with rate limiting, retry with exponential backoff, HTML formatting (unit tests only; no integration test) |
-| Alertmanager webhook | ⚠️ | `/api/v1/alerts/webhook` endpoint in `src/api.rs:243-266` receives Alertmanager payloads (no tests) |
+| Telegram adapter | ✅ | `TelegramNotifier` in `src/notifications.rs` with rate limiting, retry with exponential backoff, HTML formatting; single-attempt `send_once` used by `/api/v1/telegram/messages` and `/api/v1/telegram/alertmanager` (integration tests against a mock Bot API in `tests/telegram_api_tests.rs`; not verified against the real Telegram API) |
+| Alertmanager webhook | ✅ | `/api/v1/alerts/webhook` (`alertmanager_webhook_handler` in `src/api.rs`) parses the real camelCase payload (`src/alertmanager.rs`), keeps the last 50 in memory (`/api/v1/alerts/received`) and optionally forwards to Telegram (`telegram.forward_alertmanager`); integration tests in `tests/telegram_api_tests.rs`. Not tested against a running Alertmanager |
 | Event persistence with history | ✅ | `IncidentEngine` creates/updates incidents in DB; `IncidentStore` provides CRUD; `confirm_root_cause` function for operator hypothesis confirmation |
 | No silent event loss | ❌ | `EventBus` uses bounded channel (1000); backpressure handling via `emit()` returning `Result` (no test) |
 | Root cause hypothesis tracking | ✅ | `Incident` has `root_cause_hypothesis_id`, `root_cause_confirmed`, `root_cause_confirmed_at`, `root_cause_confirmed_by` fields; `confirm_root_cause` function |
@@ -439,7 +439,7 @@ Verified 2026-12-18: 310 tests pass, `clippy -D warnings` and `fmt` clean, E2E 5
 | **Metrics** | **Partial** | AppMetrics + health check metrics + **scheduler metrics** (`netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`); **synthetic check metrics** (5 histograms with `target` label); cardinality enforced; uptime works (scheduler/synthetic metrics code exists but no tests) |
 | **Synthetic Checks** | **Partial** | HTTP/HTTPS/TCP checks integrated with scheduler via config `synthetic_checks`; configurable targets, headers, expected status/body, TLS cert validation (DNS/TLS no integration tests; per-phase metrics no tests) |
 | **Alert Engine** | **Partial** | `AlertEngine` with 6 rule types (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation); cooldown/dedup; emits ThresholdBreached/ThresholdRecovered events (incident creation tests only; no alert rule evaluation tests) |
-| **Notifications** | **Partial** | `NotificationManager` with `TelegramNotifier` (rate limiting, retry with exponential backoff, HTML formatting); `Alertmanager` webhook endpoint `/api/v1/alerts/webhook` (unit tests only; no integration tests) |
+| **Notifications** | **Partial** | `NotificationManager` with `TelegramNotifier` (rate limiting, retry with exponential backoff, HTML formatting); `Alertmanager` webhook endpoint `/api/v1/alerts/webhook` with optional Telegram forwarding; custom/Alertmanager messages from the web UI via `/api/v1/telegram/*` (integration tests with a mock Telegram API) |
 | **Discovery** | **Implemented** | Interfaces + routes; Linux-only; one-shot (not incremental) |
 | **ICMP Monitoring** | **Implemented** | System `ping`; regex parsing; 2000ms default timeout |
 | **TCP Monitoring** | **Implemented** | Tokio `TcpStream` + timeout; latency measured |

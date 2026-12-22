@@ -95,14 +95,13 @@ synthetic_checks:
   interval: 60
   checks: []
 
-telegram:
+telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env vars
   enabled: false
-  bot_token: "${TELEGRAM_BOT_TOKEN}"
-  chat_id: "${TELEGRAM_CHAT_ID}"
   parse_mode: "HTML"
   timeout_seconds: 10
   max_retries: 3
   retry_backoff_seconds: 5
+  forward_alertmanager: false
 
 auth:
   enabled: true
@@ -464,29 +463,26 @@ synthetic_checks:
 ```yaml
 telegram:
   enabled: false
-  bot_token: "${TELEGRAM_BOT_TOKEN}"
-  chat_id: "${TELEGRAM_CHAT_ID}"
   parse_mode: "HTML"
   timeout_seconds: 10
   max_retries: 3
   retry_backoff_seconds: 5
+  forward_alertmanager: false
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enable Telegram notifications |
-| `bot_token` | string | `""` | Bot token from @BotFather |
-| `chat_id` | string | `""` | Target chat ID |
-| `parse_mode` | string | `"HTML"` | Message format |
+| `enabled` | bool | `false` | Enable Telegram: incident notifications and sending from the web UI/API (`/api/v1/telegram/*`) |
+| `parse_mode` | string | `"HTML"` | Message format for incident notifications (UI/API sends always use HTML) |
 | `timeout_seconds` | u64 | `10` | Request timeout |
-| `max_retries` | u32 | `3` | Maximum retry attempts |
+| `max_retries` | u32 | `3` | Maximum retry attempts (incident notifications only; UI/API sends make one attempt) |
 | `retry_backoff_seconds` | u64 | `5` | Base backoff for retries |
+| `forward_alertmanager` | bool | `false` | Forward every notification received on `/api/v1/alerts/webhook` to Telegram (502 on failure so Alertmanager retries) |
 
-> **Security**: Use environment variables for secrets:
-> ```yaml
-> bot_token: "${TELEGRAM_BOT_TOKEN}"
-> chat_id: "${TELEGRAM_CHAT_ID}"
-> ```
+> **Credentials are not YAML fields**: they are read only from the
+> environment variables `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. Without
+> both, Telegram stays disabled even with `enabled: true`. See
+> [TELEGRAM.md](TELEGRAM.md).
 
 ### SLO Burn-Rate Alerts
 
@@ -766,10 +762,9 @@ synthetic_checks:
       timeout_ms: 5000
       enabled: true
 
-telegram:
+telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env vars
   enabled: true
-  bot_token: "${TELEGRAM_BOT_TOKEN}"
-  chat_id: "${TELEGRAM_CHAT_ID}"
+  forward_alertmanager: true   # forward Alertmanager webhook notifications
 ```
 
 ### Development/Test Config
