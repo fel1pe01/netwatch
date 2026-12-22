@@ -277,6 +277,9 @@ test("a browser URL override is validated, used and can be reset", async (t) => 
   await page.reload();
   await page.getByRole("button", { name: "Grafana", exact: true }).click();
   assert.equal(await page.locator("#external-url").inputValue(), serviceOrigin());
+  // openExternal() clears the frame and checkExternal() sets it again after an
+  // asynchronous status request: wait for it instead of racing it.
+  await page.waitForFunction(() => document.getElementById("external-frame").hasAttribute("src"));
   // After the reload there is no token: default shortcuts, override still applied.
   assert.equal(await page.locator("#external-frame").getAttribute("src"), `${serviceOrigin()}/d/netwatch-overview?orgId=1&kiosk`);
   await page.getByRole("button", { name: "Restablecer" }).click();
