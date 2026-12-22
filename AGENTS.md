@@ -17,6 +17,7 @@ Run these yourself — don't ask the user.
 | Doc tests | `cargo test --locked --doc --all-features` |
 | Release build | `cargo build --locked --release` |
 | E2E smoke test | `./scripts/e2e_smoke.sh` (needs release binary) |
+| Local web UI demo (secrets from `.env`) | `./scripts/web_demo.sh [--test-webhook]` |
 | **Full pre-push validation** | `./scripts/check.sh` |
 | Quick iteration | `./scripts/check.sh --quick` |
 | Skip Docker (WSL w/o Docker Desktop) | `./scripts/check.sh --skip-docker` |
@@ -64,6 +65,7 @@ tests/                 # Integration tests (93 tests)
 scripts/
   check.sh             # Full CI replica (fmt, check, test, doc-test, clippy, release, audit, deny, e2e, docker)
   e2e_smoke.sh         # 42 checks against release binary (CLI, HTTP, metrics, topology)
+  web_demo.sh          # Local web UI + Telegram demo; reads TELEGRAM_*/NETWATCH_WEB_TOKEN from .env
   known-failures.txt   # Allowlisted flaky tests
 migrations/            # SQL (append-only, never edit applied migrations)
 docs/                  # Architecture, roadmap, implementation status, testing

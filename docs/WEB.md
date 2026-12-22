@@ -25,7 +25,33 @@ administrador. El token y las respuestas pueden revelar información sensible:
 utiliza localhost o un proxy HTTPS de confianza con control de acceso. Netwatch
 no ofrece TLS de servidor por sí mismo.
 
-## Demo local con token temporal
+## Arranque automático con `scripts/web_demo.sh`
+
+El script hace todo lo de la sección siguiente: compila, crea una
+configuración temporal con auth y Telegram, arranca el servidor en
+`127.0.0.1:18080`, comprueba que responde e imprime la URL y el token. Lee del
+`.env` de la raíz (sin ejecutarlo) `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` y,
+opcionalmente, `NETWATCH_WEB_TOKEN` (token para entrar en la web; si falta se
+genera uno aleatorio en cada arranque). `API_TOKEN` no se usa: es el token que
+los synthetic checks envían a servicios externos.
+
+```bash
+./scripts/web_demo.sh                  # compila y arranca; Ctrl+C para parar
+./scripts/web_demo.sh --test-webhook   # además envía una alerta de prueba al webhook
+./scripts/web_demo.sh --help           # opciones: --port, --env-file, --role,
+                                       # --no-forward, --no-build, --keep
+```
+
+Abre la URL que imprime (`http://127.0.0.1:18080/#telegram`), pega el token y
+pulsa **Conectar**. Con credenciales de Telegram se activan `telegram.enabled` y
+`telegram.forward_alertmanager` (desactívalo con `--no-forward`); sin ellas la
+web funciona sin envíos. Con `--test-webhook` y reenvío activo, la alerta de
+prueba **se publica en tu canal**. La base y la configuración van a un
+directorio temporal que se borra al salir (salvo `--keep`); el log se indica en
+el resumen. El rol por defecto es `operator` (`--role viewer` para comprobar
+que los envíos quedan bloqueados).
+
+## Demo local con token temporal (paso a paso)
 
 Desde la raíz del repositorio, compila el servidor y prepara una configuración
 aislada. Necesitas Python 3 para generar el token:

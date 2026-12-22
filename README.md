@@ -25,8 +25,9 @@ topología, inventario, checks, incidentes, tráfico y capacidad; permite ejecut
 las operaciones disponibles, enviar mensajes personalizados y alertas de
 Alertmanager al canal de Telegram mediante el bot, e integrar Grafana y
 Prometheus en marcos.
-La interfaz arranca junto al servidor, sin otro proceso. Para una demo aislada
-con token temporal, sigue [docs/WEB.md](docs/WEB.md).
+La interfaz arranca junto al servidor, sin otro proceso. Para probarla en local
+con los secretos de tu `.env`, ejecuta `./scripts/web_demo.sh` (detalles y
+demo paso a paso en [docs/WEB.md](docs/WEB.md)).
 
 ## Comandos más usados
 
