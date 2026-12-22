@@ -779,6 +779,37 @@ Last notifications received on the webhook, newest first.
 
 ---
 
+### Observability (Grafana / Prometheus)
+
+#### GET /api/v1/observability
+
+Any valid token. Probes each service (Grafana `/api/health`, Prometheus
+`/-/healthy`; 2 s timeout, no redirects, no body returned) and reports whether
+its response forbids framing. Used by the web UI ([WEB.md](WEB.md)).
+
+```json
+{ "services": [
+  { "id": "grafana", "name": "Grafana", "url": null, "default_port": 3000,
+    "pages": [{ "label": "Resumen de red", "path": "/d/netwatch-overview?orgId=1&kiosk" }],
+    "health": { "status": "up", "embeddable": true, "detail": "Grafana responde correctamente." } },
+  { "id": "prometheus", "name": "Prometheus", "url": "http://localhost:9090", "default_port": 9090,
+    "pages": [{ "label": "Consultas", "path": "/graph" }],
+    "health": { "status": "down", "embeddable": null, "detail": "Netwatch no puede conectar con Prometheus. ..." } }
+] }
+```
+
+(`pages` shortened: Grafana has 4 shortcuts, Prometheus 4.)
+
+- `url`: browser URL from `observability.<id>.url` / `NETWATCH_<ID>_URL`;
+  `null` means "same host as the UI with `default_port`".
+- `health.status`: `up` (2xx), `error` (other HTTP status), `down` (no
+  connection or timeout). `embeddable`: `false` if `X-Frame-Options` is
+  `deny`/`sameorigin` or `frame-ancestors` is only `'none'` or `'self'`;
+  `null` when unknown.
+- The probed address (`internal_url`) is never returned.
+- These URLs come only from configuration, so the probe does not go through
+  the `ssrf` policy (which blocks loopback by default).
+
 ### Telegram
 
 Sending requires `telegram.enabled: true` plus `TELEGRAM_BOT_TOKEN` and

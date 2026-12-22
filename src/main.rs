@@ -243,11 +243,16 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Load configuration
-    let config = if let Some(config_path) = cli.config {
+    let mut config = if let Some(config_path) = cli.config {
         Config::from_path(&config_path)?
     } else {
         Config::default()
     };
+    // NETWATCH_{GRAFANA,PROMETHEUS}_{URL,INTERNAL_URL}; invalid URLs fail startup.
+    config
+        .observability
+        .apply_env_overrides(|key| std::env::var(key).ok());
+    config.observability.validate()?;
 
     match cli.command {
         Some(NetwatchCommand::Monitor { kind }) => {

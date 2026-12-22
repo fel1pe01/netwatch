@@ -25,8 +25,8 @@ const categories = [
   ] },
   { id: "telegram", name: "Telegram", description: "Envía mensajes y alertas de Alertmanager al canal mediante el bot." },
   { id: "actions", name: "Operaciones", description: "Consultas ad hoc y gestión de incidentes y silencios." },
-  { id: "grafana", name: "Grafana", description: "Abre Grafana dentro del centro de control." },
-  { id: "prometheus", name: "Prometheus", description: "Consulta Prometheus dentro del centro de control." }
+  { id: "grafana", name: "Grafana", description: "Dashboards de Netwatch en Grafana, dentro del centro de control." },
+  { id: "prometheus", name: "Prometheus", description: "Consultas, alertas y targets de Prometheus, dentro del centro de control." }
 ];
 
 const operations = [
@@ -57,7 +57,29 @@ let token = "";
 let tokenHeader = "Authorization";
 let lastRows = [];
 let telegramConfigured = false;
-const services = { grafana: "", prometheus: "" };
+// Grafana/Prometheus. The server (GET /api/v1/observability) gives the browser
+// URL, shortcuts and a health probe; without it (e.g. no token yet) these
+// defaults are used: same host as this page with the standard port.
+const SERVICE_DEFAULTS = {
+  grafana: { name: "Grafana", default_port: 3000, pages: [
+    { label: "Resumen de red", path: "/d/netwatch-overview?orgId=1&kiosk" }, { label: "Incidentes y operaciones", path: "/d/netwatch-operations?orgId=1&kiosk" },
+    { label: "Todos los dashboards", path: "/dashboards" }, { label: "Explorar métricas", path: "/explore" }
+  ] },
+  prometheus: { name: "Prometheus", default_port: 9090, pages: [
+    { label: "Consultas", path: "/graph" }, { label: "Alertas", path: "/alerts" }, { label: "Targets", path: "/targets" }, { label: "Reglas", path: "/rules" }
+  ] }
+};
+const SERVICES_KEY = "netwatch.services";
+const OBSERVABILITY_TTL_MS = 30000;
+const SERVICE_STATES = {
+  up: ["ok", "operativo"], noframe: ["warn", "no incrustable"], error: ["warn", "con errores"],
+  down: ["bad", "sin conexión"], unknown: ["", "sin comprobar"], checking: ["", "comprobando"]
+};
+let observability = null;       // { grafana: view, prometheus: view } from the API
+let observabilityAt = 0;
+let observabilityError = "";
+let externalSeq = 0;
+const selectedPage = { grafana: 0, prometheus: 0 };
 
 function option(select, label, value) {
   const item = document.createElement("option");
@@ -275,13 +297,7 @@ function setCategory(category, updateHash = true) {
     category.resources.forEach(([name], index) => option($("resource"), name, index));
     resourceChanged();
   }
-  if (page === "external") {
-    $("external-title").textContent = category.name;
-    $("external-url").value = services[category.id];
-    $("external-frame").removeAttribute("src");
-    $("external-link").hidden = true;
-    if (services[category.id]) loadExternal();
-  }
+  if (page === "external") openExternal(category.id);
   refresh();
 }
 
@@ -349,6 +365,7 @@ async function refreshOverview(version) {
   );
   table($("recent-incidents"), value(4)?.items || [], ["title", "severity", "state", "created_at"]);
   lineChart($("latency-chart"), (value(2)?.items || []).slice().reverse().map((item) => ({ value: item.latency_ms == null ? NaN : Number(item.latency_ms), label: `${item.target || item.entity_id} · ${item.observed_at || ""}`, failed: item.success === false })), "ms");
+  loadObservability().then(renderServiceTiles); // non-fatal: never adds to errors
   return errors;
 }
 
@@ -370,7 +387,8 @@ async function refreshData(version) {
 }
 
 async function refresh() {
-  if (current.id === "actions" || current.id === "grafana" || current.id === "prometheus") return;
+  if (current.id === "actions") return;
+  if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return; }
   const version = ++generation;
   $("connection").textContent = "Consultando…";
   $("connection").className = "status";
@@ -539,22 +557,189 @@ async function refreshTelegram(version) {
 
 // ---- Wiring -------------------------------------------------------------------
 
-function loadExternal() {
+// ---- Grafana / Prometheus ----------------------------------------------------
+
+function storedServices() {
+  try { const value = JSON.parse(localStorage.getItem(SERVICES_KEY) || "{}"); return value && typeof value === "object" ? value : {}; } catch { return {}; }
+}
+
+function storeService(id, url) {
+  const value = storedServices();
+  if (url) value[id] = url; else delete value[id];
+  try { localStorage.setItem(SERVICES_KEY, JSON.stringify(value)); } catch { /* Storage unavailable. */ }
+}
+
+function serviceInfo(id) {
+  return { ...SERVICE_DEFAULTS[id], ...(observability?.[id] || {}) };
+}
+
+function defaultServiceUrl(id) {
+  const host = location.hostname.includes(":") ? `[${location.hostname}]` : location.hostname;
+  return `${location.protocol}//${host}:${serviceInfo(id).default_port}`;
+}
+
+// Returns a normalized base URL (no trailing slash) or throws with a reason.
+function checkServiceUrl(raw) {
   let url;
-  try { url = new URL($("external-url").value); } catch { showNotice("Introduce una URL válida."); return; }
+  try { url = new URL(raw); } catch { throw new Error("Introduce una URL válida (http:// o https://)."); }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.origin === location.origin) {
-    showNotice("Usa una URL HTTP(S) de otro origen, sin credenciales.");
-    return;
+    throw new Error("Usa una URL HTTP(S) de otro origen, sin credenciales.");
   }
   if (location.protocol === "https:" && url.protocol !== "https:") {
-    showNotice("El navegador bloqueará contenido HTTP dentro de una página HTTPS.");
+    throw new Error("El navegador bloqueará contenido HTTP dentro de una página HTTPS.");
+  }
+  url.search = ""; url.hash = "";
+  return url.href.replace(/\/+$/, "");
+}
+
+function serviceBase(id) {
+  const override = storedServices()[id];
+  return { url: override || serviceInfo(id).url || defaultServiceUrl(id), source: override ? "browser" : (serviceInfo(id).url ? "server" : "default") };
+}
+
+function serviceState(id) {
+  const health = observability?.[id]?.health;
+  if (!health) return "unknown";
+  if (health.status === "up" && health.embeddable === false) return "noframe";
+  return health.status;
+}
+
+async function loadObservability(force = false) {
+  if (!force && observability && Date.now() - observabilityAt < OBSERVABILITY_TTL_MS) return observability;
+  try {
+    const data = await request("/api/v1/observability");
+    observability = Object.fromEntries((data.services || []).filter((s) => SERVICE_DEFAULTS[s.id]).map((s) => [s.id, s]));
+    observabilityAt = Date.now();
+    observabilityError = "";
+  } catch (error) {
+    observabilityError = error.message;
+  }
+  updateServiceNav();
+  return observability;
+}
+
+function updateServiceNav() {
+  Object.keys(SERVICE_DEFAULTS).forEach((id) => {
+    const button = document.querySelector(`nav button[data-id="${id}"]`);
+    if (button) button.dataset.health = SERVICE_STATES[serviceState(id)][0] || "unknown";
+  });
+}
+
+function renderServiceTiles() {
+  const tiles = Object.keys(SERVICE_DEFAULTS).map((id) => {
+    const info = serviceInfo(id);
+    const [tone, label] = SERVICE_STATES[serviceState(id)];
+    const tile = element("article", "service-tile");
+    const head = element("div", "service-tile-head");
+    head.append(element("strong", "", info.name), element("span", `badge ${tone}`.trim(), label));
+    const open = element("button", "", `Abrir ${info.name}`);
+    open.type = "button";
+    open.addEventListener("click", () => setCategory(categories.find((c) => c.id === id)));
+    tile.append(head, element("p", "hint", observability?.[id]?.health?.detail || "Conecta con un token para comprobar su estado."), open);
+    return tile;
+  });
+  $("service-tiles").replaceChildren(...tiles);
+}
+
+function setExternalStatus(id) {
+  const [tone, label] = SERVICE_STATES[serviceState(id)];
+  $("external-status").className = `badge ${tone}`.trim();
+  $("external-status").textContent = label;
+  const detail = observability?.[id]?.health?.detail
+    || (observabilityError ? `No se pudo comprobar el estado (${observabilityError}). Se intenta cargar igualmente.` : "Comprobando el servicio…");
+  $("external-detail").textContent = storedServices()[id] && observability?.[id]
+    ? `${detail} (Estado de la dirección configurada en el servidor; este navegador usa otra.)`
+    : detail;
+}
+
+function help(nodes) {
+  $("external-help").replaceChildren(...nodes);
+  $("external-help").hidden = nodes.length === 0;
+}
+
+function helpFor(id, base) {
+  const state = serviceState(id), info = serviceInfo(id);
+  if (state === "down") {
+    const retry = element("button", "", "Reintentar"); retry.type = "button"; retry.addEventListener("click", () => checkExternal(true));
+    return [element("strong", "", `${info.name} no está disponible.`), element("p", "", "Arranca la pila de observabilidad y vuelve a intentarlo:"), element("code", "", "docker compose --profile observability up -d"), retry];
+  }
+  if (state === "noframe") {
+    const open = element("a", "button-link", `Abrir ${info.name} en otra pestaña ↗`);
+    open.href = base; open.target = "_blank"; open.rel = "noopener noreferrer";
+    return [element("strong", "", `${info.name} no permite mostrarse aquí.`), element("p", "", observability[id].health.detail), open];
+  }
+  return [];
+}
+
+function renderPages(id) {
+  const info = serviceInfo(id);
+  const buttons = info.pages.map((page, index) => {
+    const button = element("button", index === selectedPage[id] ? "active" : "", page.label);
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(index === selectedPage[id]));
+    button.addEventListener("click", () => { selectedPage[id] = index; renderPages(id); showFrame(id, true); });
+    return button;
+  });
+  $("external-pages").replaceChildren(...buttons);
+}
+
+// Points the frame (and the "open in a new tab" link) at the selected page.
+function showFrame(id, reload) {
+  const { url: raw, source } = serviceBase(id);
+  let base;
+  try { base = checkServiceUrl(raw); } catch (error) {
+    help([element("strong", "", "Dirección no válida."), element("p", "", `${error.message} (${source === "browser" ? "guardada en este navegador" : "configurada en el servidor"})`)]);
+    $("external-frame").hidden = true; $("external-frame").removeAttribute("src");
     return;
   }
-  services[current.id] = url.href;
-  $("external-frame").src = url.href;
-  $("external-link").href = url.href;
-  $("external-link").hidden = false;
+  const info = serviceInfo(id);
+  const page = info.pages[selectedPage[id]] || info.pages[0];
+  const target = base + (page ? page.path : "/");
+  $("external-base").textContent = base + (source === "browser" ? " (este navegador)" : source === "default" ? " (por defecto)" : "");
+  $("external-url").placeholder = defaultServiceUrl(id);
+  $("external-link").href = target;
+  const nodes = helpFor(id, target);
+  help(nodes);
+  const blocked = nodes.length > 0;
+  $("external-frame").hidden = blocked;
+  if (blocked) { $("external-frame").removeAttribute("src"); return; }
+  if (reload || $("external-frame").getAttribute("src") !== target) $("external-frame").src = target;
+}
+
+// Probes the service through the API and updates status, help and frame.
+async function checkExternal(force) {
+  const id = current.id, seq = ++externalSeq;
+  if (force) { $("external-status").className = "badge"; $("external-status").textContent = SERVICE_STATES.checking[1]; }
+  await loadObservability(force);
+  if (seq !== externalSeq || current.id !== id) return;
+  setExternalStatus(id);
+  renderPages(id);
+  showFrame(id, false);
+}
+
+function openExternal(id) {
+  $("external-title").textContent = SERVICE_DEFAULTS[id].name;
+  $("external-url").value = storedServices()[id] || "";
+  $("external-settings").open = Boolean(storedServices()[id]); // make an override visible
+  $("external-frame").removeAttribute("src");
+  help([]);
+  $("external-status").className = "badge";
+  $("external-status").textContent = SERVICE_STATES.checking[1];
+  $("external-detail").textContent = "Comprobando el servicio…";
+  renderPages(id);
+  checkExternal(true);
+}
+
+function useExternalUrl() {
+  const raw = $("external-url").value.trim();
+  if (!raw) { storeService(current.id, ""); showNotice(""); setExternalStatus(current.id); showFrame(current.id, true); return; }
+  let base;
+  try { base = checkServiceUrl(raw); } catch (error) { showNotice(error.message); return; }
+  storeService(current.id, base);
+  $("external-url").value = base;
   showNotice("");
+  setExternalStatus(current.id);
+  showFrame(current.id, true);
 }
 
 function saveSession() {
@@ -624,7 +809,9 @@ $("query-form").addEventListener("submit", (event) => { event.preventDefault(); 
 $("table-filter").addEventListener("input", applyFilter);
 $("page-prev").addEventListener("click", () => movePage(-1));
 $("page-next").addEventListener("click", () => movePage(1));
-$("external-form").addEventListener("submit", (event) => { event.preventDefault(); loadExternal(); });
+$("external-form").addEventListener("submit", (event) => { event.preventDefault(); useExternalUrl(); });
+$("external-reset").addEventListener("click", () => { $("external-url").value = ""; useExternalUrl(); });
+$("external-reload").addEventListener("click", () => { showFrame(current.id, true); checkExternal(true); });
 $("refresh").addEventListener("click", refresh);
 
 $("tg-text").addEventListener("input", previewCustom);

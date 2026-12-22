@@ -31,6 +31,7 @@
 
     <section id="overview" class="page">
       <div class="metrics-grid" id="summary"></div>
+      <div class="service-tiles" id="service-tiles" aria-label="Grafana y Prometheus"></div>
       <div class="section-heading"><div><p class="eyebrow">ESTADO DE LA RED</p><h2>Actividad reciente</h2></div></div>
       <div class="two-columns"><article class="card"><h3>Latencia de los últimos checks</h3><div id="latency-chart" class="chart"></div></article><article class="card"><h3>Incidentes recientes</h3><div id="recent-incidents" class="table-wrap compact"></div></article></div>
     </section>
@@ -96,10 +97,18 @@
     </section>
 
     <section id="external" class="page" hidden>
-      <div class="card"><h2 id="external-title"></h2><p>Introduce la URL accesible desde tu navegador. El servicio conserva su propia autenticación y debe permitir su visualización en un marco.</p>
-        <form id="external-form" class="query-form"><label class="grow">URL del servicio <input id="external-url" type="url" required placeholder="http://localhost:3000/"></label><button>Mostrar</button><a id="external-link" target="_blank" rel="noopener noreferrer" hidden>Abrir en otra pestaña</a></form>
-        <p class="hint">No introduzcas credenciales en la URL. Si no aparece, revisa el acceso, la política de marcos y el bloqueo de cookies del navegador.</p>
+      <div class="card external-card">
+        <div class="section-heading"><div><h2 id="external-title"></h2><p id="external-detail" class="hint">Comprobando el servicio…</p></div><span id="external-status" class="badge">comprobando</span></div>
+        <div class="external-toolbar">
+          <div id="external-pages" class="segmented" role="group" aria-label="Accesos directos"></div>
+          <div class="external-actions"><button id="external-reload" type="button">Recargar</button><a id="external-link" class="button-link" target="_blank" rel="noopener noreferrer">Abrir en otra pestaña ↗</a></div>
+        </div>
+        <div id="external-help" class="external-help" role="status" hidden></div>
         <iframe id="external-frame" title="Servicio de observabilidad" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads" referrerpolicy="no-referrer"></iframe>
+        <details id="external-settings"><summary>Dirección del servicio: <code id="external-base"></code></summary>
+          <p class="hint">La dirección la configura el servidor (<code>observability</code> en la config o <code>NETWATCH_GRAFANA_URL</code> / <code>NETWATCH_PROMETHEUS_URL</code>); si no hay, se usa este mismo host con el puerto estándar. Aquí puedes cambiarla solo para este navegador. No incluyas credenciales.</p>
+          <form id="external-form" class="query-form"><label class="grow">URL del servicio <input id="external-url" type="url" autocomplete="off"></label><button>Usar esta URL</button><button id="external-reset" type="button">Restablecer</button></form>
+        </details>
       </div>
     </section>
     <footer>Actualización por consultas periódicas, no streaming. <span id="updated"></span></footer>

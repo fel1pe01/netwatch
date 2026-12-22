@@ -138,6 +138,8 @@ pub struct AppState {
     pub telegram: Option<Arc<TelegramNotifier>>,
     /// Last notifications received on the Alertmanager webhook (memory only).
     pub received_alerts: Arc<ReceivedAlerts>,
+    /// Client for Grafana/Prometheus health probes (`None` if it failed to build).
+    pub observability_client: Option<reqwest::Client>,
 }
 
 impl AppState {
@@ -156,6 +158,9 @@ impl AppState {
             config,
             telegram: None,
             received_alerts: Arc::new(ReceivedAlerts::default()),
+            observability_client: crate::observability::probe_client()
+                .map_err(|e| tracing::warn!("observability probe client unavailable: {e}"))
+                .ok(),
         }
     }
 
@@ -744,6 +749,19 @@ pub async fn received_alerts_handler(
 }
 
 /// GET /api/v1/telegram/status - whether messages can be sent (no secrets).
+/// `GET /api/v1/observability`: browser URLs, shortcuts and live health of
+/// Grafana and Prometheus, so the UI can embed them without typing URLs.
+pub async fn observability_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let Some(client) = state.observability_client.as_ref() else {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Observability probes unavailable",
+        ));
+    };
+    let services = crate::observability::services_view(client, &state.config.observability).await;
+    Ok(Json(json!({ "services": services })))
+}
+
 pub async fn telegram_status_handler(State(state): State<AppState>) -> Json<Value> {
     match state.telegram.as_ref().filter(|t| t.is_enabled()) {
         Some(t) => Json(json!({
@@ -1758,6 +1776,7 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .route("/api/v1/alerts/received", get(received_alerts_handler))
+        .route("/api/v1/observability", get(observability_handler))
         .route("/api/v1/telegram/status", get(telegram_status_handler))
         .route("/api/v1/telegram/messages", post(telegram_message_handler))
         .route(

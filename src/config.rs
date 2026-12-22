@@ -468,6 +468,9 @@ pub struct Config {
     pub tls: TlsConfig,
     pub ssrf: SsrfConfig,
     pub rate_limit: RateLimitConfig,
+    /// Grafana / Prometheus links for the web UI (optional section).
+    #[serde(default)]
+    pub observability: crate::observability::ObservabilityConfig,
 }
 
 impl Default for Config {
@@ -523,6 +526,7 @@ impl Default for Config {
             tls: TlsConfig::default(),
             ssrf: SsrfConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            observability: crate::observability::ObservabilityConfig::default(),
         }
     }
 }

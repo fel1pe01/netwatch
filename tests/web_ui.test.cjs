@@ -28,7 +28,18 @@ const receivedFixture = {
   }],
   total: 1, limit: 20, offset: 0,
 };
-const mock = { telegramConfigured: true, failSend: false, sent: [] };
+const mock = { telegramConfigured: true, failSend: false, sent: [], observability: null };
+
+// GET /api/v1/observability as the server returns it.
+function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
+  return { services: [
+    { id: "grafana", name: "Grafana", url, default_port: 3000,
+      pages: [{ label: "Resumen de red", path: "/service" }, { label: "Incidentes y operaciones", path: "/service-ops" }],
+      health: { status, embeddable, detail } },
+    { id: "prometheus", name: "Prometheus", url: null, default_port: 9090,
+      pages: [{ label: "Consultas", path: "/graph" }], health: { status: "down", embeddable: null, detail: "Netwatch no puede conectar con Prometheus." } },
+  ] };
+}
 let server;
 let browser;
 let base;
@@ -50,9 +61,9 @@ before(async () => {
       res.end(readFileSync(join(__dirname, "..", "web", name)));
       return;
     }
-    if (url.pathname === "/service") {
+    if (url.pathname === "/service" || url.pathname === "/service-ops") {
       res.writeHead(200, { "content-type": "text/html" });
-      res.end("<!doctype html><title>Servicio de prueba</title><p>Servicio de prueba</p>");
+      res.end(`<!doctype html><title>Servicio de prueba</title><p>Servicio de prueba ${url.pathname}</p>`);
       return;
     }
     if (url.pathname === "/health") return reply(res, 200, { status: "ok" });
@@ -64,6 +75,7 @@ before(async () => {
         : { configured: false, forward_alertmanager: false, max_chars: 4096 });
     }
     if (url.pathname === "/api/v1/alerts/received") return reply(res, 200, receivedFixture);
+    if (url.pathname === "/api/v1/observability") return reply(res, 200, mock.observability);
     if (url.pathname.startsWith("/api/v1/telegram/") && req.method === "POST") {
       let raw = "";
       req.on("data", (chunk) => { raw += chunk; });
@@ -192,21 +204,97 @@ test("maintenance actions require confirmation and show API results", async (t) 
   await page.getByText(/JSON inválido/).waitFor();
 });
 
-test("external frames reject unsafe URLs and load a separate origin", async (t) => {
+// A different origin than the page (127.0.0.1), served by the same mock.
+const serviceOrigin = () => `http://localhost:${server.address().port}`;
+
+test("grafana opens the configured dashboard without typing a URL", async (t) => {
+  mock.observability = observabilityView({ url: serviceOrigin() });
+  t.after(() => { mock.observability = null; });
   const page = await openPage(t);
-  await page.getByRole("button", { name: "Grafana" }).click();
-  await page.locator("#external-url").fill(`${base}/service`);
-  await page.getByRole("button", { name: "Mostrar" }).click();
-  await page.getByText(/otro origen, sin credenciales/).waitFor();
-  await page.locator("#external-url").fill(`http://user:pass@localhost:${server.address().port}/service`);
-  await page.getByRole("button", { name: "Mostrar" }).click();
-  await page.getByText(/otro origen, sin credenciales/).waitFor();
-  await page.locator("#external-url").fill(`http://localhost:${server.address().port}/service`);
-  await page.getByRole("button", { name: "Mostrar" }).click();
-  await page.frameLocator("#external-frame").getByText("Servicio de prueba").waitFor();
-  assert.equal(await page.getByRole("link", { name: "Abrir en otra pestaña" }).isVisible(), true);
+  await connect(page);
+  await page.getByRole("button", { name: "Grafana", exact: true }).click();
+  await page.frameLocator("#external-frame").getByText("Servicio de prueba /service").waitFor();
+  assert.equal(await page.locator("#external-status").textContent(), "operativo");
+  assert.equal(await page.getByRole("link", { name: /Abrir en otra pestaña/ }).getAttribute("href"), `${serviceOrigin()}/service`);
+  assert.equal(await page.locator("#external-help").isHidden(), true);
+  await page.locator("#external-pages").getByRole("button", { name: "Incidentes y operaciones" }).click();
+  await page.frameLocator("#external-frame").getByText("Servicio de prueba /service-ops").waitFor();
+  assert.equal(await page.locator("#external-pages").getByRole("button", { name: "Incidentes y operaciones" }).getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator('nav button[data-id="grafana"]').getAttribute("data-health"), "ok");
+  assert.equal(await page.locator('nav button[data-id="prometheus"]').getAttribute("data-health"), "bad");
+});
+
+test("grafana that forbids framing shows how to fix it instead of a blank frame", async (t) => {
+  mock.observability = observabilityView({ url: serviceOrigin(), embeddable: false, detail: "Define GF_SECURITY_ALLOW_EMBEDDING=true en Grafana." });
+  t.after(() => { mock.observability = null; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Grafana", exact: true }).click();
+  await page.locator("#external-help").getByText(/GF_SECURITY_ALLOW_EMBEDDING=true/).waitFor();
+  assert.equal(await page.locator("#external-status").textContent(), "no incrustable");
+  assert.equal(await page.locator("#external-frame").isHidden(), true);
+  assert.equal(await page.locator("#external-help").getByRole("link", { name: /Abrir Grafana en otra pestaña/ }).getAttribute("href"), `${serviceOrigin()}/service`);
+});
+
+test("prometheus down shows the command to start it", async (t) => {
+  mock.observability = observabilityView({ url: serviceOrigin() });
+  t.after(() => { mock.observability = null; });
+  const page = await openPage(t);
+  await connect(page);
   await page.getByRole("button", { name: "Prometheus", exact: true }).click();
-  assert.equal(await page.locator("#external-url").inputValue(), "");
+  await page.locator("#external-help").getByText("docker compose --profile observability up -d").waitFor();
+  assert.equal(await page.locator("#external-status").textContent(), "sin conexión");
+  assert.equal(await page.locator("#external-frame").isHidden(), true);
+  // No URL configured on the server: same host as the UI, standard port.
+  assert.match(await page.locator("#external-base").textContent(), /^http:\/\/127\.0\.0\.1:9090 \(por defecto\)$/);
+});
+
+test("without a token the UI still points at the default address", async (t) => {
+  const page = await openPage(t);
+  await page.getByRole("button", { name: "Grafana", exact: true }).click();
+  await page.locator("#external-detail").getByText(/No se pudo comprobar el estado/).waitFor();
+  assert.equal(await page.locator("#external-status").textContent(), "sin comprobar");
+  assert.equal(await page.locator("#external-frame").getAttribute("src"), "http://127.0.0.1:3000/d/netwatch-overview?orgId=1&kiosk");
+});
+
+test("a browser URL override is validated, used and can be reset", async (t) => {
+  mock.observability = observabilityView({ url: null, status: "up" });
+  t.after(() => { mock.observability = null; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Grafana", exact: true }).click();
+  await page.locator("#external-settings summary").click();
+  for (const bad of [`${base}/`, `http://user:pass@localhost:${server.address().port}/`]) {
+    await page.locator("#external-url").fill(bad);
+    await page.getByRole("button", { name: "Usar esta URL" }).click();
+    await page.getByText(/otro origen, sin credenciales/).waitFor();
+  }
+  await page.locator("#external-url").fill(`${serviceOrigin()}/`);
+  await page.getByRole("button", { name: "Usar esta URL" }).click();
+  await page.frameLocator("#external-frame").getByText("Servicio de prueba /service").waitFor();
+  assert.match(await page.locator("#external-base").textContent(), /\(este navegador\)$/);
+  assert.match(await page.locator("#external-detail").textContent(), /este navegador usa otra/);
+  await page.reload();
+  await page.getByRole("button", { name: "Grafana", exact: true }).click();
+  assert.equal(await page.locator("#external-url").inputValue(), serviceOrigin());
+  // After the reload there is no token: default shortcuts, override still applied.
+  assert.equal(await page.locator("#external-frame").getAttribute("src"), `${serviceOrigin()}/d/netwatch-overview?orgId=1&kiosk`);
+  await page.getByRole("button", { name: "Restablecer" }).click();
+  assert.equal(await page.locator("#external-frame").getAttribute("src"), "http://127.0.0.1:3000/d/netwatch-overview?orgId=1&kiosk");
+});
+
+test("overview shows Grafana and Prometheus status with a shortcut", async (t) => {
+  mock.observability = observabilityView({ url: serviceOrigin() });
+  t.after(() => { mock.observability = null; });
+  const page = await openPage(t);
+  await connect(page);
+  const tiles = page.locator("#service-tiles .service-tile");
+  await tiles.first().getByText("operativo").waitFor();
+  assert.equal(await tiles.count(), 2);
+  await tiles.nth(1).getByText("sin conexión").waitFor();
+  await page.getByRole("button", { name: "Abrir Grafana" }).click();
+  assert.equal(await page.locator("#page-title").textContent(), "Grafana");
+  await page.frameLocator("#external-frame").getByText("Servicio de prueba /service").waitFor();
 });
 
 async function openTelegram(t) {

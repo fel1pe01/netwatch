@@ -23,8 +23,8 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 Abre `http://127.0.0.1:8080/` e introduce el token de la API. El panel muestra
 topología, inventario, checks, incidentes, tráfico y capacidad; permite ejecutar
 las operaciones disponibles, enviar mensajes personalizados y alertas de
-Alertmanager al canal de Telegram mediante el bot, e integrar Grafana y
-Prometheus en marcos.
+Alertmanager al canal de Telegram mediante el bot, y ver Grafana y Prometheus
+integrados (se cargan solos, con su estado; ver [docs/WEB.md](docs/WEB.md)).
 La interfaz arranca junto al servidor, sin otro proceso. Para probarla en local
 con los secretos de tu `.env`, ejecuta `./scripts/web_demo.sh` (detalles y
 demo paso a paso en [docs/WEB.md](docs/WEB.md)).
@@ -89,7 +89,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y calendarios semanales en UTC, alertas aplazadas persistentes, aviso de silencios olvidados; sin coincidencia por subred/etiqueta) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`); pérdida y jitter solo ad-hoc (`monitor ping --count`) | ⚠️ |
-| Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (cargados solo como JSON/YAML; no probados en un Grafana real) | ⚠️ |
+| Métricas de estado (incidentes, silencios, SNMP, SLO) y 2 dashboards de Grafana + reglas de Prometheus (dashboards vistos en Grafana 11.1.0 con datos reales el 2026-12-22; reglas no probadas en un Prometheus real) | ⚠️ |
+| Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
 | Backup/restore de SQLite con verificación + simulacro en CI (Prometheus/Grafana/Kafka a mano) | ⚠️ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | `/api/v1/vlans`, `/subnets`, `/gateways` | ⚠️ placeholders (devuelven `[]`) |

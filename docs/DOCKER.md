@@ -68,6 +68,8 @@ cp .env.example .env
 | `GRAFANA_PORT` | 3000 | Puerto Grafana |
 | `GRAFANA_ADMIN_USER` | admin | User Grafana |
 | `GRAFANA_ADMIN_PASSWORD` | admin | Pass Grafana |
+| `GRAFANA_ANONYMOUS_ENABLED` | true | Acceso anónimo de solo lectura (rol Viewer) para ver los dashboards en la interfaz sin login; `false` exige iniciar sesión (dentro del marco) |
+| `NETWATCH_GRAFANA_URL` / `NETWATCH_PROMETHEUS_URL` | vacío | URL que abre el navegador; vacío = mismo host que la interfaz, puertos 3000/9090. Defínelas si cambias `GRAFANA_PORT`/`PROMETHEUS_PORT` |
 | `ALERTMANAGER_PORT` | 9093 | Puerto Alertmanager |
 | `KAFKA_PORT` | 9092 | Puerto Kafka |
 | `KAFKA_UI_PORT` | 8081 | Puerto Kafka UI |
@@ -194,6 +196,7 @@ docker compose config -q
 | `ping: socket: Operation not permitted` | Falta `CAP_NET_RAW` | Añadir `cap_add: [NET_RAW]` en compose |
 | `netwatch.sqlite: database is locked` | Múltiples instancias mismo vol | Usar un solo replica; WAL mode ayuda pero no elimina |
 | `Connection refused` a prometheus/grafana | Servicio no levantado | `docker compose ps` ver salud; `depends_on` no garantiza readiness |
+| Grafana en blanco dentro de la interfaz (`no incrustable`) | Contenedor creado antes de `GF_SECURITY_ALLOW_EMBEDDING=true` | `docker compose --profile observability up -d grafana` |
 | Config no recargada | No hot-reload | Reiniciar contenedor: `docker compose restart netwatch` |
 | Telegram no envía | Vars no inyectadas | Verificar `.env` y `compose.yaml` lines 24-25 |
 
@@ -203,10 +206,10 @@ docker compose config -q
 
 | Check | Estado |
 |-------|--------|
-| `docker compose config -q` | ❌ no verificado |
-| `docker compose build netwatch` | ❌ no verificado |
-| `docker compose --profile core up -d` | ❌ no verificado |
-| Healthcheck `/health` en contenedor | ❌ no verificado |
-| ICMP con `cap_add: NET_RAW` | ❌ no verificado |
-| Persistencia SQLite en volumen | ❌ no verificado |
-| Stack `full` (prometheus+grafana+alertmanager) | ❌ no verificado |
+| `docker compose config -q` | ✅ 2026-12-22 (solo avisa de que `version` está obsoleto) |
+| `docker compose build netwatch` | ✅ 2026-12-22 |
+| `docker compose --profile core up -d` | ✅ 2026-12-22 (`healthy`, sobre un volumen anterior: aplicó las migraciones pendientes y conservó los datos) |
+| Healthcheck `/health` en contenedor | ✅ 2026-12-22 |
+| ICMP con `cap_add: NET_RAW` | ❌ no verificado (con `config.example.yaml` el check a `127.0.0.1` lo bloquea la política SSRF) |
+| Persistencia SQLite en volumen | ✅ 2026-12-22 (14/14 migraciones; dispositivos desde 2026-10-21 conservados) |
+| Prometheus + Grafana + Alertmanager (`observability`) | ✅ 2026-12-22: targets netwatch/grafana/alertmanager `up`; dashboards con datos e integrados en la interfaz web. Kafka (`messaging`) no verificado |

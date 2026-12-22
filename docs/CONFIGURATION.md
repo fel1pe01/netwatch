@@ -508,6 +508,29 @@ slo:
 
 The whole section is optional (older config files keep working); invalid values make the server refuse to start. When the 1h **and** 6h burn rates are both `>= 14.4` a critical `ThresholdBreached` event is emitted (`>= 6`: warning); when they drop back, `ThresholdRecovered` resolves the incident. Dedup key: `slo_burn:<entity_id>:<protocol|any>`. Windows without observations neither fire nor recover. Active silences suppress the incident and their time is excluded from the maths.
 
+### Observability Links (Grafana / Prometheus)
+
+Optional. Tells the web UI where Grafana and Prometheus are ([WEB.md](WEB.md)).
+
+```yaml
+observability:
+  grafana:
+    url: ""            # browser URL; "" = same host as the UI, port 3000
+    internal_url: ""   # health probe from Netwatch; "" = url, else http://127.0.0.1:3000
+  prometheus:
+    url: ""            # "" = same host as the UI, port 9090
+    internal_url: ""   # "" = url, else http://127.0.0.1:9090
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `<service>.url` | string | `""` | URL the **browser** opens (`http`/`https`, optional sub-path; no credentials, query or fragment) |
+| `<service>.internal_url` | string | `""` | URL **Netwatch** probes (`/api/health`, `/-/healthy`). In Docker Compose: `http://grafana:3000`, `http://prometheus:9090` |
+
+An invalid URL stops startup (`observability.grafana.url: ...`). Overrides:
+`NETWATCH_GRAFANA_URL`, `NETWATCH_GRAFANA_INTERNAL_URL`,
+`NETWATCH_PROMETHEUS_URL`, `NETWATCH_PROMETHEUS_INTERNAL_URL`.
+
 ### Authentication Configuration
 
 ```yaml
@@ -633,6 +656,10 @@ The following environment variables override configuration file values:
 | `NETWATCH_STORAGE_PATH` | `storage.path` | SQLite database path |
 | `NETWATCH_LOG_LEVEL` | `logging.level` | Log level |
 | `NETWATCH_LISTEN` | `agent.listen` | HTTP bind address |
+| `NETWATCH_GRAFANA_URL` | `observability.grafana.url` | Grafana URL for the browser |
+| `NETWATCH_GRAFANA_INTERNAL_URL` | `observability.grafana.internal_url` | Grafana URL for health probes |
+| `NETWATCH_PROMETHEUS_URL` | `observability.prometheus.url` | Prometheus URL for the browser |
+| `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
 
 These are applied after YAML parsing, so they take precedence over file values.
 

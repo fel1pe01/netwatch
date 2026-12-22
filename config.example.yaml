@@ -270,6 +270,20 @@ ssrf:
   allowed_ports: []
   blocked_ports: []
 
+# Grafana / Prometheus in the web UI (docs/WEB.md). url: what the browser opens
+# ("" = same host as the UI, ports 3000 / 9090). internal_url: what Netwatch
+# probes for health ("" = url, else 127.0.0.1); compose.yaml sets
+# http://grafana:3000 and http://prometheus:9090. Overrides:
+# NETWATCH_GRAFANA_URL, NETWATCH_GRAFANA_INTERNAL_URL, NETWATCH_PROMETHEUS_URL,
+# NETWATCH_PROMETHEUS_INTERNAL_URL.
+observability:
+  grafana:
+    url: ""
+    internal_url: ""
+  prometheus:
+    url: ""
+    internal_url: ""
+
 # Rate limiting configuration
 rate_limit:
   enabled: true

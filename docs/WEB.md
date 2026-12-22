@@ -186,34 +186,83 @@ no inventario implementado.
 
 ## Grafana y Prometheus integrados
 
-En cada categoría introduce la URL completa accesible **desde el navegador** y
-pulsa **Mostrar**; también hay un enlace para abrirla aparte. Por ejemplo, con
-los puertos predeterminados de Compose en la misma máquina:
+Las páginas **Grafana** y **Prometheus** del menú cargan el servicio sin
+escribir ninguna URL:
 
-- Grafana: `http://localhost:3000/`
-- Prometheus: `http://localhost:9090/`
+- **Grafana** abre el dashboard *Netwatch Overview* en modo kiosko, con accesos
+  directos a *Incidentes y operaciones* (`netwatch-operations`), la lista de
+  dashboards y *Explorar*.
+- **Prometheus** abre *Consultas* (`/graph`), con accesos a *Alertas*,
+  *Targets* y *Reglas*.
+- El **Resumen** muestra una tarjeta con el estado de cada servicio y un botón
+  para abrirlo; en el menú lateral un punto verde, ámbar o rojo indica su
+  estado.
 
-Los servicios deben estar arrancados (por ejemplo, con el perfil `full` de
-Compose). No se incluyen credenciales en las URL ni se comparte el token de
-Netwatch. Cada servicio conserva su propia sesión y sus controles de acceso.
-Las URL se mantienen solo durante la vida de la página. El navegador puede
-bloquear HTTP dentro de una página HTTPS, cookies de terceros o marcos
-prohibidos por `X-Frame-Options`/CSP. En estos casos, usa el enlace externo o
-configura el servicio y el navegador de manera apropiada.
+### De dónde sale la dirección
 
-Grafana bloquea la incrustación por defecto: para habilitarla explícitamente,
-configura `GF_SECURITY_ALLOW_EMBEDDING=true` en su despliegue y reinícialo.
-Esto cambia su protección contra clickjacking; limita las redes y los orígenes
-permitidos mediante tu proxy y mantén la autenticación. La sesión de Grafana
-puede requerir ajustes de cookies según los dominios y el navegador; no actives
-acceso anónimo solo para que funcione el marco. Prometheus tampoco obtiene
-autenticación de Netwatch: protégelo mediante un proxy o una red restringida y
-comprueba sus cabeceras de seguridad. Las URL deben ser de un origen distinto
-al de Netwatch; la interfaz rechaza credenciales en la URL.
+1. `observability.<servicio>.url` en la config, o las variables
+   `NETWATCH_GRAFANA_URL` / `NETWATCH_PROMETHEUS_URL` (dirección vista **por el
+   navegador**).
+2. Si no hay ninguna: el mismo host desde el que abres Netwatch con el puerto
+   estándar, `http://<host>:3000` (Grafana) y `http://<host>:9090`
+   (Prometheus). Con Compose en la misma máquina funciona sin configurar nada.
+3. En **Dirección del servicio** (abajo, en cada página) se puede fijar otra
+   solo para ese navegador (`localStorage`); **Restablecer** la quita. Si hay
+   una guardada, el panel aparece abierto.
 
-Si un panel no carga, comprueba el servicio directamente, su URL y puerto, las
-cabeceras del proxy, la sesión y la consola del navegador. La interfaz no puede
-detectar de forma fiable por qué un navegador bloquea un iframe.
+Cambia la URL solo si publicas los servicios en otros puertos
+(`GRAFANA_PORT`/`PROMETHEUS_PORT`), en otro host o tras un proxy (se admite
+subruta, por ejemplo `https://ops.example.com/grafana`). Se rechazan URL con
+credenciales, consulta o fragmento, y las del mismo origen que Netwatch.
+
+### Comprobación de estado
+
+`GET /api/v1/observability` ([API.md](API.md)) hace que Netwatch compruebe cada
+servicio (`/api/health` en Grafana, `/-/healthy` en Prometheus; 2 s de
+espera, sin redirecciones) y si su respuesta prohíbe mostrarse en un marco
+(`X-Frame-Options: deny|sameorigin` o `frame-ancestors 'none'|'self'`). La
+comprobación usa `internal_url` (la dirección alcanzable **desde Netwatch**:
+dentro de Compose `http://grafana:3000` y `http://prometheus:9090`, que
+`compose.yaml` ya define), luego `url` y, si no hay, `http://127.0.0.1:<puerto>`.
+
+| Estado | Qué muestra la página |
+|--------|-----------------------|
+| `operativo` | El servicio dentro del marco |
+| `no incrustable` | Cómo habilitarlo y un enlace para abrirlo en otra pestaña (sin marco en blanco) |
+| `sin conexión` / `con errores` | El motivo y `docker compose --profile observability up -d`, con **Reintentar** |
+| `sin comprobar` | Sin token o sin permiso: se intenta cargar igualmente con la dirección por defecto |
+
+El estado se refresca con **Actualizar** y cada 15 s si está activado, sin
+recargar el marco. **Recargar** vuelve a cargar la página del servicio.
+
+### Grafana: incrustación y acceso
+
+`compose.yaml` configura Grafana con `GF_SECURITY_ALLOW_EMBEDDING=true` (sin
+ella Grafana responde `X-Frame-Options: deny` y el navegador deja el marco en
+blanco) y acceso anónimo de solo lectura (`GF_AUTH_ANONYMOUS_ENABLED`, rol
+`Viewer`) para ver los dashboards sin iniciar sesión. Ese acceso no expone
+más que Prometheus, que en la misma pila publica las mismas métricas sin
+autenticación. Para exigir login, define `GRAFANA_ANONYMOUS_ENABLED=false`
+en `.env` y recrea Grafana (`docker compose --profile observability up -d
+grafana`): el formulario aparece dentro del marco y la sesión funciona mientras
+Netwatch y Grafana compartan sitio (mismo host, distinto puerto; por ejemplo
+ambos en `localhost`, no uno en `localhost` y otro en `127.0.0.1`).
+
+Permitir la incrustación quita a Grafana su protección contra clickjacking:
+fuera de una red de confianza, publica Grafana y Prometheus tras un proxy con
+autenticación y limita los orígenes. Netwatch no les pasa su token ni
+credenciales.
+
+### Si no carga
+
+- `sin conexión`: el servicio no está arrancado o `internal_url` no es la
+  dirección correcta desde Netwatch (en Docker, `127.0.0.1` es el propio
+  contenedor).
+- `operativo` pero el marco muestra un error del navegador: Netwatch llega al
+  servicio, pero tu navegador no con esa dirección. Ajusta `url` (o la
+  dirección de este navegador) y prueba **Abrir en otra pestaña**.
+- Página HTTPS con servicio HTTP: el navegador lo bloquea; publica el servicio
+  por HTTPS.
 
 ## Pruebas de la interfaz
 
@@ -228,10 +277,12 @@ npm run test:web
 Las pruebas abren Chromium en modo headless contra un servidor local con
 respuestas de API simuladas: comprueban autenticación, gráficas, topología,
 navegación por URL, formato/paginación/filtro de tablas, consultas,
-operaciones, marcos y la página de Telegram (escape del texto plano, vista
+operaciones, Grafana/Prometheus (carga sin escribir URL, estados no incrustable y sin conexión, dirección por navegador, tarjetas del resumen) y la página de Telegram (escape del texto plano, vista
 previa HTML segura, confirmación, alertas en formato Alertmanager, reenvío de
 recibidas, errores y estado no configurado). Los endpoints reales de Telegram
-se prueban en Rust en `tests/telegram_api_tests.rs` contra una Bot API simulada. No sustituyen una prueba de integración con
-una instancia real de Netwatch ni comprueban una instalación real de Grafana o
-Prometheus. En Linux puede ser necesario instalar las dependencias de Chromium
+se prueban en Rust en `tests/telegram_api_tests.rs` contra una Bot API simulada, y
+`/api/v1/observability` en `tests/observability_api_tests.rs` contra un Grafana y
+un Prometheus simulados. No sustituyen una prueba con instancias reales; la
+integración con Grafana 11.1.0 y Prometheus 2.53.0 de `compose.yaml` se comprobó
+a mano el 2026-12-22 (ver [DOCKER.md](DOCKER.md)). En Linux puede ser necesario instalar las dependencias de Chromium
 con `npx playwright install-deps chromium`.

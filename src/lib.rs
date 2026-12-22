@@ -40,6 +40,8 @@ pub mod monitoring;
 pub mod monitoring_jobs;
 #[path = "notifications.rs"]
 pub mod notifications;
+#[path = "observability.rs"]
+pub mod observability;
 #[path = "rate_limit.rs"]
 pub mod rate_limit;
 #[path = "root_cause.rs"]

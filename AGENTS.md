@@ -57,6 +57,7 @@ src/
   anomaly.rs           # Spike/drift/pattern-break detection, baselines
   alerts.rs            # AlertEngine: 6 rule types, cooldown, dedup
   notifications.rs     # TelegramNotifier (rate limited, retry/backoff)
+  observability.rs     # Grafana/Prometheus links for the web UI: URLs, health + frame probes
   ssrf.rs              # SSRF protection (CIDR/hostname allow/block lists)
   rate_limit.rs        # IP-based rate limiter (dashmap)
   auth.rs              # Token auth (optional), public paths
@@ -191,6 +192,7 @@ Key sections:
 - **`.env` is auto-loaded** (`dotenvy`, from the working directory or a parent) at startup; variables already set in the process environment win.
 - **`${VAR}` is expanded in the whole YAML text, comments included**: a commented `"${X}"` without default makes startup fail if `X` is unset.
 - **Migrations are embedded** (`storage::MIGRATOR` = `sqlx::migrate!`, `build.rs` reruns on `migrations/` changes): the binary works from any directory; a stale `/data/migrations` in an old Docker volume is ignored.
+- **Grafana in the web UI needs `GF_SECURITY_ALLOW_EMBEDDING=true`** (set in `compose.yaml`); a Grafana container created before that keeps `X-Frame-Options: deny` until recreated.
 - **Default bind is 0.0.0.0:8080** — binds to all interfaces; change to 127.0.0.1 in production or use firewall.
 
 ---

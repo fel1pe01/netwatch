@@ -41,6 +41,16 @@ python3 -m unittest discover -s tests -p '*_test.py' -v
 `scripts/check.sh` runs them as `script-test` and CI runs the same command
 after the release build.
 
+### Grafana / Prometheus integration tests
+
+`tests/observability_api_tests.rs` runs `/api/v1/observability` against local
+mocks of Grafana (with and without `X-Frame-Options: deny`) and Prometheus
+(healthy, 503, unreachable) and checks auth, that the probed address is not
+leaked, that the Grafana shortcuts point at provisioned dashboard `uid`s and
+that `compose.yaml` enables embedding and the internal URLs. URL validation and
+frame-header parsing are unit tests in `src/observability.rs`. The browser side
+is in `tests/web_ui.test.cjs`.
+
 ### Telegram and Alertmanager tests
 
 `tests/telegram_api_tests.rs` starts a local mock of the Telegram Bot API and
