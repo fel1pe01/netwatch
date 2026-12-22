@@ -100,3 +100,12 @@ pub static NETWATCH_SCHEDULER_ERRORS_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     )
     .expect("failed to create counter")
 });
+
+pub static NETWATCH_SCHEDULER_SKIPPED_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        "netwatch_scheduler_skipped_total",
+        "Ticks skipped because the previous run of the same job had not finished",
+        &["job"]
+    )
+    .expect("failed to create counter")
+});
