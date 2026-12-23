@@ -18,6 +18,7 @@
 //! left resolution to reqwest and never checked the addresses (`http://127.0.0.1/`
 //! passed a policy that blocks loopback).
 
+use crate::monitoring::connect::{self, Failure};
 use crate::monitoring::{trust, CheckPhases, HealthCheckResult};
 use crate::ssrf::SsrfPolicy;
 use chrono::Utc;
@@ -26,15 +27,11 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::time::timeout_at;
-use tokio_rustls::TlsConnector;
-use url::{Host, Url};
+use url::Url;
 
 /// Most of the body that is read; `expected_body` is searched in this prefix.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -82,20 +79,6 @@ pub struct HttpPhaseTimings {
     pub redirects: u32,
     /// Status of the last response received.
     pub status: Option<u16>,
-}
-
-fn add(slot: &mut Option<f64>, elapsed: Duration) {
-    *slot = Some(slot.unwrap_or(0.0) + elapsed.as_secs_f64() * 1000.0);
-}
-
-#[derive(Debug)]
-enum Failure {
-    /// Refused by the SSRF policy before anything was sent.
-    Ssrf(String),
-    /// A phase failed: phase name and cause.
-    Phase(&'static str, String),
-    /// The check timeout expired during this phase.
-    Timeout(&'static str),
 }
 
 /// Validates the custom headers of a check: valid names and values, at most
@@ -191,17 +174,10 @@ fn result_of(
             };
             (status_ok && body_ok, error, "http_probe")
         }
-        Err(Failure::Ssrf(e)) => (
-            false,
-            Some(format!("SSRF validation failed: {e}")),
-            "ssrf_validation",
-        ),
-        Err(Failure::Phase(phase, e)) => (false, Some(format!("{phase}: {e}")), "http_probe"),
-        Err(Failure::Timeout(phase)) => (
-            false,
-            Some(format!("timeout after {} ms ({phase})", check.timeout_ms)),
-            "http_probe",
-        ),
+        Err(failure) => {
+            let (error, evidence) = failure.describe(check.timeout_ms, "http_probe");
+            (false, Some(error), evidence)
+        }
     };
     HealthCheckResult {
         target: check.url.clone(),
@@ -311,67 +287,12 @@ async fn send(
     };
     let host = url
         .host()
+        .map(|h| h.to_owned())
         .ok_or_else(|| Failure::Ssrf("no host in the URL".to_string()))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| Failure::Ssrf("no port for the URL".to_string()))?;
-    let host_name = match &host {
-        Host::Domain(name) => name.to_string(),
-        Host::Ipv4(ip) => ip.to_string(),
-        Host::Ipv6(ip) => ip.to_string(),
-    };
-    if !policy.is_hostname_allowed(&host_name) {
-        return Err(Failure::Ssrf(format!(
-            "hostname '{host_name}' not allowed by SSRF policy"
-        )));
-    }
-    if !policy.is_port_allowed(port) {
-        return Err(Failure::Ssrf(format!(
-            "port {port} not allowed by SSRF policy"
-        )));
-    }
-
-    let resolved: Vec<SocketAddr> = match &host {
-        Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
-        Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
-        Host::Domain(name) => resolve(policy, name, port, deadline, timings).await?,
-    };
-    let allowed: Vec<SocketAddr> = resolved
-        .iter()
-        .copied()
-        .filter(|a| policy.is_ip_allowed(a.ip()) && policy.is_port_allowed(a.port()))
-        .collect();
-    if allowed.is_empty() {
-        let list = resolved
-            .iter()
-            .map(|a| a.ip().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Failure::Ssrf(format!(
-            "no address of '{host_name}' is allowed by SSRF policy (resolved: {list})"
-        )));
-    }
-
-    let started = Instant::now();
-    let mut stream = None;
-    let mut last_error = String::new();
-    for addr in &allowed {
-        match timeout_at(deadline, TcpStream::connect(addr)).await {
-            Err(_) => {
-                add(&mut timings.phases.connect_ms, started.elapsed());
-                return Err(Failure::Timeout("connect"));
-            }
-            Ok(Ok(s)) => {
-                stream = Some(s);
-                break;
-            }
-            Ok(Err(e)) => last_error = format!("{addr}: {e}"),
-        }
-    }
-    add(&mut timings.phases.connect_ms, started.elapsed());
-    let stream = stream.ok_or(Failure::Phase("connect", last_error))?;
-    let _ = stream.set_nodelay(true);
-
+    let stream = connect::open(policy, &host, port, deadline, &mut timings.phases).await?;
     if !https {
         return exchange(stream, url, headers, deadline, timings).await;
     }
@@ -383,51 +304,8 @@ async fn send(
             config
         }
     };
-    let server_name = match host {
-        Host::Domain(name) => ServerName::try_from(name.to_string())
-            .map_err(|e| Failure::Phase("tls", format!("invalid server name {name}: {e}")))?,
-        Host::Ipv4(ip) => ServerName::IpAddress(IpAddr::V4(ip).into()),
-        Host::Ipv6(ip) => ServerName::IpAddress(IpAddr::V6(ip).into()),
-    };
-    let started = Instant::now();
-    let handshake = timeout_at(
-        deadline,
-        TlsConnector::from(config).connect(server_name, stream),
-    )
-    .await;
-    add(&mut timings.phases.tls_ms, started.elapsed());
-    let stream = match handshake {
-        Err(_) => return Err(Failure::Timeout("tls handshake")),
-        Ok(Err(e)) => return Err(Failure::Phase("tls", e.to_string())),
-        Ok(Ok(stream)) => stream,
-    };
+    let stream = connect::handshake(stream, config, &host, deadline, &mut timings.phases).await?;
     exchange(stream, url, headers, deadline, timings).await
-}
-
-async fn resolve(
-    policy: &SsrfPolicy,
-    name: &str,
-    port: u16,
-    deadline: tokio::time::Instant,
-    timings: &mut HttpPhaseTimings,
-) -> Result<Vec<SocketAddr>, Failure> {
-    let dns_timeout = Duration::from_millis(policy.config().dns_timeout_ms.max(1));
-    let dns_deadline = deadline.min(tokio::time::Instant::now() + dns_timeout);
-    let started = Instant::now();
-    let answer = timeout_at(dns_deadline, tokio::net::lookup_host((name, port))).await;
-    add(&mut timings.phases.dns_ms, started.elapsed());
-    match answer {
-        Err(_) if dns_deadline < deadline => Err(Failure::Phase(
-            "dns",
-            format!(
-                "no answer for {name} within {} ms (ssrf.dns_timeout_ms)",
-                dns_timeout.as_millis()
-            ),
-        )),
-        Err(_) => Err(Failure::Timeout("dns")),
-        Ok(Err(e)) => Err(Failure::Phase("dns", format!("{name}: {e}"))),
-        Ok(Ok(addrs)) => Ok(addrs.collect()),
-    }
 }
 
 /// Sends the request over an established connection and waits for the response
@@ -452,7 +330,7 @@ where
     });
     let started = Instant::now();
     let response = timeout_at(deadline, sender.send_request(request)).await;
-    add(&mut timings.phases.ttfb_ms, started.elapsed());
+    connect::add(&mut timings.phases.ttfb_ms, started.elapsed());
     match response {
         Err(_) => Err(Failure::Timeout("waiting for the response")),
         Ok(Err(e)) => Err(Failure::Phase("http", e.to_string())),

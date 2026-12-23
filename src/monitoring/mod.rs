@@ -1,3 +1,4 @@
+pub(crate) mod connect;
 pub mod dns;
 pub mod http;
 pub mod icmp;
@@ -57,4 +58,4 @@ pub use metrics::{
     SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
 };
 pub use tcp::check_tcp;
-pub use tls::{check_tls, check_tls_full};
+pub use tls::{run_tls_check, TlsCheck};

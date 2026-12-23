@@ -355,33 +355,6 @@ impl SsrfPolicy {
         Ok(valid_addrs)
     }
 
-    /// Validate a redirect target (for HTTP redirect following)
-    pub fn validate_redirect(&self, url: &url::Url) -> Result<()> {
-        if !self.config.enabled {
-            return Ok(());
-        }
-
-        let hostname = url
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("No hostname in redirect URL"))?;
-
-        let port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-
-        // Check hostname
-        if !self.is_hostname_allowed(hostname) {
-            anyhow::bail!("Redirect hostname {} not allowed", hostname);
-        }
-
-        // We can't resolve here synchronously, but we can check port
-        if !self.is_port_allowed(port) {
-            anyhow::bail!("Redirect port {} not allowed", port);
-        }
-
-        Ok(())
-    }
-
     /// Get the configuration
     pub fn config(&self) -> &SsrfConfig {
         &self.config

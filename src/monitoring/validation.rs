@@ -89,74 +89,6 @@ impl ValidatedTarget {
     }
 }
 
-/// Validate an HTTP/HTTPS URL for synthetic checks
-pub fn validate_http_url(policy: &SsrfPolicy, url: &str) -> Result<ValidatedTarget> {
-    use url::Url;
-
-    let parsed = Url::parse(url).context("Invalid URL")?;
-
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        anyhow::bail!("Only HTTP and HTTPS URLs are allowed");
-    }
-
-    let hostname = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("No hostname in URL"))?;
-
-    let port = parsed
-        .port()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-
-    // For now, we validate synchronously; async resolution happens at check time
-    if !policy.is_hostname_allowed(hostname) {
-        anyhow::bail!("Hostname '{}' not allowed by SSRF policy", hostname);
-    }
-
-    if !policy.is_port_allowed(port) {
-        anyhow::bail!("Port {} not allowed by SSRF policy", port);
-    }
-
-    Ok(ValidatedTarget {
-        hostname: hostname.to_string(),
-        port,
-        resolved_ips: vec![], // Will be resolved at check time
-    })
-}
-
-/// Validate a redirect URL during HTTP follow
-pub fn validate_redirect_url(policy: &SsrfPolicy, url: &str) -> Result<()> {
-    use url::Url;
-
-    let parsed = Url::parse(url).context("Invalid redirect URL")?;
-
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        anyhow::bail!("Redirect to non-HTTP(S) scheme: {}", scheme);
-    }
-
-    let hostname = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("No hostname in redirect URL"))?;
-
-    let port = parsed
-        .port()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-
-    if !policy.is_hostname_allowed(hostname) {
-        anyhow::bail!(
-            "Redirect hostname '{}' not allowed by SSRF policy",
-            hostname
-        );
-    }
-
-    if !policy.is_port_allowed(port) {
-        anyhow::bail!("Redirect port {} not allowed by SSRF policy", port);
-    }
-
-    Ok(())
-}
-
 /// Create a HealthCheckResult for a validation error
 pub fn validation_error_result(
     target: &str,
@@ -209,48 +141,5 @@ mod tests {
         assert_eq!(target.hostname, "127.0.0.1");
         assert_eq!(target.port, 8080);
         assert_eq!(target.resolved_ips.len(), 1);
-    }
-
-    #[test]
-    fn test_validate_http_url() {
-        let config = SsrfConfig {
-            allowed_hostnames: vec!["example.com".to_string()],
-            allowed_ports: vec![80, 443, 8443],
-            ..Default::default()
-        };
-        let policy = SsrfPolicy::new(config).unwrap();
-
-        let target = validate_http_url(&policy, "http://example.com").unwrap();
-        assert_eq!(target.hostname, "example.com");
-        assert_eq!(target.port, 80);
-
-        let target = validate_http_url(&policy, "https://example.com:8443").unwrap();
-        assert_eq!(target.hostname, "example.com");
-        assert_eq!(target.port, 8443);
-    }
-
-    #[test]
-    fn test_validate_http_url_rejected() {
-        let config = SsrfConfig {
-            allowed_hostnames: vec!["example.com".to_string()],
-            ..Default::default()
-        };
-        let policy = SsrfPolicy::new(config).unwrap();
-
-        let result = validate_http_url(&policy, "http://evil.com");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_validate_redirect_url() {
-        let config = SsrfConfig {
-            allowed_hostnames: vec!["example.com".to_string()],
-            ..Default::default()
-        };
-        let policy = SsrfPolicy::new(config).unwrap();
-
-        assert!(validate_redirect_url(&policy, "http://example.com/path").is_ok());
-        assert!(validate_redirect_url(&policy, "https://example.com/path").is_ok());
-        assert!(validate_redirect_url(&policy, "http://evil.com/path").is_err());
     }
 }

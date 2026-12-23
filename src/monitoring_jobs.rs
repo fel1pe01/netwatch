@@ -113,13 +113,6 @@ pub async fn register_monitoring_jobs(
                                 let (res, timings) =
                                     crate::monitoring::run_http_check(&policy, &http_check).await;
                                 let proto = res.protocol.clone();
-                                for (phase, ms) in timings.phases.labelled() {
-                                    if let Some(ms) = ms {
-                                        SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
-                                            .with_label_values(&[proto.as_str(), phase])
-                                            .observe(ms / 1000.0);
-                                    }
-                                }
                                 if !timings.phases.is_empty() {
                                     phases = Some(timings.phases);
                                 }
@@ -162,27 +155,19 @@ pub async fn register_monitoring_jobs(
                                 (res, "tcp".to_string(), None)
                             }
                             SyntheticCheckType::Tls => {
-                                let port = check.port.unwrap_or(443);
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let check_expiry_days = check.check_expiry_days;
-                                let verify_hostname = check.verify_hostname.unwrap_or(true);
-                                let res = crate::monitoring::tls::check_tls_with_ssrf(
-                                    &policy,
-                                    &check.target,
-                                    port,
-                                    timeout,
-                                    check_expiry_days,
-                                    verify_hostname,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    validation_error_result(
-                                        &format!("{}:{}", check.target, port),
-                                        "tls",
-                                        timeout,
-                                        e,
-                                    )
-                                });
+                                let tls_check = crate::monitoring::TlsCheck {
+                                    host: check.target.clone(),
+                                    port: check.port.unwrap_or(443),
+                                    timeout_ms: check.timeout_ms.unwrap_or(5000),
+                                    check_expiry_days: check.check_expiry_days,
+                                    verify_hostname: check.verify_hostname.unwrap_or(true),
+                                    ca_file: check.ca_file.clone(),
+                                };
+                                let (res, measured) =
+                                    crate::monitoring::run_tls_check(&policy, &tls_check).await;
+                                if !measured.is_empty() {
+                                    phases = Some(measured);
+                                }
                                 (res, "tls".to_string(), None)
                             }
                             SyntheticCheckType::Icmp => {
@@ -198,6 +183,13 @@ pub async fn register_monitoring_jobs(
                         };
 
                         // Record synthetic check metrics
+                        for (phase, ms) in phases.map(|p| p.labelled()).into_iter().flatten() {
+                            if let Some(ms) = ms {
+                                SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
+                                    .with_label_values(&[proto.as_str(), phase])
+                                    .observe(ms / 1000.0);
+                            }
+                        }
                         let result_label = if res.success { "success" } else { "failure" };
                         SYNTHETIC_CHECK_TOTAL
                             .with_label_values(&[&proto, result_label])

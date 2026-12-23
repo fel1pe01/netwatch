@@ -1,231 +1,232 @@
-use crate::monitoring::trust;
-use crate::monitoring::validation::ValidatedTarget;
-use crate::monitoring::HealthCheckResult;
+//! TLS synthetic checks: handshake with certificate verification and days left before
+//! the certificate expires.
+//!
+//! rustls verifies the chain and the name (wildcards and IP addresses included) during
+//! the handshake. Until 2026-12-23 the check also compared the name with the DNS SANs
+//! by exact string match, so a wildcard certificate (`*.example.com`) or an IP target
+//! failed with `hostname verification failed` although the handshake had verified it,
+//! and `verify_hostname: false` changed nothing because rustls still checked the name.
+//! Now `verify_hostname: false` keeps the chain and expiry verification and accepts a
+//! certificate issued for another name.
+
+use crate::monitoring::connect::{self, Failure};
+use crate::monitoring::{trust, CheckPhases, HealthCheckResult};
 use crate::ssrf::SsrfPolicy;
-use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rustls::pki_types::ServerName;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use std::sync::Arc;
-use std::time::{Duration as StdDuration, Instant};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
+use std::time::{Duration, Instant};
 
-/// TLS certificate health check
-pub async fn check_tls(
-    hostname: &str,
-    port: u16,
-    timeout_ms: u64,
-    check_expiry_days: Option<u64>,
-    verify_hostname: bool,
-) -> Result<HealthCheckResult> {
-    let timeout_duration = StdDuration::from_millis(timeout_ms);
-    let start = Instant::now();
-    let now = Utc::now();
+/// One TLS check.
+#[derive(Debug, Clone, Default)]
+pub struct TlsCheck {
+    pub host: String,
+    pub port: u16,
+    pub timeout_ms: u64,
+    /// Fail when the certificate expires in fewer days than this.
+    pub check_expiry_days: Option<u64>,
+    /// Verify that the certificate names `host` (default true).
+    pub verify_hostname: bool,
+    /// CA certificates (PEM) trusted on top of the system store.
+    pub ca_file: Option<String>,
+}
 
-    let addr = format!("{}:{}", hostname, port);
-    let server_name = ServerName::try_from(hostname)?.to_owned();
+/// Chain and validity are verified as usual; a certificate for another name is accepted.
+#[derive(Debug)]
+struct AnyName(Arc<WebPkiServerVerifier>);
 
-    let root_store = trust::root_store(None)?;
-
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
-    let connector = TlsConnector::from(Arc::new(config));
-
-    let tcp_stream = timeout(timeout_duration, TcpStream::connect(&addr)).await??;
-    let tls_stream =
-        timeout(timeout_duration, connector.connect(server_name, tcp_stream)).await??;
-
-    let (_, connection) = tls_stream.get_ref();
-    let peer_certs_opt = connection.peer_certificates();
-
-    let latency_ms = start.elapsed().as_millis();
-
-    let (success, error, _cert_info) = if let Some(peer_certs) = peer_certs_opt {
-        if let Some(cert) = peer_certs.first() {
-            let x509 = x509_parser::parse_x509_certificate(cert.as_ref())?.1;
-
-            let not_after = DateTime::from_timestamp(x509.validity().not_after.timestamp(), 0)
-                .unwrap_or(Utc::now());
-            let days_until_expiry = (not_after - Utc::now()).num_days();
-
-            let expiry_ok = check_expiry_days.is_none_or(|days| days_until_expiry >= days as i64);
-
-            let hostname_ok = if verify_hostname {
-                match x509.subject_alternative_name() {
-                    Ok(Some(san)) => san.value.general_names.iter().any(|name| {
-                        matches!(name, x509_parser::extensions::GeneralName::DNSName(dns) if **dns == *hostname)
-                    }),
-                    Ok(None) => false,
-                    Err(_) => false,
-                }
-            } else {
-                true
-            };
-
-            let overall_success = expiry_ok && hostname_ok;
-
-            let error_msg = if !expiry_ok {
-                Some(format!("certificate expires in {} days", days_until_expiry))
-            } else if !hostname_ok {
-                Some("hostname verification failed".to_string())
-            } else {
-                None
-            };
-
-            let cert_info = Some(serde_json::json!({
-                "subject": x509.subject().to_string(),
-                "issuer": x509.issuer().to_string(),
-                "not_before": x509.validity().not_before.to_string(),
-                "not_after": x509.validity().not_after.to_string(),
-                "days_until_expiry": days_until_expiry,
-                "serial_number": x509.serial.to_string(),
-                "signature_algorithm": x509.signature_algorithm.oid().to_string(),
-            }));
-
-            (overall_success, error_msg, cert_info)
-        } else {
-            (
-                false,
-                Some("no peer certificate in chain".to_string()),
-                None,
-            )
+impl ServerCertVerifier for AnyName {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        // webpki checks the chain first and the name last: a name error means the
+        // chain was valid.
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        {
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            other => other,
         }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+fn verifier(
+    ca_file: Option<&str>,
+    verify_hostname: bool,
+) -> anyhow::Result<Arc<dyn ServerCertVerifier>> {
+    let webpki = WebPkiServerVerifier::builder(trust::root_store(ca_file)?).build()?;
+    Ok(if verify_hostname {
+        webpki
     } else {
-        (false, Some("no peer certificate".to_string()), None)
-    };
-
-    let latency = if success { Some(latency_ms) } else { None };
-
-    Ok(HealthCheckResult {
-        target: format!("{}:{}", hostname, port),
-        protocol: "tls".to_string(),
-        timestamp: now,
-        success,
-        latency_ms: latency,
-        error,
-        observed_at: now,
-        timeout_ms,
-        evidence: "tls_probe".to_string(),
+        Arc::new(AnyName(webpki))
     })
 }
 
-/// TLS check with certificate chain validation
-pub async fn check_tls_full(
-    hostname: &str,
-    port: u16,
-    timeout_ms: u64,
-) -> Result<HealthCheckResult> {
-    check_tls(hostname, port, timeout_ms, Some(30), true).await
+fn client_config(check: &TlsCheck) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier(
+            check.ca_file.as_deref(),
+            check.verify_hostname,
+        )?)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
-/// TLS certificate health check with SSRF validation
-pub async fn check_tls_with_ssrf(
+/// Runs one check. Never fails: problems end up in the result; SSRF refusals carry the
+/// evidence `ssrf_validation`, every other failure `tls_probe`.
+pub async fn run_tls_check(
     policy: &SsrfPolicy,
-    hostname: &str,
-    port: u16,
-    timeout_ms: u64,
-    check_expiry_days: Option<u64>,
-    verify_hostname: bool,
-) -> Result<HealthCheckResult> {
-    // Validate target against SSRF policy
-    let validated = ValidatedTarget::new(policy, hostname, port).await?;
-
-    // Use the first resolved IP for the actual connection
-    let addr = validated
-        .primary_addr()
-        .ok_or_else(|| anyhow::anyhow!("No valid resolved addresses"))?;
-
-    let timeout_duration = StdDuration::from_millis(timeout_ms);
-    let start = Instant::now();
+    check: &TlsCheck,
+) -> (HealthCheckResult, CheckPhases) {
     let now = Utc::now();
-
-    let server_name = ServerName::try_from(hostname)?.to_owned();
-
-    let root_store = trust::root_store(None)?;
-
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
-    let connector = TlsConnector::from(Arc::new(config));
-
-    let tcp_stream = timeout(timeout_duration, TcpStream::connect(addr)).await??;
-    let tls_stream =
-        timeout(timeout_duration, connector.connect(server_name, tcp_stream)).await??;
-
-    let (_, connection) = tls_stream.get_ref();
-    let peer_certs_opt = connection.peer_certificates();
-
-    let latency_ms = start.elapsed().as_millis();
-
-    let (success, error, _cert_info) = if let Some(peer_certs) = peer_certs_opt {
-        if let Some(cert) = peer_certs.first() {
-            let x509 = x509_parser::parse_x509_certificate(cert.as_ref())?.1;
-
-            let not_after = DateTime::from_timestamp(x509.validity().not_after.timestamp(), 0)
-                .unwrap_or(Utc::now());
-            let days_until_expiry = (not_after - Utc::now()).num_days();
-
-            let expiry_ok = check_expiry_days.is_none_or(|days| days_until_expiry >= days as i64);
-
-            let hostname_ok = if verify_hostname {
-                match x509.subject_alternative_name() {
-                    Ok(Some(san)) => san.value.general_names.iter().any(|name| {
-                        matches!(name, x509_parser::extensions::GeneralName::DNSName(dns) if **dns == *hostname)
-                    }),
-                    Ok(None) => false,
-                    Err(_) => false,
-                }
-            } else {
-                true
-            };
-
-            let overall_success = expiry_ok && hostname_ok;
-
-            let error_msg = if !expiry_ok {
-                Some(format!("certificate expires in {} days", days_until_expiry))
-            } else if !hostname_ok {
-                Some("hostname verification failed".to_string())
-            } else {
-                None
-            };
-
-            let cert_info = Some(serde_json::json!({
-                "subject": x509.subject().to_string(),
-                "issuer": x509.issuer().to_string(),
-                "not_before": x509.validity().not_before.to_string(),
-                "not_after": x509.validity().not_after.to_string(),
-                "days_until_expiry": days_until_expiry,
-                "serial_number": x509.serial.to_string(),
-                "signature_algorithm": x509.signature_algorithm.oid().to_string(),
-            }));
-
-            (overall_success, error_msg, cert_info)
-        } else {
-            (
-                false,
-                Some("no peer certificate in chain".to_string()),
-                None,
-            )
+    let mut phases = CheckPhases::default();
+    let outcome = match client_config(check) {
+        Err(e) => Err(Failure::Phase("tls", format!("{e:#}"))),
+        Ok(config) => {
+            let started = Instant::now();
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(check.timeout_ms.max(1));
+            probe(policy, check, config, deadline, &mut phases)
+                .await
+                .map(|days| (days, started.elapsed().as_millis()))
         }
-    } else {
-        (false, Some("no peer certificate".to_string()), None)
     };
-
-    let latency = if success { Some(latency_ms) } else { None };
-
-    Ok(HealthCheckResult {
-        target: format!("{}:{}", hostname, port),
+    let (success, latency_ms, error, evidence) = match outcome {
+        Ok((days, elapsed)) => {
+            let expiry_ok = check
+                .check_expiry_days
+                .is_none_or(|limit| days >= limit as i64);
+            let error = (!expiry_ok).then(|| format!("certificate expires in {days} days"));
+            (expiry_ok, expiry_ok.then_some(elapsed), error, "tls_probe")
+        }
+        Err(failure) => {
+            let (error, evidence) = failure.describe(check.timeout_ms, "tls_probe");
+            (false, None, Some(error), evidence)
+        }
+    };
+    let result = HealthCheckResult {
+        target: format!("{}:{}", check.host, check.port),
         protocol: "tls".to_string(),
         timestamp: now,
         success,
-        latency_ms: latency,
+        latency_ms,
         error,
         observed_at: now,
-        timeout_ms,
-        evidence: "tls_probe".to_string(),
-    })
+        timeout_ms: check.timeout_ms,
+        evidence: evidence.to_string(),
+    };
+    (result, phases)
+}
+
+/// Connects, completes the handshake and returns the days left on the certificate.
+async fn probe(
+    policy: &SsrfPolicy,
+    check: &TlsCheck,
+    config: Arc<rustls::ClientConfig>,
+    deadline: tokio::time::Instant,
+    phases: &mut CheckPhases,
+) -> Result<i64, Failure> {
+    let host = connect::parse_host(&check.host);
+    let stream = connect::open(policy, &host, check.port, deadline, phases).await?;
+    let tls = connect::handshake(stream, config, &host, deadline, phases).await?;
+    let (_, connection) = tls.get_ref();
+    let cert = connection
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .ok_or_else(|| Failure::Phase("tls", "no peer certificate".to_string()))?;
+    let (_, x509) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|e| Failure::Phase("tls", format!("unparsable certificate: {e}")))?;
+    let not_after = DateTime::from_timestamp(x509.validity().not_after.timestamp(), 0)
+        .ok_or_else(|| Failure::Phase("tls", "certificate expiry out of range".to_string()))?;
+    Ok((not_after - Utc::now()).num_days())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/tls/{}", env!("CARGO_MANIFEST_DIR"), name)
+    }
+
+    fn wildcard() -> CertificateDer<'static> {
+        crate::tls::load_certs(&fixture("wildcard.pem"))
+            .unwrap()
+            .remove(0)
+    }
+
+    fn verify(verify_hostname: bool, name: &str) -> Result<ServerCertVerified, rustls::Error> {
+        let verifier = verifier(Some(&fixture("ca.pem")), verify_hostname).unwrap();
+        verifier.verify_server_cert(
+            &wildcard(),
+            &[],
+            &ServerName::try_from(name.to_string()).unwrap(),
+            &[],
+            UnixTime::now(),
+        )
+    }
+
+    /// A wildcard certificate is valid for a name it covers; the exact SAN comparison
+    /// used before rejected it.
+    #[test]
+    fn wildcard_certificates_are_verified_by_name() {
+        assert!(verify(true, "www.netwatch.test").is_ok());
+        assert!(matches!(
+            verify(true, "netwatch.test"),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+        assert!(verify(true, "www.example.org").is_err());
+    }
+
+    #[test]
+    fn verify_hostname_false_accepts_another_name_but_not_another_issuer() {
+        assert!(verify(false, "www.example.org").is_ok());
+        // Without the test CA the chain is not trusted, whatever the name
+        let system_only = super::verifier(None, false).unwrap();
+        assert!(system_only
+            .verify_server_cert(
+                &wildcard(),
+                &[],
+                &ServerName::try_from("www.netwatch.test").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .is_err());
+    }
 }

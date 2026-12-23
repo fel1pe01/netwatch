@@ -459,13 +459,13 @@ synthetic_checks:
 | `headers` | Option<Vec<[string,string]>> | No | HTTP headers, at most 32; they replace the defaults (`User-Agent: netwatch/<version>`, `Accept: */*`, `Host`). Connection headers (`Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade`, `Keep-Alive`) are refused at startup |
 | `timeout_ms` | Option<u64> | No | Timeout in milliseconds |
 | `record_type` | Option<string> | No | DNS record type (A, AAAA, etc.) |
-| `check_expiry_days` | Option<u64> | No | TLS cert expiry warning days |
-| `verify_hostname` | Option<bool> | No | TLS hostname verification |
+| `check_expiry_days` | Option<u64> | No | `tls`: fail when the certificate expires in fewer days |
+| `verify_hostname` | Option<bool> | No | `tls` (default `true`): the certificate must name `target` (wildcards and IP SANs are honoured). `false` still verifies the chain and the dates, and accepts a certificate issued for another name |
 | `enabled` | bool | Yes | Enable/disable this check |
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
 | `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency |
 | `tags` | Vec<string> | No | Labels for selective silences (`tag` of `POST /api/v1/silences`); at most 16, each 1-64 printable characters (startup fails otherwise). SNMP targets have the same `tags` field |
-| `ca_file` | Option<string> | No | `https` only: CA certificates (PEM) trusted on top of the system store, for services signed by an internal CA. Must contain a certificate (startup fails otherwise) |
+| `ca_file` | Option<string> | No | `https` and `tls`: CA certificates (PEM) trusted on top of the system store, for services signed by an internal CA. Must contain a certificate (startup fails otherwise) |
 
 `http`/`https` checks (`src/monitoring/http.rs`, since 2026-12-23) open the connection
 themselves and measure each phase: DNS resolution, TCP connect, TLS handshake and time
@@ -491,6 +491,15 @@ to first byte (request sent → response headers). The phases are stored with th
   in which phase it expired, e.g. `timeout after 5000 ms (tls handshake)`. DNS also
   has its own limit, `ssrf.dns_timeout_ms`.
 - Errors name the phase: `dns: …`, `connect: …`, `tls: …`, `http: …`, `redirect: …`.
+
+`tls` checks (`src/monitoring/tls.rs`) go through the same path (SSRF on every
+resolved address, phases `dns`, `connect` and `tls` stored and exported with
+`protocol="tls"`) and complete a handshake: rustls verifies the chain, the dates and,
+with `verify_hostname`, the name. Until 2026-12-23 the check also compared the name
+with the DNS SANs by exact match, so wildcard certificates and IP targets failed with
+`hostname verification failed`, `verify_hostname: false` had no effect, and errors
+after the SSRF validation (refused connection, unknown issuer) were reported as
+`SSRF validation failed`.
 
 `icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 
