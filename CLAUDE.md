@@ -61,6 +61,7 @@ que toques, añade estas comprobaciones:
 | `scripts/*.py` | tests de scripts Python |
 | CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
 | `storage.rs`, `migrations/` o `scripts/backup.sh` y `scripts/restore.sh` | `./scripts/backup_restore_drill.sh` |
+| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh` o `scripts/restore_stack.sh` | `./scripts/compose_smoke.sh` (necesita Docker; no está en la CI) |
 
 Antes de un push, ejecuta `./scripts/check.sh` completo.
 

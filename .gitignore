@@ -9,6 +9,8 @@
 /lib.rs
 /replace.md
 netwatch.sqlite*
+# Default output of scripts/backup.sh and scripts/backup_stack.sh (database copies)
+/backups/
 rustup.sh
 __pycache__/
 # Local config (template: config.example.yaml; secrets stay in .env)

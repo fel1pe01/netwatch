@@ -497,7 +497,7 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
   - Los dashboards de detalle de dispositivo y de topología.
 - **Sin verificar:**
   - El envío a la API real de Telegram: solo se ha probado contra un mock (en proceso y, desde el 2026-12-23, dentro del stack de Compose: Alertmanager → `/api/v1/alerts/webhook` → mock de la Bot API, `scripts/compose_smoke.sh`).
-  - La copia y la restauración de Prometheus y Grafana, que son manuales. El RPO de Prometheus no se ha medido.
+  - El simulacro de backup y restauración del stack (`scripts/backup_stack.sh`, `scripts/restore_stack.sh`) solo se ejecuta en `scripts/compose_smoke.sh`, fuera de la CI (2026-12-23).
   - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
 - **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
 

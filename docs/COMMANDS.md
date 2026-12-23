@@ -149,6 +149,9 @@ Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.ex
 | Restaurar (con el servidor parado) | `./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db netwatch.sqlite --force` |
 | Simulacro automático de backup/restore | `./scripts/backup_restore_drill.sh` |
 | Simulacro con el binario (la API sirve lo restaurado; mide el RTO) | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` |
+| Backup del stack de Compose (SQLite, snapshot de Prometheus, Grafana, silencios de Alertmanager) | `./scripts/backup_stack.sh --keep 24` |
+| Restaurar el stack (tiene que existir: `docker compose up -d`) | `./scripts/restore_stack.sh backups/stack-<UTC> --force` |
+| Simulacro del stack (copia aislada: backup → `down -v` → `up` → restore) | `./scripts/compose_smoke.sh` |
 | Prueba de carga (1000 checks + API; p99 < 100 ms, RSS < 500 MB; manual) | `./scripts/load_test.sh` |
 | Parar el servidor | `Ctrl+C` (apagado ordenado con SIGINT/SIGTERM) |
 | Más logs | `NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml` |

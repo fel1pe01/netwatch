@@ -75,10 +75,16 @@ Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
 dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
 to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to
 the mock Bot API (`telegram.forward_alertmanager`), that SQLite, Prometheus and
-Grafana data survive `stop`/`start`, and that `down -v` + `up` starts clean. It
-always ends with `down -v`. The real Telegram API is never called.
+Grafana data survive `stop`/`start`, that Prometheus keeps its samples after a
+`kill -9` (WAL), and that `down -v` + `up` starts clean. Then the stack drill
+of Objective 16: `scripts/restore_stack.sh` restores into that clean stack what
+`scripts/backup_stack.sh --keep 1` saved before (SQLite, Prometheus, Grafana and
+an Alertmanager silence must be back) and the script prints the RTO and the age
+of the newest restored Prometheus sample. It always ends with `down -v`. The
+real Telegram API is never called.
 Not in CI (it pulls about 1 GB of images); run it after touching `compose.yaml`,
-`prometheus/`, `grafana/` or `alertmanager/`.
+`prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh` or
+`scripts/restore_stack.sh`.
 
 ### Telegram and Alertmanager tests
 

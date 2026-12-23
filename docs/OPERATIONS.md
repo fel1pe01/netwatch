@@ -534,9 +534,53 @@ docker run -e NETWATCH_LOG_LEVEL=debug netwatch
 
 Cron example (hourly, 48 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup.sh --db /data/netwatch.sqlite --out /backup/netwatch --keep 48`
 
-**Not covered by the scripts (manual):** Prometheus (snapshot via `POST /api/v1/admin/tsdb/snapshot`, enabled in `compose.yaml`; its RPO/RTO have not been measured), Grafana (dashboards are provisioned from `grafana/`, so a fresh stack has them; anything created by hand in the UI lives in the `grafana-data` volume), Kafka (netwatch does not use it). No full-stack restore (Docker volumes from backups) has been verified.
+### Stack backup and restore (Docker Compose)
 
-### Backup Strategy
+`scripts/backup_stack.sh` backs up a running Compose stack into `backups/stack-<UTC>/` (`--out <dir>`, `--project <name>` or `COMPOSE_PROJECT_NAME`, `--keep N` to keep the N newest stack backups):
+
+| File | Component | How |
+|---|---|---|
+| `netwatch-<UTC>.tar.gz` | netwatch SQLite | the database and its WAL are copied out of the `netwatch-data` volume with the container paused (`docker pause`, the time of the copy); that copy is what a power cut would leave, which SQLite recovers. `scripts/backup.sh` then makes the usual verified archive (sha256, `integrity_check`, rows per table) |
+| `prometheus.tar.gz` | Prometheus TSDB | snapshot through the admin API (`--web.enable-admin-api`, on in `compose.yaml`), head included; Prometheus keeps running. The snapshot hard-links the persisted blocks and writes the head as a block, so it needs free space for the head only; it is deleted from the volume once copied |
+| `grafana.tar.gz` | Grafana | `/var/lib/grafana` with the container paused: `grafana.db` (users, folders, preferences, dashboards made in the UI) and plugins. The provisioned dashboards come from `grafana/` |
+| `alertmanager-silences.json` | Alertmanager | active and pending silences (API v2). The notification log is not kept: after a restore Alertmanager may repeat a notification |
+| `MANIFEST.json` | — | sha256 and size of every file |
+
+Kafka is not backed up: netwatch does not use it. `config.yaml`, `.env` and the provisioning files are not copied (secrets; the rest is in the repository). The helper container that reads and writes the volumes is `alpine:latest` (`HELPER_IMAGE` to change it).
+
+`scripts/restore_stack.sh <dir> --force` checks every sha256 and the SQLite archive (`scripts/restore.sh`) before touching anything. Then, one component at a time, it stops the container, replaces the contents of its volume (keeping the owner of the volume), starts it, waits for `/health` and `/-/ready`, and recreates the silences that have not expired (with new ids). The stack must exist: after losing the volumes, `docker compose up -d` first, then restore.
+
+```bash
+./scripts/backup_stack.sh --keep 24                       # prints backups/stack-<UTC>
+docker compose --profile full up -d                       # new host, or after down -v
+./scripts/restore_stack.sh backups/stack-<UTC> --force
+```
+
+Cron (hourly, 24 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup_stack.sh --keep 24`
+
+**Drill.** `./scripts/compose_smoke.sh` runs it on an isolated copy of the stack (project `nwsmoke`): it writes data in the four components, runs `backup_stack.sh --keep 1` (an older backup must go), `down -v`, `up` (clean slate checked), `restore_stack.sh` into that clean stack, and checks that the silence (SQLite), the samples of the hour before the backup (Prometheus), the folder (Grafana) and the Alertmanager silence are back. Before that it kills Prometheus with `kill -9` and checks that its WAL kept the samples. It is not in CI: the CI does not start the stack.
+
+**RPO and RTO per component.** Measured on 2026-12-23 with `compose_smoke.sh` in three runs (WSL2, Docker Desktop, the small data of the drill; scrape interval 15 s). `backup_stack.sh` took 4.4 s.
+
+| Component | RPO | RTO |
+|---|---|---|
+| netwatch SQLite | the interval between backups (hourly cron: ≤ 1 h); a crash loses no committed transaction | whole stack: 9.2, 9.5 and 11.8 s (the last with a cargo build beside it) from the start of `restore_stack.sh` until every check passed. SQLite alone, 342 MB: 9.9 s (above) |
+| Prometheus | after a crash, what the WAL holds: the newest sample kept was 14 and 16 s older than the `kill -9` (two runs), one scrape. After losing the volume, the interval between backups plus the age of the newest snapshot sample (21-23 s when the backup ended). A ≤ 15 min RPO for that case needs `backup_stack.sh` every 15 min, which pauses netwatch and Grafana for the copy each time | same restore |
+| Grafana | the interval between backups; provisioned dashboards are never lost (they are in `grafana/`) | same restore |
+| Alertmanager | the interval between backups (silences); the notification log is not kept | same restore |
+
+The RTO grows with the data: the SQLite verification reads the whole database, and Prometheus and Grafana are extracted from their archives.
+
+**Encryption at rest (optional).** The scripts write plain archives. To encrypt a stack backup with a passphrase file (round trip checked on 2026-12-23 with GnuPG 2.2.27: the decrypted archive had the same sha256 and `restore.sh` accepted it):
+
+```bash
+tar -C backups -cf - stack-<UTC> | gpg --batch --pinentry-mode loopback \
+  --passphrase-file /root/backup.pass --symmetric --cipher-algo AES256 -o stack-<UTC>.tar.gpg
+gpg --batch --pinentry-mode loopback --passphrase-file /root/backup.pass -d stack-<UTC>.tar.gpg \
+  | tar -C backups -xf -
+```
+
+### Manual SQLite backup (binary install, without the scripts)
 
 ```bash
 # Online backup (SQLite supports online backup)

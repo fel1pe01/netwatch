@@ -87,6 +87,8 @@ cp .env.example .env
 | `alertmanager-data` | alertmanager | `/alertmanager` (silences, config) |
 | `kafka-data` | kafka | `/var/lib/kafka/data` |
 
+Backup y restauración de estos volúmenes (salvo Kafka, que netwatch no usa): `scripts/backup_stack.sh` y `scripts/restore_stack.sh`, descritos en [OPERATIONS.md](OPERATIONS.md#stack-backup-and-restore-docker-compose).
+
 **Configuración netwatch**: Se monta `./config.example.yaml` → `/data/netwatch.yaml:ro` (solo lectura). Para config custom, crea `netwatch.yaml` local y monta:
 ```yaml
 volumes:

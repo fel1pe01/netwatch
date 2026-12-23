@@ -12,8 +12,13 @@
 # /api/v1/alerts/webhook and netwatch forwards it to Telegram, here a mock of
 # the Bot API (scripts/compose_smoke/telegram_mock.sh on alpine's busybox nc,
 # reached through telegram.api_base_url; the token is fake and nothing goes to
-# the real Telegram); data (SQLite, Prometheus, Grafana) survives stop/start;
-# `down -v` + `up` starts from a clean slate. Always torn down (down -v) on exit.
+# the real Telegram); data (SQLite, Prometheus, Grafana) survives stop/start and
+# Prometheus keeps its samples after a kill -9 (WAL replay);
+# `down -v` + `up` starts from a clean slate; scripts/restore_stack.sh brings back
+# into that clean stack what scripts/backup_stack.sh saved before (SQLite,
+# Prometheus TSDB, Grafana, Alertmanager silences), and the script prints the RTO
+# and the age of the newest restored Prometheus sample (Objective 16). Always
+# torn down (down -v) on exit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -192,6 +197,43 @@ after=$(samples "$mark")
 graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep -q True \
   && pass "Grafana data kept" || fail "Grafana folder lost"
 
+echo "== kill -9 Prometheus"
+# What a crash loses: Prometheus replays its WAL on start
+kmark=$(date +%s)
+kbefore=$(samples "$kmark")
+docker kill --signal KILL "${PROJECT}-prometheus-1" >/dev/null
+docker start "${PROJECT}-prometheus-1" >/dev/null
+wait_scraped || fail "Prometheus not back after kill -9"
+kafter=$(samples "$kmark")
+[ "$kbefore" -ge 1 ] && [ "$kafter" -ge "$kbefore" ] \
+  && pass "Prometheus WAL replayed after kill -9 ($kbefore -> $kafter samples)" \
+  || fail "Prometheus samples lost after kill -9 ($kbefore -> $kafter)"
+knewest=$(prom 'timestamp(up{job="netwatch"})' "$kmark" \
+  | j 'float(d["data"]["result"][0]["value"][1]) if d["data"]["result"] else 0' || echo 0)
+echo "  info newest Prometheus sample kept by the WAL: $(python3 -c "print(f'{$kmark - $knewest:.0f}')") s before the kill"
+
+echo "== backup_stack.sh"
+# A silence in Alertmanager too: restore_stack.sh recreates it through the API
+starts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ends=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)
+curl -sf -X POST "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/silences" -H 'Content-Type: application/json' \
+  -d "{\"matchers\":[{\"name\":\"alertname\",\"value\":\"NetwatchDrill\",\"isRegex\":false}],\"startsAt\":\"$starts\",\"endsAt\":\"$ends\",\"createdBy\":\"compose smoke\",\"comment\":\"stack backup drill\"}" \
+  >/dev/null || fail "Alertmanager silence not created"
+bmark=$(date +%s)
+before=$(samples "$bmark")
+backup=""
+# An older backup that --keep 1 has to remove
+mkdir -p "$WORK/backups/stack-20000101T000000Z"
+b0=$(date +%s.%N)
+if backup=$(scripts/backup_stack.sh --project "$PROJECT" --out "$WORK/backups" --keep 1 2>"$WORK/backup.log"); then
+  pass "backup_stack.sh in $(python3 -c "import time; print(f'{time.time() - $b0:.1f}')") s: $(cd "$backup" && ls | tr '\n' ' ')"
+else
+  fail "backup_stack.sh: $(tail -n 3 "$WORK/backup.log")"
+fi
+taken=$(date +%s)
+[ ! -e "$WORK/backups/stack-20000101T000000Z" ] && [ -n "$backup" ] && [ -d "$backup" ] \
+  && pass "--keep 1 removed the older backup" || fail "--keep 1 did not keep exactly the new backup"
+
 echo "== down -v / up"
 compose down -v >/dev/null 2>&1
 left=$(docker volume ls -q | grep -c "^${PROJECT}_" || true)
@@ -199,6 +241,35 @@ left=$(docker volume ls -q | grep -c "^${PROJECT}_" || true)
 compose up -d >/dev/null 2>&1
 wait_healthy || fail "netwatch not healthy after down -v"
 [ "$(api /api/v1/silences | j 'd["total"]' || echo -1)" -eq 0 ] && pass "clean slate after up" || fail "old silences after down -v"
+
+echo "== restore_stack.sh into the clean stack"
+t0=$(date +%s.%N)
+if [ -n "$backup" ] && scripts/restore_stack.sh "$backup" --project "$PROJECT" --force >"$WORK/restore.log" 2>&1; then
+  pass "restore_stack.sh"
+else
+  fail "restore_stack.sh: $(tail -n 3 "$WORK/restore.log")"
+fi
+wait_healthy || fail "netwatch not healthy after restore"
+wait_scraped || fail "netwatch not scraped after restore"
+wait_grafana || true
+api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep -q True \
+  && pass "SQLite restored (silence)" || fail "silence not restored"
+restored=$(samples "$bmark")
+[ "$before" -ge 3 ] && [ "$restored" -ge "$before" ] \
+  && pass "Prometheus restored ($before -> $restored samples of the hour before the backup)" \
+  || fail "Prometheus history not restored ($before -> $restored samples)"
+graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep -q True \
+  && pass "Grafana restored (folder)" || fail "Grafana folder not restored"
+amsil=$(curl -sf "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/silences" \
+  | j 'sum(1 for s in d if s["status"]["state"] == "active" and any(m["value"] == "NetwatchDrill" for m in s["matchers"]))' \
+  || echo 0)
+[ "$amsil" -ge 1 ] && pass "Alertmanager silence restored" || fail "Alertmanager silence not restored"
+rto=$(python3 -c "import time; print(f'{time.time() - $t0:.1f}')")
+newest=$(prom 'timestamp(up{job="netwatch"})' "$taken" \
+  | j 'float(d["data"]["result"][0]["value"][1]) if d["data"]["result"] else 0' || echo 0)
+age=$(python3 -c "print(f'{$taken - $newest:.0f}')")
+echo "  info RTO (restore_stack.sh until every check above passed): $rto s"
+echo "  info newest restored Prometheus sample: $age s before the backup ended (RPO = backup interval + that)"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "compose smoke: all checks passed"; else echo "compose smoke: $FAILS check(s) failed"; fi
