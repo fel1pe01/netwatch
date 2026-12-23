@@ -5,8 +5,11 @@
 
 use chrono::{Duration as ChronoDuration, Utc};
 use netwatch::check_recorder::{CheckOutcome, CheckRecorder};
-use netwatch::events::{CheckEvidence, EntityType, Event, EventBus, EventType};
+use netwatch::events::{
+    CheckEvidence, EntityType, Event, EventBus, EventEvidence, EventType, Severity,
+};
 use netwatch::incidents::{IncidentEngine, IncidentState, IncidentStore};
+use netwatch::scheduler::{Job, Scheduler};
 use netwatch::silences::{NewSilence, SilenceStore};
 use netwatch::state_tracker::StateTrackerConfig;
 use netwatch::storage::{
@@ -73,6 +76,17 @@ fn evidence(success: bool) -> CheckEvidence {
         latency_ms: success.then_some(12),
         error: (!success).then(|| "timeout".to_string()),
     }
+}
+
+fn other_event(entity: &str) -> Event {
+    Event::new(
+        EventType::ConfigChanged,
+        entity.to_string(),
+        EntityType::System,
+        Severity::Info,
+        "test".to_string(),
+        EventEvidence::default(),
+    )
 }
 
 /// The path of the check jobs: the production recorder with the production writer.
@@ -291,6 +305,61 @@ async fn an_outage_that_never_got_its_incident_is_announced_after_a_restart() {
     assert_eq!(active(&store).await.len(), 1);
 }
 
+/// A run of the server with a job that fails while `broken` is true, until the engine has seen
+/// `events` events.
+async fn run_job(
+    storage: &Storage,
+    broken: bool,
+    events: usize,
+) -> Vec<netwatch::incidents::Incident> {
+    let bus = Arc::new(EventBus::new());
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+    let mut rx = bus.subscribe();
+    let failing = netwatch::storage::failing_jobs(&storage.pool)
+        .await
+        .unwrap();
+    let mut scheduler = Scheduler::new(1).with_failure_events(bus, 3, failing);
+    scheduler.add_job(Job {
+        name: "snmp_poll_core".to_string(),
+        interval: Duration::from_millis(5),
+        task: Arc::new(move || {
+            Box::pin(async move {
+                anyhow::ensure!(!broken, "database is locked");
+                Ok(())
+            })
+        }),
+    });
+    let running = tokio::spawn(async move { scheduler.run().await });
+    for _ in 0..events {
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv());
+        let event = event.await.expect("an event").unwrap();
+        engine.process_event(event).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    running.abort();
+    assert!(rx.try_recv().is_err(), "announced once");
+    active(&store).await
+}
+
+#[tokio::test]
+async fn a_job_that_stops_working_opens_an_incident_until_it_works_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let incidents = run_job(&storage, true, 1).await;
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].title, "Job failing: snmp_poll_core");
+    assert_eq!(incidents[0].entity_type, "Collector");
+    assert_eq!(
+        incidents[0].description.as_deref(),
+        Some("snmp_poll_core failed 3 times in a row: database is locked")
+    );
+    // The same after a restart: nothing new to tell
+    assert_eq!(run_job(&storage, true, 0).await[0].id, incidents[0].id);
+    assert!(run_job(&storage, false, 1).await.is_empty());
+    assert!(run_job(&storage, false, 0).await.is_empty());
+}
+
 #[tokio::test]
 async fn bus_events_are_recorded_in_the_event_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -303,9 +372,7 @@ async fn bus_events_are_recorded_in_the_event_history() {
     bus.emit_check_state_change("web".into(), EntityType::Service, evidence(false))
         .await
         .unwrap();
-    bus.emit_collector_error("snmp".into(), "timeout".into(), Some("10.0.0.1".into()))
-        .await
-        .unwrap();
+    bus.emit(other_event("snmp")).await.unwrap();
 
     let mut stored = Vec::new();
     for _ in 0..100 {
@@ -357,9 +424,7 @@ async fn events_lost_by_a_slow_subscriber_are_counted() {
     let before = dropped();
 
     for i in 0..20 {
-        bus.emit_collector_error(format!("c{i}"), "boom".into(), None)
-            .await
-            .unwrap();
+        bus.emit(other_event(&format!("c{i}"))).await.unwrap();
         tokio::task::yield_now().await;
     }
     let writer_handle = tokio::spawn(writer.run());

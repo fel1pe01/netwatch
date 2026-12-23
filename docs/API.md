@@ -507,6 +507,8 @@ List incidents (newest first). Requires authentication (Viewer role minimum).
 
 The `description` of a check incident says what failed and who needs it: `icmp 10.9.0.1: no reply to 10 echo requests (100% packet loss). Needed by device-eth0, db, web` (five names at most). That of an alert rule or SLO has the measured value: `p95 latency of web (http) in 300 s: 812 ms > 500 ms`; the `labels` of the rule go to `labels`.
 
+A job of Netwatch that keeps failing also has its incident, `Job failing: <job>`, with `entity_type` `Collector` and the last error in the `description`.
+
 **One outage, one incident.** An alert opens no incident while something its entity depends on is down: the topology edges `depends_on` and `gateway_of` count, also through others. The alert is kept with those of the silences and looked at again every 5 seconds:
 
 - If the entity recovers with the outage, the alert is dropped.

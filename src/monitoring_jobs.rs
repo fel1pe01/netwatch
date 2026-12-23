@@ -11,12 +11,12 @@ use crate::monitoring::{
     run_dns_check, run_http_check, run_icmp_check, run_tcp_check, run_tls_check, CheckPhases,
     DnsCheck, HealthCheckResult, HttpCheck, PingQuality, StartTls, TcpCheck, TlsCheck,
 };
-use crate::scheduler::{Job, Scheduler};
+use crate::scheduler::{all_of, Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
 use crate::storage::{
     has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use std::collections::{BTreeSet, HashMap};
@@ -121,16 +121,9 @@ pub async fn register_monitoring_jobs(
                 let recorder = recorder.clone();
                 let known = known.clone();
                 Box::pin(async move {
-                    let routes = match crate::discovery::routing::discover_routes().await {
-                        Ok(routes) => routes,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Gateway checks skipped: routing table unreadable: {}",
-                                e
-                            );
-                            return Ok(());
-                        }
-                    };
+                    let routes = crate::discovery::routing::discover_routes()
+                        .await
+                        .context("the routing table is unreadable")?;
                     let mut known = known.lock().await;
                     for gateway in known.update(&routes) {
                         let entity_id = crate::topology_builder::gateway_node_id(&gateway);
@@ -296,11 +289,12 @@ impl DiscoveryPersistTask {
             })
             .await;
 
-            let now = now;
             let now_str = now.to_rfc3339();
+            // What works is stored, also if the rest does not
+            let mut failed = Vec::new();
 
-            match interfaces_result {
-                Ok(Ok(interfaces)) => {
+            match flatten(interfaces_result) {
+                Ok(interfaces) => {
                     for iface in interfaces {
                         let candidate_id = iface.ipv4.clone().unwrap_or_else(|| iface.name.clone());
                         let device_type =
@@ -312,7 +306,7 @@ impl DiscoveryPersistTask {
                                 "physical"
                             };
 
-                        let device_id = match upsert_device(
+                        let device = upsert_device(
                             &storage,
                             &candidate_id,
                             &iface.name,
@@ -322,11 +316,11 @@ impl DiscoveryPersistTask {
                             device_type,
                             &now,
                         )
-                        .await
-                        {
+                        .await;
+                        let device_id = match device {
                             Ok(id) => id,
                             Err(e) => {
-                                tracing::error!("Failed to upsert device {}: {}", candidate_id, e);
+                                failed.push(Err(e.context(format!("device {candidate_id}"))));
                                 candidate_id
                             }
                         };
@@ -346,24 +340,17 @@ impl DiscoveryPersistTask {
                             updated_at: now_str.clone(),
                             last_seen: now_str.clone(),
                         };
-                        if let Err(e) = check_result_tx
+                        check_result_tx
                             .send(CheckResultMessage::UpsertInterface(interface_msg))
                             .await
-                        {
-                            tracing::error!("Failed to send interface upsert: {}", e);
-                        }
+                            .context("the writer has stopped")?;
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Interface discovery failed: {}", e);
-                }
-                Err(e) => {
-                    tracing::error!("Interface discovery task failed: {}", e);
-                }
+                Err(e) => failed.push(Err(e.context("interfaces"))),
             }
 
-            match routes_result {
-                Ok(Ok(routes)) => {
+            match flatten(routes_result) {
+                Ok(routes) => {
                     for route in routes {
                         // Send route upsert through writer actor
                         let route_msg = UpsertRouteMessage {
@@ -378,25 +365,22 @@ impl DiscoveryPersistTask {
                             created_at: now_str.clone(),
                             updated_at: now_str.clone(),
                         };
-                        if let Err(e) = check_result_tx
+                        check_result_tx
                             .send(CheckResultMessage::UpsertRoute(route_msg))
                             .await
-                        {
-                            tracing::error!("Failed to send route upsert: {}", e);
-                        }
+                            .context("the writer has stopped")?;
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Route discovery failed: {}", e);
-                }
-                Err(e) => {
-                    tracing::error!("Route discovery task failed: {}", e);
-                }
+                Err(e) => failed.push(Err(e.context("routes"))),
             }
 
-            Ok(())
+            all_of(failed)
         })
     }
+}
+
+fn flatten<T>(outcome: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
+    outcome.map_err(anyhow::Error::from)?
 }
 
 /// Create the discovery persist task

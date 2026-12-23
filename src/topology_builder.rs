@@ -91,6 +91,8 @@ pub struct ReconcileOutcome {
     pub diff: TopologyDiff,
     /// Snapshot written for this change (`None` when nothing changed).
     pub snapshot_id: Option<String>,
+    /// There was no graph before: this is not a change of the network.
+    pub initial: bool,
 }
 
 impl ReconcileOutcome {
@@ -104,6 +106,18 @@ impl ReconcileOutcome {
             && d.changed_edges.is_empty())
     }
 
+    /// How many nodes and edges changed.
+    pub fn summary(&self) -> String {
+        format!(
+            "+{} -{} ~{} nodes, +{} -{} edges",
+            self.diff.added_nodes.len(),
+            self.diff.removed_nodes.len(),
+            self.diff.changed_nodes.len(),
+            self.diff.added_edges.len(),
+            self.diff.removed_edges.len()
+        )
+    }
+
     /// `topology_changed` event for the bus (recorded in the event history and
     /// shown in incident reports as a configuration change).
     pub fn to_event(&self) -> Event {
@@ -115,14 +129,6 @@ impl ReconcileOutcome {
             .iter()
             .map(|(_, new)| new.id.clone())
             .collect();
-        let summary = format!(
-            "+{} -{} ~{} nodes, +{} -{} edges",
-            self.diff.added_nodes.len(),
-            self.diff.removed_nodes.len(),
-            self.diff.changed_nodes.len(),
-            self.diff.added_edges.len(),
-            self.diff.removed_edges.len()
-        );
         Event::new(
             EventType::TopologyChanged,
             "local".to_string(),
@@ -140,7 +146,8 @@ impl ReconcileOutcome {
             },
         )
         .with_metadata("changed_nodes".to_string(), serde_json::json!(changed))
-        .with_metadata("summary".to_string(), serde_json::json!(summary))
+        .with_metadata("summary".to_string(), serde_json::json!(self.summary()))
+        .with_metadata("initial".to_string(), serde_json::json!(self.initial))
         .with_metadata(
             "snapshot_id".to_string(),
             serde_json::json!(self.snapshot_id),
@@ -760,6 +767,7 @@ impl TopologyBuilder {
         let mut outcome = ReconcileOutcome {
             diff,
             snapshot_id: None,
+            initial: stored_nodes.is_empty(),
         };
         if outcome.changed() {
             let snapshot = self.graph().await?.to_snapshot();

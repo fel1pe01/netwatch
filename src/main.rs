@@ -19,7 +19,7 @@ use netwatch::monitoring_jobs::register_monitoring_jobs;
 use netwatch::notifications::NotificationManager;
 use netwatch::rate_limit::RateLimiter;
 use netwatch::reload::{Hangups, Reloader, Running};
-use netwatch::scheduler::Scheduler;
+use netwatch::scheduler::{all_of, Scheduler};
 use netwatch::ssrf::SsrfState;
 use netwatch::storage::{
     prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
@@ -430,11 +430,10 @@ async fn main() -> Result<()> {
         None
     };
 
+    let failures_threshold = netwatch::state_tracker::StateTrackerConfig::from(&config.scheduler)
+        .consecutive_failures_threshold;
     let incident_engine = IncidentEngine::new(incident_store.clone(), event_bus.subscribe(), 300)
-        .with_failures_threshold(
-            netwatch::state_tracker::StateTrackerConfig::from(&config.scheduler)
-                .consecutive_failures_threshold,
-        )
+        .with_failures_threshold(failures_threshold)
         .with_entity_labels(Arc::new(netwatch::silences::EntityLabels::from_config(
             &config,
         )))
@@ -447,8 +446,12 @@ async fn main() -> Result<()> {
         config.alert.rules.clone(),
     )));
 
-    // Initialize scheduler
-    let mut scheduler = Scheduler::new(config.scheduler.concurrency);
+    // Initialize scheduler. A job that keeps failing opens an incident of its own.
+    let mut scheduler = Scheduler::new(config.scheduler.concurrency).with_failure_events(
+        event_bus.clone(),
+        failures_threshold,
+        netwatch::storage::failing_jobs(&storage.pool).await?,
+    );
 
     // Initialize SSRF state (needed for monitoring jobs)
     let ssrf_state =
@@ -498,41 +501,22 @@ async fn main() -> Result<()> {
             let keep_remote_since = collector.keep_since(Utc::now());
             Box::pin(async move {
                 tracing::info!("Running retention pruning...");
-                if let Err(e) = prune_old_data(
-                    &storage.pool,
-                    check_results_retention_days,
-                    events_retention_days,
-                )
-                .await
-                {
-                    tracing::error!("Retention pruning failed: {}", e);
-                }
-                // Prune absent inventory
-                if let Err(e) =
-                    prune_absent_inventory(&storage.pool, inventory_retention_days).await
-                {
-                    tracing::error!("Absent inventory pruning failed: {}", e);
-                }
+                let (pool, now) = (&storage.pool, Utc::now());
+                let results =
+                    prune_old_data(pool, check_results_retention_days, events_retention_days);
+                let inventory = prune_absent_inventory(pool, inventory_retention_days);
                 // Results and events of remote agents (collector.retention_days)
-                if let Err(e) = netwatch::multisite::prune(&storage.pool, keep_remote_since).await {
-                    tracing::error!("Pruning of remote results failed: {}", e);
-                }
-                if let Err(e) = netwatch::flows::prune(
-                    &storage.pool,
-                    Utc::now(),
-                    flows_retention_days,
-                    events_retention_days,
-                )
-                .await
-                {
-                    tracing::error!("Pruning of flow records failed: {}", e);
-                }
-                if let Err(e) =
-                    netwatch::capture::prune(&storage.pool, Utc::now(), events_retention_days).await
-                {
-                    tracing::error!("Pruning of captures failed: {}", e);
-                }
-                Ok(())
+                let remote = netwatch::multisite::prune(pool, keep_remote_since);
+                let flows =
+                    netwatch::flows::prune(pool, now, flows_retention_days, events_retention_days);
+                let captures = netwatch::capture::prune(pool, now, events_retention_days);
+                all_of([
+                    results.await.map(drop).context("results and events"),
+                    inventory.await.map(drop).context("absent inventory"),
+                    remote.await.map(drop).context("remote results"),
+                    flows.await.map(drop).context("flow records"),
+                    captures.await.map(drop).context("captures"),
+                ])
             })
         }),
     };
@@ -570,22 +554,12 @@ async fn main() -> Result<()> {
                     let builder = builder.clone();
                     let bus = bus.clone();
                     Box::pin(async move {
-                        match builder.build_from_discovery().await {
-                            Ok(outcome) if outcome.changed() => {
-                                tracing::info!(
-                                    "Topology changed: +{} -{} ~{} nodes, +{} -{} edges",
-                                    outcome.diff.added_nodes.len(),
-                                    outcome.diff.removed_nodes.len(),
-                                    outcome.diff.changed_nodes.len(),
-                                    outcome.diff.added_edges.len(),
-                                    outcome.diff.removed_edges.len()
-                                );
-                                if let Err(e) = bus.emit(outcome.to_event()).await {
-                                    tracing::warn!("Topology change event not published: {}", e);
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(e) => tracing::error!("Topology discovery failed: {}", e),
+                        let outcome = builder.build_from_discovery().await?;
+                        if outcome.changed() {
+                            tracing::info!("Topology changed: {}", outcome.summary());
+                            bus.emit(outcome.to_event())
+                                .await
+                                .context("the change was not published")?;
                         }
                         Ok(())
                     })
@@ -610,18 +584,14 @@ async fn main() -> Result<()> {
             task: Arc::new(move || {
                 let pool = pool.clone();
                 Box::pin(async move {
-                    if let Err(e) = netwatch::state_metrics::refresh(&pool).await {
-                        tracing::error!("State metrics refresh failed: {}", e);
-                    }
-                    if let Some(stale_after) = stale_after {
-                        if let Err(e) =
-                            netwatch::multisite::refresh_metrics(&pool, Utc::now(), stale_after)
-                                .await
-                        {
-                            tracing::error!("Agent metrics refresh failed: {}", e);
+                    let local = netwatch::state_metrics::refresh(&pool).await;
+                    let agents = match stale_after {
+                        Some(limit) => {
+                            netwatch::multisite::refresh_metrics(&pool, Utc::now(), limit).await
                         }
-                    }
-                    Ok(())
+                        None => Ok(()),
+                    };
+                    all_of([local.context("state"), agents.context("agents")])
                 })
             }),
         });
@@ -716,10 +686,7 @@ async fn main() -> Result<()> {
                 Box::pin(async move {
                     tracing::info!("Running anomaly detection analysis...");
                     let mut detector = anomaly_detector.lock().await;
-                    if let Err(e) = detector.analyze_and_emit(&event_bus).await {
-                        tracing::error!("Anomaly detection failed: {}", e);
-                    }
-                    Ok(())
+                    detector.analyze_and_emit(&event_bus).await
                 })
             }),
         };
@@ -740,10 +707,8 @@ async fn main() -> Result<()> {
                 let monitor = monitor.clone();
                 let objectives = objectives.clone();
                 Box::pin(async move {
-                    if let Err(e) = monitor.lock().await.evaluate(&objectives, Utc::now()).await {
-                        tracing::error!("SLO burn-rate evaluation failed: {}", e);
-                    }
-                    Ok(())
+                    let mut monitor = monitor.lock().await;
+                    Ok(monitor.evaluate(&objectives, Utc::now()).await?)
                 })
             }),
         };
@@ -762,10 +727,7 @@ async fn main() -> Result<()> {
                 Box::pin(async move {
                     tracing::info!("Running capacity planning analysis...");
                     let mut planner = capacity_planner.lock().await;
-                    if let Err(e) = planner.analyze_capacity().await {
-                        tracing::error!("Capacity planning failed: {}", e);
-                    }
-                    Ok(())
+                    planner.analyze_capacity().await.map(drop)
                 })
             }),
         };

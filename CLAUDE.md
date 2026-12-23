@@ -76,6 +76,8 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   enviar al colector multi-sitio), `rate_limit.rs` y `tls.rs`.
 - **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter`, poda de datos antiguos y
   `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`.
+- **Jobs:** `scheduler.rs` los ejecuta. Un job devuelve su error (no lo registra y sigue): tras
+  `scheduler.consecutive_failures_threshold` fallos seguidos se abre un incidente del job.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
   TLS; HTTP/HTTPS y TLS miden además cada fase). Todo resultado, también el de SNMP, pasa por
   `check_recorder.rs`: guarda la fila y emite el evento cuando `state_tracker.rs` (histéresis: caído
@@ -86,7 +88,7 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   las silenciadas, y se vuelve a mirar cada 5 s. No se descarta: `CheckFailed` solo se emite una vez
   por caída.
   `incident_report.rs` genera los informes de incidente.
-- **Alertas y avisos:** `alerts.rs` (6 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
+- **Alertas y avisos:** `alerts.rs` (8 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
   `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`
   (webhook).
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e

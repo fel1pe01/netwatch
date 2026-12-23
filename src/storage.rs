@@ -1,3 +1,4 @@
+use crate::scheduler::JOB_FAILING;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,7 @@ use sqlx::{
     sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, AssertSqlSafe, FromRow, Row,
     SqlitePool,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -684,6 +686,20 @@ pub async fn alert_announced(pool: &SqlitePool, dedup_key: &str) -> Result<bool>
     .bind(dedup_key)
     .fetch_one(pool)
     .await?)
+}
+
+/// The jobs announced as failing that have not worked since.
+pub async fn failing_jobs(pool: &SqlitePool) -> Result<HashSet<String>> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT dedup_key FROM incidents \
+         WHERE instr(dedup_key, ?1) = 1 AND state IN ('open', 'acknowledged') \
+         UNION SELECT dedup_key FROM deferred_alerts WHERE instr(dedup_key, ?1) = 1",
+    )
+    .bind(JOB_FAILING)
+    .fetch_all(pool)
+    .await?;
+    let name = |key: String| key.strip_prefix(JOB_FAILING).map(str::to_string);
+    Ok(keys.into_iter().filter_map(name).collect())
 }
 
 /// Whether an entity has passed a check at least once (within the retention period).

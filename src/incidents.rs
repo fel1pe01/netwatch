@@ -1053,7 +1053,10 @@ impl IncidentEngine {
     ) -> Result<()> {
         let entity_id = event.entity_id.clone();
         match event.event_type {
-            EventType::CheckFailed | EventType::ThresholdBreached | EventType::AnomalyDetected => {
+            EventType::CheckFailed
+            | EventType::ThresholdBreached
+            | EventType::AnomalyDetected
+            | EventType::CollectorError => {
                 let current = match situation.take() {
                     Some(known) => known,
                     None => self.situation().await?,
@@ -1061,7 +1064,9 @@ impl IncidentEngine {
                 self.handle_firing_event(event, situation.insert(current))
                     .await?;
             }
-            EventType::CheckCompleted | EventType::ThresholdRecovered => {
+            EventType::CheckCompleted
+            | EventType::ThresholdRecovered
+            | EventType::CollectorRecovered => {
                 self.handle_recovery_event(event).await?;
             }
             _ => return Ok(()),
@@ -1211,6 +1216,7 @@ impl IncidentEngine {
                     format!("Anomaly detected: {}", event.entity_id)
                 }
             }
+            EventType::CollectorError => format!("Job failing: {}", event.entity_id),
             _ => format!("Event: {}", event.entity_id),
         };
 

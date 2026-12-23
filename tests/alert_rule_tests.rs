@@ -4,10 +4,14 @@
 use chrono::{DateTime, Duration, Utc};
 use netwatch::alerts::AlertEngine;
 use netwatch::config::{AlertCondition, AlertConfig, AlertRule, AlertSeverity};
+use netwatch::discovery::interfaces::LocalInterface;
+use netwatch::event_recorder::to_event_v2;
 use netwatch::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use netwatch::incidents::{Incident, IncidentEngine, IncidentState, IncidentStore};
 use netwatch::silences::SilenceStore;
-use netwatch::storage::Storage;
+use netwatch::storage::{CheckResultMessage, CheckResultWriter, Storage};
+use netwatch::topology_builder::TopologyBuilder;
+use netwatch::topology_store::TopologyStore;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -93,6 +97,45 @@ impl Rules {
         .execute(&self.storage.pool)
         .await
         .unwrap();
+    }
+
+    /// Stores a burst of pings to `web` that lost a part of them.
+    async fn burst(&self, seconds_ago: i64, loss_pct: f64) {
+        let at = Utc::now() - Duration::seconds(seconds_ago);
+        let latency = (loss_pct < 100.0).then_some(3);
+        self.check_of("web", "Service", "icmp", at, latency).await;
+        sqlx::query("UPDATE check_results SET packet_loss_pct = ? WHERE observed_at = ?")
+            .bind(loss_pct)
+            .bind(at.to_rfc3339())
+            .execute(&self.storage.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Runs the topology job on a host with these interfaces and stores its event.
+    async fn discover(&self, interfaces: &[&str]) {
+        let store = Arc::new(TopologyStore::new(self.storage.pool.clone()));
+        let interfaces: Vec<LocalInterface> = interfaces
+            .iter()
+            .map(|name| LocalInterface {
+                name: name.to_string(),
+                oper_state: Some("up".to_string()),
+                ipv4: None,
+                ipv6: None,
+                mac: None,
+                mtu: None,
+                evidence: "local_interface",
+            })
+            .collect();
+        let builder = TopologyBuilder::new(store);
+        let outcome = builder.reconcile(&interfaces, &[]).await.unwrap();
+        let (writer, tx) = CheckResultWriter::new(self.storage.pool.clone(), 10);
+        if outcome.changed() {
+            let event = CheckResultMessage::WriteEvent(to_event_v2(&outcome.to_event()));
+            tx.send(event).await.unwrap();
+        }
+        tx.send(CheckResultMessage::Shutdown).await.unwrap();
+        writer.run().await;
     }
 
     /// Evaluates the rules and hands what they emit to the incident engine.
@@ -254,6 +297,77 @@ async fn failures_before_the_last_success_are_not_in_a_row() {
 }
 
 #[tokio::test]
+async fn packet_loss_is_the_average_of_the_window() {
+    let mut loss = rule(AlertCondition::PacketLoss {
+        threshold_pct: 10.0,
+        window_seconds: 300,
+    });
+    loss.protocol = None;
+    let mut rules = Rules::new(vec![loss]).await;
+    rules.check(10, None).await;
+    rules.burst(400, 100.0).await;
+    rules.burst(20, 0.0).await;
+    assert!(
+        rules.evaluate().await.is_empty(),
+        "http measures no loss, and the total loss is out of the window"
+    );
+    rules.burst(10, 40.0).await;
+    let events = rules.evaluate().await;
+    assert_eq!(kinds(&events), FIRES);
+    assert_eq!(events[0].dedup_key, "alert:rule:web:icmp");
+    assert_eq!(
+        rules.active().await[0].description.as_deref(),
+        Some("packet loss of web (icmp) in 300 s: 20% > 10%")
+    );
+    rules.burst(6, 0.0).await;
+    assert!(rules.evaluate().await.is_empty(), "13.33% is still more");
+    rules.burst(5, 0.0).await;
+    assert_eq!(kinds(&rules.evaluate().await), CLEARS);
+}
+
+#[tokio::test]
+async fn a_topology_rule_fires_while_its_window_has_changes() {
+    let about_topology = || {
+        let mut changes = rule(AlertCondition::TopologyChange {
+            window_seconds: 3600,
+        });
+        changes.entity_type = "topology".to_string();
+        changes.protocol = None;
+        vec![changes]
+    };
+    let mut rules = Rules::new(about_topology()).await;
+    rules.discover(&["eth0"]).await;
+    assert!(
+        rules.evaluate().await.is_empty(),
+        "the first graph is not a change"
+    );
+    rules.discover(&["eth0", "eth1"]).await;
+    let events = rules.evaluate().await;
+    assert_eq!(kinds(&events), FIRES);
+    assert_eq!(events[0].dedup_key, "alert:rule:network:discovery");
+    let incident = &rules.active().await[0];
+    assert_eq!(incident.entity_type, "System");
+    assert_eq!(
+        incident.description.as_deref(),
+        Some(
+            "topology changes in 3600 s: 1. The last one: +2 -0 ~0 nodes, +1 -0 edges; \
+             added_nodes: device-eth1, iface-eth1"
+        )
+    );
+    // Nothing changes again, and the window passes while the server is stopped
+    let mut rules = rules.restart(about_topology()).await;
+    rules.discover(&["eth0", "eth1"]).await;
+    assert!(rules.evaluate().await.is_empty());
+    sqlx::query("UPDATE events_v2 SET event_ts = ?")
+        .bind((Utc::now() - Duration::hours(2)).to_rfc3339())
+        .execute(&rules.storage.pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds(&rules.evaluate().await), CLEARS);
+    assert!(rules.active().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_rule_that_cleared_while_the_server_was_stopped_resolves_its_incident() {
     let down = || vec![rule(AlertCondition::Down)];
     let mut rules = Rules::new(down()).await;
@@ -349,6 +463,12 @@ fn a_rule_that_could_never_fire_is_refused_at_startup() {
     refused(|r| r.entity_type = "interface".to_string(), "entity_type");
     refused(|r| r.protocol = Some("ping".to_string()), "protocol");
     refused(|r| r.cooldown_seconds = 90_000, "cooldown_seconds");
+    refused(|r| r.entity_type = "topology".to_string(), "go together");
+    let about_topology = |rule: &mut AlertRule| {
+        rule.entity_type = "topology".to_string();
+        rule.condition = AlertCondition::TopologyChange { window_seconds: 60 };
+    };
+    refused(about_topology, "no protocol");
     let refused = |condition: AlertCondition, why: &str| {
         let config = AlertConfig {
             enabled: Some(true),
@@ -382,6 +502,16 @@ fn a_rule_that_could_never_fire_is_refused_at_startup() {
         },
         "failure_count",
     );
+    let loss = |threshold_pct| AlertCondition::PacketLoss {
+        threshold_pct,
+        window_seconds: 60,
+    };
+    refused(loss(100.0), "threshold_pct");
+    // The protocol of `rule` is http
+    refused(loss(5.0), "only the icmp checks");
+    // Its entity type is service
+    let changes = AlertCondition::TopologyChange { window_seconds: 60 };
+    refused(changes, "go together");
     let twice = AlertConfig {
         enabled: None,
         interval: None,

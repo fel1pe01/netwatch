@@ -156,6 +156,27 @@ alert:
     #   cooldown_seconds: 300
     #   labels:
     #     team: "network"
+    #
+    # - id: "packet_loss"
+    #   name: "Packet Loss"
+    #   enabled: true
+    #   entity_type: "service"
+    #   condition:
+    #     type: "packet_loss"       # of the icmp checks
+    #     threshold_pct: 5
+    #     window_seconds: 900
+    #   severity: "warning"
+    #   cooldown_seconds: 300
+    #
+    # - id: "network_changed"
+    #   name: "Network Changed"
+    #   enabled: true
+    #   entity_type: "topology"
+    #   condition:
+    #     type: "topology_change"
+    #     window_seconds: 3600
+    #   severity: "info"
+    #   cooldown_seconds: 0
 
 synthetic_checks:
   enabled: true

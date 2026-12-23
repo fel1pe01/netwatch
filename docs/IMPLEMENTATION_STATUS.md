@@ -134,7 +134,8 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 |---------------|--------|----------------|
 | Typed event schema (versioned) | ✅ | `Event` struct with schema v1 in `src/events.rs:16-55`; includes id, schema_version, event_type, timestamps, entity, severity, state, source, evidence, dedup_key, correlation_id, trace_id, metadata |
 | Incident lifecycle (open/ack/resolved/closed) | ✅ | `IncidentState` enum with valid transitions in `src/incidents.rs:16-27`; `Incident::transition()` enforces valid transitions |
-| Alert rules (down, latency, loss, degradation) | ✅ | `AlertEngine` in `src/alerts.rs` with 6 conditions: `down`, `up`, `latency_threshold`, `latency_percentile`, `failure_rate`, `sustained_degradation`; validated at startup; `tests/alert_rule_tests.rs` |
+| Alert rules (down, latency, loss, degradation, topology change) | ✅ | `AlertEngine` in `src/alerts.rs` with 8 conditions: `down`, `up`, `latency_threshold`, `latency_percentile`, `failure_rate`, `sustained_degradation`, `packet_loss`, `topology_change`; validated at startup; `tests/alert_rule_tests.rs` |
+| Collector failure | ✅ | A job that fails `scheduler.consecutive_failures_threshold` times in a row (errors and panics) opens an incident until it works again, without a rule: `src/scheduler.rs`, `tests/event_pipeline_tests.rs::a_job_that_stops_working_opens_an_incident_until_it_works_again` |
 | Correlation (gateway/subnet grouping) | ✅ | `IncidentEngine` holds back the alerts of what depends on something that is down (`GatewayOf`/`DependsOn` edges, transitive) and opens them if they outlive the outage; `tests/event_pipeline_tests.rs` and the unit tests of `src/incidents.rs` |
 | Silences & maintenance windows | ✅ | `src/silences.rs` (Objective 12) |
 | Cooldowns & deduplication | ✅ | `IncidentEngine` enforces 5-min cooldown via `cooldown_until`; dedup_key prevents duplicates; `AlertEngine` has per-rule cooldown and dedup |

@@ -7,10 +7,11 @@
 //! `alert:<rule>:<entity>:<protocol>`, so that the incident engine opens one incident per rule
 //! and entity and resolves it.
 
-use crate::config::{AlertCondition, AlertRule, AlertSeverity};
+use crate::config::{AlertCondition, AlertRule, AlertSeverity, ALERT_TOPOLOGY};
 use crate::events::{
     EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
 };
+use crate::incident_report::describe_change;
 use crate::slo::percentile_cont;
 use crate::storage::alert_announced;
 use anyhow::Result;
@@ -37,7 +38,7 @@ struct RuleState {
     changed_at: Option<DateTime<Utc>>,
 }
 
-/// The last check of an entity with a protocol.
+/// The last check of an entity with a protocol, or the graph of the network.
 #[derive(Debug, sqlx::FromRow)]
 struct LatestCheck {
     entity_id: String,
@@ -73,7 +74,7 @@ impl AlertEngine {
             return Ok(());
         }
         let now = Utc::now();
-        let checks: Vec<LatestCheck> = sqlx::query_as(
+        let mut subjects: Vec<LatestCheck> = sqlx::query_as(
             "SELECT entity_id, lower(entity_type) AS entity_type, protocol, success, latency_ms, \
                     error \
              FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY entity_id, protocol \
@@ -84,19 +85,25 @@ impl AlertEngine {
         .bind((now - FRESH).to_rfc3339())
         .fetch_all(&self.pool)
         .await?;
-        for check in &checks {
+        subjects.push(LatestCheck {
+            entity_id: "network".to_string(),
+            entity_type: ALERT_TOPOLOGY.to_string(),
+            protocol: "discovery".to_string(),
+            success: true,
+            latency_ms: None,
+            error: None,
+        });
+        // One that cannot be evaluated does not stop the rest
+        let mut failed = Ok(());
+        for check in &subjects {
             for rule in rules.iter().filter(|r| applies(r, check)) {
                 if let Err(e) = self.evaluate(rule, check, now).await {
-                    tracing::error!(
-                        "Alert rule {} not evaluated for {}: {}",
-                        rule.id,
-                        check.entity_id,
-                        e
-                    );
+                    let what = format!("rule {} of {}", rule.id, check.entity_id);
+                    failed = Err(e.context(what));
                 }
             }
         }
-        Ok(())
+        failed
     }
 
     async fn evaluate(
@@ -252,6 +259,54 @@ impl AlertEngine {
                     ),
                 })
             }
+            AlertCondition::PacketLoss {
+                threshold_pct,
+                window_seconds,
+            } => {
+                let loss: Option<f64> = sqlx::query_scalar(
+                    "SELECT AVG(packet_loss_pct) FROM check_results \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
+                )
+                .bind(&check.entity_id)
+                .bind(&check.protocol)
+                .bind(since(now, *window_seconds))
+                .fetch_one(&self.pool)
+                .await?;
+                loss.map(|loss| {
+                    over(
+                        format!("packet loss of {who} in {window_seconds} s"),
+                        loss,
+                        *threshold_pct,
+                        "%",
+                    )
+                })
+            }
+            AlertCondition::TopologyChange { window_seconds } => {
+                // The first graph is not a change
+                let changes: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT evidence, metadata FROM events_v2 \
+                     WHERE event_type = 'topology_changed' AND event_ts >= ? \
+                       AND json_extract(metadata, '$.initial') IS NOT 1 \
+                     ORDER BY event_ts DESC LIMIT 1000",
+                )
+                .bind(since(now, *window_seconds))
+                .fetch_all(&self.pool)
+                .await?;
+                let message = match changes.first() {
+                    Some((evidence, metadata)) => format!(
+                        "topology changes in {window_seconds} s: {}. The last one: {}",
+                        changes.len(),
+                        describe_change(evidence, metadata)
+                    ),
+                    None => format!("no topology changes in {window_seconds} s"),
+                };
+                Some(Reading {
+                    met: !changes.is_empty(),
+                    value: changes.len() as f64,
+                    threshold: 0.0,
+                    message,
+                })
+            }
         })
     }
 }
@@ -291,6 +346,7 @@ fn event(rule: &AlertRule, check: &LatestCheck, reading: &Reading, key: &str) ->
     let entity_type = match check.entity_type.as_str() {
         "service" => EntityType::Service,
         "gateway" => EntityType::Gateway,
+        ALERT_TOPOLOGY => EntityType::System,
         _ => EntityType::Device,
     };
     let (event_type, severity, operator) = if reading.met {

@@ -321,34 +321,6 @@ impl EventBus {
         self.emit(event).await
     }
 
-    pub async fn emit_collector_error(
-        &self,
-        collector_name: String,
-        error: String,
-        target: Option<String>,
-    ) -> Result<(), EventError> {
-        let event = Event::new(
-            EventType::CollectorError,
-            collector_name.clone(),
-            EntityType::Collector,
-            Severity::Critical,
-            "collector".to_string(),
-            EventEvidence {
-                check_result: None,
-                threshold: None,
-                topology_diff: None,
-                collector_error: Some(CollectorErrorEvidence {
-                    collector_name,
-                    error,
-                    target,
-                }),
-                anomaly: None,
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
-
     pub async fn emit_anomaly_detected(
         &self,
         entity_id: String,

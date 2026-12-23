@@ -227,11 +227,18 @@ async fn discovery_persist_last_seen_updated_on_second_execution() {
 }
 
 #[tokio::test]
-async fn discovery_persist_discovery_failure_logs_error_no_data_corruption() {
+async fn discovery_persist_stores_what_it_finds_and_says_what_failed() {
     let (storage, _tempdir) = create_test_storage().await;
     let discovery_source = Arc::new(MockDiscoverySource {
         interfaces: vec![],
-        routes: vec![],
+        routes: vec![RouteEntry {
+            destination: "0.0.0.0".to_string(),
+            gateway: Some("192.168.1.1".to_string()),
+            interface: "eth0".to_string(),
+            metric: Some(100),
+            mask: None,
+            evidence: "routing_table",
+        }],
         should_fail_interfaces: true,
         should_fail_routes: false,
     });
@@ -239,20 +246,16 @@ async fn discovery_persist_discovery_failure_logs_error_no_data_corruption() {
     let (task_runner, _writer_handle) =
         create_persist_task(storage.clone(), discovery_source).await;
 
-    // Execute - should fail but not crash
-    let handle = task_runner();
-    let result = handle.await.unwrap();
-
-    // Task should return Ok (errors are logged internally, not propagated)
+    // The scheduler counts it as a failed run
+    let error = task_runner().await.unwrap().unwrap_err();
     assert!(
-        result.is_ok(),
-        "Task should complete even with discovery failure"
+        format!("{error:#}").starts_with("interfaces: "),
+        "{error:#}"
     );
 
     // Wait for writer to process
     sleep(Duration::from_millis(50)).await;
 
-    // Verify no data was corrupted/inserted from failed discovery
     let interfaces = get_interfaces(
         &storage.pool,
         InterfacesFilter {
@@ -280,10 +283,7 @@ async fn discovery_persist_discovery_failure_logs_error_no_data_corruption() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        routes.total, 0,
-        "No routes should be inserted on discovery failure"
-    );
+    assert_eq!(routes.total, 1, "The routes were found and are stored");
 }
 
 #[tokio::test]

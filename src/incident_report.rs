@@ -280,6 +280,17 @@ async fn config_changes(
         .bind(PAGE)
         .fetch_all(&storage.pool)
         .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(ts, event_type, evidence, metadata)| {
+            let at = ts.parse::<DateTime<Utc>>().ok()?;
+            Some((at, event_type, describe_change(&evidence, &metadata)))
+        })
+        .collect())
+}
+
+/// What a stored event of a change says: how much changed and the first names.
+pub(crate) fn describe_change(evidence: &str, metadata: &str) -> String {
     let list = |v: &Value, key: &str| -> Option<String> {
         let items: Vec<&str> = v
             .get(key)?
@@ -297,31 +308,25 @@ async fn config_changes(
             format!("{key}: {shown}")
         })
     };
-    Ok(rows
+    let evidence: Value = serde_json::from_str(evidence).unwrap_or(Value::Null);
+    let metadata: Value = serde_json::from_str(metadata).unwrap_or(Value::Null);
+    let diff = evidence
+        .get("topology_diff")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut parts: Vec<String> = metadata
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
         .into_iter()
-        .filter_map(|(ts, event_type, evidence, metadata)| {
-            let at = ts.parse::<DateTime<Utc>>().ok()?;
-            let evidence: Value = serde_json::from_str(&evidence).unwrap_or(Value::Null);
-            let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
-            let diff = evidence
-                .get("topology_diff")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let mut parts: Vec<String> = metadata
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .into_iter()
-                .collect();
-            parts.extend(
-                ["added_nodes", "removed_nodes"]
-                    .iter()
-                    .filter_map(|k| list(&diff, k)),
-            );
-            parts.extend(list(&metadata, "changed_nodes"));
-            Some((at, event_type, parts.join("; ")))
-        })
-        .collect())
+        .collect();
+    parts.extend(
+        ["added_nodes", "removed_nodes"]
+            .iter()
+            .filter_map(|k| list(&diff, k)),
+    );
+    parts.extend(list(&metadata, "changed_nodes"));
+    parts.join("; ")
 }
 
 pub async fn build_report(

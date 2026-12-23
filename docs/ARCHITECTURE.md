@@ -53,6 +53,11 @@ At most `scheduler.concurrency` runs execute at once. A job never overlaps with 
 while a run is queued or executing its next ticks are skipped
 (`netwatch_scheduler_skipped_total{job}`).
 
+A run that returns an error or panics is logged and counted
+(`netwatch_scheduler_errors_total{job}`). After `scheduler.consecutive_failures_threshold`
+failed runs in a row the scheduler emits `collector_error`, and `collector_recovered` with the
+next run that works: the incident engine opens and resolves an incident of the job.
+
 | Job | Registered when | Interval |
 |-----|-----------------|----------|
 | `synthetic_check_<id>` (one per enabled check) | `synthetic_checks.enabled` | `synthetic_checks.interval` |
@@ -363,7 +368,7 @@ at the start and requires a restart.
 ### Error Handling Strategy
 
 - **Expected failures** (target down, timeout): `CheckResult { success: false, error: Some(...) }` — not an `Err`
-- **Infrastructure failures** (DB down, Kafka down): `Result::Err` → logged, metrics incremented, scheduler pauses affected jobs
+- **Infrastructure failures** (DB down): `Result::Err` → logged, metrics incremented, and an incident of the job that keeps failing; the job runs again at its next tick
 - **Config errors**: Fail fast at startup with actionable message
 - **Unknown states**: Modeled explicitly (e.g., `CheckStatus::Unknown`, `DeviceState::Unknown`)
 

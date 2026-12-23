@@ -374,7 +374,7 @@ scheduler:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `concurrency` | usize | `10` | Maximum concurrent scheduled jobs |
-| `consecutive_failures_threshold` | u32 | `3` | Number of consecutive failures before emitting a down event/opening incident |
+| `consecutive_failures_threshold` | u32 | `3` | Number of consecutive failures before emitting a down event/opening incident. It also applies to the jobs of Netwatch itself |
 | `consecutive_successes_threshold` | u32 | `1` | Number of consecutive successes before emitting an up event/resolving incident (from confirmed down) |
 | `check_results_retention_days` | u32 | `30` | Retention period for check_results in days |
 | `events_retention_days` | u32 | `90` | Retention period for events in days |
@@ -464,7 +464,7 @@ rules:
 | `name` | string | Yes | Human-readable name |
 | `description` | string | No | Detailed description |
 | `enabled` | bool | Yes | Enable/disable rule |
-| `entity_type` | string | Yes | What has check results: `"service"` (synthetic checks), `"gateway"` (`discovery.monitor_gateways`) or `"device"` (SNMP targets) |
+| `entity_type` | string | Yes | What has check results: `"service"` (synthetic checks), `"gateway"` (`discovery.monitor_gateways`) or `"device"` (SNMP targets). `"topology"` only for the condition `topology_change` |
 | `protocol` | Option<string> | No | `icmp`, `tcp`, `dns`, `http`, `https`, `tls` or `snmp`; unset: any |
 | `condition` | AlertCondition | Yes | Trigger condition |
 | `severity` | AlertSeverity | Yes | `info`, `warning`, `critical` |
@@ -483,8 +483,12 @@ A rule opens one incident per entity and protocol, and resolves it when its cond
 | `latency_percentile` | `percentile: f64` (0-100), `threshold_ms: f64`, `window_seconds: i64` | The percentile of the successful checks in the window is higher |
 | `failure_rate` | `threshold: f64` (0.1 is 10%), `window_seconds: i64` | More than this fraction of the checks in the window failed |
 | `sustained_degradation` | `failure_count: u32`, `window_seconds: i64` | The last `failure_count` checks failed, all of them within the window |
+| `packet_loss` | `threshold_pct: f64` (0-100), `window_seconds: i64` | The bursts of an `icmp` check in the window lost more than this on average |
+| `topology_change` | `window_seconds: i64` | Discovery found a change in the network of the host (interfaces, subnets, gateways, services) within the window. Only with `entity_type: "topology"`, without `protocol`, and with `discovery.enabled`. The incident names what appeared and disappeared. On a host with Docker every container that starts or stops is a change |
 
 `window_seconds` goes from 1 to 604800 (7 days).
+
+No rule is needed for Netwatch itself: a job of its own that fails `scheduler.consecutive_failures_threshold` times in a row (the routing table cannot be read, the database refuses the writes...) opens an incident, `Job failing: <job>`, that is resolved when it works again. A device that does not answer an SNMP poll is not such a failure: it is a failed check of that device.
 
 ### Synthetic Checks Configuration
 

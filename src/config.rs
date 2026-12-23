@@ -560,6 +560,8 @@ pub struct AlertRule {
 
 /// Entity types and protocols that have check results: a rule for anything else never fires.
 const ALERT_ENTITY_TYPES: [&str; 3] = ["service", "gateway", "device"];
+/// Entity type of the rules about the graph of the network, which has no checks.
+pub const ALERT_TOPOLOGY: &str = "topology";
 const ALERT_PROTOCOLS: [&str; 7] = ["icmp", "tcp", "dns", "http", "https", "tls", "snmp"];
 
 impl AlertConfig {
@@ -584,7 +586,16 @@ impl AlertRule {
         if self.id.trim().is_empty() || self.id.len() > 128 {
             return Err("the id must have 1 to 128 characters".to_string());
         }
-        if !ALERT_ENTITY_TYPES.contains(&self.entity_type.as_str()) {
+        let about_topology = matches!(self.condition, AlertCondition::TopologyChange { .. });
+        if about_topology != (self.entity_type == ALERT_TOPOLOGY) {
+            return Err(format!(
+                "the condition topology_change and the entity_type {ALERT_TOPOLOGY} go together"
+            ));
+        }
+        if about_topology && self.protocol.is_some() {
+            return Err("a topology_change rule has no protocol".to_string());
+        }
+        if !about_topology && !ALERT_ENTITY_TYPES.contains(&self.entity_type.as_str()) {
             return Err(format!(
                 "entity_type must be one of {}",
                 ALERT_ENTITY_TYPES.join(", ")
@@ -628,6 +639,16 @@ impl AlertRule {
                         .to_string(),
                 )
             }
+            AlertCondition::PacketLoss { threshold_pct, .. }
+                if !(0.0..100.0).contains(threshold_pct) =>
+            {
+                Err("threshold_pct is a percentage from 0 to 100, without reaching it".to_string())
+            }
+            AlertCondition::PacketLoss { .. }
+                if self.protocol.as_ref().is_some_and(|p| p != "icmp") =>
+            {
+                Err("only the icmp checks measure the packet loss".to_string())
+            }
             AlertCondition::SustainedDegradation { failure_count, .. }
                 if !(1..=1000).contains(failure_count) =>
             {
@@ -659,6 +680,14 @@ pub enum AlertCondition {
         failure_count: u32,
         window_seconds: i64,
     },
+    /// Average loss of the bursts of an `icmp` check.
+    PacketLoss {
+        threshold_pct: f64,
+        window_seconds: i64,
+    },
+    TopologyChange {
+        window_seconds: i64,
+    },
 }
 
 impl AlertCondition {
@@ -668,7 +697,9 @@ impl AlertCondition {
             Self::Down | Self::Up | Self::LatencyThreshold { .. } => None,
             Self::LatencyPercentile { window_seconds, .. }
             | Self::FailureRate { window_seconds, .. }
-            | Self::SustainedDegradation { window_seconds, .. } => Some(*window_seconds),
+            | Self::SustainedDegradation { window_seconds, .. }
+            | Self::PacketLoss { window_seconds, .. }
+            | Self::TopologyChange { window_seconds } => Some(*window_seconds),
         }
     }
 }
