@@ -49,9 +49,27 @@
         <form id="query-form" class="query-form"><label>Recurso <select id="resource"></select></label><label class="grow">Parámetros de consulta <input id="query" placeholder="limit=50&amp;offset=0"></label><button>Consultar</button></form>
         <div class="toolbar"><p id="data-meta" class="hint"></p><div class="pager"><button id="page-prev" type="button" disabled>‹ Anterior</button><button id="page-next" type="button" disabled>Siguiente ›</button></div><label class="filter">Filtrar filas <input id="table-filter" type="search" placeholder="Texto a buscar" autocomplete="off"></label></div>
         <div id="compare-chart" class="compare-grid"></div>
+        <div id="history-chart" class="two-columns even"></div>
         <div id="data-result" class="table-wrap"></div>
       </div>
-      <article id="history-card" class="card" hidden><h3>Serie de tráfico SNMP</h3><div id="history-chart" class="chart"></div></article>
+    </section>
+
+    <section id="captures" class="page" hidden>
+      <div class="card"><div class="section-heading"><div><h2>Nueva captura</h2><p id="cap-text">Necesita un token de administrador.</p></div><span id="cap-status" class="pill">—</span></div>
+        <form id="cap-form" class="grid-form" hidden>
+          <label>Interfaz <select id="cap-interface" required></select></label>
+          <label>Duración en segundos <input id="cap-duration" type="number" min="1" value="30" required></label>
+          <label>Dirección IP (origen o destino) <input id="cap-host" maxlength="45" placeholder="Todas" autocomplete="off"></label>
+          <div class="pair"><label>Protocolo <select id="cap-protocol"><option value="">Todos</option><option>tcp</option><option>udp</option><option>icmp</option><option>icmp6</option><option>arp</option></select></label><label>Puerto <input id="cap-port" type="number" min="1" max="65535" placeholder="Todos"></label></div>
+          <label class="wide">Motivo (queda registrado con la captura) <input id="cap-reason" maxlength="200" required placeholder="La web va lenta desde la oficina"></label>
+          <label class="wide inline" id="cap-payload-label" hidden><input id="cap-payload" type="checkbox"> Guardar también el contenido de los paquetes</label>
+          <div class="wide actions"><button class="primary" id="cap-start">Capturar</button></div>
+        </form>
+      </div>
+      <article class="card">
+        <div class="section-heading"><div><h2>Capturas</h2><p>Las 50 últimas. El archivo se borra al caducar; el registro de quién capturó y por qué se conserva.</p></div><span id="cap-count" class="pill"></span></div>
+        <div id="cap-list" class="table-wrap compact"></div>
+      </article>
     </section>
 
     <section id="telegram" class="page" hidden>

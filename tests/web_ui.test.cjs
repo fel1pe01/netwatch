@@ -50,7 +50,27 @@ const agentsFixture = {
     { agent_id: "agent-paris", site_id: "paris", status: "stale", version: "0.1.0", buffered: 12, results_received: 20, events_received: 0, topology_nodes: null, last_seen_at: "2026-01-01T00:00:00Z" },
   ],
 };
-const mock = { telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] } };
+// One answer per resource whose items hold others, as the server returns them.
+const nestedFixtures = {
+  "/api/v1/subnets": { total: 1, items: [{ id: "subnet-1", cidr: "192.0.2.0/24", evidence: "routing_table", confidence: 1, interfaces: ["iface-eth0", "iface-eth1"], observed_at: "2026-01-01T00:00:00Z" }] },
+  "/api/v1/gateways": { total: 1, items: [{ id: "gateway-192.0.2.1", ip: "192.0.2.1", interface: "eth0", default: true, state: "online", serves: ["device-eth0"], dependents: [], observed_at: "2026-01-01T00:00:00Z", last_check: { success: true, latency_ms: 3, packet_loss_pct: 0, observed_at: "2026-01-01T00:00:00Z" } }] },
+  "/api/v1/vlans": { total: 2, items: [{ vlan_id: 10, names: ["users"], devices: [{ target_id: "core-sw-1", name: "users", egress_if_indexes: [2, 7], untagged_if_indexes: [2], pvid_if_indexes: [2], observed_at: "2026-01-01T00:00:00Z" }], local_interfaces: [{ interface: "eth0.10", parent: "eth0" }] }, { vlan_id: 30, names: [], devices: [], local_interfaces: [{ interface: "moved", parent: null }] }] },
+  "/api/v1/capacity/devices": { window: "7d", items: [{ target_id: "core-sw-1", device_name: "core", resources: [
+    { resource: "cpu", threshold_pct: 80, status: "growing", buckets: 100, current_pct: 61.23456, headroom_pct: 18.76544, fit: { n: 100, slope_per_day: 1.5, intercept: 50, r2: 0.98, slope_se_per_day: 0.1 }, time_to_threshold: { days: 12.51, days_low: 11, days_high: null } },
+    { resource: "memory", threshold_pct: 85, status: "insufficient_data", buckets: 3, current_pct: null, headroom_pct: null, fit: null, time_to_threshold: null },
+  ] }] },
+  "/api/v1/snmp/devices/history": { total: 1, limit: 200, items: [{ observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
+  "/api/v1/flows/top": { enabled: false, window: "1h", group: "src", by: "bytes", total: { bytes: 2e6, packets: 10, flows: 2 }, other: { bytes: 0, packets: 0, flows: 0 }, items: [{ src: "192.0.2.10", bytes: 1500000, packets: 9, flows: 1, share_pct: 75, avg_bps: 3333, last_seen_at: "2026-01-01T00:00:00Z" }] },
+};
+const PCAP = Buffer.from([0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0xff, 0x00]);
+const captureRow = (id, state, more = {}) => ({
+  id, state, interface: "eth0", filter: "tcp and port 443", payload: false, duration_seconds: 30, max_bytes: 10485760, reason: `motivo ${id}`, requested_by: "root",
+  started_at: "2026-01-01T00:00:00Z", ended_at: null, stopped_by: null, packets: 0, bytes: 0, error: null, expires_at: null, deleted_at: null, deleted_by: null, ...more,
+});
+const capturesView = (items, more = {}) => ({
+  enabled: true, interfaces: ["eth0", "any"], max_duration_seconds: 300, max_bytes: 10485760, allow_payload: false, retention_hours: 24, items, total: items.length, limit: 50, offset: 0, ...more,
+});
+const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] } };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -102,6 +122,28 @@ before(async () => {
         : { configured: false, forward_alertmanager: false, max_chars: 4096 });
     }
     if (url.pathname === "/api/v1/alerts/received") return reply(res, 200, receivedFixture);
+    if (nestedFixtures[url.pathname]) return reply(res, 200, nestedFixtures[url.pathname]);
+    if (url.pathname.startsWith("/api/v1/captures")) {
+      if (!mock.captures) return reply(res, 403, { error: "Insufficient permissions" });
+      const [, id, action] = /^\/api\/v1\/captures(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname);
+      if (req.method === "GET" && !id) return reply(res, 200, mock.captures);
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        mock.captureCalls.push({ method: req.method, path: url.pathname, body: raw ? JSON.parse(raw) : null });
+        const row = mock.captures.items.find((item) => item.id === id);
+        if (action === "pcap") {
+          if (row.packets === 1) return reply(res, 409, { error: "this capture has no file" });
+          res.writeHead(200, { "content-type": "application/vnd.tcpdump.pcap" });
+          return res.end(PCAP);
+        }
+        if (action === "stop") Object.assign(row, { state: "completed", stopped_by: "request", packets: 5, bytes: 480 });
+        if (req.method === "DELETE") Object.assign(row, { state: "deleted", deleted_by: "root" });
+        if (!id) mock.captures.items.unshift(captureRow("new", "running", { started_at: new Date().toISOString() }));
+        return reply(res, id ? 200 : 202, row || mock.captures.items[0]);
+      });
+      return;
+    }
     if (url.pathname === "/api/v1/observability") return reply(res, 200, mock.observability);
     if (url.pathname.startsWith("/api/v1/telegram/") && req.method === "POST") {
       let raw = "";
@@ -242,10 +284,122 @@ test("resource queries display rows and SNMP history chart", async (t) => {
   await page.locator("#resource").selectOption({ label: "Histórico de interfaz" });
   await page.locator("#query").fill("target_id=router&if_index=2");
   await page.getByRole("button", { name: "Consultar" }).click();
-  await page.locator("#history-chart svg").waitFor();
+  await page.getByRole("img", { name: "Tráfico de salida (bps)" }).waitFor();
   assert.match(await page.locator("#data-result").textContent(), /42/);
   assert.match(await page.locator("#data-result").textContent(), /24/);
-  assert.equal(await page.locator("#history-chart svg circle").count(), 1);
+  assert.deepEqual(await page.locator("#history-chart figcaption").allTextContents(), ["Tráfico de entrada", "Tráfico de salida"]);
+  assert.equal(await page.locator("#history-chart svg circle").count(), 2);
+  assert.match(await page.locator("#history-chart svg text").first().textContent(), /^Máx\. 42 bps · media 42 bps · 1 muestras$/);
+
+  await page.locator("#resource").selectOption({ label: "Histórico de CPU y memoria" });
+  await page.getByText("Memoria usada").waitFor();
+  assert.deepEqual(await page.locator("#history-chart svg text").allTextContents(), ["Máx. 40.00 % · media 40.00 % · 1 muestras", "Máx. 25.00 % · media 25.00 % · 1 muestras"]);
+  // A percentage is drawn against 100: the lower one is lower
+  const heights = await page.locator("#history-chart svg circle").evaluateAll((dots) => dots.map((dot) => Number(dot.getAttribute("cy"))));
+  assert.ok(heights[0] < heights[1] && heights[0] > 30, `${heights}`);
+});
+
+test("answers with items inside others are shown as plain rows", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  const rows = async (category, resource) => {
+    await page.getByRole("button", { name: category, exact: true }).click();
+    await page.locator("#resource").selectOption({ label: resource });
+    await page.locator("#data-result tbody tr").first().waitFor();
+    return page.locator("#data-result tbody tr").evaluateAll((all) => all.map((row) => [...row.cells].map((cell) => cell.textContent)));
+  };
+  const text = async (...where) => (await rows(...where)).map((row) => row.join(" | "));
+  assert.match((await text("Inventario", "Subredes"))[0], /^192\.0\.2\.0\/24 \| iface-eth0, iface-eth1 \| routing_table \| 1 \| /);
+  assert.match((await text("Inventario", "Gateways"))[0], /^192\.0\.2\.1 \| eth0 \| sí \| online \| 3 \| 0 \| .+ \| device-eth0 \| — \| /);
+  const vlans = await text("Inventario", "VLAN");
+  assert.match(vlans[0], /^10 \| users \| core-sw-1 \| 2 \| 2, 7 \| 2 \| /);
+  assert.equal(vlans[1], "10 | eth0.10 | este equipo (eth0) | — | — | — | —");
+  assert.equal(vlans[2], "30 | moved | este equipo | — | — | — | —");
+  const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
+  assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 80 | 18.77 | 12.51 | 11 | — | 1.5 | 0.98 | 100");
+  assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| insufficient_data \| 85 /);
+  // Amounts are readable, and exact on hover
+  assert.match((await text("Flujos", "Quién usa la red"))[0], /^192\.0\.2\.10 \| 1\.5 MB \| 9 \| 1 \| 75 \| 3\.3 kbps \| /);
+  assert.equal(await page.locator("#data-result td").nth(1).getAttribute("title"), "1500000");
+  assert.match(await page.locator("#data-meta").textContent(), /^1 filas\. Desactivado en la configuración\.$/);
+});
+
+async function openCaptures(t, view) {
+  mock.captures = view;
+  mock.captureCalls.length = 0;
+  t.after(() => { mock.captures = null; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Capturas", exact: true }).click();
+  return page;
+}
+
+test("captures are started, stopped, downloaded and deleted", async (t) => {
+  const page = await openCaptures(t, capturesView([
+    captureRow("old", "completed", { packets: 38, bytes: 3648, filter: null, reason: "<b>lenta</b>" }),
+    captureRow("bad", "failed", { error: "eth0: You don't have permission" }),
+  ]));
+  await page.getByText("Activadas", { exact: true }).waitFor();
+  assert.match(await page.locator("#cap-text").textContent(), /^Hasta 300 s y 10\.5 MB por captura; los archivos se borran a las 24 h\. Se guardan solo las cabeceras, sin el contenido\.$/);
+  assert.equal(await page.locator("#cap-payload-label").isHidden(), true);
+  const list = page.locator("#cap-list tbody tr");
+  assert.match(await list.nth(1).textContent(), /fallida.*You don't have permission/);
+  assert.equal(await list.nth(1).getByRole("button").count(), 0);
+  assert.equal(await page.locator("#cap-list b").count(), 0);
+
+  // The token goes in a header, so the file comes through the page
+  const waiting = page.waitForEvent("download");
+  await page.getByRole("button", { name: /^Descargar la captura/ }).click();
+  const download = await waiting;
+  assert.equal(download.suggestedFilename(), "netwatch-eth0-old.pcap");
+  assert.deepEqual(readFileSync(await download.path()), PCAP);
+
+  // Only what was filled in is sent
+  await page.locator("#cap-protocol").selectOption("tcp");
+  await page.locator("#cap-port").fill("443");
+  await page.locator("#cap-reason").fill("  web lenta ");
+  await page.getByRole("button", { name: "Capturar" }).click();
+  await list.first().getByText("en marcha").waitFor();
+  assert.deepEqual(mock.captureCalls.at(-1), { method: "POST", path: "/api/v1/captures", body: { interface: "eth0", duration_seconds: 30, reason: "web lenta", protocol: "tcp", port: 443 } });
+  await page.getByRole("button", { name: "Parar la captura «motivo new»" }).click();
+  await list.first().getByText("terminada").waitFor();
+  assert.equal(mock.captureCalls.at(-1).path, "/api/v1/captures/new/stop");
+
+  // Deleting cannot be undone: it asks
+  const remove = page.getByRole("button", { name: "Borrar la captura «motivo new»" });
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await remove.click();
+  assert.equal(mock.captureCalls.at(-1).method, "POST");
+  page.once("dialog", (dialog) => dialog.accept());
+  await remove.click();
+  await list.first().getByText("borrada").waitFor();
+  assert.equal(await list.first().getByRole("button").count(), 0);
+});
+
+test("captures ask before keeping the content and explain what fails", async (t) => {
+  const page = await openCaptures(t, capturesView([captureRow("gone", "completed", { packets: 1 })], { allow_payload: true }));
+  await page.locator("#cap-payload").check();
+  await page.locator("#cap-reason").fill("handshake");
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Capturar" }).click();
+  assert.equal(mock.captureCalls.length, 0);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Capturar" }).click();
+  await page.locator("#cap-list").getByText("en marcha").waitFor();
+  assert.equal(mock.captureCalls[0].body.payload, true);
+  await page.getByRole("button", { name: "Descargar la captura «motivo gone»" }).click();
+  await page.getByText("HTTP 409: this capture has no file").waitFor();
+});
+
+test("captures that are off can only be read, and need an administrator", async (t) => {
+  const page = await openCaptures(t, capturesView([captureRow("old", "completed")], { enabled: false, interfaces: [] }));
+  await page.getByText("Desactivadas", { exact: true }).waitFor();
+  assert.equal(await page.locator("#cap-form").isHidden(), true);
+  assert.equal(await page.locator("#cap-list tbody tr").count(), 1);
+  assert.equal(await page.locator("#cap-list button").count(), 0);
+  mock.captures = null;
+  await page.locator("#refresh").click();
+  await page.getByText(/HTTP 403: Insufficient permissions/).waitFor();
 });
 
 test("category navigation presents each available resource and empty results", async (t) => {
@@ -256,6 +410,7 @@ test("category navigation presents each available resource and empty results", a
     ["Monitorización", "Checks"],
     ["Incidentes", "Incidentes"],
     ["SNMP y tráfico", "Dispositivos SNMP"],
+    ["Flujos", "Quién usa la red"],
     ["Multi-sitio", "Comparar sitios"],
     ["Capacidad y SLO", "Capacidad de interfaces"],
   ]) {

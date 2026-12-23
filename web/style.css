@@ -21,7 +21,7 @@ button:disabled{opacity:.45;cursor:not-allowed}button.small{padding:5px 9px;font
 .bubble{white-space:pre-wrap;overflow-wrap:anywhere;max-width:560px;background:#182533;border:1px solid #27445a;border-radius:4px 14px 14px 14px;padding:12px 14px;line-height:1.5;color:#e6f0f8}
 .bubble code,.bubble pre{background:#0f1a26;border-radius:4px;padding:1px 4px;font-size:12px}.bubble pre{padding:8px;margin:6px 0;max-height:none}
 .bubble blockquote{border-left:3px solid #36bba9;margin:4px 0;padding-left:8px}.bubble .spoiler{background:#3a4b5c;color:transparent;border-radius:3px}.bubble .spoiler:hover{color:inherit}
-.cell-actions{display:flex;gap:6px;white-space:nowrap}
+.cell-actions{white-space:nowrap}.cell-actions button+button{margin-left:6px}
 .history{list-style:none;margin:0;padding:0;display:grid;gap:6px}.history li{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;padding:8px 10px;border:1px solid #22354a;border-radius:7px;background:#0d1826}
 .history li small{flex-basis:100%;color:#ffb4a0}.history time{margin-left:auto;color:#71869b;font-size:11px}
 @media(max-width:1300px){.metrics-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
@@ -38,6 +38,7 @@ label input,label select,label textarea{font-weight:400}
 .service-tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:-12px 0 27px}.service-tiles:empty{display:none}.service-tile{background:#101d2b;border:1px solid #22354a;border-radius:9px;padding:16px;display:grid;gap:8px;justify-items:start}.service-tile p{margin:0}.service-tile-head{display:flex;align-items:center;gap:10px}
 nav button[data-health]::after{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;margin-left:8px;vertical-align:middle;background:#4b5d6f}nav button[data-health=ok]::after{background:#48d6b7}nav button[data-health=warn]::after{background:#f1c46f}nav button[data-health=bad]::after{background:#ff8a8a}
 @media(max-width:650px){.service-tiles{grid-template-columns:1fr}.external-toolbar{align-items:stretch}#external-frame{height:70vh}}
+figure{margin:14px 0 0;min-width:0}figcaption{font-weight:700;margin-bottom:10px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}#cap-text{max-width:80ch}td .hint{margin-top:5px}
 /* Multi-site: one panel per target, one bar per site */
 .topology-source{margin:4px 0 12px;max-width:340px}
 .compare-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:14px;margin:14px 0}
