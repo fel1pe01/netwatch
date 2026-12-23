@@ -499,6 +499,7 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
             previous_state: None,
             packet_loss_pct: Some(loss(i)),
             jitter_ms: jitter(i),
+            phases: None,
             observed_at: at,
             created_at: at,
         }))

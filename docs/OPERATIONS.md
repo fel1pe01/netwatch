@@ -245,7 +245,8 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `netwatch_scheduler_errors_total` | counter | Job errors, by job name | Rate > 0 |
 | `netwatch_scheduler_skipped_total` | counter | Ticks skipped because the job's previous run was still going, by job name | N/A |
 | `netwatch_synthetic_checks_total` | counter | Synthetic checks by `protocol` and `result` | N/A |
-| `netwatch_synthetic_check_total_duration_seconds` | histogram | Synthetic check duration by `protocol`; only the total is measured, there are no DNS/TCP/TLS/TTFB phases | N/A |
+| `netwatch_synthetic_check_total_duration_seconds` | histogram | Synthetic check duration by `protocol` (successful checks) | N/A |
+| `netwatch_synthetic_check_phase_duration_seconds` | histogram | Measured phases of `http`/`https` checks by `protocol` and `phase` (`dns`, `connect`, `tls`, `ttfb`), summed over redirects; a phase that did not happen is not observed | N/A |
 
 The scheduler counters label the job name `job`. The scrape also sets `job` (to
 `netwatch`), so Prometheus stores netwatch's label as `exported_job`: group with

@@ -213,6 +213,9 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
         .with_label_values(&["http"])
         .observe(0.1);
+    SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
+        .with_label_values(&["https", "tls"])
+        .observe(0.1);
     SYNTHETIC_CHECK_TOTAL
         .with_label_values(&["http", "success"])
         .inc();

@@ -127,11 +127,11 @@
 | **EventBus** | IMPLEMENTED | IMPLEMENTED | Broadcast channel (1000), typed events |
 | **Incident Engine** | IMPLEMENTED | IMPLEMENTED | State machine, dedup, cooldown, auto-resolve, correlation |
 | **Alert Engine** | IMPLEMENTED | IMPLEMENTED | 5 rule types, cooldown, dedup, ThresholdBreached/Recovered events |
-| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Total-duration metrics by protocol, scheduler integration (the per-phase metrics were estimates and were removed on 2026-12-22, see section M) |
+| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Total-duration metrics by protocol, scheduler integration; the per-phase metrics of 2026-12-22 were estimates and were removed, the measured HTTP phases exist since 2026-12-23 (section M.4) |
 | **Monitoring ICMP** | IMPLEMENTED | IMPLEMENTED | System `ping`, regex parsing |
 | **Monitoring TCP** | IMPLEMENTED | IMPLEMENTED | Tokio `TcpStream` + timeout |
 | **Monitoring DNS** | IMPLEMENTED | IMPLEMENTED | Hickory resolver, A/AAAA/CNAME/MX/TXT/NS |
-| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects; no phase timing (section M) |
+| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects validated hop by hop; measured DNS/connect/TLS/TTFB phases since 2026-12-23 (section M.4) |
 | **Monitoring TLS** | IMPLEMENTED | IMPLEMENTED | Cert expiry, chain, hostname verify, OCSP |
 | **Discovery (interfaces/routes)** | IMPLEMENTED | IMPLEMENTED | Linux `/sys/class/net`, `/proc/net/route` |
 | **Topology Builder** | IMPLEMENTED | IMPLEMENTED | Graph from discovery, Mermaid/DOT/JSON export |
@@ -491,7 +491,6 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 
 - **Sin implementar:**
   - Recarga en caliente de la configuración (ARCH-004).
-  - Latencia HTTP por fase.
   - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.
   - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
   - Objetivo 9: la monitorización distribuida y multi-sitio.
@@ -510,6 +509,10 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 |----|----------|------------|
 | SEC-009 | El rate limiter tomaba la clave de `X-Forwarded-For`/`X-Real-IP` de cualquier cliente (cada petición con un valor inventado estrenaba cubo) y metía a todos los clientes sin esas cabeceras en un único cubo `ip:unknown`, de modo que uno solo podía dejar sin servicio al resto | 2026-12-23: la clave es el extremo TCP (`ConnectInfo`), `X-Forwarded-For` solo cuenta desde `rate_limit.trusted_proxies`, y `window_seconds: 0` (que hacía entrar en pánico la tarea de limpieza) se rechaza al arrancar. `src/rate_limit.rs`, `tests/api_tls_tests.rs::the_rate_limit_is_per_peer_and_ignores_forged_forwarded_for` |
 | SEC-010 | `SsrfPolicy` dejaba pasar las formas que llegan al propio host o a redes privadas sin ser las IPv4 de siempre: `::ffff:127.0.0.1` (IPv4 mapeada en IPv6), `0.0.0.0`/`::` (en Linux conectan con el host local) y las IPv6 privadas `fc00::/7` y `fec0::/10`. `allowed_cidrs`/`blocked_cidrs` solo admitían IPv4 | La IPv4 mapeada se juzga como la IPv4 que lleva, las no especificadas cuentan como loopback y las IPv6 privadas como privadas; los CIDR admiten IPv6 y direcciones sueltas. `src/ssrf.rs::tests::mapped_unspecified_and_unique_local_addresses_are_not_a_way_around` |
+| SEC-011 | Los checks HTTP/HTTPS dejaban la resolución a reqwest y la política SSRF solo veía el nombre y el puerto: las direcciones resueltas, y también una IP literal, no se comprobaban nunca (`http://127.0.0.1/` pasaba con loopback bloqueado). Las redirecciones solo se comprobaban por nombre | Sonda nueva (`src/monitoring/http.rs`, hyper + rustls): cada salto pasa nombre, puerto y cada dirección resuelta por la política, y la conexión va a una dirección comprobada, sin segunda resolución. `tests/http_probe_tests.rs::loopback_addresses_are_refused_by_the_default_policy` y `redirects_are_followed_and_each_hop_is_validated` |
+| OBS-003 | Objetivo 13: no se medía la latencia HTTP por fase (desde OBS-001 solo había total) | La sonda mide DNS, conexión TCP, handshake TLS y TTFB; se guardan en `check_results` (migración `20261223000000_check_result_phases.sql`), se sirven en `GET /api/v1/checks` (`phases`) y se exportan en `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (panel nuevo en `netwatch-operations`). `tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
+| CODE-008 | Los checks de servicio HTTP/HTTPS (tabla `services`) pedían `http://device-<id>:<puerto>`, un nombre que nunca resuelve: no podían salir bien | Usan el id del dispositivo como host, igual que los de TCP e ICMP (`src/main.rs::run_service_checks`) |
+| CODE-009 | El check TLS cargaba el almacén de confianza del sistema en cada ejecución, dentro del tramo cronometrado: la latencia incluía leer y analizar `/etc/ssl/certs` | El almacén se lee una vez por proceso (`src/monitoring/trust.rs`) |
 
 ---
 

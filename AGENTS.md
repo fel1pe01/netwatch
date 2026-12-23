@@ -135,7 +135,7 @@ Key sections:
 - `storage.path` — SQLite file
 - `discovery.enabled/interval` — interface/route discovery
 - `health.interval` — legacy ICMP check interval
-- `synthetic_checks` — HTTP/HTTPS/DNS/TCP/TLS checks; metrics carry the total duration by protocol (no per-phase timings)
+- `synthetic_checks` — HTTP/HTTPS/DNS/TCP/TLS checks; metrics carry the total duration by protocol, and HTTP/HTTPS checks also their measured phases (DNS, connect, TLS, TTFB)
 - `scheduler.concurrency` — max concurrent jobs
 - `anomaly` — detector config (spike, drift, pattern break)
 - `alert` — rules (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation)
@@ -173,7 +173,7 @@ Key sections:
 | Area | Status | Notes |
 |------|--------|-------|
 | ICMP monitoring | ✅ | System `ping` binary; Linux only; no raw socket fallback |
-| TCP/DNS/HTTP/TLS | ✅ | Total duration by protocol; per-phase HTTP latency (DNS, TCP, TLS, TTFB) is not measured |
+| TCP/DNS/HTTP/TLS | ✅ | Total duration by protocol; HTTP/HTTPS phases (DNS, connect, TLS, TTFB) measured, stored in `check_results` and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` |
 | SNMP | ✅/⚠️ | v2c/v3 polling, rates, API; no counter history or inventory model |
 | Discovery | ✅ | Linux `/sys/class/net` + `/proc/net/route` |
 | Topology | ✅ | Graph from discovery; Mermaid/DOT/JSON export; `DependsOn`/`GatewayOf` edges for incident correlation |

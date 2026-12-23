@@ -85,7 +85,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 |------|--------|
 | CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
 | API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/interfaces`, `traffic/top`, `capacity/interfaces`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
-| Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos | ✅ |
+| Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; los HTTP/HTTPS miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección resuelta y cada redirección | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
@@ -153,7 +153,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 10 | Análisis de causa raíz | Implementado |
 | 11 | Auditoría de cambios / drift | Implementado (los cambios de topología aparecen en la línea temporal del incidente como «T-5min») |
 | 12 | Mantenimiento y silencios | Implementado (puntuales y recurrentes con zona horaria; por entidad, tipo, subred o etiqueta) |
-| 13 | Monitorización sintética | Implementado |
+| 13 | Monitorización sintética | Implementado (latencia HTTP por fase medida: DNS, conexión, TLS y TTFB) |
 | 14 | Planificación de capacidad | Implementado |
 | 15 | Informes de incidentes reproducibles | Implementado (`netwatch incident report`) |
 | 16 | Recuperación ante desastres verificada | Parcial (SQLite verificado; sin restauración de stack completo ni RPO/RTO medidos) |

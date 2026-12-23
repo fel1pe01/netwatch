@@ -527,16 +527,35 @@ async fn service_checks_respect_the_ssrf_policy() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    for allow_loopback in [false, true] {
+    // http: until 2026-12-23 the job asked for http://device-<id>:<port>, a name that
+    // never resolves, so HTTP services could not pass.
+    for (protocol, allow_loopback) in [
+        ("tcp", false),
+        ("tcp", true),
+        ("http", false),
+        ("http", true),
+    ] {
         let work = tempfile::tempdir().unwrap();
         let db = work.path().join("db.sqlite");
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicUsize::new(0));
         let counter = accepted.clone();
+        // Answers every connection with a minimal HTTP 200 (a TCP check ignores it)
         let acceptor = tokio::spawn(async move {
-            while target.accept().await.is_ok() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = target.accept().await {
                 counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+                        .await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
             }
         });
 
@@ -556,7 +575,7 @@ async fn service_checks_respect_the_ssrf_policy() {
                 id: "svc-loopback".to_string(),
                 device_id: "127.0.0.1".to_string(),
                 port: i64::from(target_port),
-                protocol: "tcp".to_string(),
+                protocol: protocol.to_string(),
                 name: None,
                 status: ServiceStatus::Unknown,
                 source: Some("test".to_string()),
@@ -637,12 +656,12 @@ async fn service_checks_respect_the_ssrf_policy() {
         assert_eq!(
             success,
             Some(allow_loopback),
-            "allow_loopback={allow_loopback}"
+            "{protocol} allow_loopback={allow_loopback}"
         );
         assert_eq!(
             accepted.load(Ordering::SeqCst) > 0,
             allow_loopback,
-            "allow_loopback={allow_loopback}: connections to 127.0.0.1"
+            "{protocol} allow_loopback={allow_loopback}: connections to 127.0.0.1"
         );
     }
 }

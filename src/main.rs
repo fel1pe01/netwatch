@@ -134,33 +134,22 @@ async fn run_service_checks(
         // Determine check type based on protocol
         let (res, proto) = match service.protocol.as_str() {
             "http" | "https" => {
-                // For HTTP/HTTPS services, we'd need the full URL
-                // For now, construct from device info (would need device lookup)
-                let url = format!(
-                    "{}://device-{}:{}",
-                    service.protocol, service.device_id, service.port
-                );
-                let timeout = 5000;
+                // The device id is the host to probe, as for the tcp and icmp services.
+                // Until 2026-12-23 the URL used "device-<id>", a name that never resolved.
+                let host = match service.device_id.parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+                    _ => service.device_id.clone(),
+                };
+                let url = format!("{}://{}:{}/", service.protocol, host, service.port);
                 let res = netwatch::monitoring::http::check_http_with_ssrf(
                     ssrf_policy,
                     &url,
-                    timeout,
+                    5000,
                     Some(200),
                     None,
                     None,
                 )
-                .await
-                .unwrap_or_else(|e| HealthCheckResult {
-                    target: url.clone(),
-                    protocol: service.protocol.clone(),
-                    timestamp: Utc::now(),
-                    success: false,
-                    latency_ms: None,
-                    error: Some(e.to_string()),
-                    observed_at: Utc::now(),
-                    timeout_ms: timeout,
-                    evidence: "http_probe".to_string(),
-                });
+                .await;
                 (res, service.protocol.clone())
             }
             "tcp" => {

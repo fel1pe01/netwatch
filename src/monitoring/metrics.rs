@@ -29,13 +29,25 @@ pub static HEALTH_CHECK_LATENCY_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
 });
 
 /// Synthetic check duration, labelled by `protocol` only: a target label would
-/// export every configured host/URL (bounded cardinality rule). There are no
-/// per-phase histograms: HTTP checks only measure the total (see `HttpPhaseTimings`).
+/// export every configured host/URL (bounded cardinality rule).
 pub static SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "netwatch_synthetic_check_total_duration_seconds",
         "Total duration for synthetic checks in seconds",
         &["protocol"]
+    )
+    .expect("failed to create histogram")
+});
+
+/// Measured phases of HTTP/HTTPS checks: `protocol` (`http`, `https`) and `phase`
+/// (`dns`, `connect`, `tls`, `ttfb`), both fixed sets. A phase that did not happen (no
+/// DNS for an IP literal, no TLS for `http`) is not observed.
+pub static SYNTHETIC_CHECK_PHASE_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    register_histogram_vec!(
+        "netwatch_synthetic_check_phase_duration_seconds",
+        "Duration of each measured phase of HTTP/HTTPS synthetic checks in seconds",
+        &["protocol", "phase"],
+        vec![0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
     )
     .expect("failed to create histogram")
 });

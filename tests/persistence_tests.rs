@@ -42,6 +42,7 @@ async fn test_check_results_and_events_survive_restart() {
             previous_state: if i == 0 { None } else { Some(i % 2 == 1) },
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: Utc::now(),
             created_at: Utc::now(),
         };
@@ -364,6 +365,7 @@ async fn test_migrations_on_existing_database() {
         previous_state: Some(true),
         packet_loss_pct: None,
         jitter_ms: None,
+        phases: None,
         observed_at: Utc::now(),
         created_at: Utc::now(),
     };
@@ -424,6 +426,7 @@ async fn test_load_last_state_after_restart() {
                 previous_state: if i == 0 { None } else { Some(i > 0) },
                 packet_loss_pct: None,
                 jitter_ms: None,
+                phases: None,
                 observed_at: Utc::now(),
                 created_at: Utc::now(),
             };
@@ -518,6 +521,7 @@ async fn test_pruning_preserves_recent_data() {
             previous_state: Some(true),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: old_time,
             created_at: old_time,
         };
@@ -543,6 +547,7 @@ async fn test_pruning_preserves_recent_data() {
             previous_state: Some(true),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: recent_time,
             created_at: recent_time,
         };

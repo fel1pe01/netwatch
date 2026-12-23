@@ -263,6 +263,8 @@ pub struct SyntheticChecksConfig {
 
 impl SyntheticChecksConfig {
     /// Tags follow the SNMP target rule: at most 16, each 1-64 printable characters.
+    /// HTTP headers must be valid (and not connection headers), at most 32; `ca_file`
+    /// must hold at least one certificate.
     pub fn validate(&self) -> std::result::Result<(), String> {
         for check in &self.checks {
             let tag_ok =
@@ -272,6 +274,14 @@ impl SyntheticChecksConfig {
                     "synthetic check {}: tags must be at most 16, each 1-64 printable characters",
                     check.id
                 ));
+            }
+            if let Some(headers) = &check.headers {
+                crate::monitoring::http::validate_headers(headers)
+                    .map_err(|e| format!("synthetic check {}: headers: {}", check.id, e))?;
+            }
+            if let Some(ca_file) = &check.ca_file {
+                crate::monitoring::trust::root_store(Some(ca_file))
+                    .map_err(|e| format!("synthetic check {}: ca_file: {:#}", check.id, e))?;
             }
         }
         Ok(())
@@ -304,6 +314,10 @@ pub struct SyntheticCheck {
     /// Free-form labels; a silence with `tag` matches checks carrying it.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// `https` and `tls` only: CA certificates (PEM) trusted on top of the system
+    /// store, e.g. an internal CA.
+    #[serde(default)]
+    pub ca_file: Option<String>,
 }
 
 /// Default echo requests per `icmp` check run.

@@ -146,6 +146,7 @@ fn create_test_config_with_checks() -> Config {
                 count: None,
                 depends_on: None,
                 tags: vec![],
+                ca_file: None,
             },
             SyntheticCheck {
                 id: "test-tcp-success".to_string(),
@@ -164,6 +165,7 @@ fn create_test_config_with_checks() -> Config {
                 count: None,
                 depends_on: None,
                 tags: vec![],
+                ca_file: None,
             },
         ],
     };
@@ -379,6 +381,7 @@ async fn test_writer_actor_persists_check_results_and_events() {
         previous_state: Some(false),
         packet_loss_pct: None,
         jitter_ms: None,
+        phases: None,
         observed_at: chrono::Utc::now(),
         created_at: chrono::Utc::now(),
     };
@@ -472,6 +475,7 @@ async fn test_retention_pruning_removes_old_rows_only() {
             previous_state: Some(false),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: old_time,
             created_at: old_time,
         };
@@ -498,6 +502,7 @@ async fn test_retention_pruning_removes_old_rows_only() {
             previous_state: Some(false),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: now,
             created_at: now,
         };
@@ -772,6 +777,7 @@ async fn test_api_reads_checks_paginated() {
             previous_state: Some(false),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: chrono::Utc::now(),
             created_at: chrono::Utc::now(),
         };
@@ -999,6 +1005,7 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         count: Some(3),
         depends_on: None,
         tags: vec![],
+        ca_file: None,
     }];
     let event_bus = Arc::new(netwatch::events::EventBus::new());
     let (writer, check_result_tx) =

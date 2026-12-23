@@ -3,7 +3,8 @@ use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
 use crate::events::{CheckEvidence, EntityType, EventBus};
 use crate::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-    SYNTHETIC_CHECK_TOTAL, SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
+    SYNTHETIC_CHECK_PHASE_DURATION_SECONDS, SYNTHETIC_CHECK_TOTAL,
+    SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
 };
 use crate::monitoring::validation::validation_error_result;
 use crate::scheduler::{Job, Scheduler};
@@ -93,39 +94,36 @@ pub async fn register_monitoring_jobs(
                     let entity_type = entity_type.clone();
                     let entity_type_str = entity_type_str.clone();
                     Box::pin(async move {
+                        let mut phases = None;
                         let (res, proto, quality) = match check.check_type {
                             SyntheticCheckType::Http | SyntheticCheckType::Https => {
-                                let url = if check.check_type == SyntheticCheckType::Https {
-                                    format!("https://{}", check.target)
-                                } else {
-                                    format!("http://{}", check.target)
+                                let https = check.check_type == SyntheticCheckType::Https;
+                                let http_check = crate::monitoring::HttpCheck {
+                                    url: format!(
+                                        "{}://{}",
+                                        if https { "https" } else { "http" },
+                                        check.target
+                                    ),
+                                    timeout_ms: check.timeout_ms.unwrap_or(5000),
+                                    expected_status: check.expected_status,
+                                    expected_body: check.expected_body.clone(),
+                                    headers: check.headers.clone().unwrap_or_default(),
+                                    ca_file: check.ca_file.clone(),
                                 };
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let expected_status = check.expected_status;
-                                let expected_body = check.expected_body.clone();
-                                let headers = check.headers.clone().unwrap_or_default();
-                                let proto_str = if check.check_type == SyntheticCheckType::Https {
-                                    "https"
-                                } else {
-                                    "http"
-                                };
-                                let (res, _timings) =
-                                    crate::monitoring::http::check_http_with_phases_ssrf(
-                                        &policy,
-                                        &url,
-                                        timeout,
-                                        expected_status,
-                                        expected_body,
-                                        Some(headers),
-                                    )
-                                    .await
-                                    .unwrap_or_else(|e| {
-                                        (
-                                            validation_error_result(&url, proto_str, timeout, e),
-                                            crate::monitoring::HttpPhaseTimings::default(),
-                                        )
-                                    });
-                                (res, proto_str.to_string(), None)
+                                let (res, timings) =
+                                    crate::monitoring::run_http_check(&policy, &http_check).await;
+                                let proto = res.protocol.clone();
+                                for (phase, ms) in timings.phases.labelled() {
+                                    if let Some(ms) = ms {
+                                        SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
+                                            .with_label_values(&[proto.as_str(), phase])
+                                            .observe(ms / 1000.0);
+                                    }
+                                }
+                                if !timings.phases.is_empty() {
+                                    phases = Some(timings.phases);
+                                }
+                                (res, proto, None)
                             }
                             SyntheticCheckType::Dns => {
                                 let timeout = check.timeout_ms.unwrap_or(5000);
@@ -240,6 +238,7 @@ pub async fn register_monitoring_jobs(
                             previous_state: transition.previous_state,
                             packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
                             jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
+                            phases,
                             observed_at: res.observed_at,
                             created_at: Utc::now(),
                         };
@@ -365,6 +364,7 @@ pub async fn register_monitoring_jobs(
                             previous_state: transition.previous_state,
                             packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
                             jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
+                            phases: None,
                             observed_at: res.observed_at,
                             created_at: Utc::now(),
                         };
@@ -496,6 +496,7 @@ pub async fn register_monitoring_jobs(
                         previous_state: transition.previous_state,
                         packet_loss_pct: None,
                         jitter_ms: None,
+                        phases: None,
                         observed_at: res.observed_at,
                         created_at: Utc::now(),
                     };

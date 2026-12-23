@@ -454,9 +454,9 @@ synthetic_checks:
 | `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls`, `icmp` |
 | `target` | string | Yes | Target hostname/IP |
 | `port` | Option<u16> | No | Port (for tcp, tls) |
-| `expected_status` | Option<u16> | No | Expected HTTP status |
-| `expected_body` | Option<string> | No | Expected response body substring |
-| `headers` | Option<Vec<[string,string]>> | No | HTTP headers |
+| `expected_status` | Option<u16> | No | Required HTTP status of the final response (after redirects). Unset: any HTTP response counts as up |
+| `expected_body` | Option<string> | No | Substring the body must contain (searched in its first 1 MiB) |
+| `headers` | Option<Vec<[string,string]>> | No | HTTP headers, at most 32; they replace the defaults (`User-Agent: netwatch/<version>`, `Accept: */*`, `Host`). Connection headers (`Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade`, `Keep-Alive`) are refused at startup |
 | `timeout_ms` | Option<u64> | No | Timeout in milliseconds |
 | `record_type` | Option<string> | No | DNS record type (A, AAAA, etc.) |
 | `check_expiry_days` | Option<u64> | No | TLS cert expiry warning days |
@@ -465,6 +465,32 @@ synthetic_checks:
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
 | `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency |
 | `tags` | Vec<string> | No | Labels for selective silences (`tag` of `POST /api/v1/silences`); at most 16, each 1-64 printable characters (startup fails otherwise). SNMP targets have the same `tags` field |
+| `ca_file` | Option<string> | No | `https` only: CA certificates (PEM) trusted on top of the system store, for services signed by an internal CA. Must contain a certificate (startup fails otherwise) |
+
+`http`/`https` checks (`src/monitoring/http.rs`, since 2026-12-23) open the connection
+themselves and measure each phase: DNS resolution, TCP connect, TLS handshake and time
+to first byte (request sent → response headers). The phases are stored with the result
+(`check_results.dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`; `phases` in
+`GET /api/v1/checks`) and exported as
+`netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`. The URL is
+`<check_type>://<target>`, so `target` may carry a port and a path
+(`api.example.com:8443/health?x=1`). Requests are HTTP/1.1 `GET` with
+`Connection: close`.
+
+- **SSRF:** every hop (the URL and each redirect) must pass the `ssrf` policy: host
+  name, port and **every resolved address**; the probe connects to one of the
+  checked addresses, without resolving again. Until 2026-12-23 HTTP checks did not
+  check the addresses at all, so `http://127.0.0.1/` passed a policy that blocks
+  loopback.
+- **Redirects** (301, 302, 303, 307, 308) are followed up to `ssrf.max_redirects`
+  (default 10; more is an error). `Authorization`, `Cookie` and
+  `Proxy-Authorization` are not sent to a different origin (scheme, host, port).
+- **TLS:** the system trust store (read once at startup) plus `ca_file`; the server
+  name is verified, also for IP addresses (against the certificate's IP SANs).
+- **Timeout:** `timeout_ms` covers the whole check, redirects included; the error says
+  in which phase it expired, e.g. `timeout after 5000 ms (tls handshake)`. DNS also
+  has its own limit, `ssrf.dns_timeout_ms`.
+- Errors name the phase: `dns: …`, `connect: …`, `tls: …`, `http: …`, `redirect: …`.
 
 `icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 

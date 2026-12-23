@@ -472,6 +472,7 @@ async fn synthetic_check_metrics_carry_no_target() {
                 count: None,
                 depends_on: None,
                 tags: vec![],
+                ca_file: None,
             }],
         },
         ssrf: SsrfConfig {
@@ -514,6 +515,31 @@ async fn synthetic_check_metrics_carry_no_target() {
     writer_handle.await.unwrap();
     assert_eq!(success, Some(true), "the HTTP check ran and succeeded");
 
+    // The measured phases are stored with the result (an IP literal: no DNS phase)
+    let (dns, connect, tls, ttfb): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) =
+        sqlx::query_as(
+            "SELECT dns_ms, connect_ms, tls_ms, ttfb_ms FROM check_results \
+             WHERE entity_id = 'web-private'",
+        )
+        .fetch_one(&storage.pool)
+        .await
+        .unwrap();
+    assert_eq!((dns, tls), (None, None));
+    assert!(connect.is_some() && ttfb.is_some(), "{connect:?} {ttfb:?}");
+    let page = netwatch::storage::get_check_results(
+        &storage.pool,
+        netwatch::storage::CheckResultsFilter {
+            entity_id: Some("web-private".to_string()),
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let json = serde_json::to_value(&page.items[0]).unwrap();
+    assert!(json["phases"]["connect_ms"].is_number(), "{json}");
+    assert!(json["phases"]["dns_ms"].is_null(), "{json}");
+
     let text = prometheus::TextEncoder::new()
         .encode_to_string(&prometheus::gather())
         .unwrap();
@@ -522,8 +548,20 @@ async fn synthetic_check_metrics_carry_no_target() {
         .filter(|l| l.starts_with("netwatch_synthetic_check"))
         .collect();
     assert!(
-        series.iter().any(|l| l.contains("duration_seconds")),
-        "the check recorded its phase histograms: {series:?}"
+        series.iter().any(|l| l.contains("total_duration_seconds")),
+        "the check recorded its duration: {series:?}"
+    );
+    for phase in ["connect", "ttfb"] {
+        assert!(
+            series.iter().any(|l| l.starts_with(&format!(
+                "netwatch_synthetic_check_phase_duration_seconds_count{{phase=\"{phase}\",protocol=\"http\"}}"
+            ))),
+            "phase {phase} observed: {series:?}"
+        );
+    }
+    assert!(
+        !series.iter().any(|l| l.contains("phase=\"tls\"")),
+        "no TLS phase for plain HTTP: {series:?}"
     );
     for line in series {
         assert!(!line.contains("target="), "{line}");

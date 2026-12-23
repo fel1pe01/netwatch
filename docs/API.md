@@ -405,6 +405,22 @@ List check results with pagination. Requires authentication (Viewer role minimum
       "error": null,
       "packet_loss_pct": 0.0,
       "jitter_ms": 0.04,
+      "phases": null,
+      "observed_at": "2024-01-15T10:30:00Z",
+      "created_at": "2024-01-15T10:30:00Z"
+    },
+    {
+      "id": "check-2",
+      "entity_id": "web_frontend",
+      "entity_type": "Service",
+      "protocol": "https",
+      "target": "https://example.com/",
+      "success": true,
+      "latency_ms": 182,
+      "error": null,
+      "packet_loss_pct": null,
+      "jitter_ms": null,
+      "phases": { "dns_ms": 12.4, "connect_ms": 21.8, "tls_ms": 48.3, "ttfb_ms": 96.1 },
       "observed_at": "2024-01-15T10:30:00Z",
       "created_at": "2024-01-15T10:30:00Z"
     }
@@ -426,6 +442,12 @@ List check results with pagination. Requires authentication (Viewer role minimum
 - `until` — Filter by observed_at (RFC3339)
 
 `packet_loss_pct` and `jitter_ms` are only set by `icmp` synthetic checks (`null` otherwise).
+`phases` is only set by `http`/`https` synthetic checks: measured DNS resolution,
+TCP connect, TLS handshake and time to first byte in milliseconds, each summed over
+the redirects; a phase that did not happen is `null` (`dns_ms` for an IP literal,
+`tls_ms` for `http`), as is a phase the check did not reach. `latency_ms` (the total,
+body included) is only set when the check succeeded. Rows written before 2026-12-23
+have `phases: null`.
 
 ---
 

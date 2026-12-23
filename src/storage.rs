@@ -386,6 +386,8 @@ pub struct CheckResult {
     pub packet_loss_pct: Option<f64>,
     /// ICMP checks only: round-trip time deviation (ping `mdev`).
     pub jitter_ms: Option<f64>,
+    /// HTTP/HTTPS checks only: measured DNS, connect, TLS and TTFB durations.
+    pub phases: Option<crate::monitoring::CheckPhases>,
     pub observed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -595,8 +597,9 @@ impl CheckResultWriter {
             INSERT INTO check_results (
                 id, entity_id, entity_type, target, protocol, success, latency_ms,
                 error, consecutive_failures, consecutive_successes, last_state_change,
-                previous_state, packet_loss_pct, jitter_ms, observed_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                previous_state, packet_loss_pct, jitter_ms, dns_ms, connect_ms, tls_ms,
+                ttfb_ms, observed_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&cr.id)
@@ -613,6 +616,10 @@ impl CheckResultWriter {
         .bind(cr.previous_state)
         .bind(cr.packet_loss_pct)
         .bind(cr.jitter_ms)
+        .bind(cr.phases.and_then(|p| p.dns_ms))
+        .bind(cr.phases.and_then(|p| p.connect_ms))
+        .bind(cr.phases.and_then(|p| p.tls_ms))
+        .bind(cr.phases.and_then(|p| p.ttfb_ms))
         .bind(cr.observed_at.to_rfc3339())
         .bind(cr.created_at.to_rfc3339())
         .execute(&self.pool)
@@ -1395,6 +1402,10 @@ pub struct CheckResultRow {
     pub previous_state: Option<bool>,
     pub packet_loss_pct: Option<f64>,
     pub jitter_ms: Option<f64>,
+    pub dns_ms: Option<f64>,
+    pub connect_ms: Option<f64>,
+    pub tls_ms: Option<f64>,
+    pub ttfb_ms: Option<f64>,
     pub observed_at: String,
     pub created_at: String,
 }
@@ -1416,6 +1427,15 @@ impl CheckResultRow {
             previous_state: self.previous_state,
             packet_loss_pct: self.packet_loss_pct,
             jitter_ms: self.jitter_ms,
+            phases: {
+                let phases = crate::monitoring::CheckPhases {
+                    dns_ms: self.dns_ms,
+                    connect_ms: self.connect_ms,
+                    tls_ms: self.tls_ms,
+                    ttfb_ms: self.ttfb_ms,
+                };
+                (!phases.is_empty()).then_some(phases)
+            },
             observed_at: self.observed_at.parse()?,
             created_at: self.created_at.parse()?,
         })

@@ -157,6 +157,8 @@ synthetic_checks:
     #   expected_status: 200
     #   headers:
     #     - ["Authorization", "Bearer ${API_TOKEN:-}"]
+    #   # CA (PEM) of an internal service, trusted on top of the system store
+    #   # ca_file: "/data/certs/internal-ca.pem"
     #   timeout_ms: 5000
     #   enabled: true
     #

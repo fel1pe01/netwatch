@@ -2,7 +2,14 @@
 
 This document provides a verifiable, code-referenced status for each of the 16 strategic objectives and their constituent functionalities.
 
-## Update 2026-12-22 (supersedes everything below where they disagree)
+## Update 2026-12-23 (supersedes everything below where they disagree)
+
+| Objective | Change | Evidence |
+|-----------|--------|----------|
+| 8 Engineering | HTTPS on the API (`tls.enabled`, TLS 1.2/1.3, ALPN h2/http1.1, optional mTLS; fail-closed); rate limiter keyed on the TCP peer (`trusted_proxies` for `X-Forwarded-For`); SSRF policy blocks IPv4-mapped, unspecified and IPv6 private addresses and takes IPv6 CIDRs | `tests/api_tls_tests.rs`, `tests/cli_tests.rs::cli_serve_https_when_tls_is_enabled`, unit tests in `src/rate_limit.rs` and `src/ssrf.rs` |
+| 13 Synthetic | HTTP/HTTPS checks measure DNS, connect, TLS and TTFB (hyper + rustls), store them in `check_results` and export `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`; every hop and every resolved address is validated by the SSRF policy; per-check `ca_file` | `tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
+
+## Update 2026-12-22
 
 | Objective | Change | Evidence |
 |-----------|--------|----------|
@@ -56,7 +63,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | 10 | Root Cause Analysis | **Implemented** (RootCauseAnalyzer, Hypothesis model, operator confirmation API, DependsOn edges implemented, 8/8 tests passing) | Symptom grouping, unified timeline query |
 | 11 | Change Audit & Drift Detection | **Implemented** (drift detection complete, JSON/Markdown export) | Expected inventory config, drift→incident correlation |
 | 12 | Maintenance & Change Management | **Implemented** (silence engine, auto-expiry, entity/type/subnet/tag selectors, weekly/monthly/n-th weekday calendars in IANA time zones, deferred alerts) | — |
-| 13 | Synthetic Service Monitoring | **Implemented except per-phase latency** (HTTP/HTTPS/DNS/TCP/TLS collectors with total-duration metrics by protocol, integrated with scheduler via config; Service model for decoupled status tracking) | Per-phase HTTP latency (DNS, TCP, TLS, TTFB) |
+| 13 | Synthetic Service Monitoring | **Implemented** (HTTP/HTTPS/DNS/TCP/TLS collectors with total-duration metrics by protocol, measured HTTP phases DNS/connect/TLS/TTFB, integrated with scheduler via config; Service model for decoupled status tracking) | DNSSEC, TCP banner/STARTTLS, OCSP |
 | 14 | Capacity Planning | **Implemented** (linear regression with timestamps, time-to-saturation, markdown/JSON reports, scheduler job, CLI/API exposed, nominal_capacity config, capacity_source tracking; unit tests passing) | Confidence intervals, exponential fit, SNMP utilization |
 | 15 | Reproducible Incident Reports | **Implemented** (`netwatch incident report`, markdown/json, redacted, topology change timeline) | — |
 | 16 | Verified Disaster Recovery | **Partial** (SQLite backup/restore verified, also against the API; RTO measured) | Prometheus/Grafana restore scripts, full-stack restore, Prometheus RPO/RTO |
@@ -360,15 +367,15 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 
 ### Objective 13: Synthetic Service Monitoring
 
-**Global Status:** Partial (P1 — HTTP/HTTPS/TCP collectors integrated with scheduler; DNS/TLS collectors code exists but no integration tests; per-phase latency not measured; Service model implemented)
+**Global Status:** Implemented (P1 — HTTP/HTTPS/TCP collectors integrated with scheduler, HTTP phases measured; DNS/TLS collectors code exists but no integration tests; Service model implemented)
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
-| HTTP/HTTPS (status, body match, cert, redirects) | ✅ | `check_http()` in `src/monitoring/http.rs`; supports expected status, body match, headers, redirects; **integrated with scheduler via config** |
+| HTTP/HTTPS (status, body match, cert, redirects) | ✅ | `run_http_check()` in `src/monitoring/http.rs`; expected status, body match (first 1 MiB), headers, redirects validated hop by hop, per-check `ca_file`; **integrated with scheduler via config** (`tests/http_probe_tests.rs`) |
 | DNS (resolution, record types, DNSSEC) | ⚠️ | `check_dns()` in `src/monitoring/dns.rs`; supports A, AAAA, CNAME, MX, TXT, NS; **integrated with scheduler via config** (no integration tests) |
 | TCP (connect, banner, STARTTLS) | ✅ | `check_tcp` exists; banner/STARTTLS not yet implemented; **integrated with scheduler via config** (tested via monitor/tcp endpoint) |
 | TLS (expiry, chain, OCSP, ciphers) | ⚠️ | `check_tls()` in `src/monitoring/tls.rs`; expiry check, hostname verification, cert details; **integrated with scheduler via config** (no integration tests) |
-| Per-phase latency (DNS, TCP, TLS, TTFB, total) | ⚠️ | Only the total: `netwatch_synthetic_check_total_duration_seconds` in `src/monitoring/metrics.rs`, emitted in `register_monitoring_jobs()`, labelled by `protocol` only (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` runs an HTTP check and reads it). The DNS/TCP/TLS/TTFB histograms were fixed fractions of the total and were removed on 2026-12-22; reqwest exposes no phase timings |
+| Per-phase latency (DNS, TCP, TLS, TTFB, total) | ✅ | Since 2026-12-23: HTTP/HTTPS checks measure DNS resolution, TCP connect, TLS handshake and TTFB (summed over redirects), stored in `check_results` and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`; total by `protocol` in `netwatch_synthetic_check_total_duration_seconds` (`tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`) |
 | Configurable endpoints (headers, auth, expected) | ✅ | HTTP collector supports headers, expected status/body; **integrated with scheduler via config** |
 | Service status independent of host | ✅ | `Service` model in `src/service.rs` with independent status (up/down/degraded/unknown), last check time, latency; `ServiceStore` for persistence; scheduler job `service_check` checks the rows of the `services` table through the SSRF policy (since 2026-12-22; before it called the raw probes). Nothing in production fills that table yet (only tests do), so the job has nothing to check: the configured checks are the synthetic checks |
 
@@ -459,7 +466,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | **ICMP Monitoring** | **Implemented** | System `ping`; regex parsing; 2000ms default timeout |
 | **TCP Monitoring** | **Implemented** | Tokio `TcpStream` + timeout; latency measured |
 | **DNS Monitoring** | **Partial** | Hickory resolver; A/AAAA/CNAME/MX/TXT/NS (no integration tests) |
-| **HTTP Monitoring** | **Partial** | Status, body match, headers, redirects; total duration only, no per-phase timing |
+| **HTTP Monitoring** | **Implemented** | Status, body match, headers, redirects; measured DNS/connect/TLS/TTFB phases |
 | **TLS Monitoring** | **Partial** | Cert expiry, chain, hostname verification, OCSP (no integration tests) |
 | **CLI** | **Implemented** | `monitor ping`, `monitor tcp`, `discover local`, `capacity report`, server mode |
 | **HTTP API (Core)** | **Implemented** | `/health`, `/metrics`, `/interfaces`, `/routes`, `/monitor/ping`, `/monitor/tcp` |
@@ -550,7 +557,6 @@ cargo build --release
 | No symptom grouping for root cause | `src/root_cause.rs` |
 | Health checks limited to localhost | `src/main.rs` hardcoded targets in `register_monitoring_jobs()` |
 | Single `health.interval` for all protocols | `src/main.rs` no per-protocol interval config |
-| Per-phase latency metrics for HTTP/DNS/TLS | Not measured: reqwest exposes no phase timings; the estimated histograms were removed on 2026-12-22 |
 | Service model for decoupling service from host | Implemented in `src/service.rs` |
 | SNMP collector not implemented | `src/snmp.rs` placeholder only |
 

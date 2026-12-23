@@ -275,6 +275,7 @@ impl SnmpPoller {
             previous_state: transition.previous_state,
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at,
             created_at: Utc::now(),
         };
