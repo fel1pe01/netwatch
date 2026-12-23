@@ -41,6 +41,16 @@ snmp:
   max_interfaces: 256               # interfaces read per device
   history_interval_seconds: 300     # interface traffic history point per target (0 = off)
   history_retention_days: 14
+  # Traps and informs (v1/v2c; SNMPv3 notifications are refused). Accepted only with one of the
+  # communities, from allowed_sources and within max_per_second; kept retention_days in SQLite
+  # (GET /api/v1/snmp/traps). linkDown/linkUp from a target triggers an immediate poll of it.
+  traps:
+    enabled: false
+    listen: "127.0.0.1:1162"        # 0.0.0.0:162 needs CAP_NET_BIND_SERVICE
+    communities: []                 # required when enabled, e.g. ["${SNMP_TRAP_COMMUNITY:-}"]
+    allowed_sources: []             # IPs/CIDRs; empty = only the addresses of the targets
+    max_per_second: 50              # all sources together; the rest is dropped
+    retention_days: 7
   targets: []
   # targets:
   #   - id: "core-sw-1"             # [A-Za-z0-9._-], unique

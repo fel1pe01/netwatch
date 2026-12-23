@@ -89,11 +89,11 @@ graph LR
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes; 19 on 2026-12-23). A fresh database
+`build.rs` recompiles when the folder changes; 20 on 2026-12-23). A fresh database
 has these tables (listed on 2026-12-23): `check_results`, `deferred_alerts`,
 `devices`, `events`, `events_v2`, `incidents`, `interfaces`, `networks`,
 `observations`, `routes`, `services`, `silences`, `sites`, `snmp_devices`,
-`snmp_interface_history`, `snmp_interfaces`, `snmp_vlans`, `topology_edges`,
+`snmp_interface_history`, `snmp_interfaces`, `snmp_traps`, `snmp_vlans`, `topology_edges`,
 `topology_nodes`, `topology_snapshots` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with
@@ -118,6 +118,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_silences_active`, `netwatch_silences_stale` | gauge | — |
 | `netwatch_slo_objectives` | gauge | `status` |
 | `netwatch_snmp_targets` / `netwatch_snmp_interfaces` | gauge | `state` / `oper_status` |
+| `netwatch_snmp_traps_total` | counter | `result` |
 
 **Cardinality policy:** health-check metrics carry only `protocol`. The other labels
 take a closed set of values, except `job`, whose values are the registered job names
@@ -356,7 +357,7 @@ Requires restart: listen address, storage path, TLS certs.
 2. **No config hot-reload** — restart required for any change
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
-5. **SNMP** — no traps/informs; CPU/memory keep only the latest value (UCD-SNMP-MIB and the Q-BRIDGE-MIB VLAN model exist since 2026-12-23)
+5. **SNMP** — v1/v2c traps and v2c informs are received since 2026-12-23 (`snmp.traps`), SNMPv3 notifications are not; CPU/memory keep only the latest value
 6. **Single node** — no distributed agents (objective 9); no NetFlow/sFlow, PCAP or scan detectors (objective 6)
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — scripted for SQLite only; Prometheus snapshots are manual

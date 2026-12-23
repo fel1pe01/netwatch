@@ -266,7 +266,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 | `netwatch_snmp_interfaces` | `oper_status` (`up`/`down`/`other`) | Interfaces reported by SNMP targets | Operations dashboard |
 | `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
 
-SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`.
+SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`.
 
 ### Grafana dashboards
 

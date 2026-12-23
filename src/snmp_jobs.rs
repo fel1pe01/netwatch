@@ -303,7 +303,54 @@ impl SnmpPoller {
     }
 }
 
-/// Registers one scheduler job per configured target.
+/// How long after a trap-directed poll of a target another link trap is ignored.
+pub const TRAP_POLL_DEBOUNCE: Duration = Duration::from_secs(10);
+
+/// Polls a target as soon as it reports a link change (linkDown/linkUp trap) instead of waiting
+/// for its next interval: `link_changes` carries target ids. A target is polled this way at
+/// most once per [`TRAP_POLL_DEBOUNCE`], so a flapping port cannot turn traps into a poll storm.
+pub fn spawn_trap_directed_polls(
+    poller: Arc<SnmpPoller>,
+    targets: Vec<SnmpTarget>,
+    mut link_changes: mpsc::Receiver<String>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let targets: HashMap<String, Arc<SnmpTarget>> = targets
+            .into_iter()
+            .map(|t| (t.id.clone(), Arc::new(t)))
+            .collect();
+        let mut last_poll: HashMap<String, Instant> = HashMap::new();
+        loop {
+            let id = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                id = link_changes.recv() => match id {
+                    Some(id) => id,
+                    None => break,
+                },
+            };
+            let Some(target) = targets.get(&id).cloned() else {
+                continue;
+            };
+            if last_poll
+                .get(&id)
+                .is_some_and(|t| t.elapsed() < TRAP_POLL_DEBOUNCE)
+            {
+                continue;
+            }
+            last_poll.insert(id, Instant::now());
+            let poller = poller.clone();
+            tokio::spawn(async move {
+                if let Err(e) = poller.poll_target(&target).await {
+                    tracing::warn!("Trap-directed SNMP poll of {} failed: {}", target.id, e);
+                }
+            });
+        }
+    })
+}
+
+/// Registers one scheduler job per configured target and returns the poller they share
+/// (`None` when SNMP polling is off).
 pub async fn register_snmp_jobs(
     scheduler: &mut Scheduler,
     storage: Arc<Storage>,
@@ -311,11 +358,11 @@ pub async fn register_snmp_jobs(
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     config: &Config,
     policy: Arc<SsrfPolicy>,
-) -> Result<()> {
+) -> Result<Option<Arc<SnmpPoller>>> {
     let ids: Vec<String> = config.snmp.targets.iter().map(|t| t.id.clone()).collect();
     snmp_store::prune_unknown_targets(&storage.pool, &ids).await?;
     if !config.snmp.enabled || config.snmp.targets.is_empty() || config.snmp.interval == 0 {
-        return Ok(());
+        return Ok(None);
     }
 
     let collector = Arc::new(
@@ -369,5 +416,5 @@ pub async fn register_snmp_jobs(
             }),
         });
     }
-    Ok(())
+    Ok(Some(poller))
 }

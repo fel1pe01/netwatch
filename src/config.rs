@@ -103,6 +103,9 @@ pub struct SnmpConfig {
     /// Days of interface history kept
     #[serde(default = "default_snmp_history_retention")]
     pub history_retention_days: u32,
+    /// Trap and inform receiver (off by default)
+    #[serde(default)]
+    pub traps: crate::snmp_traps::SnmpTrapsConfig,
 }
 
 fn default_snmp_history_interval() -> u64 {
@@ -135,7 +138,7 @@ impl SnmpConfig {
                 anyhow::bail!("duplicate snmp target id: {}", t.id);
             }
         }
-        Ok(())
+        self.traps.validate()
     }
 }
 
@@ -609,6 +612,7 @@ impl Default for Config {
                 max_interfaces: crate::snmp::DEFAULT_MAX_INTERFACES,
                 history_interval_seconds: default_snmp_history_interval(),
                 history_retention_days: default_snmp_history_retention(),
+                traps: crate::snmp_traps::SnmpTrapsConfig::default(),
             },
             scheduler: SchedulerConfig::default(),
             capacity: CapacityConfig {

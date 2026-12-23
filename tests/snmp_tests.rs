@@ -826,6 +826,43 @@ mod pipeline {
     }
 
     #[tokio::test]
+    async fn link_traps_trigger_an_immediate_debounced_poll() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let Harness {
+            poller,
+            mut rx,
+            _dir,
+            ..
+        } = harness(true).await;
+        let (tx, links) = mpsc::channel(8);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = netwatch::snmp_jobs::spawn_trap_directed_polls(
+            Arc::new(poller),
+            vec![target(port, "public")],
+            links,
+            shutdown.clone(),
+        );
+        // Unknown targets are ignored; a known one is polled right away
+        tx.send("unknown".to_string()).await.unwrap();
+        tx.send("mock".to_string()).await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(written(first).success);
+        // Another link trap right away is absorbed by the debounce
+        tx.send("mock".to_string()).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+                .await
+                .is_err()
+        );
+        shutdown.cancel();
+        task.await.unwrap();
+        stop.cancel();
+    }
+
+    #[tokio::test]
     async fn vlans_are_stored_replaced_and_served_by_the_api() {
         let (port, stop) = spawn_agent(
             "public",

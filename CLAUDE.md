@@ -81,7 +81,8 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 - **Alertas y avisos:** `alerts.rs` (6 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
   `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`
   (webhook).
-- **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `traffic.rs`,
+- **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
+  informs v1/v2c), `traffic.rs`,
   `capacity_interfaces.rs`, `capacity_planning.rs` y `anomaly.rs`.
 - **Red:** `discovery/` (lee `/sys/class/net` y `/proc/net/route`), `topology*.rs` (grafo y exportación
   a Mermaid, DOT o JSON), `drift.rs` y `ssrf.rs`.

@@ -8,7 +8,7 @@ This document maps the 16 strategic objectives to implementation phases, depende
 |-------|-------|------------|--------|--------|
 | P0 | Foundation | 8, 1 | ✅ Complete | Core wiring: config, storage, scheduler, basic monitoring persistence |
 | P1 | Operational Observability | 3, 4, 13 | ⚠️ **Almost complete** | Events/incidents ✅, synthetic checks ✅; stack validated (`compose_smoke.sh`, Alertmanager → netwatch → mock Bot API); missing: device-detail/topology dashboards, Telegram checked only against a mock |
-| P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology ✅; SNMP polling and inventory ✅; missing: SNMP traps (VLAN model and UCD-SNMP MIB since 2026-12-23) |
+| P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology ✅; SNMP polling and inventory ✅; SNMP traps/informs v1/v2c, VLAN model and UCD-SNMP MIB since 2026-12-23; missing: SNMPv3 traps |
 | P3 | Operational Reliability | 11, 12, 15, 16 | ⚠️ **Almost complete** | Drift detection ✅; Silences/maintenance ✅ (subnet/tag selectors, weekly/monthly calendars in any time zone); Incident reports ✅; Disaster recovery ⚠️ SQLite verified end to end (API after restore, RTO measured), Prometheus restore manual |
 | P4 | Intelligence & Capacity | 7, 10, 14 | ✅ **Complete** | Anomaly detection ✅, root cause ✅, capacity planning ✅ |
 | P5 | Scale & Advanced Analysis | 9, 6 | Planned (not started) | Distributed agents, traffic analysis (only the SNMP-based ranking exists) |
@@ -197,7 +197,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] CPU/memory from HOST-RESOURCES-MIB; SNMPv1; SNMPv3 authNoPriv and noAuthNoPriv (tested against the mock agent)
 - [x] UCD-SNMP-MIB for CPU (`ssCpuIdle`) and memory (`memTotalReal`, `memAvailReal`, `memBuffer`, `memCached`) when HOST-RESOURCES-MIB lacks them (2026-12-23, `ucd_snmp_mib_fills_in_what_host_resources_lacks`)
 - [x] VLAN model: 802.1Q VLANs per device from Q-BRIDGE-MIB (`dot1qVlanStaticTable` names, egress and untagged ports translated to ifIndex, `dot1qPvid` per interface) in `snmp_vlans`, plus the host's VLAN interfaces (`/proc/net/vlan/config`), served on `GET /api/v1/vlans` (2026-12-23, `vlans_and_port_vlan_ids_come_from_q_bridge_mib`, `vlans_are_stored_replaced_and_served_by_the_api`)
-- [ ] SNMP traps/informs
+- [x] SNMP traps/informs: v1/v2c traps and v2c informs (`snmp.traps`): community allowlist from the environment, allowed sources (default: the targets), global rate limit, bounded storage in `snmp_traps` with retention, `snmp_trap` events, `GET /api/v1/snmp/traps`, and an immediate poll of the target on linkDown/linkUp (2026-12-23, `tests/snmp_trap_tests.rs`, `link_traps_trigger_an_immediate_debounced_poll`). SNMPv3 notifications are not accepted
 
 ### Risks
 - SNMPv3 engine ID discovery adds complexity; start with pre-configured

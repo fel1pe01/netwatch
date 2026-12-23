@@ -678,7 +678,7 @@ async fn main() -> Result<()> {
     }
 
     // Register SNMP polling jobs (one per configured target)
-    netwatch::snmp_jobs::register_snmp_jobs(
+    let snmp_poller = netwatch::snmp_jobs::register_snmp_jobs(
         &mut scheduler,
         storage.clone(),
         event_bus.clone(),
@@ -687,6 +687,35 @@ async fn main() -> Result<()> {
         ssrf_policy.clone(),
     )
     .await?;
+
+    // SNMP traps and informs (snmp.traps.enabled). Like a TLS certificate that does not load,
+    // a listener that cannot bind stops the startup instead of running without it.
+    let traps_shutdown = CancellationToken::new();
+    let mut trap_handles = Vec::new();
+    if config.snmp.traps.enabled {
+        let (link_tx, link_rx) = tokio::sync::mpsc::channel(64);
+        let receiver = netwatch::snmp_traps::TrapReceiver::bind(
+            &config.snmp,
+            storage.pool.clone(),
+            event_bus.clone(),
+            snmp_poller.is_some().then_some(link_tx),
+        )
+        .await
+        .context("Failed to start the SNMP trap receiver (snmp.traps)")?;
+        tracing::info!(
+            "Receiving SNMP traps and informs on udp://{}",
+            receiver.local_addr()
+        );
+        trap_handles.push(tokio::spawn(receiver.run(traps_shutdown.clone())));
+        if let Some(poller) = snmp_poller {
+            trap_handles.push(netwatch::snmp_jobs::spawn_trap_directed_polls(
+                poller,
+                config.snmp.targets.clone(),
+                link_rx,
+                traps_shutdown.clone(),
+            ));
+        }
+    }
 
     // Register anomaly detection job
     if config.anomaly.enabled.unwrap_or(true) {
@@ -890,6 +919,10 @@ async fn main() -> Result<()> {
     // Stop producing new work first, then let the writer drain what is queued.
     scheduler_handle.abort();
     bot_shutdown.cancel();
+    traps_shutdown.cancel();
+    for handle in trap_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    }
     // Jobs already running get a moment to hand their results to the writer.
     tokio::time::sleep(Duration::from_millis(500)).await;
     incident_engine_handle.abort();

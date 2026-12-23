@@ -1707,6 +1707,75 @@ pub async fn snmp_interfaces_handler(
 }
 
 #[derive(Deserialize)]
+pub struct SnmpTrapParams {
+    target_id: Option<String>,
+    source: Option<String>,
+    trap_oid: Option<String>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// GET /api/v1/snmp/traps - SNMP traps and informs received, newest first (Viewer)
+pub async fn snmp_traps_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SnmpTrapParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(50);
+    if !(1..=500).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500",
+        ));
+    }
+    let offset = params.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "offset must be non-negative",
+        ));
+    }
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    let source = match params.source.as_deref() {
+        Some(s) => Some(
+            s.parse::<std::net::IpAddr>()
+                .map_err(|_| api_error(StatusCode::BAD_REQUEST, "source must be an IP address"))?
+                .to_string(),
+        ),
+        None => None,
+    };
+    let oid_ok = |o: &str| {
+        !o.is_empty() && o.len() <= 256 && o.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    if params.trap_oid.as_deref().is_some_and(|o| !oid_ok(o)) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "trap_oid must be a dotted OID",
+        ));
+    }
+    let filter = crate::snmp_traps::TrapFilter {
+        target_id: params.target_id,
+        source,
+        trap_oid: params.trap_oid,
+        since: params.since,
+    };
+    match crate::snmp_traps::list(&state.storage.pool, &filter, limit, offset).await {
+        Ok((items, total)) => Ok(Json(
+            json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+        )),
+        Err(e) => {
+            tracing::error!("Failed to list SNMP notifications: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub struct SnmpHistoryParams {
     target_id: String,
     if_index: i64,
@@ -1954,6 +2023,7 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/snmp/devices", get(snmp_devices_handler))
         .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
         .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))
+        .route("/api/v1/snmp/traps", get(snmp_traps_handler))
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .route("/api/v1/alerts/received", get(received_alerts_handler))

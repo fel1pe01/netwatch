@@ -149,6 +149,46 @@ fn cli_serve_refuses_an_invalid_telegram_api_base_url() {
         .stderr(predicates::str::contains("telegram.api_base_url"));
 }
 
+/// A trap listener that cannot bind stops the startup instead of running without it.
+#[test]
+fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let config = config_with_storage(work.path(), &db);
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let enabled = yaml.replacen(
+        "  traps:\n    enabled: false\n    listen: \"127.0.0.1:1162\"",
+        &format!("  traps:\n    enabled: true\n    listen: \"127.0.0.1:{port}\""),
+        1,
+    );
+    assert_ne!(
+        enabled, yaml,
+        "snmp.traps anchor not found in config.example.yaml"
+    );
+    let enabled = enabled.replacen(
+        "    communities: []",
+        "    communities: [\"${TEST_TRAP_COMMUNITY}\"]",
+        1,
+    );
+    std::fs::write(&config, enabled).unwrap();
+    let mut cmd = netwatch_bin();
+    cmd.arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Failed to start the SNMP trap receiver",
+        ))
+        .stderr(predicates::str::contains("cli-trap-community").not());
+    drop(taken);
+}
+
 /// `config.example.yaml` with `tls` pointing at the test PKI (`tests/fixtures/tls`).
 fn example_config_with_tls(cert: &str) -> String {
     let example =

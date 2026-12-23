@@ -362,7 +362,7 @@ impl SsrfPolicy {
 }
 
 /// A CIDR, or a bare address as a single-host network.
-fn parse_net(s: &str) -> Result<IpNet> {
+pub(crate) fn parse_net(s: &str) -> Result<IpNet> {
     s.parse::<IpNet>()
         .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
         .map_err(|_| anyhow::anyhow!("not a CIDR or IP address"))

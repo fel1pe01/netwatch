@@ -55,6 +55,8 @@ pub enum EventType {
     MaintenanceWindowStart,
     MaintenanceWindowEnd,
     AnomalyDetected,
+    /// An SNMP trap or inform was received (evidence in `raw`)
+    SnmpTrap,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -219,6 +221,7 @@ impl EventType {
             EventType::MaintenanceWindowStart => "maintenance_window_start",
             EventType::MaintenanceWindowEnd => "maintenance_window_end",
             EventType::AnomalyDetected => "anomaly_detected",
+            EventType::SnmpTrap => "snmp_trap",
         }
     }
 }

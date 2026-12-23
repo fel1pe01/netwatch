@@ -629,6 +629,34 @@ Viewer role. Optional filters: `site`, `tag` (exact match). `{ "items": [ { targ
 
 Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset`. Returns `{ items, total, limit, offset }`; each item has `if_index`, `if_name`, `if_descr`, `if_type`, `if_mtu`, `speed_bps`, `admin_status`/`oper_status` (1 up, 2 down...), `in_octets`/`out_octets` (+ `counter_bits` 32 or 64), error/discard counters, `in_bps`/`out_bps` (from the previous poll; `null` on the first one), `in_utilization_pct`/`out_utilization_pct` (`rate / speed * 100`) and `pvid` (port VLAN id from Q-BRIDGE-MIB `dot1qPvid`; `null` when the device is not an 802.1Q bridge).
 
+#### GET /api/v1/snmp/traps
+
+Viewer role (since 2026-12-23). SNMP traps and informs accepted by the receiver (`snmp.traps`), newest first. Query: `target_id`, `source` (IP), `trap_oid` (dotted), `since` (RFC 3339), `limit` (1-500, default 50), `offset`; invalid values give 400. Returns `{ items, total, limit, offset }`:
+
+```json
+{
+  "items": [
+    {
+      "id": "6f1c...",
+      "received_at": "2026-12-23T10:00:00.000Z",
+      "source": "192.0.2.10",
+      "target_id": "core-sw-1",
+      "version": "v2c",
+      "kind": "trap",
+      "trap_oid": "1.3.6.1.6.3.1.1.5.3",
+      "trap_name": "linkDown",
+      "if_index": 3,
+      "uptime_ticks": 12345,
+      "varbinds": [{ "oid": "1.3.6.1.2.1.2.2.1.1.3", "value": "3" }],
+      "varbinds_truncated": false
+    }
+  ],
+  "total": 1, "limit": 50, "offset": 0
+}
+```
+
+`target_id` is the `snmp.targets` entry whose address sent it (`null` for other allowed sources); `trap_name` is set for the generic traps (coldStart, warmStart, linkDown, linkUp, authenticationFailure, egpNeighborLoss); `kind` is `trap` or `inform`. Communities are never returned.
+
 #### GET /api/v1/snmp/interfaces/history
 
 Viewer role. Traffic points of one interface, newest first. Query: `target_id` and `if_index` (required), `since` / `until` (RFC 3339), `limit` (1-1000, default 200). Returns `{ items: [ { observed_at, in_bps, out_bps, in_octets, out_octets, in_errors, out_errors } ], total, limit }`. Points are written every `snmp.history_interval_seconds` and only for interfaces that are operationally up; retention is `snmp.history_retention_days`. This is API-only: per-interface series are not Prometheus metrics (cardinality).
