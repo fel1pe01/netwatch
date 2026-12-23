@@ -23,9 +23,9 @@ are excluded by default.
 Token-based authentication is enabled by default (Bearer token). The `/health` and `/metrics` endpoints are public and do not require authentication.
 
 **Roles:**
-- **Administrator**: Full access (read, write, configure, admin)
-- **Operator**: Read and write access
-- **Viewer**: Read-only access; MAC addresses are omitted from responses
+- **Administrator**: everything Operator can do; no endpoint is reserved to administrators today
+- **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages)
+- **Viewer**: reads; MAC addresses are omitted from responses. Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
 
 **Request header:** `Authorization: Bearer <token>`
 
@@ -282,7 +282,7 @@ Alias for `GET /api/v1/devices` (maintained for compatibility).
 
 #### POST /api/v1/monitor/ping
 
-Perform an ICMP ping check. Requires authentication (Operator role minimum).
+Perform an ICMP ping check. Requires a valid token (any role, Viewer included; the probe goes through the SSRF policy).
 
 **Request:**
 ```json
@@ -327,7 +327,6 @@ Perform an ICMP ping check. Requires authentication (Operator role minimum).
 - `200 OK` - Check completed (success or failure)
 - `400 Bad Request` - Invalid request body
 - `401 Unauthorized` - Missing or invalid token
-- `403 Forbidden` - Insufficient role (requires Operator)
 - `415 Unsupported Media Type` - Invalid Content-Type
 - `503 Service Unavailable` - Internal error (DB unavailable)
 
@@ -335,7 +334,7 @@ Perform an ICMP ping check. Requires authentication (Operator role minimum).
 
 #### POST /api/v1/monitor/tcp
 
-Perform a TCP connection check. Requires authentication (Operator role minimum).
+Perform a TCP connection check. Requires a valid token (any role, Viewer included; the probe goes through the SSRF policy).
 
 **Request:**
 ```json
@@ -378,7 +377,6 @@ Perform a TCP connection check. Requires authentication (Operator role minimum).
 - `200 OK` - Check completed
 - `400 Bad Request` - Invalid request body
 - `401 Unauthorized` - Missing or invalid token
-- `403 Forbidden` - Insufficient role (requires Operator)
 - `415 Unsupported Media Type` - Invalid Content-Type
 - `503 Service Unavailable` - Internal error (DB unavailable)
 
@@ -743,18 +741,17 @@ List root cause hypotheses for open incidents. Requires authentication (Viewer r
 
 #### GET /api/v1/incidents/hypotheses/{hypothesis_id}
 
-Get detailed hypothesis information. Requires authentication (Viewer role minimum).
+Get detailed hypothesis information. Requires authentication (Viewer role minimum). `404` if no incident carries that hypothesis, `400` for an empty id or one longer than 128 characters.
 
 #### POST /api/v1/incidents/{incident_id}/hypothesis/confirm
 
-Confirm or reject a root cause hypothesis. Requires authentication (Operator role minimum).
+Confirm or reject a root cause hypothesis. Requires **Operator** role (`403` for Viewer, `401` without token; since 2026-12-23, before any token was enough). The actor recorded is the authenticated username (`anonymous` if auth is disabled); an `actor` field in the body is ignored.
 
 **Request:**
 ```json
 {
   "hypothesis_id": "hyp-1",
-  "confirmed": true,
-  "actor": "admin"
+  "confirmed": true
 }
 ```
 
@@ -762,9 +759,13 @@ Confirm or reject a root cause hypothesis. Requires authentication (Operator rol
 ```json
 {
   "status": "ok",
-  "message": "hypothesis confirmation recorded"
+  "message": "hypothesis confirmation recorded",
+  "confirmed": true,
+  "confirmed_by": "ops"
 }
 ```
+
+`404` for an unknown incident, `400` for an empty `hypothesis_id` or one longer than 128 characters.
 
 ---
 
@@ -821,7 +822,7 @@ Ports are ifIndex values (as in `/api/v1/snmp/interfaces`): Q-BRIDGE-MIB numbers
 
 #### POST /api/v1/capacity/report
 
-Generate a capacity planning report. Requires authentication (Operator role minimum).
+Generate a capacity planning report. Requires a valid token (any role; it only reads stored data).
 
 **Request:**
 ```json

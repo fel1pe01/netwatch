@@ -37,7 +37,7 @@ const operations = [
   ["Resolver incidente", "POST", "/api/v1/incidents/{id}/resolve", { reason: "" }],
   ["Cerrar incidente", "POST", "/api/v1/incidents/{id}/close", { reason: "" }],
   ["Detalle de hipótesis", "GET", "/api/v1/incidents/hypotheses/{id}", null],
-  ["Confirmar hipótesis", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true, actor: "" }],
+  ["Confirmar hipótesis", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true }],
   ["Crear silencio", "POST", "/api/v1/silences", { entity_id: null, entity_type: null, reason: "", duration_minutes: 60 }],
   ["Cancelar silencio", "DELETE", "/api/v1/silences/{id}", null],
   ["Informe de capacidad", "POST", "/api/v1/capacity/report", { format: "json" }]

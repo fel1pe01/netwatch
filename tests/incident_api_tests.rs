@@ -292,7 +292,7 @@ async fn hypothesis_routes_with_path_params_are_reachable() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status(), 404);
     assert_eq!(
         resp.json::<Value>().await.unwrap()["error"],
         "hypothesis not found"
@@ -304,9 +304,87 @@ async fn hypothesis_routes_with_path_params_are_reachable() {
             srv.base_url, id
         ))
         .bearer_auth(OPERATOR)
-        .json(&json!({"hypothesis_id": "h1", "confirmed": true, "actor": "ops"}))
+        .json(&json!({"hypothesis_id": "h1", "confirmed": true}))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn confirming_a_hypothesis_needs_an_operator_and_records_the_token_user() {
+    let srv = spawn(true).await;
+    let id = seed_incident(&srv.storage, "k1").await;
+    let client = Client::new();
+    let confirm = |incident: String, token: Option<&'static str>, body: Value| {
+        let mut req = client
+            .post(format!(
+                "{}/api/v1/incidents/{}/hypothesis/confirm",
+                srv.base_url, incident
+            ))
+            .json(&body);
+        if let Some(token) = token {
+            req = req.bearer_auth(token);
+        }
+        req.send()
+    };
+    let body = json!({"hypothesis_id": "h1", "confirmed": true, "actor": "someone-else"});
+
+    let resp = confirm(id.clone(), None, body.clone()).await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let resp = confirm(id.clone(), Some(VIEWER), body.clone())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let store = IncidentStore::new(srv.storage.pool.clone());
+    let untouched = store.find_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(
+        untouched.root_cause_hypothesis_id, None,
+        "a viewer changed it"
+    );
+
+    // The body's actor is ignored: the record names the token's user
+    let resp = confirm(id.clone(), Some(OPERATOR), body.clone())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let answer: Value = resp.json().await.unwrap();
+    assert_eq!(answer["confirmed_by"], "ops");
+    let incident = store.find_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(incident.root_cause_hypothesis_id.as_deref(), Some("h1"));
+    assert!(incident.root_cause_confirmed);
+    assert_eq!(incident.root_cause_confirmed_by.as_deref(), Some("ops"));
+
+    let detail: Value = client
+        .get(format!("{}/api/v1/incidents/hypotheses/h1", srv.base_url))
+        .bearer_auth(VIEWER)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["confirmed"], true);
+    assert_eq!(detail["confirmed_by"], "ops");
+
+    let resp = confirm("no-such-incident".into(), Some(ADMIN), body.clone())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let resp = confirm(
+        id.clone(),
+        Some(OPERATOR),
+        json!({"hypothesis_id": " ", "confirmed": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
+    let resp = confirm(
+        id.clone(),
+        Some(OPERATOR),
+        json!({"hypothesis_id": "h".repeat(129), "confirmed": false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 400);
 }

@@ -733,11 +733,19 @@ pub async fn tcp_handler(
     Json(res)
 }
 
+/// Body of `POST /api/v1/incidents/{id}/hypothesis/confirm`. An `actor` field sent
+/// by older clients is ignored: the actor is the authenticated user.
 #[derive(Deserialize)]
 pub struct ConfirmHypothesisRequest {
     hypothesis_id: String,
     confirmed: bool,
-    actor: String,
+}
+
+/// Longest incident or hypothesis id accepted in a path or body.
+const MAX_ID_LEN: usize = 128;
+
+fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_ID_LEN
 }
 
 pub async fn hypotheses_handler(State(state): State<AppState>) -> Json<Value> {
@@ -755,8 +763,11 @@ pub async fn hypotheses_handler(State(state): State<AppState>) -> Json<Value> {
 pub async fn hypothesis_detail_handler(
     State(state): State<AppState>,
     Path(hypothesis_id): Path<String>,
-) -> Json<Value> {
+) -> Result<Json<Value>, ApiError> {
     use crate::incidents::IncidentStore;
+    if !valid_id(&hypothesis_id) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid hypothesis id"));
+    }
     let incident_store = IncidentStore::new(state.storage.pool.clone());
     match incident_store.find_by_hypothesis_id(&hypothesis_id).await {
         Ok(Some(incident)) => {
@@ -776,31 +787,64 @@ pub async fn hypothesis_detail_handler(
                 confirmed_at: incident.root_cause_confirmed_at,
                 is_root_cause: incident.root_cause_confirmed,
             };
-            Json(json!(hypothesis))
+            Ok(Json(json!(hypothesis)))
         }
-        Ok(None) => Json(json!({"error": "hypothesis not found"})),
-        Err(e) => Json(json!({"error": e.to_string()})),
+        Ok(None) => Err(api_error(StatusCode::NOT_FOUND, "hypothesis not found")),
+        Err(e) => {
+            tracing::error!(error = %e, "hypothesis lookup failed");
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage error",
+            ))
+        }
     }
 }
 
+/// POST /api/v1/incidents/{id}/hypothesis/confirm (Operator). Records who confirmed
+/// or rejected the root cause: the authenticated user, never a name from the body.
 pub async fn confirm_hypothesis_handler(
     State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
     Path(incident_id): Path<String>,
     Json(req): Json<ConfirmHypothesisRequest>,
-) -> Json<Value> {
-    use crate::incidents::IncidentStore;
+) -> Result<Json<Value>, ApiError> {
+    use crate::incidents::{IncidentError, IncidentStore};
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    if !valid_id(&incident_id) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid incident id"));
+    }
+    if !valid_id(&req.hypothesis_id) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "hypothesis_id must be 1-128 characters",
+        ));
+    }
     let incident_store = IncidentStore::new(state.storage.pool.clone());
     match confirm_root_cause(
         &incident_store,
         &incident_id,
         &req.hypothesis_id,
         req.confirmed,
-        req.actor,
+        actor.clone(),
     )
     .await
     {
-        Ok(_) => Json(json!({"status": "ok", "message": "hypothesis confirmation recorded"})),
-        Err(e) => Json(json!({"error": e.to_string()})),
+        Ok(()) => Ok(Json(json!({
+            "status": "ok",
+            "message": "hypothesis confirmation recorded",
+            "confirmed": req.confirmed,
+            "confirmed_by": actor,
+        }))),
+        Err(IncidentError::NotFound(_)) => {
+            Err(api_error(StatusCode::NOT_FOUND, "incident not found"))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "hypothesis confirmation failed");
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage error",
+            ))
+        }
     }
 }
 

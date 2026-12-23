@@ -44,7 +44,7 @@ configuración resultante con `docker compose config`).
   | Rol | En la web puede |
   |-----|-----------------|
   | `viewer` (por defecto) | Ver todo: resumen, topología, inventario, checks, incidentes, Grafana/Prometheus, ping y TCP |
-  | `operator` | Además reconocer, resolver y cerrar incidentes, crear y cancelar silencios y enviar mensajes a Telegram |
+  | `operator` | Además reconocer, resolver y cerrar incidentes, confirmar hipótesis de causa raíz, crear y cancelar silencios y enviar mensajes a Telegram |
   | `administrator` | Lo mismo que `operator` (no hay operaciones solo de administrador) |
 
 - Si ya existe, `create` se niega: usa `rotate web` para cambiar el valor o
@@ -288,15 +288,15 @@ rechaza).
 
 ## Roles
 
-Comprobado en `src/api.rs` (2026-12-22):
+Comprobado en `src/api.rs` (2026-12-23):
 
 | Operación | `viewer` | `operator` | `administrator` |
 |-----------|:-------:|:----------:|:---------------:|
 | Lecturas (`GET /api/v1/*`): inventario, checks, eventos, incidentes, topología, SNMP, SLO, Telegram status, alertas recibidas | ✅ (sin MAC) | ✅ | ✅ |
-| Reconocer, resolver y cerrar incidentes | ❌ 403 | ✅ | ✅ |
+| Reconocer, resolver y cerrar incidentes; confirmar o rechazar la hipótesis de causa raíz (desde el 2026-12-23; el actor es el usuario del token) | ❌ 403 | ✅ | ✅ |
 | Crear y cancelar silencios | ❌ 403 | ✅ | ✅ |
 | Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
-| `monitor/ping`, `monitor/tcp`, `capacity/report`, confirmar hipótesis, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
+| `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
 
 - `viewer` no recibe direcciones MAC en las respuestas de inventario.
 - Hoy no hay ninguna operación exclusiva de `administrator`: en la API equivale
