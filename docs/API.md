@@ -26,6 +26,7 @@ Token-based authentication is enabled by default (Bearer token). The `/health` a
 - **Administrator**: everything Operator can do; no endpoint is reserved to administrators today
 - **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages)
 - **Viewer**: reads; MAC addresses are omitted from the inventory and the topology. Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
+- **Agent** (since 2026-12-23): a remote agent. It can only send to the [multi-site collector](#multi-site-agents-and-collector); everything else, reads included, answers `403`
 
 **Request header:** `Authorization: Bearer <token>`
 
@@ -815,6 +816,71 @@ Viewer role (since 2026-12-23; before, a placeholder that returned `[]`). 802.1Q
 ```
 
 Ports are ifIndex values (as in `/api/v1/snmp/interfaces`): Q-BRIDGE-MIB numbers bridge ports, translated with BRIDGE-MIB `dot1dBasePortIfIndex`; ports without that mapping are left out. `egress_if_indexes` carry the VLAN tagged or untagged, `untagged_if_indexes` untagged, and `pvid_if_indexes` are the interfaces whose port VLAN id is this VLAN. Not collected: dynamic VLANs that only appear in `dot1qVlanCurrentTable` (GVRP/MVRP).
+
+---
+
+### Multi-site: agents and collector
+
+Since 2026-12-23. Agents (Netwatch instances with `upstream.enabled`) forward what they store to a central one (`collector.enabled`), which keeps it apart by `agent_id` and `site_id`. Deployment: [OPERATIONS.md](OPERATIONS.md#multi-site-deployment).
+
+#### What agents send
+
+Only for tokens with role **agent**, and only for the agent the token names: the `agent_id` in the body must be the token's `username`. `401` without a token, `403` for any other role or agent, `404` while `collector.enabled` is `false`. Netwatch agents make these calls by themselves; they are described here for other clients.
+
+| Endpoint | Body | Answer |
+|----------|------|--------|
+| `POST /api/v1/agents/register` | `{ agent_id, site_id, version?, config_hash?, hostname?, buffered? }` | `{ agent_id, site_id, registered_at, schema, max_batch }`. Registering again replaces the metadata |
+| `POST /api/v1/agents/heartbeat` | the same | `{ "status": "ok" }`; `404` if the agent is not registered |
+| `POST /api/v1/agents/ingest` | `{ schema, agent_id, site_id, results: [...], events: [...] }` | `{ results: { accepted, duplicates, rejected }, events: { accepted, duplicates, rejected }, errors: [...] }` |
+| `PUT /api/v1/agents/topology` | `{ schema, agent_id, site_id, nodes: [...], edges: [...] }` | `{ nodes, edges }` (counts). It replaces the previous topology of the agent |
+
+```json
+{
+  "schema": 1,
+  "agent_id": "agent-madrid",
+  "site_id": "madrid",
+  "results": [
+    {
+      "id": "5f1c...", "entity_id": "web", "target": "192.0.2.10", "protocol": "icmp",
+      "success": true, "latency_ms": 12, "error": null,
+      "packet_loss_pct": 0.0, "jitter_ms": 0.4, "observed_at": "2026-12-23T10:00:00Z"
+    }
+  ],
+  "events": []
+}
+```
+
+- `id` is the agent's own id for the result or event. Sending the same `(agent_id, id)` again stores nothing and counts as `duplicates`, so a batch whose answer got lost can simply be repeated.
+- Items are checked one by one: an invalid one is `rejected` with its reason in `errors` (the first 10, as `results[3]: ...`) and the rest are stored. Among the checks: sizes, value ranges, and an `observed_at`/`event_ts` at most 5 minutes ahead of the collector's clock.
+- `400`: unknown `schema` (this version reads `1`), invalid `site_id`, or more than `collector.max_batch` results plus events. `409`: the agent is not registered. `413`: a body over 8 MiB. A topology takes at most 5000 nodes and 20000 edges.
+
+#### GET /api/v1/agents
+
+Viewer role. `{ total, stale_after_seconds, items }`, one item per registered agent: `agent_id`, `site_id`, `status` (`online`, or `stale` when nothing arrived for `collector.stale_after_seconds`), `version`, `config_hash` (SHA-256 of its configuration without the API tokens: equal hashes, equal configuration), `hostname`, `buffered` (items waiting in its queue at the last heartbeat), `first_seen_at`, `registered_at`, `last_seen_at`, `last_result_at`, `results_received`, `events_received` and `topology_nodes` (`null` if it never sent a topology).
+
+#### GET /api/v1/agents/results and /api/v1/agents/events
+
+Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events).
+
+#### GET /api/v1/agents/topology?agent_id=ID
+
+Viewer role. The last topology of an agent: `{ agent_id, site_id, received_at, nodes, edges }`, with nodes and edges as in `/api/v1/topology` (no `mac` for viewers). Agents send it when they register and when it changes, so `received_at` tells since when the network looks like this. `404` if the agent has not sent one.
+
+#### GET /api/v1/sites/compare
+
+Viewer role. Every target as each site sees it. Query: `window` (`15m`, `1h` by default, `6h`, `24h`, `7d`), `target`, `protocol`, `limit` (1-1000, default 500), `offset`. Returns `{ window, since, targets, total, limit, offset, items }`, one item per target and site, the fastest site of each target first:
+
+```json
+{
+  "target": "192.0.2.10", "protocol": "icmp", "site_id": "lisboa",
+  "up": true, "scope": "partial", "agents": 1, "samples": 240,
+  "availability_pct": 100.0, "availability_diff_pct": 0.0,
+  "avg_latency_ms": 25.4, "p95_latency_ms": 31, "latency_diff_ms": 15.2,
+  "last_observed_at": "2026-12-23T10:00:00+00:00"
+}
+```
+
+`latency_diff_ms` is measured from the fastest site and `availability_diff_pct` from the best one (0 for that site). `up` is the latest result of the site; `scope` combines those of all of them: `ok`, `partial` (down for some sites only, which points at their path rather than at the target) or `down` (for every site). Latencies only count successful results. For the instance that is the collector to appear as one more site, run an agent next to it: its own checks are not included.
 
 ---
 

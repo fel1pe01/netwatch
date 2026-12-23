@@ -15,12 +15,13 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Area | Modules |
 |------|---------|
 | Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `lib.rs` |
-| API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
+| API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `service.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
-| SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `traffic.rs`, `capacity_interfaces.rs`, `capacity_planning.rs`, `anomaly.rs` |
+| SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `anomaly.rs` |
+| Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites) |
 | Network | `discovery/` (`/sys/class/net`, `/proc/net/route`), `topology.rs`, `topology_builder.rs`, `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
@@ -33,7 +34,8 @@ main()
   → Storage::connect → embedded migrations (migrations/, append-only)
   → CheckResultWriter task (the single SQLite writer) and event_recorder task
   → Scheduler with the jobs below; IncidentEngine task; Telegram bot task (if enabled)
-  → Axum server (TLS configured → refuses to start)
+  → Forwarder task (upstream.enabled): registers with the central, sends the outbox
+  → Axum server (HTTPS with tls.enabled; a certificate that does not load stops the start)
   → SIGINT/SIGTERM: stop the scheduler and the bot, give running jobs a moment,
     drain the writer queue, exit 0
 ```
@@ -76,6 +78,31 @@ graph LR
     AM["Alertmanager"] -->|"POST /api/v1/alerts/webhook"| API["API"] --> TG
 ```
 
+On a multi-site agent the writer also queues each result and event in `upstream_outbox`, in
+the same transaction; the forwarder deletes a row only once the central has confirmed it:
+
+```mermaid
+sequenceDiagram
+    participant W as CheckResultWriter
+    participant O as upstream_outbox (SQLite)
+    participant F as Forwarder (agent)
+    participant C as Central (collector)
+    W->>O: check_results + outbox (one transaction)
+    F->>C: POST /agents/register (site, version, config hash)
+    C-->>F: max_batch
+    loop every flush_interval_seconds
+        F->>O: oldest rows
+        F->>C: POST /agents/ingest
+        Note over C: INSERT OR IGNORE by (agent_id, id)
+        C-->>F: accepted / duplicates / rejected
+        F->>O: delete what was sent
+    end
+    loop every heartbeat_interval_seconds
+        F->>C: POST /agents/heartbeat
+        F->>C: PUT /agents/topology (only if it changed)
+    end
+```
+
 - When the writer queue is full, producers wait (backpressure). The writer retries
   transient errors such as a locked database (`netwatch_storage_write_retries_total`);
   a write that fails for good (constraint violation, malformed row) is dropped and
@@ -89,12 +116,13 @@ graph LR
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes; 21 on 2026-12-23). A fresh database
-has these tables (listed on 2026-12-23): `check_results`, `deferred_alerts`,
-`devices`, `events`, `events_v2`, `incidents`, `interfaces`, `networks`,
-`observations`, `routes`, `services`, `silences`, `sites`, `snmp_device_history`,
-`snmp_devices`, `snmp_interface_history`, `snmp_interfaces`, `snmp_traps`, `snmp_vlans`, `topology_edges`,
-`topology_nodes`, `topology_snapshots` and `vlans` (unused, from the initial
+`build.rs` recompiles when the folder changes; 22 on 2026-12-23). A fresh database
+has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `check_results`,
+`deferred_alerts`, `devices`, `events`, `events_v2`, `incidents`, `interfaces`, `networks`,
+`observations`, `remote_check_results`, `remote_events`, `routes`, `services`, `silences`,
+`sites`, `snmp_device_history`, `snmp_devices`, `snmp_interface_history`, `snmp_interfaces`,
+`snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
+`upstream_outbox` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with
 verification (`docs/OPERATIONS.md`).
@@ -119,6 +147,11 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_slo_objectives` | gauge | `status` |
 | `netwatch_snmp_targets` / `netwatch_snmp_interfaces` | gauge | `state` / `oper_status` |
 | `netwatch_snmp_traps_total` | counter | `result` |
+| `netwatch_collector_agents` | gauge | `status` |
+| `netwatch_collector_items_total`, `netwatch_upstream_items_total` | counter | `kind`, `outcome` |
+| `netwatch_upstream_requests_total` | counter | `call`, `outcome` |
+| `netwatch_upstream_dropped_total` | counter | — |
+| `netwatch_upstream_buffered_items` | gauge | — |
 
 **Cardinality policy:** health-check metrics carry only `protocol`. The other labels
 take a closed set of values, except `job`, whose values are the registered job names
@@ -322,17 +355,17 @@ Requires restart: listen address, storage path, TLS certs.
 | 7 | ~~Add Telegram notifier + Alertmanager integration~~ **DONE** | Notifications |
 | 8 | ~~Dockerfile + compose profiles~~ **DONE** (`scripts/compose_smoke.sh`) | Deployable stack |
 | 9 | ~~Prometheus rules + Grafana dashboards~~ **DONE** (rules unit-tested with promtool) | Observability |
-| 10 | ~~SNMP collector + inventory enrichment~~ **DONE** (no traps, no VLAN model) | Infrastructure visibility |
+| 10 | ~~SNMP collector + inventory enrichment~~ **DONE** (SNMPv3 traps not received) | Infrastructure visibility |
 | 11 | ~~Topology graph builder + exports~~ **DONE** | Live map |
 | 12 | ~~SLA/SLO calculator + error budget alerts~~ **DONE** | Objective 1 |
 | 13 | ~~Maintenance/silence engine~~ **DONE** | Objective 12 |
 | 14 | ~~Change audit + drift detection~~ **DONE** | Objective 11 |
 | 15 | ~~Incident report generator~~ **DONE** | Objective 15 |
-| 16 | ~~Backup/restore scripts + CI drill~~ **DONE** (SQLite) | Objective 16 |
+| 16 | ~~Backup/restore scripts + CI drill~~ **DONE** (SQLite in CI; the whole stack with `compose_smoke.sh`) | Objective 16 |
 | 17 | ~~Synthetic collectors (HTTP, DNS, TLS)~~ **DONE** | Objective 13 |
 | 18 | ~~Anomaly detectors + baselines~~ **DONE** | Objective 7 |
 | 19 | ~~Root cause hypotheses~~ **DONE** | Objective 10 |
-| 20 | Distributed agent protocol | Objective 9 |
+| 20 | ~~Distributed agent protocol~~ **DONE** (HTTPS push with a local outbox) | Objective 9 |
 | 21 | Traffic analysis (NetFlow/sFlow) | Objective 6 |
 
 ---
@@ -358,9 +391,9 @@ Requires restart: listen address, storage path, TLS certs.
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
 5. **SNMP** — v1/v2c traps and v2c informs are received since 2026-12-23 (`snmp.traps`), SNMPv3 notifications are not
-6. **Single node** — no distributed agents (objective 9); no NetFlow/sFlow, PCAP or scan detectors (objective 6)
+6. **Traffic** — no NetFlow/sFlow, PCAP or scan detectors (objective 6)
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
-8. **Backups** — scripted for SQLite only; Prometheus snapshots are manual
+8. **Backups** — the restore of the whole Compose stack is only exercised by `scripts/compose_smoke.sh`, not in the CI
 9. **Telegram** — verified against a mock Bot API, not the real service
 10. **`services` table** — nothing fills it in production, so the `service_check` job has nothing to check
 

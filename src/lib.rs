@@ -42,6 +42,8 @@ mod metrics_handler_test;
 pub mod monitoring;
 #[path = "monitoring_jobs.rs"]
 pub mod monitoring_jobs;
+#[path = "multisite.rs"]
+pub mod multisite;
 #[path = "notifications.rs"]
 pub mod notifications;
 #[path = "observability.rs"]
@@ -90,3 +92,5 @@ pub mod topology_builder;
 pub mod topology_store;
 #[path = "traffic.rs"]
 pub mod traffic;
+#[path = "upstream.rs"]
+pub mod upstream;

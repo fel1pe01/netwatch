@@ -59,7 +59,7 @@ auth:
   tokens:
     "TOKEN_LARGO_Y_ALEATORIO":       # python3 -c "import secrets; print(secrets.token_urlsafe(32))"
       username: "admin"
-      role: "administrator"          # administrator | operator | viewer (minúsculas)
+      role: "administrator"          # administrator | operator | viewer | agent (minúsculas)
       permissions: ["Read", "Write", "Configure", "Admin"]
 ```
 
@@ -77,6 +77,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/devices
 | `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Notificaciones/bot de Telegram |
 | `TELEGRAM_API_BASE_URL` | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`) |
+| `NETWATCH_UPSTREAM_TOKEN` | Solo en un agente multi-sitio: su token en el Netwatch central |
 
 Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAML.
 
@@ -85,15 +86,16 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Área | Estado |
 |------|--------|
 | CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/traps`, `vlans`, `traffic/top`, `capacity/interfaces`, `capacity/devices`, `capacity/report`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/traps`, `vlans`, `traffic/top`, `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; los HTTP/HTTPS miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección resuelta y cada redirección | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) y de CPU/memoria por dispositivo SNMP con histórico (`/api/v1/capacity/devices`, umbrales 80 % y 85 %) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
+| Monitorización multi-sitio: agentes que guardan en local y envían resultados, eventos y topología a un Netwatch central por HTTPS (un token por agente, mTLS opcional, sin pérdidas al reiniciar o si el central no responde) y comparación de latencia y disponibilidad por sitio (`/api/v1/sites/compare`, página «Multi-sitio») | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#multi-site-deployment)) |
 | Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager; URL de la Bot API configurable (`telegram.api_base_url`). El reenvío Alertmanager → Telegram se comprueba en el stack contra un mock de la Bot API; la API real de Telegram no está verificada | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y recurrentes: semanales, mensuales por fecha o por enésimo día de la semana, en cualquier zona horaria IANA; selección por entidad, tipo, subred o etiqueta; alertas aplazadas persistentes, aviso de silencios olvidados) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
-| Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 14 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |
+| Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 16 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
 | Backup/restore de SQLite con verificación + simulacro en CI, también con el binario (la API sirve lo restaurado; RTO medido ≈ 10 s con 342 MB); backup/restore del stack de Compose (`scripts/backup_stack.sh`, `scripts/restore_stack.sh`: snapshot de Prometheus, Grafana, silencios de Alertmanager) con simulacro en `compose_smoke.sh` (RTO 9,2-11,8 s; fuera de la CI) | ✅ |
 | Prueba de carga (`scripts/load_test.sh`: 1000 checks y 16 clientes de la API; p99 17.5 ms y RSS máximo 39.3 MB el 2026-12-22) | ✅ |

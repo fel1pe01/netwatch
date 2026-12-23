@@ -38,6 +38,7 @@
 
     <section id="topology" class="page" hidden>
       <div class="card"><div class="section-heading"><div><h2>Mapa de topología</h2><p>Nodos y relaciones del último ciclo de descubrimiento.</p></div><span id="topology-count" class="pill"></span></div>
+        <label id="topology-source-label" class="topology-source" hidden>Red descubierta por <select id="topology-source"></select></label>
         <div class="legend" aria-label="Leyenda de estados"><span class="badge ok">online</span><span class="badge warn">degraded</span><span class="badge bad">offline</span><span class="badge">unknown</span></div>
         <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><pre id="topology-detail">Selecciona un nodo.</pre>
       </div>
@@ -47,6 +48,7 @@
       <div class="card"><div class="section-heading"><div><h2 id="data-title"></h2><p id="data-description"></p></div></div>
         <form id="query-form" class="query-form"><label>Recurso <select id="resource"></select></label><label class="grow">Parámetros de consulta <input id="query" placeholder="limit=50&amp;offset=0"></label><button>Consultar</button></form>
         <div class="toolbar"><p id="data-meta" class="hint"></p><div class="pager"><button id="page-prev" type="button" disabled>‹ Anterior</button><button id="page-next" type="button" disabled>Siguiente ›</button></div><label class="filter">Filtrar filas <input id="table-filter" type="search" placeholder="Texto a buscar" autocomplete="off"></label></div>
+        <div id="compare-chart" class="compare-grid"></div>
         <div id="data-result" class="table-wrap"></div>
       </div>
       <article id="history-card" class="card" hidden><h3>Serie de tráfico SNMP</h3><div id="history-chart" class="chart"></div></article>

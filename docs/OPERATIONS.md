@@ -14,6 +14,7 @@ This guide covers operational procedures for deploying, monitoring, and maintain
 8. [Troubleshooting](#troubleshooting)
 9. [Backup and Recovery](#backup-and-recovery)
 10. [Upgrading](#upgrading)
+11. [Multi-site Deployment](#multi-site-deployment)
 
 ## Deployment
 
@@ -265,8 +266,9 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 | `netwatch_snmp_targets` | `state` (`up`/`down`/`unknown`) | SNMP targets by last poll outcome | `NetwatchSnmpTargetDown` |
 | `netwatch_snmp_interfaces` | `oper_status` (`up`/`down`/`other`) | Interfaces reported by SNMP targets | Operations dashboard |
 | `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
+| `netwatch_collector_agents` | `status` (`online`/`stale`) | Agents registered with this collector (multi-site) | `NetwatchAgentStale` |
 
-SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`.
+SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment).
 
 ### Grafana dashboards
 
@@ -687,6 +689,85 @@ scrape_interval: 30s  # default 15s
 - Use recording rules for complex queries
 - Limit dashboard time ranges
 - Disable auto-refresh for large dashboards
+
+## Multi-site Deployment
+
+Since 2026-12-23. One Netwatch is the **central** (`collector.enabled`). At every other site
+an **agent**, the same binary with `upstream.enabled`, runs its own checks and forwards the
+results, events and topology to the central, which compares how each site sees the same
+target. An agent is a complete Netwatch: its API, UI and alerts keep working on their own
+when the central is unreachable.
+
+### Central
+
+1. Serve HTTPS (`tls.enabled`, optionally `require_client_auth` for mTLS; or a TLS proxy in
+   front, listed in `rate_limit.trusted_proxies`). Agents refuse a plain `http://` central.
+2. Enable the collector (it needs `auth.enabled`) and create one token per agent. The token's
+   username is the agent id, and it is good for nothing but sending as that agent:
+
+   ```yaml
+   collector:
+     enabled: true
+   ```
+
+   ```bash
+   ./scripts/api_token.py create agent-madrid --role agent   # prints the token once
+   ```
+
+3. Restart Netwatch and check the token: `./scripts/api_token.py verify agent-madrid`.
+
+### Agent
+
+```yaml
+upstream:
+  enabled: true
+  url: "https://central.example:8080"
+  agent_id: "agent-madrid"          # the username of the token
+  site_id: "madrid"
+  # ca_file: "/etc/netwatch/ca.pem"             # private CA of the central
+  # client_cert_file: "/etc/netwatch/agent.pem" # if the central requires mTLS
+  # client_key_file: "/etc/netwatch/agent.key"
+```
+
+```bash
+echo 'NETWATCH_UPSTREAM_TOKEN=nw_...' >> .env && chmod 600 .env   # the token of step 2
+./target/release/netwatch --config config.yaml
+```
+
+- **Comparable checks**: give the check the same `target` and type at every site (the
+  comparison groups by target and protocol; ids and names may differ). To see the site of the
+  central in the comparison, run an agent there too.
+- **Clocks**: results carry the agent's time. Keep NTP/chrony running everywhere; the central
+  rejects results more than 5 minutes ahead of its own clock, and old ones fall outside the
+  comparison window.
+- **Outages**: what the central has not confirmed stays in the agent's database
+  (`upstream_outbox`), across restarts too. It is delivered in order when the central is back,
+  at most 20 batches of `batch_size` per `flush_interval_seconds`. `max_buffered` (1000000
+  items) limits the queue; beyond it the oldest items are dropped, counted and logged.
+- **Rate limit**: an agent makes about 8 requests a minute, more while it catches up (a `429`
+  is retried later). `rate_limit.max_requests` (100 per minute and client address by default)
+  is shared by all agents behind the same address: raise it, or use `key_type: "token"`.
+- **Alerts**: each agent opens and notifies its own incidents. They reach the central as events
+  (`GET /api/v1/agents/events`) and do not open incidents there.
+
+### Watching the agents
+
+`GET /api/v1/agents`, or "Multi-sitio" in the web UI, shows each agent with its last contact,
+version, configuration hash and pending items; `stale` means nothing arrived for
+`collector.stale_after_seconds`.
+
+| Metric | Where | Meaning |
+|--------|-------|---------|
+| `netwatch_collector_agents{status}` | central | Agents `online` and `stale` (alert `NetwatchAgentStale`) |
+| `netwatch_collector_items_total{kind,outcome}` | central | Results and events `accepted`, `duplicate` or `rejected` |
+| `netwatch_upstream_buffered_items` | agent | Items waiting for the central |
+| `netwatch_upstream_items_total{kind,outcome}` | agent | The same outcomes, seen by the agent |
+| `netwatch_upstream_dropped_total` | agent | Items lost because the queue was full (alert `NetwatchUpstreamDropping`) |
+| `netwatch_upstream_requests_total{call,outcome}` | agent | Requests to the central: `register`, `heartbeat`, `ingest`, `topology` |
+
+To retire an agent, revoke its token (`./scripts/api_token.py revoke agent-madrid`) and restart
+the central. It stays listed as `stale` until its row is deleted from `agents`:
+`sqlite3 netwatch.sqlite "DELETE FROM agents WHERE agent_id = 'agent-madrid'"`.
 
 ## Security Considerations
 

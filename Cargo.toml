@@ -67,6 +67,9 @@ rustls-native-certs = "0.8"
 rustls-pemfile = "2.0"
 # Certificate parsing
 x509-parser = "0.15"
+# sha256 of the agent configuration (multi-site, upstream.rs). Already in the graph
+# through sqlx-core and async-snmp: adding it adds no crate.
+sha2 = "0.11"
 
 [dev-dependencies]
 # Temp dirs/files for test isolation (only used by tests)

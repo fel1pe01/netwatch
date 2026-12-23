@@ -459,10 +459,34 @@ async fn main() -> Result<()> {
         );
     }
 
+    config.upstream.validate().map_err(anyhow::Error::msg)?;
+    config.collector.validate().map_err(anyhow::Error::msg)?;
+    if config.collector.enabled && !config.auth.enabled {
+        anyhow::bail!(
+            "collector.enabled requires auth.enabled: agents are identified by their token"
+        );
+    }
+
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
     let storage = Storage::connect_with_options(&config.storage.path, busy_timeout_ms).await?;
     let storage = Arc::new(storage);
+
+    // Multi-site agent (upstream.enabled). A missing token or a certificate that does not
+    // load stops the startup: an agent that cannot report must not look healthy.
+    let forwarder = if config.upstream.enabled {
+        let token = std::env::var(netwatch::upstream::TOKEN_ENV).unwrap_or_default();
+        let forwarder = netwatch::upstream::Forwarder::new(
+            &config.upstream,
+            token,
+            storage.pool.clone(),
+            netwatch::upstream::config_hash(&config),
+        )
+        .context("Failed to set up the multi-site agent (upstream)")?;
+        Some(forwarder)
+    } else {
+        None
+    };
 
     // Initialize topology store
     let topology_store = TopologyStore::new(storage.pool.clone());
@@ -559,6 +583,7 @@ async fn main() -> Result<()> {
 
     // Initialize CheckResultWriter actor (single writer for check_results and events_v2)
     let (check_result_writer, check_result_tx) = CheckResultWriter::new(storage.pool.clone(), 1000);
+    let check_result_writer = check_result_writer.with_outbox(config.upstream.enabled);
     let check_result_writer_handle = tokio::spawn(async move {
         check_result_writer.run().await;
     });
@@ -586,6 +611,7 @@ async fn main() -> Result<()> {
     let prune_interval =
         Duration::from_secs(config.scheduler.retention_prune_interval.unwrap_or(3600));
     let prune_storage = storage.clone();
+    let collector = config.collector.clone();
     let job = netwatch::scheduler::Job {
         name: "retention_prune".to_string(),
         interval: prune_interval,
@@ -594,6 +620,7 @@ async fn main() -> Result<()> {
             let check_results_retention_days = check_results_retention_days;
             let events_retention_days = events_retention_days;
             let inventory_retention_days = config.scheduler.inventory_retention_days.unwrap_or(30);
+            let keep_remote_since = collector.keep_since(Utc::now());
             Box::pin(async move {
                 tracing::info!("Running retention pruning...");
                 if let Err(e) = prune_old_data(
@@ -610,6 +637,10 @@ async fn main() -> Result<()> {
                     prune_absent_inventory(&storage.pool, inventory_retention_days).await
                 {
                     tracing::error!("Absent inventory pruning failed: {}", e);
+                }
+                // Results and events of remote agents (collector.retention_days)
+                if let Err(e) = netwatch::multisite::prune(&storage.pool, keep_remote_since).await {
+                    tracing::error!("Pruning of remote results failed: {}", e);
                 }
                 Ok(())
             })
@@ -662,6 +693,10 @@ async fn main() -> Result<()> {
     netwatch::metrics::init_operational_metrics();
     {
         let pool = storage.pool.clone();
+        let stale_after = config
+            .collector
+            .enabled
+            .then(|| config.collector.stale_after());
         scheduler.add_job(netwatch::scheduler::Job {
             name: "state_metrics".to_string(),
             interval: Duration::from_secs(30),
@@ -670,6 +705,14 @@ async fn main() -> Result<()> {
                 Box::pin(async move {
                     if let Err(e) = netwatch::state_metrics::refresh(&pool).await {
                         tracing::error!("State metrics refresh failed: {}", e);
+                    }
+                    if let Some(stale_after) = stale_after {
+                        if let Err(e) =
+                            netwatch::multisite::refresh_metrics(&pool, Utc::now(), stale_after)
+                                .await
+                        {
+                            tracing::error!("Agent metrics refresh failed: {}", e);
+                        }
                     }
                     Ok(())
                 })
@@ -836,6 +879,10 @@ async fn main() -> Result<()> {
         scheduler.add_job(job);
     }
 
+    // Send this agent's results, events and topology to the central
+    let upstream_shutdown = CancellationToken::new();
+    let upstream_handle = forwarder.map(|f| tokio::spawn(f.run(upstream_shutdown.clone())));
+
     // Start scheduler in background
     let scheduler_handle = tokio::spawn(async move {
         if let Err(e) = scheduler.run().await {
@@ -920,7 +967,9 @@ async fn main() -> Result<()> {
     scheduler_handle.abort();
     bot_shutdown.cancel();
     traps_shutdown.cancel();
-    for handle in trap_handles {
+    // What the central does not have yet stays in the outbox for the next start
+    upstream_shutdown.cancel();
+    for handle in trap_handles.into_iter().chain(upstream_handle) {
         let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
     }
     // Jobs already running get a moment to hand their results to the writer.

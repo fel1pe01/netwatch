@@ -602,6 +602,53 @@ An invalid URL stops startup (`observability.grafana.url: ...`). Overrides:
 `NETWATCH_GRAFANA_URL`, `NETWATCH_GRAFANA_INTERNAL_URL`,
 `NETWATCH_PROMETHEUS_URL`, `NETWATCH_PROMETHEUS_INTERNAL_URL`.
 
+### Multi-site: collector and agents (`collector`, `upstream`; since 2026-12-23)
+
+Both sections are optional. A central Netwatch enables `collector`, the agents of the other sites `upstream`. Step by step: [OPERATIONS.md](OPERATIONS.md#multi-site-deployment).
+
+```yaml
+collector:                    # on the central
+  enabled: false
+  stale_after_seconds: 120
+  retention_days: 30
+  max_batch: 1000
+
+upstream:                     # on each agent
+  enabled: false
+  url: ""                     # https://central.example:8080
+  agent_id: ""                # username of its token at the central
+  site_id: ""
+  ca_file: ""
+  client_cert_file: ""
+  client_key_file: ""
+  allow_http: false
+  flush_interval_seconds: 10
+  heartbeat_interval_seconds: 30
+  batch_size: 500
+  max_buffered: 1000000
+  timeout_seconds: 10
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `collector.enabled` | `false` | Take results, events and topologies from tokens with role `agent` (`/api/v1/agents/*`). Requires `auth.enabled`: without it Netwatch does not start |
+| `collector.stale_after_seconds` | `120` | An agent that sends nothing for longer is `stale` (30-86400; at least a few of its heartbeats) |
+| `collector.retention_days` | `30` | Remote results and events older than this are deleted by the `retention_prune` job (1-365) |
+| `collector.max_batch` | `1000` | Results plus events per request (1-1000). Agents learn it when they register and send smaller batches |
+| `upstream.enabled` | `false` | Queue every check result and event, and send them and the topology to the central |
+| `upstream.url` | `""` | Base URL of the central: `https`, no credentials, query or fragment. Operator configuration, so it does not go through `ssrf` (a central is often at a private address); redirects are not followed |
+| `upstream.agent_id`, `upstream.site_id` | `""` | 1-64 characters out of `A-Z a-z 0-9 . _ -`. `agent_id` must be the `username` of the token at the central. Several agents may share a site |
+| `upstream.ca_file` | `""` | PEM CA certificates to trust for the central, **instead of** the system store |
+| `upstream.client_cert_file`, `upstream.client_key_file` | `""` | Client certificate and key (PEM) for a central with `tls.require_client_auth`; both or none |
+| `upstream.allow_http` | `false` | Accept an `http://` URL. The token then travels in clear: labs only |
+| `upstream.flush_interval_seconds` | `10` | Seconds between deliveries (1-3600) |
+| `upstream.heartbeat_interval_seconds` | `30` | Seconds between heartbeats (5-3600); the topology is checked for changes at the same time |
+| `upstream.batch_size` | `500` | Results plus events per request (1-1000) |
+| `upstream.max_buffered` | `1000000` | Queue limit (1000-100000000). Beyond it the oldest items are dropped and counted (`netwatch_upstream_dropped_total`) |
+| `upstream.timeout_seconds` | `10` | Per request (1-120) |
+
+The agent's token comes only from the environment or `.env`: `NETWATCH_UPSTREAM_TOKEN`. An agent without it, or with a certificate that does not load, does not start.
+
 ### Authentication Configuration
 
 ```yaml
@@ -621,9 +668,9 @@ auth:
 | `public_paths` | Vec<string> | `["/health", "/metrics"]` | Paths that don't require authentication |
 | `token_header` | string | `"Authorization"` | Token header name |
 
-**Roles**: Administrator (full access), Operator (read/write), Viewer (read-only, MAC fields hidden)
+**Roles**: Administrator (full access), Operator (read/write), Viewer (read-only, MAC fields hidden), Agent (only sends to the multi-site collector)
 
-Con `tokens: {}` **todas** las rutas `/api/v1/*` devuelven `401`. Formato real de un token (verificado 2026-12-18): el `role` va en minúsculas (`administrator` | `operator` | `viewer`) y `permissions` es obligatorio (`Read`, `Write`, `Configure`, `Admin`):
+Con `tokens: {}` **todas** las rutas `/api/v1/*` devuelven `401`. Formato real de un token (verificado 2026-12-18): el `role` va en minúsculas (`administrator` | `operator` | `viewer` | `agent`) y `permissions` es obligatorio (`Read`, `Write`, `Configure`, `Admin`):
 
 ```yaml
 auth:
@@ -780,6 +827,8 @@ The following environment variables override configuration file values:
 | `NETWATCH_PROMETHEUS_URL` | `observability.prometheus.url` | Prometheus URL for the browser |
 | `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
 | `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (when not empty) |
+
+`NETWATCH_UPSTREAM_TOKEN` (the token of a multi-site agent) has no YAML counterpart: it is only read from the environment or `.env`.
 
 These are applied after YAML parsing, so they take precedence over file values. Without `--config` they apply on top of the built-in defaults (until 2026-12-22 they were ignored in that case).
 

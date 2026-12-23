@@ -579,6 +579,12 @@ pub struct Config {
     /// Grafana / Prometheus links for the web UI (optional section).
     #[serde(default)]
     pub observability: crate::observability::ObservabilityConfig,
+    /// Multi-site agent: forward the check results to a central netwatch (optional section).
+    #[serde(default)]
+    pub upstream: crate::upstream::UpstreamConfig,
+    /// Multi-site central: accept the results of agents (optional section).
+    #[serde(default)]
+    pub collector: crate::multisite::CollectorConfig,
 }
 
 impl Default for Config {
@@ -638,6 +644,8 @@ impl Default for Config {
             ssrf: SsrfConfig::default(),
             rate_limit: RateLimitConfig::default(),
             observability: crate::observability::ObservabilityConfig::default(),
+            upstream: crate::upstream::UpstreamConfig::default(),
+            collector: crate::multisite::CollectorConfig::default(),
         }
     }
 }

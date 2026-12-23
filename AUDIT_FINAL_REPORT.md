@@ -493,7 +493,6 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
   - Recarga en caliente de la configuración (ARCH-004).
   - Objetivo 5: los traps e informs SNMPv3 (los v1/v2c, UCD-SNMP-MIB y el modelo de VLAN existen desde el 2026-12-23).
   - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
-  - Objetivo 9: la monitorización distribuida y multi-sitio.
   - Los dashboards de detalle de dispositivo y de topología.
 - **Sin verificar:**
   - El envío a la API real de Telegram: solo se ha probado contra un mock (en proceso y, desde el 2026-12-23, dentro del stack de Compose: Alertmanager → `/api/v1/alerts/webhook` → mock de la Bot API, `scripts/compose_smoke.sh`).

@@ -124,9 +124,10 @@ token nunca forma parte de la URL). La categoría activa se marca con
 - **Topología**: grafo dirigido del último ciclo persistido. Selecciona un nodo
   con ratón o teclado para ver sus propiedades. Los colores representan el
   estado; las flechas y sus descripciones representan las relaciones. El grafo
-  está vacío hasta que se descubre y persiste la topología.
-- **Inventario**, **Monitorización**, **Incidentes**, **SNMP y tráfico** y
-  **Capacidad y SLO**: selecciona un recurso y, si hace falta, introduce los
+  está vacío hasta que se descubre y persiste la topología. Si algún agente
+  remoto ha enviado la suya (multi-sitio), **Red descubierta por** permite verla.
+- **Inventario**, **Monitorización**, **Incidentes**, **SNMP y tráfico**,
+  **Multi-sitio** y **Capacidad y SLO**: selecciona un recurso y, si hace falta, introduce los
   parámetros de consulta como `limit=50&offset=0`. Hay accesos directos a
   **Checks fallidos** e **Incidentes abiertos**. En las respuestas paginadas,
   **Anterior**/**Siguiente** ajustan `offset` según `limit`. **Filtrar filas**
@@ -135,6 +136,16 @@ token nunca forma parte de la URL). La categoría activa se marca con
   booleanos y estados (`state`, `status`, `severity`, `success`…) como
   etiquetas de color. Consulta [API.md](API.md) para filtros, límites y
   significado de los campos.
+- **Multi-sitio** (desde el 2026-12-23) compara cómo ve cada sitio los mismos
+  destinos: un panel por destino con la latencia media de cada sitio, el más
+  rápido primero, y si responde en todos, solo en algunos o en ninguno. Al pasar
+  el ratón o enfocar un sitio con el teclado aparecen el p95, la diferencia con
+  el más rápido, la disponibilidad y las muestras; la tabla tiene los mismos
+  datos. `window` admite `15m`, `1h`, `6h`, `24h` y `7d`, y `target=` limita la
+  vista a un destino (los paneles muestran los 12 primeros). También lista los
+  **Agentes** (`stale` = sin noticias) y sus resultados y eventos. Necesita
+  agentes que envíen a esta instancia
+  ([OPERATIONS.md](OPERATIONS.md#multi-site-deployment)).
 - Para el histórico SNMP usa, por ejemplo,
   `target_id=router1&if_index=2`; la gráfica muestra la tasa de **entrada** en
   bps. La tabla incluye también la salida. Requiere histórico SNMP habilitado y
@@ -145,8 +156,8 @@ token nunca forma parte de la URL). La categoría activa se marca con
   silencios y generar el informe de capacidad. Selecciona una operación, indica
   el ID cuando corresponda y edita el JSON. Las operaciones que no son GET
   solicitan confirmación. La API sigue validando datos, políticas SSRF y
-  permisos; los errores aparecen en pantalla. El campo `actor` de confirmación
-  de hipótesis lo recibe la API en el propio cuerpo de la petición.
+  permisos; los errores aparecen en pantalla. Al confirmar una hipótesis queda
+  registrado el usuario del token.
   Para silencios recurrentes y demás campos, consulta [API.md](API.md).
 
 ## Telegram

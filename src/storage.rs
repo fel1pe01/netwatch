@@ -520,13 +520,27 @@ pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
 pub struct CheckResultWriter {
     pool: SqlitePool,
     rx: mpsc::Receiver<CheckResultMessage>,
+    /// Also queue every check result and event in `upstream_outbox` (agents,
+    /// `upstream.enabled`).
+    outbox: bool,
 }
 
 impl CheckResultWriter {
     pub fn new(pool: SqlitePool, buffer: usize) -> (Self, mpsc::Sender<CheckResultMessage>) {
         let (tx, rx) = mpsc::channel(buffer);
-        let writer = Self { pool, rx };
+        let writer = Self {
+            pool,
+            rx,
+            outbox: false,
+        };
         (writer, tx)
+    }
+
+    /// Queues each check result and event for the central in the same transaction that
+    /// stores it, so it is either in both tables or in neither.
+    pub fn with_outbox(mut self, enabled: bool) -> Self {
+        self.outbox = enabled;
+        self
     }
 
     pub async fn run(mut self) {
@@ -592,6 +606,7 @@ impl CheckResultWriter {
     }
 
     async fn write_check_result(&self, cr: &CheckResult) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO check_results (
@@ -622,12 +637,18 @@ impl CheckResultWriter {
         .bind(cr.phases.and_then(|p| p.ttfb_ms))
         .bind(cr.observed_at.to_rfc3339())
         .bind(cr.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if self.outbox {
+            let result = crate::multisite::RemoteResult::from_check(cr);
+            crate::upstream::enqueue(&mut tx, crate::upstream::Kind::Result, &result).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     async fn write_event(&self, ev: &EventV2) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO events_v2 (
@@ -653,8 +674,13 @@ impl CheckResultWriter {
         .bind(&ev.trace_id)
         .bind(&ev.metadata)
         .bind(ev.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if self.outbox {
+            let event = crate::multisite::RemoteEvent::from_event(ev);
+            crate::upstream::enqueue(&mut tx, crate::upstream::Kind::Event, &event).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

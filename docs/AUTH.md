@@ -152,11 +152,11 @@ de la raíz del repositorio (`--config` y `--env-file` para otros):
 
 | Subcomando | Qué hace |
 |------------|----------|
-| `create NOMBRE [--role viewer\|operator\|administrator] [--username U] [--quiet]` | Genera `nw_` + 256 bits aleatorios, lo añade al `.env` como `NETWATCH_<NOMBRE>_TOKEN` (permisos `600`) y añade la entrada `"${NETWATCH_<NOMBRE>_TOKEN}"` a `auth.tokens`. Si no existe `config.yaml`, lo crea a partir de `config.example.yaml`. Imprime el valor una vez (`--quiet` lo oculta). El rol por defecto es `viewer` |
+| `create NOMBRE [--role viewer\|operator\|administrator\|agent] [--username U] [--quiet]` | Genera `nw_` + 256 bits aleatorios, lo añade al `.env` como `NETWATCH_<NOMBRE>_TOKEN` (permisos `600`) y añade la entrada `"${NETWATCH_<NOMBRE>_TOKEN}"` a `auth.tokens`. Si no existe `config.yaml`, lo crea a partir de `config.example.yaml`. Imprime el valor una vez (`--quiet` lo oculta). El rol por defecto es `viewer` |
 | `list` | Muestra variable, usuario, rol y si el valor está en el entorno o en el `.env`. Nunca muestra valores completos |
 | `rotate NOMBRE` | Genera un valor nuevo en el `.env`. La configuración no cambia |
 | `revoke NOMBRE --yes` | Quita la entrada de la configuración y la variable del `.env` |
-| `verify NOMBRE [--url URL]` | Contra un Netwatch en marcha (por defecto `http://127.0.0.1:8080` o `NETWATCH_URL`): comprueba que el token se acepta y si puede escribir, sin efectos secundarios |
+| `verify NOMBRE [--url URL]` | Contra un Netwatch en marcha (por defecto `http://127.0.0.1:8080` o `NETWATCH_URL`): comprueba que el token se acepta y si puede escribir (o, si es de un agente, si ese Netwatch recoge datos de agentes), sin efectos secundarios |
 
 Detalles:
 
@@ -300,6 +300,14 @@ Comprobado en `src/api.rs` (2026-12-23):
 
 - `viewer` no recibe direcciones MAC en las respuestas de inventario ni, desde el
   2026-12-23, en las de topología.
+- Hay un cuarto rol, `agent` (desde el 2026-12-23), para los agentes de la
+  monitorización multi-sitio: solo puede enviar al colector
+  (`POST /api/v1/agents/register`, `/heartbeat` e `/ingest`, y
+  `PUT /api/v1/agents/topology`) y solo en nombre del agente que indica su
+  `username`. Cualquier otra petición, lecturas incluidas, recibe `403`, y los
+  demás roles tampoco pueden enviar como agentes. Un token por agente:
+  `./scripts/api_token.py create agent-madrid --role agent` (ver
+  `docs/OPERATIONS.md`, sección multi-sitio).
 - Hoy no hay ninguna operación exclusiva de `administrator`: en la API equivale
   a `operator`.
 - Las operaciones de la última fila solo exigen un token válido, sea cual sea

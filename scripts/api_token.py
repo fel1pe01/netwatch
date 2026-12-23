@@ -38,10 +38,13 @@ ROLES = {
     "viewer": ["Read"],
     "operator": ["Read", "Write"],
     "administrator": ["Read", "Write", "Configure", "Admin"],
+    # Un agente multi-sitio: solo envía al central, no lee nada.
+    "agent": [],
 }
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+AGENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ENTRY_RE = re.compile(r'^    "(?P<key>[^"]*)":\s*$')
 TOP_LEVEL_RE = re.compile(r"^\S")
 
@@ -280,7 +283,7 @@ def open_config(path: Path, create: bool) -> Config:
 def cmd_create(args) -> int:
     var = resolve_var(args.name)
     username = args.username or args.name.lower()
-    if not USER_RE.match(username):
+    if not (AGENT_RE if args.role == "agent" else USER_RE).match(username):
         raise Fail(f"usuario no válido: {username!r}")
     env = EnvFile(args.env_file)
     config = open_config(args.config, create=True)
@@ -303,6 +306,9 @@ def cmd_create(args) -> int:
     else:
         print(f"  Valor:  {token}")
     print("  Reinicia Netwatch para que lo acepte; después: verify", args.name)
+    if args.role == "agent":
+        print(f'  En el agente: upstream.agent_id: "{username}" y ese valor en'
+              " NETWATCH_UPSTREAM_TOKEN (su .env)")
     return 0
 
 
@@ -393,6 +399,15 @@ def cmd_verify(args) -> int:
     if read == 401:
         print(f"✗ {var}: 401. Netwatch no conoce este token: ¿reiniciaste tras crearlo o rotarlo?")
         return 1
+    if read == 403:
+        # Solo el rol agent tiene prohibido leer. Sin efectos: el id no es el del token.
+        probe = json.dumps({"agent_id": "netwatch-token-check", "site_id": "check"})
+        sent = http_status(f"{base}/api/v1/agents/heartbeat", token, "POST", probe.encode())
+        if sent == 404:
+            print(f"✗ {var}: rol agent, pero {base} no recoge datos de agentes (collector.enabled)")
+            return 1
+        print(f"✓ {var}: aceptado por {base}. Rol: agent (solo envía a /api/v1/agents/*)")
+        return 0
     if read != 200:
         print(f"✗ {var}: respuesta inesperada HTTP {read} en /api/v1/devices")
         return 1

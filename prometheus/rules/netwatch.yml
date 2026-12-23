@@ -156,6 +156,25 @@ groups:
           summary: "SLO objectives without observations"
           description: "{{ $value }} objective(s) have no checks in the evaluation windows (misconfigured entity_id or collector stopped)"
 
+      # Multi-site: agents of this collector, and the outbox of this agent
+      - alert: NetwatchAgentStale
+        expr: netwatch_collector_agents{status="stale"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Remote agent(s) silent"
+          description: "{{ $value }} agent(s) stopped reporting to this collector (GET /api/v1/agents shows last_seen_at)"
+
+      - alert: NetwatchUpstreamDropping
+        expr: increase(netwatch_upstream_dropped_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Results lost before reaching the central"
+          description: "The outbox of this agent is full (upstream.max_buffered): is the central reachable?"
+
       # Discovery changes - NOT IMPLEMENTED YET
       # - alert: NetwatchTopologyChanges
       #   expr: rate(netwatch_topology_changes_total[1h]) > 5

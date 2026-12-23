@@ -28,7 +28,29 @@ const receivedFixture = {
   }],
   total: 1, limit: 20, offset: 0,
 };
-const mock = { telegramConfigured: true, failSend: false, sent: [], observability: null };
+// Three sites check the same target; nobody reaches the other one.
+const siteRow = (target, site_id, up, scope, avg, diff, availability) => ({
+  target, protocol: "icmp", site_id, up, scope, agents: 1, samples: 20, availability_pct: availability,
+  availability_diff_pct: availability - 100, avg_latency_ms: avg, latency_diff_ms: diff,
+  p95_latency_ms: avg === null ? null : Math.round(avg) + 1, last_observed_at: "2026-01-01T00:00:00Z",
+});
+const compareFixture = {
+  window: "1h", since: "2026-01-01T00:00:00Z", targets: 2, total: 5, limit: 500, offset: 0,
+  items: [
+    siteRow("192.0.2.10", "madrid", true, "partial", 10, 0, 100),
+    siteRow("192.0.2.10", "lisboa", true, "partial", 25, 15, 100),
+    siteRow("192.0.2.10", "<b>paris</b>", false, "partial", 60.07, 50.07, 75),
+    siteRow("192.0.2.99", "lisboa", false, "down", null, null, 0),
+    siteRow("192.0.2.99", "madrid", false, "down", null, null, 0),
+  ],
+};
+const agentsFixture = {
+  total: 2, stale_after_seconds: 120, items: [
+    { agent_id: "agent-madrid", site_id: "madrid", status: "online", version: "0.1.0", buffered: 0, results_received: 40, events_received: 1, topology_nodes: 1, last_seen_at: "2026-01-01T00:00:00Z" },
+    { agent_id: "agent-paris", site_id: "paris", status: "stale", version: "0.1.0", buffered: 12, results_received: 20, events_received: 0, topology_nodes: null, last_seen_at: "2026-01-01T00:00:00Z" },
+  ],
+};
+const mock = { telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] } };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -69,6 +91,11 @@ before(async () => {
     if (url.pathname === "/health") return reply(res, 200, { status: "ok" });
     if (req.headers.authorization !== `Bearer ${token}`) return reply(res, 401, { error: "Unauthorized" });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
+    if (url.pathname === "/api/v1/agents") return reply(res, 200, mock.agents);
+    if (url.pathname === "/api/v1/agents/topology" && url.searchParams.get("agent_id") === "agent-madrid") {
+      return reply(res, 200, { agent_id: "agent-madrid", site_id: "madrid", received_at: "2026-01-01T00:00:00Z", nodes: [{ id: "remote", label: "eth-madrid", node_type: "interface", state: "online", properties: {} }], edges: [] });
+    }
+    if (url.pathname === "/api/v1/sites/compare" && url.searchParams.get("window") === "1h") return reply(res, 200, compareFixture);
     if (url.pathname === "/api/v1/telegram/status") {
       return reply(res, 200, mock.telegramConfigured
         ? { configured: true, chat: "••••7890", parse_mode: "HTML", forward_alertmanager: false, max_chars: 4096 }
@@ -151,6 +178,63 @@ test("topology renders relationships, keyboard selection and untrusted labels sa
   assert.match(await page.locator("#topology-detail").textContent(), /"id": "router"/);
 });
 
+test("the topology of a remote agent can be chosen when there is one", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Topología", exact: true }).click();
+  await page.locator("#topology-graph g.node").first().waitFor();
+  assert.equal(await page.locator("#topology-source-label").isHidden(), true);
+  mock.agents = agentsFixture;
+  t.after(() => { mock.agents = { total: 0, items: [] }; });
+  await page.locator("#refresh").click();
+  await page.locator("#topology-source-label").waitFor();
+  // Only agents that sent a topology
+  assert.deepEqual(await page.locator("#topology-source option").allTextContents(), ["Esta instancia", "agent-madrid (madrid)"]);
+  await page.locator("#topology-source").selectOption("agent-madrid");
+  await page.getByRole("button", { name: "eth-madrid (interface)" }).waitFor();
+  assert.equal(await page.locator("#topology-graph g.node").count(), 1);
+  await page.locator("#refresh").click();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await page.locator("#topology-source").inputValue(), "agent-madrid", "a refresh keeps the choice");
+});
+
+test("the same target is compared across three sites", async (t) => {
+  mock.agents = agentsFixture;
+  t.after(() => { mock.agents = { total: 0, items: [] }; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Multi-sitio", exact: true }).click();
+  const panels = page.locator("#compare-chart .compare");
+  await panels.first().waitFor();
+  assert.equal(await panels.count(), 2);
+  const first = panels.first();
+  assert.match(await first.locator("h3").textContent(), /192\.0\.2\.10 · icmp.*caído en parte de los sitios/);
+  assert.deepEqual(await first.locator(".value").allTextContents().then((v) => v.map((s) => s.replace(",", "."))), ["10 ms", "25 ms", "60.1 ms"]);
+  // Lengths follow the latency
+  const widths = await first.locator(".bar").evaluateAll((bars) => bars.map((bar) => bar.getBoundingClientRect().width));
+  assert.ok(Math.abs(widths[1] / widths[0] - 2.5) < 0.05, `${widths}`);
+  assert.ok(Math.abs(widths[2] / widths[0] - 6) < 0.1, `${widths}`);
+  // Names come from the agents: they are text
+  assert.equal(await page.locator("#compare-chart b").count(), 0);
+  assert.match(await first.locator("li").nth(2).textContent(), /<b>paris<\/b>caído/);
+  // The details, with the keyboard too
+  assert.equal(await first.locator(".tip").nth(1).isVisible(), false);
+  await first.locator("li").nth(1).focus();
+  assert.match(await first.locator(".tip").nth(1).textContent(), /p95 26 ms · 15 ms más que madrid · 100 % disponible · 20 muestras/);
+  assert.equal(await first.locator(".tip").nth(1).isVisible(), true);
+  // Nobody reaches the second one: no bars
+  assert.equal(await panels.nth(1).locator(".bar").count(), 0);
+  assert.match(await panels.nth(1).textContent(), /caído en todos los sitios/);
+  // The same numbers are in the table
+  assert.equal(await page.locator("#data-result tbody tr").count(), 5);
+  assert.equal(await page.locator("#data-result thead th").first().textContent(), "target");
+
+  await page.locator("#resource").selectOption({ label: "Agentes" });
+  await page.locator("#data-result").getByText("agent-paris").waitFor();
+  assert.equal(await panels.count(), 0);
+  assert.equal(await page.locator("#data-result .badge.warn").textContent(), "stale");
+});
+
 test("resource queries display rows and SNMP history chart", async (t) => {
   const page = await openPage(t);
   await connect(page);
@@ -172,6 +256,7 @@ test("category navigation presents each available resource and empty results", a
     ["Monitorización", "Checks"],
     ["Incidentes", "Incidentes"],
     ["SNMP y tráfico", "Dispositivos SNMP"],
+    ["Multi-sitio", "Comparar sitios"],
     ["Capacidad y SLO", "Capacidad de interfaces"],
   ]) {
     await page.getByRole("button", { name: category, exact: true }).click();

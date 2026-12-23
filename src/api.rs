@@ -114,7 +114,7 @@ use crate::notifications::{SendOptions, TelegramNotifier, TelegramSendError};
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
-    extract::{Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     response::Response,
     routing::{get, post},
     Json, Router,
@@ -2143,6 +2143,372 @@ pub async fn snmp_device_history_handler(
     }
 }
 
+// ---- Multi-site (Objective 9) ---------------------------------------------
+
+/// What agents send is taken only while `collector.enabled`, and only with a token of
+/// role `agent` whose username is the agent id in the body.
+fn check_agent(
+    state: &AppState,
+    user: Option<axum::Extension<AuthUser>>,
+    agent_id: &str,
+) -> Result<(), ApiError> {
+    if !state.config.collector.enabled {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "this instance takes nothing from agents (collector.enabled)",
+        ));
+    }
+    let Some(axum::Extension(user)) = user else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "an agent token is required (auth.enabled)",
+        ));
+    };
+    if user.role != Role::Agent {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "only tokens with role agent can send to the collector",
+        ));
+    }
+    if user.username != agent_id {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "agent_id does not match the token",
+        ));
+    }
+    Ok(())
+}
+
+/// The format version and the site of a batch or a topology.
+fn check_envelope(schema: u32, site_id: &str) -> Result<(), ApiError> {
+    let known = crate::multisite::SCHEMA_VERSION;
+    if schema != known {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("unsupported schema {schema} (this collector reads {known})"),
+        ));
+    }
+    if !crate::multisite::valid_ident(site_id) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "site_id must be 1-64 characters out of A-Z a-z 0-9 . _ -",
+        ));
+    }
+    Ok(())
+}
+
+fn storage_failure(what: &str, e: impl std::fmt::Display) -> ApiError {
+    tracing::error!("{what}: {e}");
+    api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+}
+
+fn collector_failure(what: &str, e: crate::multisite::CollectorError) -> ApiError {
+    match e {
+        crate::multisite::CollectorError::NotRegistered(_) => api_error(
+            StatusCode::CONFLICT,
+            "agent not registered: POST /api/v1/agents/register first",
+        ),
+        crate::multisite::CollectorError::Database(e) => storage_failure(what, e),
+    }
+}
+
+/// POST /api/v1/agents/register - an agent announces itself (role agent)
+pub async fn agent_register_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(info): Json<crate::multisite::AgentInfo>,
+) -> Result<Json<crate::multisite::RegisterAnswer>, ApiError> {
+    check_agent(&state, user, &info.agent_id)?;
+    info.validate()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    let now = Utc::now();
+    crate::multisite::register(&state.storage.pool, &info, now)
+        .await
+        .map_err(|e| storage_failure("Failed to register an agent", e))?;
+    tracing::info!(
+        agent_id = %info.agent_id,
+        site_id = %info.site_id,
+        version = info.version.as_deref().unwrap_or("?"),
+        "Agent registered"
+    );
+    Ok(Json(crate::multisite::RegisterAnswer {
+        agent_id: info.agent_id,
+        site_id: info.site_id,
+        registered_at: now,
+        schema: crate::multisite::SCHEMA_VERSION,
+        max_batch: state.config.collector.max_batch,
+    }))
+}
+
+/// POST /api/v1/agents/heartbeat - an agent is alive (role agent); 404 if unknown
+pub async fn agent_heartbeat_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(info): Json<crate::multisite::AgentInfo>,
+) -> Result<Json<Value>, ApiError> {
+    check_agent(&state, user, &info.agent_id)?;
+    info.validate()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    let known = crate::multisite::heartbeat(&state.storage.pool, &info, Utc::now())
+        .await
+        .map_err(|e| storage_failure("Failed to record a heartbeat", e))?;
+    if !known {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "agent not registered: POST /api/v1/agents/register first",
+        ));
+    }
+    Ok(Json(json!({"status": "ok"})))
+}
+
+/// POST /api/v1/agents/ingest - check results and events of one agent (role agent)
+pub async fn agent_ingest_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(batch): Json<crate::multisite::Batch>,
+) -> Result<Json<crate::multisite::IngestSummary>, ApiError> {
+    check_agent(&state, user, &batch.agent_id)?;
+    check_envelope(batch.schema, &batch.site_id)?;
+    let max = state.config.collector.max_batch;
+    if batch.results.len() + batch.events.len() > max {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("at most {max} results and events per request (collector.max_batch)"),
+        ));
+    }
+    let now = Utc::now();
+    let (results, events, mut summary) =
+        crate::multisite::parse_batch(batch.results, batch.events, now);
+    let (new_results, new_events) = crate::multisite::ingest(
+        &state.storage.pool,
+        &batch.agent_id,
+        &batch.site_id,
+        &results,
+        &events,
+        now,
+    )
+    .await
+    .map_err(|e| collector_failure("Failed to store a batch of an agent", e))?;
+    summary.results.accepted = new_results.accepted;
+    summary.results.duplicates = new_results.duplicates;
+    summary.events.accepted = new_events.accepted;
+    summary.events.duplicates = new_events.duplicates;
+    summary.count_into(&crate::multisite::COLLECTOR_ITEMS_TOTAL);
+    Ok(Json(summary))
+}
+
+/// PUT /api/v1/agents/topology - the whole topology of one agent (role agent)
+pub async fn agent_topology_put_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(report): Json<crate::multisite::TopologyReport>,
+) -> Result<Json<Value>, ApiError> {
+    check_agent(&state, user, &report.agent_id)?;
+    check_envelope(report.schema, &report.site_id)?;
+    report
+        .validate()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    crate::multisite::store_topology(&state.storage.pool, &report, Utc::now())
+        .await
+        .map_err(|e| collector_failure("Failed to store the topology of an agent", e))?;
+    Ok(Json(json!({
+        "nodes": report.nodes.len(),
+        "edges": report.edges.len(),
+    })))
+}
+
+/// GET /api/v1/agents - registered agents and whether they are alive (Viewer)
+pub async fn agents_list_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let collector = &state.config.collector;
+    let items =
+        crate::multisite::list_agents(&state.storage.pool, Utc::now(), collector.stale_after())
+            .await
+            .map_err(|e| storage_failure("Failed to list agents", e))?;
+    Ok(Json(json!({
+        "total": items.len(),
+        "stale_after_seconds": collector.stale_after_seconds,
+        "items": items,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AgentTopologyParams {
+    agent_id: String,
+}
+
+/// GET /api/v1/agents/topology?agent_id= - the last topology of an agent, in the
+/// format of /api/v1/topology (Viewer; without MAC addresses for viewers)
+pub async fn agent_topology_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<AgentTopologyParams>,
+) -> Result<Json<crate::multisite::AgentTopology>, ApiError> {
+    let mut topology = crate::multisite::get_topology(&state.storage.pool, &params.agent_id)
+        .await
+        .map_err(|e| storage_failure("Failed to load the topology of an agent", e))?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "no topology from this agent (see GET /api/v1/agents)",
+            )
+        })?;
+    topology.nodes = visible_nodes(user, topology.nodes);
+    Ok(Json(topology))
+}
+
+#[derive(Deserialize)]
+pub struct RemoteParams {
+    agent_id: Option<String>,
+    site_id: Option<String>,
+    target: Option<String>,
+    protocol: Option<String>,
+    event_type: Option<String>,
+    entity_id: Option<String>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+fn optional_filter(
+    name: &str,
+    value: Option<String>,
+    max: usize,
+) -> Result<Option<String>, ApiError> {
+    match value {
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) if v.len() > max => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("{name} is longer than {max} characters"),
+        )),
+        other => Ok(other),
+    }
+}
+
+impl RemoteParams {
+    fn filter(self) -> Result<crate::multisite::RemoteFilter, ApiError> {
+        let limit = self.limit.unwrap_or(50);
+        if !(1..=500).contains(&limit) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "limit must be between 1 and 500",
+            ));
+        }
+        Ok(crate::multisite::RemoteFilter {
+            agent_id: optional_filter("agent_id", self.agent_id, 64)?,
+            site_id: optional_filter("site_id", self.site_id, 64)?,
+            target: optional_filter("target", self.target, 512)?,
+            protocol: optional_filter("protocol", self.protocol, 16)?,
+            event_type: optional_filter("event_type", self.event_type, 64)?,
+            entity_id: optional_filter("entity_id", self.entity_id, 256)?,
+            since: self.since,
+            limit,
+            offset: self.offset.unwrap_or(0),
+        })
+    }
+}
+
+fn remote_page(
+    items: impl Serialize,
+    total: i64,
+    filter: &crate::multisite::RemoteFilter,
+) -> Json<Value> {
+    Json(json!({
+        "items": items,
+        "total": total,
+        "limit": filter.limit,
+        "offset": filter.offset,
+    }))
+}
+
+/// GET /api/v1/agents/results - check results of the agents, newest first (Viewer)
+pub async fn remote_results_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<RemoteParams>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = params.filter()?;
+    let (items, total) = crate::multisite::list_results(&state.storage.pool, &filter)
+        .await
+        .map_err(|e| storage_failure("Failed to list remote results", e))?;
+    Ok(remote_page(items, total, &filter))
+}
+
+/// GET /api/v1/agents/events - events of the agents, newest first (Viewer)
+pub async fn remote_events_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<RemoteParams>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = params.filter()?;
+    let (items, total) = crate::multisite::list_events(&state.storage.pool, &filter)
+        .await
+        .map_err(|e| storage_failure("Failed to list remote events", e))?;
+    Ok(remote_page(items, total, &filter))
+}
+
+#[derive(Deserialize)]
+pub struct SiteCompareParams {
+    window: Option<String>,
+    target: Option<String>,
+    protocol: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// GET /api/v1/sites/compare - each target as every site sees it (Viewer)
+pub async fn sites_compare_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SiteCompareParams>,
+) -> Result<Json<Value>, ApiError> {
+    let window = params.window.unwrap_or_else(|| "1h".to_string());
+    let minutes = match window.as_str() {
+        "15m" => 15,
+        "1h" => 60,
+        "6h" => 360,
+        "24h" => 1440,
+        "7d" => 10080,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "window must be 15m, 1h, 6h, 24h or 7d",
+            ))
+        }
+    };
+    let limit = params.limit.unwrap_or(500);
+    if !(1..=1000).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 1000",
+        ));
+    }
+    let target = optional_filter("target", params.target, 512)?;
+    let protocol = optional_filter("protocol", params.protocol, 16)?;
+    let since = Utc::now() - chrono::Duration::minutes(minutes);
+    let items = crate::multisite::compare(
+        &state.storage.pool,
+        since,
+        target.as_deref(),
+        protocol.as_deref(),
+    )
+    .await
+    .map_err(|e| storage_failure("Failed to compare sites", e))?;
+    let total = items.len();
+    let targets = items
+        .iter()
+        .map(|v| (&v.target, &v.protocol))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let offset = params.offset.unwrap_or(0);
+    let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    Ok(Json(json!({
+        "window": window,
+        "since": since.to_rfc3339(),
+        "targets": targets,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": items,
+    })))
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -2211,6 +2577,23 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .route("/api/v1/alerts/received", get(received_alerts_handler))
         .route("/api/v1/observability", get(observability_handler))
+        .route("/api/v1/agents", get(agents_list_handler))
+        .route("/api/v1/agents/register", post(agent_register_handler))
+        .route("/api/v1/agents/heartbeat", post(agent_heartbeat_handler))
+        .route(
+            "/api/v1/agents/ingest",
+            post(agent_ingest_handler)
+                .layer(DefaultBodyLimit::max(crate::multisite::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/agents/topology",
+            get(agent_topology_handler)
+                .put(agent_topology_put_handler)
+                .layer(DefaultBodyLimit::max(crate::multisite::MAX_BODY_BYTES)),
+        )
+        .route("/api/v1/agents/results", get(remote_results_handler))
+        .route("/api/v1/agents/events", get(remote_events_handler))
+        .route("/api/v1/sites/compare", get(sites_compare_handler))
         .route("/api/v1/telegram/status", get(telegram_status_handler))
         .route("/api/v1/telegram/messages", post(telegram_message_handler))
         .route(
@@ -2300,6 +2683,16 @@ async fn auth_middleware(
             }),
         )
     })?;
+    // Agent tokens (multi-site) reach the ingest endpoints and nothing else
+    if user.role == Role::Agent && !crate::multisite::agent_may_call(request.method(), path) {
+        warn!("Agent token used outside the ingest endpoints: {}", path);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Forbidden: agent tokens can only send to /api/v1/agents/*".to_string(),
+            }),
+        ));
+    }
     request.extensions_mut().insert(user);
     Ok(next.run(request).await)
 }

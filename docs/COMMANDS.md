@@ -54,6 +54,7 @@ Detalle: [CLI.md](CLI.md).
 | `NETWATCH_STORAGE_PATH` | Sobrescribe `storage.path` (fichero SQLite) |
 | `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` | Telegram ([TELEGRAM.md](TELEGRAM.md)) |
+| `NETWATCH_UPSTREAM_TOKEN` | Token de este agente en el Netwatch central (multi-sitio, `upstream.enabled`) |
 | `SNMP_COMMUNITY`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD`, `API_TOKEN` | Se referencian como `${VAR:-}` en el ejemplo (opcionales). Con `${VAR}` sin valor por defecto la variable es obligatoria |
 
 Se cargan desde `.env` en el directorio actual (está en `.gitignore`).
@@ -68,7 +69,7 @@ auth:
   tokens:
     "TU_TOKEN":
       username: "admin"
-      role: "administrator"            # administrator | operator | viewer
+      role: "administrator"            # administrator | operator | viewer | agent
       permissions: ["Read", "Write", "Configure", "Admin"]
 ```
 
@@ -99,6 +100,9 @@ B=http://127.0.0.1:8080
 | Tendencia de CPU y memoria por dispositivo SNMP (80 % / 85 %) | `curl -H "$H" "$B/api/v1/capacity/devices?window=30d"` |
 | Traps e informs SNMP recibidos | `curl -H "$H" "$B/api/v1/snmp/traps?limit=20"` |
 | SLO de una entidad (disponibilidad, presupuesto de error, burn rate) | `curl -H "$H" "$B/api/v1/slo?entity_id=device-1&target=99.9&window=7d"` |
+| Agentes multi-sitio y su estado | `curl -H "$H" $B/api/v1/agents` |
+| El mismo destino visto desde cada sitio | `curl -H "$H" "$B/api/v1/sites/compare?window=1h&target=192.0.2.10"` |
+| Resultados, eventos y topología de un agente | `curl -H "$H" "$B/api/v1/agents/results?agent_id=agent-madrid"` · `curl -H "$H" "$B/api/v1/agents/events?agent_id=agent-madrid"` · `curl -H "$H" "$B/api/v1/agents/topology?agent_id=agent-madrid"` |
 | Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |
 | TCP ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"host":"example.com","port":443}' $B/api/v1/monitor/tcp` |

@@ -531,6 +531,17 @@ test_http_placeholder_endpoints() {
         fi
     done
 
+    # Multi-site - IMPLEMENTED since 2026-12-23 (nothing in them unless agents send here)
+    for ep in "/api/v1/agents" "/api/v1/sites/compare"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e '(.items | type == "array") and (.total | type == "number")' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: { items, total }"
+        else
+            fail "HTTP ${ep}: expected { items, total }, got: ${resp}"
+        fi
+    done
+
     # Topology endpoint - IMPLEMENTED ({ nodes, edges } from the persisted graph)
     local ep="/api/v1/topology"
     assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"

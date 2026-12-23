@@ -10,6 +10,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 | 4 Stack | Bot API base URL configurable (`telegram.api_base_url`, `TELEGRAM_API_BASE_URL`); `compose_smoke.sh` runs a mock Bot API and checks Alertmanager → webhook → Telegram forwarding in the stack (the real Telegram API is still unverified) | `scripts/compose_smoke.sh`, `tests/notification_delivery_tests.rs::the_configured_api_base_url_is_used` |
 | 5 SNMP | CPU and memory from UCD-SNMP-MIB (net-snmp) when HOST-RESOURCES-MIB lacks them; VLAN model: Q-BRIDGE-MIB VLANs and PVIDs per device (`snmp_vlans`, `pvid` in `snmp_interfaces`) and the host's VLAN interfaces, on `GET /api/v1/vlans` (no longer a placeholder); trap/inform receiver (`snmp.traps`: v1/v2c traps, v2c informs, community allowlist, allowed sources, rate limit, bounded storage, `snmp_trap` events, `GET /api/v1/snmp/traps`, immediate poll on linkDown/linkUp) | `tests/snmp_tests.rs::ucd_snmp_mib_fills_in_what_host_resources_lacks`, `vlans_and_port_vlan_ids_come_from_q_bridge_mib`, `vlans_are_stored_replaced_and_served_by_the_api`, `link_traps_trigger_an_immediate_debounced_poll`, `tests/snmp_trap_tests.rs`, unit tests in `src/discovery/vlans.rs` and `src/snmp_traps.rs` |
 | 16 DR | Stack backup and restore: `scripts/backup_stack.sh` (SQLite copied with netwatch paused, Prometheus snapshot through the admin API, Grafana data, Alertmanager silences, sha256 manifest, `--keep N`) and `scripts/restore_stack.sh` (verifies everything first, restores each volume keeping its owner, recreates silences). Drill in `compose_smoke.sh`: backup → `down -v` → `up` → restore, data of the four components back; RTO 9.2-11.8 s (three runs), Prometheus RPO one scrape after `kill -9` (WAL) and backup interval + 21-23 s after losing the volume. Not in CI | `scripts/compose_smoke.sh`, `docs/OPERATIONS.md` |
+| 9 Multi-site | Agents (`upstream.enabled`) queue every result and event in SQLite and forward them, with their topology, to a central (`collector.enabled`): one token per agent (role `agent`), optional mTLS, deduplication, heartbeats, `GET /api/v1/agents`, `/agents/results`, `/agents/events`, `/agents/topology`, `/api/v1/sites/compare`; "Multi-sitio" page in the web UI; two alert rules | `tests/multisite_tests.rs` (including both binaries end to end), unit tests in `src/multisite.rs` and `src/upstream.rs`, `tests/web_ui.test.cjs`, `prometheus/tests/netwatch_rules_test.yml` |
 | 14 Capacity | CPU/memory history per SNMP device (`snmp_device_history`, same interval and retention as the interface history) and its trend: `GET /api/v1/capacity/devices` (CPU 80 %, memory 85 % by default, time to threshold with 95 % interval), `GET /api/v1/snmp/devices/history` | `tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`, `tests/snmp_tests.rs::pipeline::history_is_sampled_for_up_interfaces_only_and_pruned` |
 | 13 Synthetic | HTTP/HTTPS checks measure DNS, connect, TLS and TTFB (hyper + rustls), store them in `check_results` and export `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`; every hop and every resolved address is validated by the SSRF policy; per-check `ca_file`. TLS checks: name verification left to rustls (wildcards and IP targets no longer fail), `verify_hostname: false` works, phases measured | `tests/http_probe_tests.rs`, `tests/tls_check_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
 
@@ -63,7 +64,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | 6 | Traffic Analysis & Consumption | **Partial** (SNMP interface ranking only) | No NetFlow/sFlow, no PCAP, no baselines |
 | 7 | Intelligent Anomaly Detection | **Implemented** (spike/drift/pattern break detection, baselines, EventBus, scheduler, incident correlation, deduplication, constant-series handling; unit tests passing) | Detector registry, false positive tracking, pattern break config exposure |
 | 8 | Professional Software Engineering | **Partial** (CI with fmt/clippy/tests/E2E/Docker/promtool/audit/deny; load test and resilience test) | Release/SBOM/signing workflow written but never run; objectives 6 and 9 have no tests (not implemented) |
-| 9 | Distributed & Multi-site Monitoring | **Planned** | No agent protocol, no central collector |
+| 9 | Distributed & Multi-site Monitoring | **Implemented** (2026-12-23: agents with a local outbox, collector, site comparison) | Remote results do not open incidents at the central (each agent opens its own) |
 | 10 | Root Cause Analysis | **Implemented** (RootCauseAnalyzer, Hypothesis model, operator confirmation API, DependsOn edges implemented, 8/8 tests passing) | Symptom grouping, unified timeline query |
 | 11 | Change Audit & Drift Detection | **Implemented** (drift detection complete, JSON/Markdown export) | Expected inventory config, drift→incident correlation |
 | 12 | Maintenance & Change Management | **Implemented** (silence engine, auto-expiry, entity/type/subnet/tag selectors, weekly/monthly/n-th weekday calendars in IANA time zones, deferred alerts) | — |
@@ -296,21 +297,21 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 
 ### Objective 9: Distributed & Multi-site Monitoring
 
-**Global Status:** Planned
+**Global Status:** Implemented (2026-12-23)
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
-| Agent registration with site metadata | ❌ | No agent protocol |
-| Central collector API | ❌ | No ingest endpoint |
-| Perspective-aware checks | ❌ | No multi-site data |
-| Agent health (heartbeat, version, config hash) | ❌ | No agent model |
-| Secure comms (mTLS/token) | ❌ | No auth |
-| Local buffering + flush on reconnect | ❌ | No local store |
-| Comparative views (latency diff per site) | ❌ | No multi-site dashboard |
+| Agent registration with site metadata | ✅ | `src/upstream.rs` (`Forwarder::register`), `POST /api/v1/agents/register`, table `agents` |
+| Central collector API (observations, events, topology) | ✅ | `src/multisite.rs`, `POST /api/v1/agents/ingest`, `PUT /api/v1/agents/topology`; tables `remote_check_results`, `remote_events`, `agent_topology`. Items are validated one by one and deduplicated by `(agent_id, id)` |
+| Perspective-aware checks | ✅ | `GET /api/v1/sites/compare` groups by target and protocol; `scope` tells a target that is down for everybody from one that some sites cannot reach |
+| Agent health (heartbeat, last check, version, config hash) | ✅ | `GET /api/v1/agents`, `netwatch_collector_agents{status}`, rule `NetwatchAgentStale` |
+| Secure comms (mTLS/token) | ✅ | Role `agent` (one token per agent, valid only for sending as that agent), `https` required, optional mTLS |
+| Local buffering + flush on reconnect | ✅ | `upstream_outbox`, written by `CheckResultWriter` in the transaction that stores the result or event |
+| Comparative views (latency and availability diff per site) | ✅ | "Multi-sitio" page of the web UI, `latency_diff_ms`, `availability_diff_pct` |
 
-**Tests:** None.
+**Tests:** `tests/multisite_tests.rs` (three sites compared, restart with the central down, duplicates, authorization, untrusted input, mTLS, both binaries end to end), unit tests in `src/multisite.rs` and `src/upstream.rs`, two UI tests, promtool tests of the two rules.
 
-**Next Verifiable Step:** Define agent → central gRPC/HTTP contract; implement `AgentCollector` that buffers to local SQLite.
+**Limits:** remote results do not open incidents at the central; the checks of the central itself only join the comparison if an agent runs there too.
 
 ---
 

@@ -70,7 +70,8 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 - **Entrada:** `main.rs` contiene la CLI (clap), el cableado del servidor, el registro de jobs y el
   drenado al recibir SIGTERM. `config.rs` define la configuración y `lib.rs` hace los re-exports.
 - **API:** `api.rs` tiene el router Axum, todos los `/api/v1/*` y sirve `web/` en `/` y `/ui/*`.
-  Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer`), `rate_limit.rs` y `tls.rs`.
+  Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer` y `agent`, que solo puede
+  enviar al colector multi-sitio), `rate_limit.rs` y `tls.rs`.
 - **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter`, poda de datos antiguos y
   `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
@@ -85,6 +86,10 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
   informs v1/v2c), `traffic.rs`,
   `capacity_interfaces.rs`, `capacity_planning.rs` y `anomaly.rs`.
+- **Multi-sitio:** `upstream.rs` es el lado del agente (`upstream.enabled`): cola `upstream_outbox`,
+  que se escribe en la misma transacción que el resultado o el evento, y reenvío al central.
+  `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y
+  comparación de sitios. Los resultados remotos no abren incidentes en el central.
 - **Red:** `discovery/` (lee `/sys/class/net` y `/proc/net/route`), `topology*.rs` (grafo y exportación
   a Mermaid, DOT o JSON), `drift.rs` y `ssrf.rs`.
 - **Métricas:** `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs` (gauges calculados a partir

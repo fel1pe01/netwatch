@@ -11,7 +11,7 @@ This document maps the 16 strategic objectives to implementation phases, depende
 | P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology ✅; SNMP polling and inventory ✅; SNMP traps/informs v1/v2c, VLAN model and UCD-SNMP MIB since 2026-12-23; missing: SNMPv3 traps |
 | P3 | Operational Reliability | 11, 12, 15, 16 | ⚠️ **Almost complete** | Drift detection ✅; Silences/maintenance ✅ (subnet/tag selectors, weekly/monthly calendars in any time zone); Incident reports ✅; Disaster recovery ✅ SQLite verified end to end in CI, whole stack (Prometheus, Grafana, Alertmanager) with `backup_stack.sh`/`restore_stack.sh` and the `compose_smoke.sh` drill (2026-12-23) |
 | P4 | Intelligence & Capacity | 7, 10, 14 | ✅ **Complete** | Anomaly detection ✅, root cause ✅, capacity planning ✅ |
-| P5 | Scale & Advanced Analysis | 9, 6 | Planned (not started) | Distributed agents, traffic analysis (only the SNMP-based ranking exists) |
+| P5 | Scale & Advanced Analysis | 9, 6 | 🔄 In Progress | Multi-site agents and collector ✅ (2026-12-23); traffic analysis pending (only the SNMP-based ranking exists) |
 
 **Objective 8 (Engineering Quality) is transversal** — CI/CD, testing, security, documentation apply to every phase.
 
@@ -19,11 +19,11 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
-- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks (total duration by protocol) ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 14 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Per-phase HTTP latency (DNS/connect/TLS/TTFB) measured since 2026-12-23. Missing: device-detail and topology dashboards
-- **P2**: 🔄 In Progress — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅. Pending: traps/informs, VLAN model (`/api/v1/vlans` still returns `[]`), UCD-SNMP MIB
+- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks (total duration by protocol) ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 16 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Per-phase HTTP latency (DNS/connect/TLS/TTFB) measured since 2026-12-23. Missing: device-detail and topology dashboards
+- **P2**: 🔄 In Progress — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅; traps/informs v1/v2c, VLAN model and UCD-SNMP MIB ✅ (2026-12-23). Pending: SNMPv3 traps/informs
 - **P3**: ⚠️ **Almost complete** — Drift detection ✅; Maintenance silences ✅ (API + engine + SLO exclusion; entity/type/subnet/tag selectors; weekly, monthly and n-th weekday calendars in IANA time zones); Incident reports ✅ (`netwatch incident report`, with the topology change timeline); Disaster recovery ✅ (SQLite backup/restore verified against the API in CI; since 2026-12-23 stack backup/restore scripts — Prometheus snapshot, Grafana, Alertmanager silences — with a documented drill, RPO/RTO measured)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
-- **P5**: Planned, not started — distributed agents (objective 9) and NetFlow/PCAP/scan detection (objective 6) need their own design (agent protocol and ingest auth; collector and capture privileges)
+- **P5**: 🔄 In Progress — Multi-site monitoring (objective 9) ✅ since 2026-12-23: agents with a local outbox, collector with per-agent tokens, comparison of sites. NetFlow/PCAP/scan detection (objective 6) not started
 
 ---
 
@@ -303,7 +303,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Load test: 1000 concurrent checks, <100ms p99 API latency, <500MB RSS — `./scripts/load_test.sh` (manual, not in CI): 1000 TCP checks every 10 s (50 at a time) and 16 API clients for 60 s; on 2026-12-22 (i7-9750H, WSL2) p99 17.5 ms over 160 012 requests, 0 errors, peak RSS 39.3 MB, 0 skipped runs. The target was local; slow targets need a larger `scheduler.concurrency` (`docs/TESTING.md`)
 - [x] Resilience test: kill DB → scheduler pauses, resumes on recovery; no data loss — `tests/event_pipeline_tests.rs::the_writer_keeps_every_row_while_the_database_is_locked`: another connection holds the write lock, the writer retries (`netwatch_storage_write_retries_total`), producers block on the bounded queue, and after the lock is released every row is written. A blocked job never overlaps with itself, its ticks are skipped (`scheduler::tests::a_slow_job_never_overlaps_with_itself`). Not covered: a deleted database file or a full disk
 - [~] `cargo audit` / `cargo deny` clean on main — clean on the `feat/roadmap-completion` branch on 2026-12-22: `cargo audit` exit 0 (no vulnerabilities; 2 warnings, `chrono` and `rustls-pemfile` unmaintained, which `cargo audit` reports without failing and `.cargo/deny.toml` ignores with a comment), `cargo deny check advisories bans licenses sources` ok; main gets it when the branch is merged (the CI security job checks it)
-- [ ] All 16 objectives have at least one automated test verifying acceptance criteria — objectives 6 (only the SNMP ranking exists) and 9 have no implementation and so no tests
+- [ ] All 16 objectives have at least one automated test verifying acceptance criteria — objective 6 only has the SNMP ranking
 
 ### Risks
 - CI time: parallelize, cache cargo target
@@ -327,15 +327,20 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Comparative views: latency diff, availability diff per site
 
 ### Acceptance Criteria
-- [ ] Agent binary registers with central API on startup
-- [ ] Central API distinguishes observations by `agent_id` + `site_id`
-- [ ] Dashboard shows same target from 3 sites with latency comparison
-- [ ] Agent restart → no observation loss (local SQLite buffer)
-- [ ] mTLS or token auth enforced on ingest endpoint
+- [x] Agent binary registers with central API on startup (`upstream.enabled`; retried with a growing pause while the central is away) — `tests/multisite_tests.rs::the_binary_registers_and_forwards_what_it_measures` runs both binaries, the agent first
+- [x] Central API distinguishes observations by `agent_id` + `site_id` — `GET /api/v1/agents`, `/agents/results`, `/agents/events`, `/agents/topology`; `the_same_target_is_compared_across_three_sites`, `a_batch_sent_again_is_not_stored_twice` (the same ids from another agent are its own results)
+- [x] Dashboard shows same target from 3 sites with latency comparison — "Multi-sitio" in the web UI over `GET /api/v1/sites/compare` (mean and p95 latency, difference from the fastest site, availability difference, `scope` of a failure); `tests/web_ui.test.cjs` "the same target is compared across three sites". Not a Grafana dashboard: site ids are not metric labels
+- [x] Agent restart → no observation loss (local SQLite buffer) — `upstream_outbox`, written in the transaction that stores the result; `an_agent_restarted_while_the_central_is_down_loses_nothing` (750 results, restarted halfway, delivered exactly once)
+- [x] mTLS or token auth enforced on ingest endpoint — both: a token per agent (role `agent`, username = agent id, no other access) always, mTLS when the central requires it; `https` is mandatory unless `allow_http`. `only_the_agent_a_token_names_can_send`, `agents_reach_the_central_over_mutual_tls`
+
+### Decisions (2026-12-23)
+- Agents push over HTTPS to the API port of the central; no extra broker or port. Delivery is at-least-once and the central deduplicates by `(agent_id, id)`.
+- Remote results stay in their own tables: they do not feed the central's incidents, SLO or alerts, since each agent already runs its own.
+- The central tells a stale agent from a failed target: `status` in `/api/v1/agents`, `netwatch_collector_agents{status}` and the `NetwatchAgentStale` rule.
 
 ### Risks
-- Clock sync: require NTP/chrony on agents; use observed_at from agent
-- Schema evolution: versioned event contracts, backward compatibility
+- Clock sync: require NTP/chrony on agents; use observed_at from agent (the collector rejects results more than 5 minutes in the future)
+- Schema evolution: versioned contract (`schema: 1`; unknown fields ignored, unknown versions refused with 400)
 
 ---
 

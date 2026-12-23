@@ -80,6 +80,16 @@ class ApiTokenScript(unittest.TestCase):
         self.assertIn("ana@ops", listing)
         self.assertNotIn(self.env_value("NETWATCH_OPS_TEAM_TOKEN"), listing)
 
+    def test_agent_tokens_only_send(self):
+        out = self.run_script("create", "agent-madrid", "--role", "agent").stdout
+        self.assertIn('upstream.agent_id: "agent-madrid"', out)
+        self.assertIn("NETWATCH_UPSTREAM_TOKEN", out)
+        self.assertIn('"${NETWATCH_AGENT_MADRID_TOKEN}":\n      username: "agent-madrid"\n'
+                      '      role: "agent"\n      permissions: []\n', self.config.read_text())
+        # El usuario es el agent_id, que no admite '@'
+        bad = self.run_script("create", "b", "--role", "agent", "--username", "a@b", ok=False)
+        self.assertIn("usuario no válido", bad.stderr)
+
     def test_existing_env_lines_are_preserved(self):
         self.env_file.write_text("TELEGRAM_CHAT_ID=-100123  # canal\nAPI_TOKEN='x'")
         os.chmod(self.env_file, 0o644)
@@ -149,8 +159,14 @@ class ApiTokenEndToEnd(unittest.TestCase):
         # No migrations/ here: they are embedded in the binary.
         base = [sys.executable, str(SCRIPT), "--config", str(work / "config.yaml"),
                 "--env-file", str(work / ".env")]
-        for args in (["create", "viewer"], ["create", "ops", "--role", "operator"]):
+        for args in (["create", "viewer"], ["create", "ops", "--role", "operator"],
+                     ["create", "agent-1", "--role", "agent"]):
             subprocess.run(base + args, check=True, capture_output=True, env=clean_env())
+        config = work / "config.yaml"
+        text = config.read_text()
+        self.assertEqual(text.count("collector:\n  enabled: false\n"), 1)
+        config.write_text(text.replace("collector:\n  enabled: false\n",
+                                       "collector:\n  enabled: true\n"))
 
         port = free_port()
         env = clean_env()
@@ -179,6 +195,9 @@ class ApiTokenEndToEnd(unittest.TestCase):
         ops = verify("ops")
         self.assertEqual(ops.returncode, 0, ops.stdout + ops.stderr)
         self.assertIn("operator o administrator", ops.stdout)
+        agent = verify("agent-1")
+        self.assertEqual(agent.returncode, 0, agent.stdout + agent.stderr)
+        self.assertIn("Rol: agent", agent.stdout)
 
         # Tras rotar, el valor nuevo no vale hasta reiniciar.
         subprocess.run(base + ["rotate", "ops"], check=True, capture_output=True, env=clean_env())

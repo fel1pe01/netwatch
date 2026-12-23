@@ -20,6 +20,11 @@ const categories = [
     ["Dispositivos SNMP", "/api/v1/snmp/devices", ""], ["Interfaces SNMP", "/api/v1/snmp/interfaces", ""],
     ["Ranking de tráfico", "/api/v1/traffic/top", ""], ["Histórico de interfaz", "/api/v1/snmp/interfaces/history", "target_id=&if_index="]
   ] },
+  { id: "sites", name: "Multi-sitio", description: "El mismo destino visto desde cada sitio y el estado de los agentes remotos.", resources: [
+    ["Comparar sitios", "/api/v1/sites/compare", "window=1h", ["target", "protocol", "site_id", "up", "scope", "avg_latency_ms", "latency_diff_ms", "p95_latency_ms", "availability_pct", "availability_diff_pct", "samples", "agents", "last_observed_at"]],
+    ["Agentes", "/api/v1/agents", "", ["agent_id", "site_id", "status", "last_seen_at", "last_result_at", "buffered", "results_received", "events_received", "topology_nodes", "version", "hostname", "config_hash", "registered_at", "first_seen_at"]],
+    ["Resultados remotos", "/api/v1/agents/results", "limit=50&offset=0"], ["Eventos remotos", "/api/v1/agents/events", "limit=50&offset=0"]
+  ] },
   { id: "capacity", name: "Capacidad y SLO", description: "Proyecciones y objetivos de disponibilidad.", resources: [
     ["Capacidad de interfaces", "/api/v1/capacity/interfaces", ""], ["SLO", "/api/v1/slo", "entity_id=&target=99.9&window=24h"]
   ] },
@@ -134,10 +139,10 @@ function rowsOf(data) {
 
 const toneByValue = {
   ok: ["true", "up", "online", "ok", "resolved", "closed", "success", "active", "sent"],
-  warn: ["warning", "degraded", "acknowledged", "pending", "expired"],
+  warn: ["warning", "degraded", "acknowledged", "pending", "expired", "stale", "partial"],
   bad: ["false", "down", "offline", "critical", "open", "firing", "error", "failed", "cancelled"]
 };
-const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|oper_status|admin_status)$/;
+const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|scope|oper_status|admin_status)$/;
 const dateKeys = /(_at|_ts|timestamp|last_seen|first_seen|observed|_time)$/;
 
 function tone(value) {
@@ -232,6 +237,62 @@ function lineChart(container, series, unit) {
   container.append(svg);
 }
 
+// How a target is seen across the sites (`scope` of /api/v1/sites/compare).
+const SCOPES = { ok: "responde en todos los sitios", partial: "caído en parte de los sitios", down: "caído en todos los sitios" };
+const MAX_COMPARED_TARGETS = 12;
+
+function milliseconds(value) {
+  return `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} ms`;
+}
+
+// One panel per target with a bar per site, the fastest first. Bars share a scale only
+// inside their panel: the comparison is between sites, not between targets.
+function compareSites(container, rows) {
+  container.replaceChildren();
+  const targets = new Map();
+  rows.forEach((row) => {
+    const key = `${row.target} · ${row.protocol}`;
+    if (!targets.has(key)) targets.set(key, []);
+    targets.get(key).push(row);
+  });
+  [...targets].slice(0, MAX_COMPARED_TARGETS).forEach(([name, sites]) => {
+    const panel = element("section", "compare");
+    const head = element("h3", "", name);
+    head.append(element("span", `badge ${tone(sites[0].scope)}`.trim(), SCOPES[sites[0].scope] || display(sites[0].scope)));
+    const list = element("ol");
+    const slowest = Math.max(...sites.map((site) => site.avg_latency_ms || 0), 0);
+    sites.forEach((site) => {
+      const row = element("li");
+      row.tabIndex = 0;
+      const label = element("span", "site", site.site_id);
+      if (!site.up) label.append(element("span", "badge bad", "caído"));
+      const track = element("span", "track");
+      const measured = site.avg_latency_ms !== null && site.avg_latency_ms !== undefined;
+      if (measured) {
+        const bar = element("span", "bar");
+        // The value goes after the bar and needs its room
+        bar.style.width = `calc((100% - 92px) * ${slowest > 0 ? site.avg_latency_ms / slowest : 0})`;
+        track.append(bar);
+      }
+      track.append(element("span", "value", measured ? milliseconds(site.avg_latency_ms) : "sin latencia"));
+      const tip = element("span", "tip");
+      const facts = [`${site.availability_pct} % disponible`, `${site.samples} muestras`];
+      if (measured) {
+        tip.append(element("strong", "", milliseconds(site.avg_latency_ms)));
+        facts.unshift(site.latency_diff_ms > 0 ? `${milliseconds(site.latency_diff_ms)} más que ${sites[0].site_id}` : "el sitio más rápido");
+        if (site.p95_latency_ms !== null) facts.unshift(`p95 ${milliseconds(site.p95_latency_ms)}`);
+      }
+      tip.append(facts.join(" · "));
+      row.append(label, track, tip);
+      list.append(row);
+    });
+    panel.append(head, list);
+    container.append(panel);
+  });
+  const hidden = targets.size - MAX_COMPARED_TARGETS;
+  if (hidden > 0) container.append(element("p", "hint", `Hay ${hidden} destinos más en la tabla; usa target= para ver uno.`));
+}
+
 function graph(data) {
   const container = $("topology-graph");
   container.replaceChildren();
@@ -315,6 +376,7 @@ function resourceChanged() {
   $("data-meta").textContent = "";
   $("table-filter").value = "";
   $("history-card").hidden = true;
+  $("compare-chart").replaceChildren();
   updatePager(null);
   generation++;
 }
@@ -375,7 +437,8 @@ async function refreshData(version) {
   const data = await request(resource[1] + (query ? `?${query}` : ""));
   if (version !== generation) return;
   lastRows = rowsOf(data);
-  table($("data-result"), lastRows);
+  table($("data-result"), lastRows, resource[3]);
+  compareSites($("compare-chart"), resource[1] === "/api/v1/sites/compare" ? lastRows : []);
   applyFilter();
   updatePager(data);
   $("data-meta").textContent = data.total === undefined
@@ -384,6 +447,22 @@ async function refreshData(version) {
   const history = resource[1].endsWith("/history");
   $("history-card").hidden = !history;
   if (history) lineChart($("history-chart"), lastRows.slice().reverse().map((item) => ({ value: item.in_bps == null ? NaN : Number(item.in_bps), label: item.observed_at })), "bps de entrada");
+}
+
+// The topology of this instance or of the remote agent chosen in the selector, which
+// only appears when some agent has sent its own.
+async function refreshTopology(version) {
+  const agents = await request("/api/v1/agents").then((data) => data.items || []).catch(() => []);
+  if (version !== generation) return;
+  const select = $("topology-source"), chosen = select.value;
+  const remote = agents.filter((agent) => agent.topology_nodes !== null);
+  select.replaceChildren();
+  option(select, "Esta instancia", "");
+  remote.forEach((agent) => option(select, `${agent.agent_id} (${agent.site_id})`, agent.agent_id));
+  select.value = remote.some((agent) => agent.agent_id === chosen) ? chosen : "";
+  $("topology-source-label").hidden = remote.length === 0;
+  const data = await request(select.value ? `/api/v1/agents/topology?agent_id=${encodeURIComponent(select.value)}` : "/api/v1/topology");
+  if (version === generation) graph(data);
 }
 
 async function refresh() {
@@ -397,9 +476,7 @@ async function refresh() {
       const errors = await refreshOverview(version);
       if (errors.length) throw new Error([...new Set(errors)].join("\n"));
     } else if (current.id === "topology") {
-      const data = await request("/api/v1/topology");
-      if (version !== generation) return;
-      graph(data);
+      await refreshTopology(version);
     } else if (current.id === "telegram") {
       await refreshTelegram(version);
     } else {
@@ -805,6 +882,7 @@ $("remember-token").addEventListener("change", () => {
   saveSession();
 });
 $("resource").addEventListener("change", () => { resourceChanged(); refresh(); });
+$("topology-source").addEventListener("change", refresh);
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
 $("table-filter").addEventListener("input", applyFilter);
 $("page-prev").addEventListener("click", () => movePage(-1));
