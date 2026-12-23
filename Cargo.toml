@@ -32,6 +32,10 @@ rand = "0.8"
 dashmap = "6.1"
 # Health monitoring dependencies
 chrono = { version = "0.4", features = ["serde"] }
+# IANA time zones of recurring maintenance windows (DST-aware local times). chrono-tz is
+# unmaintained (RUSTSEC-2026-0555); jiff is the recommended replacement. Only the bundled tz
+# database is enabled, so it works without /usr/share/zoneinfo (debian slim images).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 regex = "1.10"
 once_cell = "1.17"
 if-addrs = "0.9.0"
@@ -67,6 +71,9 @@ futures = "0.3"
 predicates = "3.1.4"
 # reqwest with query feature for tests using RequestBuilder::query()
 reqwest = { version = "0.13", features = ["json", "rustls", "gzip", "query"] }
+# Real root CA certificates for the trust-store test in src/monitoring/tls.rs, so it
+# does not depend on the host's store. Already in Cargo.lock (rustls-platform-verifier).
+webpki-root-certs = "1.0"
 
 [profile.dev]
 debug = "line-tables-only"

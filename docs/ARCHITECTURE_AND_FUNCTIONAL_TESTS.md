@@ -4,6 +4,10 @@
 **Version:** 0.1.0
 **Status:** Code-backed audit of actual implementation (UPDATED post-P0/P1/P2/P3/P4 implementation)
 
+> **Historical snapshot (2026-11-22).** Superseded by `docs/ARCHITECTURE.md`: since 2026-12-22 the synthetic check
+> histograms are labelled by `protocol`, not `target`, and the DNS/TCP/TLS/TTFB histograms no longer exist (they were
+> estimates). Do not use the metrics catalog below as a reference.
+
 ---
 
 ## 1. Functionality Overview

@@ -60,10 +60,26 @@ pub struct DiscoveryConfig {
     /// An element is considered absent if last_seen > interval * multiplier
     #[serde(default = "default_absence_multiplier")]
     pub absence_multiplier: u64,
+    /// Ping the gateways of the default routes (entity type `gateway`, id
+    /// `gateway-<ip>`), so a gateway outage opens one incident and suppresses those
+    /// of what depends on it (default: true).
+    #[serde(default = "default_true")]
+    pub monitor_gateways: bool,
+    /// Seconds between gateway checks (default: 30).
+    #[serde(default = "default_gateway_check_interval")]
+    pub gateway_check_interval: u64,
 }
 
 fn default_absence_multiplier() -> u64 {
     3
+}
+
+fn default_gateway_check_interval() -> u64 {
+    30
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -245,6 +261,23 @@ pub struct SyntheticChecksConfig {
     pub checks: Vec<SyntheticCheck>,
 }
 
+impl SyntheticChecksConfig {
+    /// Tags follow the SNMP target rule: at most 16, each 1-64 printable characters.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for check in &self.checks {
+            let tag_ok =
+                |t: &String| !t.is_empty() && t.len() <= 64 && !t.chars().any(char::is_control);
+            if check.tags.len() > 16 || !check.tags.iter().all(tag_ok) {
+                return Err(format!(
+                    "synthetic check {}: tags must be at most 16, each 1-64 printable characters",
+                    check.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyntheticCheck {
     pub id: String,
@@ -260,7 +293,21 @@ pub struct SyntheticCheck {
     pub check_expiry_days: Option<u64>,
     pub verify_hostname: Option<bool>,
     pub enabled: bool,
+    /// `icmp` only: echo requests per run (1-20, default 5); loss and jitter are
+    /// computed over this burst.
+    #[serde(default)]
+    pub count: Option<u32>,
+    /// Topology node this service depends on (e.g. `gateway-192.168.1.1`). When unset
+    /// and the target is an IPv4 address, the gateway of its route is used.
+    #[serde(default)]
+    pub depends_on: Option<String>,
+    /// Free-form labels; a silence with `tag` matches checks carrying it.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
+
+/// Default echo requests per `icmp` check run.
+pub const DEFAULT_ICMP_COUNT: u32 = 5;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -270,6 +317,9 @@ pub enum SyntheticCheckType {
     Dns,
     Tcp,
     Tls,
+    /// Burst of ICMP echo requests (system `ping`): availability, average RTT,
+    /// packet loss and jitter.
+    Icmp,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -493,6 +543,8 @@ impl Default for Config {
                 enabled: true,
                 interval: 300,
                 absence_multiplier: 3,
+                monitor_gateways: true,
+                gateway_check_interval: default_gateway_check_interval(),
             },
             health: HealthConfig { interval: 15 },
             snmp: SnmpConfig {
@@ -544,30 +596,40 @@ impl Config {
 
         let mut cfg: Config = yaml_serde::from_str(&expanded_content)
             .with_context(|| format!("Failed to parse YAML at {}", path.display()))?;
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
 
-        // Override with environment variables if present
+    /// Built-in defaults plus the environment overrides: what runs without `--config`.
+    /// The overrides used to be applied only when a YAML file was given.
+    pub fn from_env_defaults() -> Self {
+        load_env_file();
+        let mut cfg = Config::default();
+        cfg.apply_env_overrides();
+        cfg
+    }
+
+    /// `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` and the
+    /// Telegram bot credentials (never read from YAML).
+    pub fn apply_env_overrides(&mut self) {
         if let Ok(path) = std::env::var("NETWATCH_STORAGE_PATH") {
-            cfg.storage.path = path;
+            self.storage.path = path;
         }
         if let Ok(level) = std::env::var("NETWATCH_LOG_LEVEL") {
-            cfg.logging.level = level;
+            self.logging.level = level;
         }
         if let Ok(listen) = std::env::var("NETWATCH_LISTEN") {
-            cfg.agent.listen = listen;
+            self.agent.listen = listen;
         }
-
-        // Telegram bot credentials (never from YAML)
         if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
-            cfg.telegram_bot.bot_token = token;
+            self.telegram_bot.bot_token = token;
         }
         if let Ok(chat_id) = std::env::var("TELEGRAM_CHAT_ID") {
-            cfg.telegram_bot.chat_id = chat_id;
+            self.telegram_bot.chat_id = chat_id;
         }
         if let Ok(allowed) = std::env::var("TELEGRAM_ALLOWED_USER_IDS") {
-            cfg.telegram_bot.allowed_user_ids = Some(allowed);
+            self.telegram_bot.allowed_user_ids = Some(allowed);
         }
-
-        Ok(cfg)
     }
 }
 

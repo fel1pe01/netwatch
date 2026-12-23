@@ -9,6 +9,11 @@
 
 ---
 
+> **Estado a 2026-12-22:** la tabla de hallazgos (sección B) tiene el estado actual
+> de cada uno, comprobado en el código; el estado verificado del proyecto está en la
+> sección M. El resto del informe (secciones A, C a L) es el registro histórico de
+> la auditoría del 2026-11-09 y su seguimiento, con las cifras de entonces.
+
 ## A. Estado Inicial (Phase 1 - Auditoría Inicial)
 
 > **Nota:** Este informe documenta tanto la auditoría inicial (Phase 1) como el trabajo de hardening de seguridad (Phase 2) realizado posteriormente.
@@ -34,23 +39,23 @@
 
 | Prioridad | ID | Problema | Archivo/Módulo | Impacto | Estado |
 |-----------|----|----------|----------------|---------|--------|
-| **CRITICAL** | SEC-001 | Sin autenticación en API HTTP | `api.rs`, `main.rs` | Cualquier acceso a red expone endpoints de monitorización, configuración, métricas | **OPEN** |
-| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **OPEN** |
-| **HIGH** | SEC-003 | SSRF - Sin validación de destinos | `monitoring/http.rs`, `monitoring/tls.rs` | Posible acceso a metadata cloud (169.254.169.254), localhost, redes privadas | **OPEN** |
-| **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **OPEN** |
-| **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **OPEN** |
-| **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **OPEN** |
-| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **OPEN** |
+| **CRITICAL** | SEC-001 | Sin autenticación en API HTTP | `api.rs`, `main.rs` | Cualquier acceso a red expone endpoints de monitorización, configuración, métricas | **RESOLVED** (Bearer con roles administrator/operator/viewer, `src/auth.rs`; tests de API por rol, p. ej. `tests/incident_api_tests.rs`) |
+| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **OPEN, mitigado** (sin TLS propio: con TLS configurado el servidor no arranca; se publica tras un proxy HTTPS, `docs/AUTH.md`) |
+| **HIGH** | SEC-003 | SSRF - Sin validación de destinos | `monitoring/http.rs`, `monitoring/tls.rs` | Posible acceso a metadata cloud (169.254.169.254), localhost, redes privadas | **RESOLVED** (`SsrfPolicy` en los checks HTTP, DNS, TCP, TLS, ICMP y SNMP cuyo destino viene de la configuración o de la API; el job `service_check` la esquivaba hasta el 2026-12-22: `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy`. Excepciones deliberadas: el ping a los gateways de la ruta por defecto, que es una dirección del kernel y no una entrada, y los comandos CLI `monitor ping\|tcp`, que lanza el usuario local) |
+| **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **RESOLVED** (`${VAR}` y `${VAR:-default}` en todo el YAML, `src/config.rs`; secretos por entorno o `.env`) |
+| **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **RESOLVED** (checks sintéticos desde la configuración; el ping a 127.0.0.1 solo se programa sin checks y con loopback permitido) |
+| **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **RESOLVED** (sondeo SNMP v1/v2c/v3 por objetivo, con historial e inventario; `tests/snmp_tests.rs` contra un agente en proceso). Sin traps ni modelo de VLAN |
+| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED salvo `/vlans`** (`/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
 | **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **OPEN** |
-| **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **OPEN** |
-| **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **OPEN** |
-| **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **OPEN** |
-| **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **OPEN** |
-| **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **OPEN** |
+| **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **RESOLVED** (`netwatch_scheduler_{jobs,errors,skipped}_total{job}`) |
+| **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **RESOLVED** (reconciliación incremental; snapshot solo si hay cambios, `tests/topology_reconcile_tests.rs`) |
+| **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **RESOLVED** (`src/rate_limit.rs`, sección `rate_limit`) |
+| **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **RESOLVED** (ninguna de esas claves existe ya en `config.rs` ni en `config.example.yaml`) |
+| **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **RESOLVED** (`GET /api/v1/capacity/report`) |
 | **MEDIUM** | CODE-003 | Alertmanager webhook: el endpoint existía pero esperaba claves snake_case y rechazaba el payload real (camelCase) de Alertmanager | `api.rs`, `alertmanager.rs`, `alertmanager/alertmanager.yml` | Webhooks fallaban con 422 | **RESOLVED** (2026-12-22, `tests/telegram_api_tests.rs`) |
-| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** |
+| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** (quedan cifras viejas en `docs/DEVELOPMENT.md`, `docs/PROJECT_STRUCTURE.md` y las secciones antiguas de `docs/IMPLEMENTATION_STATUS.md`; `CLAUDE.md` las marca como históricas) |
 | **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **OPEN** |
-| **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **OPEN** |
+| **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **RESOLVED** (`docs/CONFIGURATION.md`, `docs/API.md`, `docs/OPERATIONS.md`, `CONTRIBUTING.md`, `SECURITY.md`) |
 | **INFO** | DEP-001 | Dependencias duplicadas en Cargo.lock | `Cargo.lock` (base64, block-buffer, syn, etc.) | Normal en árbol grande; solo warnings | **ACKNOWLEDGED** |
 
 ---
@@ -122,11 +127,11 @@
 | **EventBus** | IMPLEMENTED | IMPLEMENTED | Broadcast channel (1000), typed events |
 | **Incident Engine** | IMPLEMENTED | IMPLEMENTED | State machine, dedup, cooldown, auto-resolve, correlation |
 | **Alert Engine** | IMPLEMENTED | IMPLEMENTED | 5 rule types, cooldown, dedup, ThresholdBreached/Recovered events |
-| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Per-phase metrics, scheduler integration |
+| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Total-duration metrics by protocol, scheduler integration (the per-phase metrics were estimates and were removed on 2026-12-22, see section M) |
 | **Monitoring ICMP** | IMPLEMENTED | IMPLEMENTED | System `ping`, regex parsing |
 | **Monitoring TCP** | IMPLEMENTED | IMPLEMENTED | Tokio `TcpStream` + timeout |
 | **Monitoring DNS** | IMPLEMENTED | IMPLEMENTED | Hickory resolver, A/AAAA/CNAME/MX/TXT/NS |
-| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects, phase timing |
+| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects; no phase timing (section M) |
 | **Monitoring TLS** | IMPLEMENTED | IMPLEMENTED | Cert expiry, chain, hostname verify, OCSP |
 | **Discovery (interfaces/routes)** | IMPLEMENTED | IMPLEMENTED | Linux `/sys/class/net`, `/proc/net/route` |
 | **Topology Builder** | IMPLEMENTED | IMPLEMENTED | Graph from discovery, Mermaid/DOT/JSON export |
@@ -442,6 +447,63 @@ cargo build --workspace --release
 
 > Problemas críticos P0 resueltos en código. Pendiente validación en entorno de build nativo y documentación completa.
 > **Build actual falla con 14 errores de compilación.**
+
+---
+
+## M. Estado verificado a 2026-12-23
+
+Rama `feat/roadmap-completion` (WSL2, `rustc` 1.100.1, el mismo que fija la CI). Las cifras
+salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB y
+`compose_smoke.sh`, que son del 2026-12-22. Lo que no se pudo ejecutar está en M.3.
+
+### M.1 Comprobaciones
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 399 pasan, 0 fallan, 0 ignorados (105 unitarios y 294 de integración en 30 archivos de `tests/`) |
+| `cargo test --locked --doc --all-features` | 0 doc tests |
+| `cargo fmt --all -- --check` y `cargo clippy ... -D warnings` | limpios |
+| `cargo build --locked --release` | correcto |
+| `npm run test:web` | 18 pasan |
+| Tests de scripts Python | 9 pasan |
+| `./scripts/e2e_smoke.sh` | 57 checks: 56 pasan, 0 fallan, 1 NOT IMPLEMENTED (`/api/v1/vlans`) |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto: tras restaurar, la API sirve los resultados y el silencio de antes del backup. RTO medido con una BD de 342 MB: 9,9 s |
+| `./scripts/load_test.sh` | 1000 checks TCP y 16 clientes durante 60 s: p99 17,5 ms, RSS máximo 39,3 MB, 0 errores |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 2 avisos de crates sin mantenimiento (`chrono`, `rustls-pemfile`), ignorados con comentario en `.cargo/deny.toml` |
+| `./scripts/check_observability.sh` | `promtool check config`, tests unitarios de las reglas y `amtool check-config` correctos |
+| `./scripts/compose_smoke.sh` | correcto sobre una copia aislada del stack (`--profile full`) |
+
+### M.2 Hallazgos nuevos, corregidos en esta rama
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-006 | El job `service_check` llamaba a las sondas sin pasar por `SsrfPolicy` | `ac5df98`; `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy` |
+| SEC-007 | Los histogramas de checks sintéticos llevaban la etiqueta `target` con la URL completa, query incluida (`?key=...`) | `36a2424`; `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
+| SEC-008 | Dos avisos de seguridad ignorados (RUSTSEC-2026-0382 y 0383, `rustls-webpki`) | `088e1a3`: versiones corregidas; `.cargo/audit.toml` ya no ignora nada |
+| OBS-001 | Las fases HTTP (DNS, TCP, TLS y TTFB) eran fracciones fijas del total que se presentaban como medidas | `a4001f1`: se quitan esos histogramas y queda el total por `protocol`. La latencia por fase sigue sin implementar |
+| OBS-002 | Paneles que agrupaban por etiquetas que la serie no tiene: `target`, y `job`, que Prometheus guarda como `exported_job` | `aab0a82`; `tests/observability_assets_tests.rs` comprueba cada etiqueta de `by`/`without`. El mensaje de `36a2424` dice que ningún dashboard usaba `target`, y no era cierto |
+| CODE-004 | `find_shortest_path` (causa raíz) reconstruía el camino comparando `f64` con `==` y podía quedarse en un bucle infinito. Con las confianzas que asigna hoy la topología no se alcanza | `405cb34`; el test unitario nuevo se colgaba con el código anterior |
+| CODE-005 | El check TLS entraba en pánico si fallaba la carga de cualquier archivo del almacén de confianza del sistema | `0937993` |
+| CODE-006 | `unwrap()`/`expect()` fuera de los tests, entre ellos el 429 del rate limiter, que no tenía test | `01c40e5`; solo quedan los `expect` del registro estático de métricas con `Lazy` |
+| CODE-007 | `TelegramBot::with_base_url` ignoraba la URL: los tests del bot llamaban a la API real de Telegram con un token falso. Además, la parada del bot no se atendía durante `getMe` ni durante las esperas tras un error (de 2 a 64 s) | `f4f1b92`; `tests/telegram_bot_tests.rs::shutdown_interrupts_the_backoff_after_a_failed_poll` |
+
+### M.3 Pendiente
+
+- **Sin implementar:**
+  - TLS en la API: con TLS configurado el servidor no arranca (SEC-002).
+  - Recarga en caliente de la configuración (ARCH-004).
+  - Latencia HTTP por fase.
+  - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.
+  - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
+  - Objetivo 9: la monitorización distribuida y multi-sitio.
+  - Objetivo 14: el historial de CPU y memoria por SNMP. Solo se guarda el último valor, así que no hay tendencia.
+  - Los dashboards de detalle de dispositivo y de topología.
+- **Sin verificar:**
+  - El envío a la API real de Telegram: solo se ha probado contra un mock.
+  - Telegram dentro del stack de Compose.
+  - La copia y la restauración de Prometheus y Grafana, que son manuales. El RPO de Prometheus no se ha medido.
+  - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
+- **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
 
 ---
 

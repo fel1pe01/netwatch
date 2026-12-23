@@ -259,3 +259,297 @@ fn cli_serve_refuses_empty_auth_token() {
         .failure()
         .stderr(predicates::str::contains("empty token"));
 }
+
+/// Example config with the database at `db` (the file's own path, not the cwd's).
+fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path::PathBuf {
+    let example = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml"),
+    )
+    .unwrap();
+    let yaml = example.replacen(
+        "path: \"netwatch.sqlite\"",
+        &format!("path: \"{}\"", db.display()),
+        1,
+    );
+    assert_ne!(
+        yaml, example,
+        "storage path line not found in config.example.yaml"
+    );
+    let config = dir.join("netwatch.yaml");
+    std::fs::write(&config, yaml).unwrap();
+    config
+}
+
+#[test]
+fn cli_capacity_report_reads_the_database_of_the_config() {
+    let work = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let db = work.path().join("custom.sqlite");
+    let config = config_with_storage(work.path(), &db);
+
+    // Missing database: an explicit error instead of an empty report from a new file.
+    Command::cargo_bin("netwatch")
+        .unwrap()
+        .current_dir(cwd.path())
+        .args(["--config", config.to_str().unwrap(), "capacity", "report"])
+        .args(["--format", "json"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("database not found"));
+
+    // 12 daily samples of a check stored by `serve` in the configured database.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let storage = netwatch::storage::Storage::connect(db.to_str().unwrap())
+            .await
+            .unwrap();
+        for day in 0..12i64 {
+            let at = chrono::Utc::now() - chrono::Duration::days(12 - day);
+            sqlx::query(
+                "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, \
+                 success, latency_ms, consecutive_failures, consecutive_successes, \
+                 last_state_change, observed_at, created_at) \
+                 VALUES (?, 'web', 'Service', 'web:443', 'http', 1, ?, 0, 1, 0, ?, ?)",
+            )
+            .bind(format!("cr-{day}"))
+            .bind(100 + day * 10)
+            .bind(at.to_rfc3339())
+            .bind(at.to_rfc3339())
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        }
+    });
+
+    let output = Command::cargo_bin("netwatch")
+        .unwrap()
+        .current_dir(cwd.path())
+        .env_remove("NETWATCH_STORAGE_PATH")
+        .args(["--config", config.to_str().unwrap(), "capacity", "report"])
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let trends = report["trends"].as_array().unwrap();
+    assert_eq!(trends.len(), 1, "{report}");
+    assert_eq!(trends[0]["entity_id"], "web");
+    assert!(
+        !cwd.path().join("netwatch.sqlite").exists(),
+        "must not create a database in the working directory"
+    );
+
+    // Without --config the built-in defaults are used, but NETWATCH_STORAGE_PATH
+    // still applies (it used to be ignored).
+    let output = Command::cargo_bin("netwatch")
+        .unwrap()
+        .current_dir(cwd.path())
+        .env("NETWATCH_STORAGE_PATH", &db)
+        .args(["capacity", "report", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["trends"].as_array().unwrap().len(), 1, "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_serve_exits_cleanly_on_sigterm() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let work = tempfile::tempdir().unwrap();
+    let config = config_with_storage(work.path(), &work.path().join("db.sqlite"));
+    let port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+        .arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NETWATCH_LOG_LEVEL", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut healthy = false;
+    while Instant::now() < deadline && !healthy {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("netwatch exited early with {status}");
+        }
+        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut body = String::new();
+            let _ = stream.read_to_string(&mut body);
+            healthy = body.contains("200 OK");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(healthy, "netwatch did not become healthy");
+
+    // What `docker stop` and systemd send. It used to kill the process (only
+    // Ctrl+C was handled), losing the writer queue.
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("netwatch did not stop within 15 s of SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "expected a clean exit, got {status}");
+}
+
+/// The `service_check` job probes the rows of the `services` table. Like every
+/// other outbound check it must go through the SSRF policy: it used to call the
+/// raw probes and connected to loopback even with `ssrf.allow_loopback: false`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_checks_respect_the_ssrf_policy() {
+    use netwatch::service::{Service, ServiceStatus, ServiceStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    for allow_loopback in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let db = work.path().join("db.sqlite");
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let acceptor = tokio::spawn(async move {
+            while target.accept().await.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // The job uses the device id as the host to probe.
+        let storage = netwatch::storage::Storage::connect(db.to_str().unwrap())
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        sqlx::query("INSERT INTO devices (id, created_at, updated_at) VALUES ('127.0.0.1', ?, ?)")
+            .bind(now.to_rfc3339())
+            .bind(now.to_rfc3339())
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        ServiceStore::new(storage.pool.clone())
+            .upsert(&Service {
+                id: "svc-loopback".to_string(),
+                device_id: "127.0.0.1".to_string(),
+                port: i64::from(target_port),
+                protocol: "tcp".to_string(),
+                name: None,
+                status: ServiceStatus::Unknown,
+                source: Some("test".to_string()),
+                confidence: None,
+                observed_at: None,
+                created_at: now,
+                updated_at: now,
+                last_check_at: None,
+                last_check_success: None,
+                last_check_latency_ms: None,
+                check_interval: 60,
+            })
+            .await
+            .unwrap();
+
+        let config = config_with_storage(work.path(), &db);
+        let yaml = std::fs::read_to_string(&config).unwrap();
+        let yaml = yaml
+            .replacen(
+                "  allow_loopback: false",
+                &format!("  allow_loopback: {allow_loopback}"),
+                1,
+            )
+            .replacen(
+                "synthetic_checks:\n  enabled: true\n  interval: 60",
+                "synthetic_checks:\n  enabled: true\n  interval: 1",
+                1,
+            );
+        assert!(yaml.contains(&format!("allow_loopback: {allow_loopback}")));
+        assert!(yaml.contains("  interval: 1\n"));
+        std::fs::write(&config, yaml).unwrap();
+        let port = StdTcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NETWATCH_LOG_LEVEL", "warn")
+            .env_remove("TELEGRAM_BOT_TOKEN")
+            .env_remove("TELEGRAM_CHAT_ID")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        // Wait for the job to record its verdict on the service.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let success = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("netwatch exited early with {status}");
+            }
+            let row: Option<(Option<bool>,)> = sqlx::query_as(
+                "SELECT last_check_success FROM services \
+                 WHERE id = 'svc-loopback' AND last_check_at IS NOT NULL",
+            )
+            .fetch_optional(&storage.pool)
+            .await
+            .unwrap();
+            if let Some((success,)) = row {
+                break success;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("the service check did not run within 30 s");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let _ = child.wait();
+        acceptor.abort();
+
+        assert_eq!(
+            success,
+            Some(allow_loopback),
+            "allow_loopback={allow_loopback}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst) > 0,
+            allow_loopback,
+            "allow_loopback={allow_loopback}: connections to 127.0.0.1"
+        );
+    }
+}

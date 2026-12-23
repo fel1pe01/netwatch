@@ -2,13 +2,44 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
+/// Incident notifications waiting for delivery. When full (Telegram down for a long
+/// time during an incident storm) new ones are dropped and counted, never blocking.
+pub const NOTIFICATION_QUEUE_CAPACITY: usize = 256;
+/// Longest wait honoured between attempts (429 `retry_after` or backoff).
+const MAX_RETRY_WAIT: StdDuration = StdDuration::from_secs(300);
+
+/// `netwatch_notifications_total{channel, outcome}`: outcome is `sent`, `failed`
+/// (retries exhausted or rejected) or `dropped` (queue full).
+pub static NOTIFICATIONS_TOTAL: once_cell::sync::Lazy<prometheus::IntCounterVec> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter_vec!(
+            "netwatch_notifications_total",
+            "Incident notifications by channel and outcome (sent, failed, dropped)",
+            &["channel", "outcome"]
+        )
+        .expect("failed to register netwatch_notifications_total")
+    });
+
+/// `netwatch_notification_retries_total{channel}`: attempts repeated after a 429,
+/// a 5xx or a network error.
+pub static NOTIFICATION_RETRIES_TOTAL: once_cell::sync::Lazy<prometheus::IntCounterVec> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter_vec!(
+            "netwatch_notification_retries_total",
+            "Notification attempts repeated after a rate limit, server or network error",
+            &["channel"]
+        )
+        .expect("failed to register netwatch_notification_retries_total")
+    });
+
 use crate::config::TelegramNotifierConfig;
+use crate::telegram_bot::html_escape;
 use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
 
 /// Sanitized error that never contains URLs with tokens
@@ -48,6 +79,44 @@ struct TelegramResponse {
     description: String,
     #[serde(default)]
     error_code: i32,
+    #[serde(default)]
+    parameters: Option<ResponseParameters>,
+}
+
+/// `parameters` of an error response (`retry_after` comes with 429).
+#[derive(Debug, Deserialize)]
+struct ResponseParameters {
+    #[serde(default)]
+    retry_after: Option<u64>,
+}
+
+/// Why one HTTP attempt did not deliver the message.
+#[derive(Debug)]
+enum AttemptError {
+    /// 4xx other than 429 (bad HTML, chat not found...): retrying cannot help.
+    Rejected(String),
+    /// 429: wait `retry_after` seconds (body `parameters` or `Retry-After` header).
+    RateLimited {
+        retry_after: Option<u64>,
+        description: String,
+    },
+    /// 5xx from Telegram or a proxy in front of it.
+    Upstream(String),
+    /// Network failure, timeout or unreadable response (never contains the token).
+    Transport(String),
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AttemptError::Rejected(d) => write!(f, "rejected: {}", d),
+            AttemptError::RateLimited { description, .. } => {
+                write!(f, "rate limited: {}", description)
+            }
+            AttemptError::Upstream(d) => write!(f, "server error: {}", d),
+            AttemptError::Transport(d) => write!(f, "unreachable: {}", d),
+        }
+    }
 }
 
 /// Error of a single-attempt send (`TelegramNotifier::send_once`).
@@ -79,7 +148,8 @@ pub struct TelegramNotifier {
     notifier_config: TelegramNotifierConfig,
     /// Telegram Bot API base URL (overridable for tests).
     api_base: String,
-    client: Client,
+    /// `None` if the HTTP client could not be built (sends then fail, no panic).
+    client: Option<Client>,
     /// Rate limiter: max messages per second
     rate_limiter: Arc<Mutex<RateLimiter>>,
 }
@@ -130,7 +200,13 @@ impl TelegramNotifier {
         let client = Client::builder()
             .timeout(StdDuration::from_secs(notifier_config.timeout_seconds))
             .build()
-            .expect("Failed to create HTTP client");
+            .map_err(|e| {
+                error!(
+                    "Telegram disabled: HTTP client unavailable: {}",
+                    sanitize_reqwest_error(e)
+                )
+            })
+            .ok();
 
         // Telegram allows ~30 messages/second, but we'll be conservative
         let rate_limiter = Arc::new(Mutex::new(RateLimiter::new(20.0)));
@@ -186,6 +262,82 @@ impl TelegramNotifier {
         )
     }
 
+    /// One HTTP attempt, honouring the rate limiter.
+    async fn attempt(&self, message: &TelegramMessage) -> Result<(), AttemptError> {
+        let Some(client) = &self.client else {
+            return Err(AttemptError::Transport(
+                "HTTP client unavailable".to_string(),
+            ));
+        };
+        self.rate_limiter.lock().await.acquire().await;
+        let response = client
+            .post(self.send_url())
+            .json(message)
+            .send()
+            .await
+            .map_err(|e| AttemptError::Transport(sanitize_reqwest_error(e).to_string()))?;
+        let status = response.status().as_u16();
+        let header_retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        // A proxy in front of Telegram may answer 502/503 with an HTML page.
+        let body = response.json::<TelegramResponse>().await.ok();
+        if body.as_ref().is_some_and(|b| b.ok) {
+            return Ok(());
+        }
+        let (code, description, retry_after) = match body {
+            Some(b) => (
+                if b.error_code != 0 {
+                    b.error_code
+                } else {
+                    i32::from(status)
+                },
+                if b.description.is_empty() {
+                    format!("HTTP {}", status)
+                } else {
+                    b.description
+                },
+                b.parameters
+                    .and_then(|p| p.retry_after)
+                    .or(header_retry_after),
+            ),
+            None if (200..300).contains(&status) => {
+                return Err(AttemptError::Transport(format!(
+                    "unreadable response (HTTP {})",
+                    status
+                )))
+            }
+            None => (
+                i32::from(status),
+                format!("HTTP {}", status),
+                header_retry_after,
+            ),
+        };
+        Err(match code {
+            429 => AttemptError::RateLimited {
+                retry_after,
+                description,
+            },
+            400..=499 => AttemptError::Rejected(description),
+            _ => AttemptError::Upstream(description),
+        })
+    }
+
+    fn message(&self, text: &str, opts: &SendOptions) -> TelegramMessage {
+        TelegramMessage {
+            chat_id: self.central_config.chat_id.clone(),
+            text: text.to_string(),
+            parse_mode: opts
+                .parse_mode
+                .clone()
+                .unwrap_or_else(|| self.notifier_config.parse_mode.clone()),
+            disable_web_page_preview: Some(true),
+            disable_notification: opts.disable_notification.then_some(true),
+        }
+    }
+
     /// Sends one message to the configured chat with a single attempt (no
     /// retry/backoff), honouring the rate limiter. Intended for interactive
     /// requests and webhook forwarding, where the caller decides how to retry.
@@ -195,48 +347,22 @@ impl TelegramNotifier {
                 "Telegram is not configured".to_string(),
             ));
         }
-        let message = TelegramMessage {
-            chat_id: self.central_config.chat_id.clone(),
-            text: text.to_string(),
-            parse_mode: opts
-                .parse_mode
-                .clone()
-                .unwrap_or_else(|| self.notifier_config.parse_mode.clone()),
-            disable_web_page_preview: Some(true),
-            disable_notification: opts.disable_notification.then_some(true),
-        };
-        self.rate_limiter.lock().await.acquire().await;
-        let response = self
-            .client
-            .post(self.send_url())
-            .json(&message)
-            .send()
-            .await
-            .map_err(|e| TelegramSendError::Transport(sanitize_reqwest_error(e).to_string()))?;
-        let status = response.status();
-        let body = response
-            .json::<TelegramResponse>()
-            .await
-            .map_err(|e| TelegramSendError::Transport(sanitize_reqwest_error(e).to_string()))?;
-        if body.ok {
-            info!("Telegram message sent successfully");
-            return Ok(());
-        }
-        let description = if body.description.is_empty() {
-            format!("HTTP {}", status.as_u16())
-        } else {
-            body.description
-        };
-        let code = if body.error_code != 0 {
-            body.error_code
-        } else {
-            i32::from(status.as_u16())
-        };
-        warn!("Telegram send rejected (code {}): {}", code, description);
-        if (400..500).contains(&code) && code != 429 {
-            Err(TelegramSendError::Rejected(description))
-        } else {
-            Err(TelegramSendError::Upstream(description))
+        match self.attempt(&self.message(text, opts)).await {
+            Ok(()) => {
+                info!("Telegram message sent successfully");
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Telegram send failed: {}", e);
+                Err(match e {
+                    AttemptError::Rejected(d) => TelegramSendError::Rejected(d),
+                    AttemptError::RateLimited { description, .. } => {
+                        TelegramSendError::Upstream(description)
+                    }
+                    AttemptError::Upstream(d) => TelegramSendError::Upstream(d),
+                    AttemptError::Transport(d) => TelegramSendError::Transport(d),
+                })
+            }
         }
     }
 
@@ -251,90 +377,71 @@ impl TelegramNotifier {
         CentralTelegramConfig::from_env().map(Self::from_central_config)
     }
 
-    /// Send a message with retry logic
+    /// Sends a message, retrying up to `max_retries` times: after a 429 it waits the
+    /// `retry_after` Telegram asks for, after a 5xx or a network error it backs off
+    /// exponentially (`retry_backoff_seconds` * 2^n); waits are capped at 5 minutes.
+    /// Other 4xx are not retried. Runs in the notification worker, so waiting never
+    /// blocks the incident engine.
     pub async fn send_message(&self, text: &str) -> Result<()> {
         if !self.notifier_config.enabled || !self.central_config.enabled {
             return Ok(());
         }
-
-        let message = TelegramMessage {
-            chat_id: self.central_config.chat_id.clone(),
-            text: text.to_string(),
-            parse_mode: self.notifier_config.parse_mode.clone(),
-            disable_web_page_preview: Some(true),
-            disable_notification: None,
-        };
-
-        let url = self.send_url();
-
-        let mut last_error = None;
-        for attempt in 0..=self.notifier_config.max_retries {
-            // Rate limit
-            self.rate_limiter.lock().await.acquire().await;
-
-            match self.send_request(&url, &message).await {
-                Ok(response) => {
-                    if response.ok {
-                        info!("Telegram message sent successfully");
-                        return Ok(());
-                    } else {
-                        last_error = Some(anyhow::anyhow!(
-                            "Telegram API error: {} (code: {})",
-                            response.description,
-                            response.error_code
-                        ));
-                        // Don't retry on client errors (4xx)
-                        if response.error_code >= 400 && response.error_code < 500 {
-                            error!(
-                                "Telegram client error (not retrying): {}",
-                                last_error.as_ref().unwrap()
-                            );
-                            return Err(last_error.unwrap());
-                        }
-                    }
+        let message = self.message(text, &SendOptions::default());
+        let attempts = self.notifier_config.max_retries.saturating_add(1);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let err = match self.attempt(&message).await {
+                Ok(()) => {
+                    info!("Telegram message sent successfully");
+                    return Ok(());
                 }
-                Err(e) => {
-                    last_error = Some(e);
+                Err(e) => e,
+            };
+            let wait = match &err {
+                AttemptError::Rejected(_) => {
+                    error!("Telegram rejected the message (not retrying): {}", err);
+                    return Err(anyhow::anyhow!("Telegram API error: {}", err));
+                }
+                AttemptError::RateLimited {
+                    retry_after: Some(seconds),
+                    ..
+                } => StdDuration::from_secs(*seconds),
+                _ => {
+                    let factor = 2u64.checked_pow(attempt - 1).unwrap_or(u64::MAX);
+                    StdDuration::from_secs(
+                        self.notifier_config
+                            .retry_backoff_seconds
+                            .saturating_mul(factor),
+                    )
                 }
             }
-
-            if attempt < self.notifier_config.max_retries {
-                let backoff = self.notifier_config.retry_backoff_seconds * (2_u64.pow(attempt));
-                warn!(
-                    "Telegram send failed (attempt {}/{}): {}. Retrying in {}s...",
-                    attempt + 1,
-                    self.notifier_config.max_retries + 1,
-                    last_error.as_ref().unwrap(),
-                    backoff
+            .min(MAX_RETRY_WAIT);
+            if attempt >= attempts {
+                error!(
+                    "Failed to send Telegram message after {} attempts: {}",
+                    attempts, err
                 );
-                sleep(StdDuration::from_secs(backoff)).await;
+                return Err(anyhow::anyhow!("Telegram API error: {}", err));
             }
+            NOTIFICATION_RETRIES_TOTAL
+                .with_label_values(&["telegram"])
+                .inc();
+            warn!(
+                "Telegram send failed (attempt {}/{}): {}. Retrying in {}s...",
+                attempt,
+                attempts,
+                err,
+                wait.as_secs()
+            );
+            sleep(wait).await;
         }
-
-        error!(
-            "Failed to send Telegram message after {} attempts: {}",
-            self.notifier_config.max_retries + 1,
-            last_error.as_ref().unwrap()
-        );
-        Err(last_error.unwrap())
     }
 
-    async fn send_request(&self, url: &str, message: &TelegramMessage) -> Result<TelegramResponse> {
-        let response = self
-            .client
-            .post(url)
-            .json(message)
-            .send()
-            .await
-            .map_err(sanitize_reqwest_error)?
-            .json::<TelegramResponse>()
-            .await
-            .map_err(sanitize_reqwest_error)?;
-        Ok(response)
-    }
-
-    /// Format an incident notification
+    /// Format an incident notification. Messages use HTML markup: every value is
+    /// escaped, or a `<` in a title or reason makes Telegram reject the message.
     pub fn format_incident_opened(&self, incident: &IncidentNotification) -> String {
+        let e = html_escape;
         format!(
             "<b>🚨 INCIDENT OPENED</b>\n\
             <b>ID:</b> <code>{}</code>\n\
@@ -344,19 +451,20 @@ impl TelegramNotifier {
             <b>Protocol:</b> {}\n\
             <b>Time:</b> {}\n\
             <b>Description:</b> {}",
-            incident.id,
-            incident.title,
-            incident.severity,
-            incident.entity_id,
-            incident.entity_type,
-            incident.protocol,
+            e(&incident.id),
+            e(&incident.title),
+            e(&incident.severity),
+            e(&incident.entity_id),
+            e(&incident.entity_type),
+            e(&incident.protocol),
             incident.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
-            incident.description.as_deref().unwrap_or("N/A")
+            e(incident.description.as_deref().unwrap_or("N/A"))
         )
     }
 
     /// Format an incident acknowledged notification
     pub fn format_incident_acknowledged(&self, incident: &IncidentNotification) -> String {
+        let e = html_escape;
         format!(
             "<b>✋ INCIDENT ACKNOWLEDGED</b>\n\
             <b>ID:</b> <code>{}</code>\n\
@@ -364,16 +472,17 @@ impl TelegramNotifier {
             <b>Acknowledged by:</b> {}\n\
             <b>Reason:</b> {}\n\
             <b>Time:</b> {}",
-            incident.id,
-            incident.title,
-            incident.acknowledged_by.as_deref().unwrap_or("unknown"),
-            incident.acknowledged_reason.as_deref().unwrap_or("N/A"),
+            e(&incident.id),
+            e(&incident.title),
+            e(incident.acknowledged_by.as_deref().unwrap_or("unknown")),
+            e(incident.acknowledged_reason.as_deref().unwrap_or("N/A")),
             incident.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         )
     }
 
     /// Format an incident resolved notification
     pub fn format_incident_resolved(&self, incident: &IncidentNotification) -> String {
+        let e = html_escape;
         format!(
             "<b>✅ INCIDENT RESOLVED</b>\n\
             <b>ID:</b> <code>{}</code>\n\
@@ -381,19 +490,20 @@ impl TelegramNotifier {
             <b>Resolved by:</b> {}\n\
             <b>Reason:</b> {}\n\
             <b>Time:</b> {}",
-            incident.id,
-            incident.title,
-            incident.resolved_by.as_deref().unwrap_or("auto"),
-            incident
+            e(&incident.id),
+            e(&incident.title),
+            e(incident.resolved_by.as_deref().unwrap_or("auto")),
+            e(incident
                 .resolved_reason
                 .as_deref()
-                .unwrap_or("Condition recovered"),
+                .unwrap_or("Condition recovered")),
             incident.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         )
     }
 
     /// Format an incident closed notification
     pub fn format_incident_closed(&self, incident: &IncidentNotification) -> String {
+        let e = html_escape;
         format!(
             "<b>🔒 INCIDENT CLOSED</b>\n\
             <b>ID:</b> <code>{}</code>\n\
@@ -401,10 +511,10 @@ impl TelegramNotifier {
             <b>Closed by:</b> {}\n\
             <b>Reason:</b> {}\n\
             <b>Time:</b> {}",
-            incident.id,
-            incident.title,
-            incident.closed_by.as_deref().unwrap_or("unknown"),
-            incident.closed_reason.as_deref().unwrap_or("N/A"),
+            e(&incident.id),
+            e(&incident.title),
+            e(incident.closed_by.as_deref().unwrap_or("unknown")),
+            e(incident.closed_reason.as_deref().unwrap_or("N/A")),
             incident.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         )
     }
@@ -429,15 +539,24 @@ pub struct IncidentNotification {
     pub closed_reason: Option<String>,
 }
 
-/// Notification manager - handles multiple notification channels
+/// Notification manager - handles multiple notification channels.
+///
+/// `notify_*` only format and queue the message: a worker task delivers the queue
+/// in order (opened before resolved) with retries, so a slow or rate-limited
+/// Telegram never stalls the incident engine or an API request.
 pub struct NotificationManager {
     telegram: Option<Arc<TelegramNotifier>>,
+    /// Started on the first notification (needs the Tokio runtime).
+    queue: OnceLock<mpsc::Sender<String>>,
     // Future: slack, email, webhook, etc.
 }
 
 impl NotificationManager {
     pub fn new() -> Self {
-        Self { telegram: None }
+        Self {
+            telegram: None,
+            queue: OnceLock::new(),
+        }
     }
 
     pub fn set_telegram(&mut self, notifier: TelegramNotifier) {
@@ -468,15 +587,32 @@ impl NotificationManager {
         }
     }
 
+    /// Queues a message for the delivery worker; never waits.
+    fn enqueue(&self, telegram: &Arc<TelegramNotifier>, kind: &str, text: String) {
+        let queue = self.queue.get_or_init(|| {
+            let (tx, rx) = mpsc::channel(NOTIFICATION_QUEUE_CAPACITY);
+            tokio::spawn(deliver(telegram.clone(), rx));
+            tx
+        });
+        if let Err(e) = queue.try_send(text) {
+            NOTIFICATIONS_TOTAL
+                .with_label_values(&["telegram", "dropped"])
+                .inc();
+            let why = match e {
+                mpsc::error::TrySendError::Full(_) => "queue full",
+                mpsc::error::TrySendError::Closed(_) => "worker stopped",
+            };
+            error!(
+                "Dropping Telegram notification for incident {}: {}",
+                kind, why
+            );
+        }
+    }
+
     pub async fn notify_incident_opened(&self, incident: &IncidentNotification) -> Result<()> {
         if let Some(telegram) = &self.telegram {
             let message = telegram.format_incident_opened(incident);
-            if let Err(e) = telegram.send_message(&message).await {
-                error!(
-                    "Failed to send Telegram notification for incident opened: {}",
-                    e
-                );
-            }
+            self.enqueue(telegram, "opened", message);
         }
         Ok(())
     }
@@ -487,12 +623,7 @@ impl NotificationManager {
     ) -> Result<()> {
         if let Some(telegram) = &self.telegram {
             let message = telegram.format_incident_acknowledged(incident);
-            if let Err(e) = telegram.send_message(&message).await {
-                error!(
-                    "Failed to send Telegram notification for incident acknowledged: {}",
-                    e
-                );
-            }
+            self.enqueue(telegram, "acknowledged", message);
         }
         Ok(())
     }
@@ -500,12 +631,7 @@ impl NotificationManager {
     pub async fn notify_incident_resolved(&self, incident: &IncidentNotification) -> Result<()> {
         if let Some(telegram) = &self.telegram {
             let message = telegram.format_incident_resolved(incident);
-            if let Err(e) = telegram.send_message(&message).await {
-                error!(
-                    "Failed to send Telegram notification for incident resolved: {}",
-                    e
-                );
-            }
+            self.enqueue(telegram, "resolved", message);
         }
         Ok(())
     }
@@ -513,14 +639,25 @@ impl NotificationManager {
     pub async fn notify_incident_closed(&self, incident: &IncidentNotification) -> Result<()> {
         if let Some(telegram) = &self.telegram {
             let message = telegram.format_incident_closed(incident);
-            if let Err(e) = telegram.send_message(&message).await {
-                error!(
-                    "Failed to send Telegram notification for incident closed: {}",
-                    e
-                );
-            }
+            self.enqueue(telegram, "closed", message);
         }
         Ok(())
+    }
+}
+
+/// Delivers queued notifications one at a time, in order.
+async fn deliver(telegram: Arc<TelegramNotifier>, mut queue: mpsc::Receiver<String>) {
+    while let Some(text) = queue.recv().await {
+        let outcome = match telegram.send_message(&text).await {
+            Ok(()) => "sent",
+            Err(e) => {
+                error!("Telegram notification not delivered: {}", e);
+                "failed"
+            }
+        };
+        NOTIFICATIONS_TOTAL
+            .with_label_values(&["telegram", outcome])
+            .inc();
     }
 }
 

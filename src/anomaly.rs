@@ -742,12 +742,13 @@ impl AnomalyDetector {
 
     /// Get all entity/protocol combinations that have observations
     async fn get_monitored_entities(&self) -> Result<Vec<(String, String)>> {
+        // observed_at is RFC3339 ("...T..."): compare with a bound RFC3339 cutoff, not
+        // datetime('now'), whose "YYYY-MM-DD HH:MM:SS" form sorts before any time of day.
+        let since = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
         let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT device_id, metric FROM observations
-            WHERE observed_at >= datetime('now', '-1 hour')
-            "#,
+            "SELECT DISTINCT device_id, metric FROM metric_observations WHERE observed_at >= ?",
         )
+        .bind(since)
         .fetch_all(&self.storage.pool)
         .await?;
 

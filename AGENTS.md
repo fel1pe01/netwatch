@@ -25,8 +25,9 @@ Run these yourself — don't ask the user.
 | Skip Docker (WSL w/o Docker Desktop) | `./scripts/check.sh --skip-docker` |
 | Skip security tools | `./scripts/check.sh --skip-audit` |
 | Skip E2E | `./scripts/check.sh --skip-e2e` |
+| Dirty working tree | `./scripts/check.sh --allow-dirty` (otherwise it exits 3, INCOMPLETE) |
 
-**A task is not done until `fmt`, `clippy`, `test`, and `build --release` all pass.**
+**A task is not done until `fmt`, `clippy`, `test`, and `build --release` all pass.** CI also runs `npm run test:web`, the Python script tests and `./scripts/backup_restore_drill.sh`: run them too when you touch `web/`, `scripts/*.py` or storage/backup code.
 
 ---
 
@@ -64,10 +65,21 @@ src/
   tls.rs               # TLS config loading (rustls)
   monitoring/          # ICMP, TCP, DNS, HTTP, TLS check implementations
   discovery/           # Linux /sys/class/net + /proc/net/route parsing
-tests/                 # Integration tests (93 tests)
+  monitoring_jobs.rs   # Registers check jobs from config; discovery persist task
+  state_tracker.rs     # Hysteresis: down after N failures, up after M successes
+  service.rs           # Service status tracked independently from hosts
+  event_recorder.rs    # Persists every EventBus event in events_v2
+  root_cause.rs        # Root-cause hypotheses for incident correlation
+  alertmanager.rs      # Alertmanager webhook payloads and Telegram formatting
+  telegram_bot.rs      # Telegram bot client (sanitized errors, no token in URLs)
+  telegram_config.rs   # Telegram settings, from env/.env only
+  traffic.rs           # Interface traffic ranking from SNMP history
+  capacity_interfaces.rs # Per-interface capacity trend from SNMP history
+web/                   # Static UI (index.html, app.js, style.css), embedded with include_str!
+tests/                 # Rust integration tests, web UI tests (web_ui.test.cjs), script tests (*_test.py)
 scripts/
   check.sh             # Full CI replica (fmt, check, test, doc-test, clippy, release, audit, deny, e2e, docker)
-  e2e_smoke.sh         # 42 checks against release binary (CLI, HTTP, metrics, topology)
+  e2e_smoke.sh         # Smoke checks against the release binary (CLI, HTTP, metrics, topology)
   web_demo.sh          # Local web UI + Telegram demo; reads TELEGRAM_*/NETWATCH_WEB_TOKEN from .env
   api_token.py         # API tokens: value in .env, "${VAR}" reference in auth.tokens (docs/AUTH.md)
   known-failures.txt   # Allowlisted flaky tests
@@ -112,9 +124,9 @@ Dockerfile             # Multi-stage, non-root, healthcheck
 
 ## Configuration
 
-- File: `config.yaml` (or `netwatch.yaml` in `$XDG_CONFIG_HOME/netwatch/`)
+- File: pass it with `--config <PATH>` (usually `--config config.yaml`; `config.yaml` is local and gitignored). Without `--config` the binary uses built-in defaults and reads no YAML: there is no automatic lookup of `config.yaml` or `netwatch.yaml`.
 - Example: `config.example.yaml`
-- Env overrides: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN`
+- Env overrides: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` — applied after the YAML with `--config`, and on top of the built-in defaults without it (`Config::apply_env_overrides`).
 - `${VAR:-default}` expansion in YAML
 - **Secrets via env vars** — never hardcode in config (see `config.example.yaml` for Telegram, SNMPv3)
 
@@ -123,7 +135,7 @@ Key sections:
 - `storage.path` — SQLite file
 - `discovery.enabled/interval` — interface/route discovery
 - `health.interval` — legacy ICMP check interval
-- `synthetic_checks` — HTTP/HTTPS/DNS/TCP/TLS checks with per-phase latency metrics
+- `synthetic_checks` — HTTP/HTTPS/DNS/TCP/TLS checks; metrics carry the total duration by protocol (no per-phase timings)
 - `scheduler.concurrency` — max concurrent jobs
 - `anomaly` — detector config (spike, drift, pattern break)
 - `alert` — rules (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation)
@@ -138,8 +150,8 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 348 tests (measured 2026-12-22) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier, telegram API + Alertmanager webhook, Grafana/Prometheus observability API, embedded migrations)
-- **E2E smoke**: `./scripts/e2e_smoke.sh` — 55 checks against release binary; 52 PASS, 0 FAIL, 3 NOT IMPLEMENTED (placeholders: vlans, subnets, gateways)
+- **Unit/integration**: `cargo test` — 399 tests (measured 2026-12-23) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier, telegram API + Alertmanager webhook, Grafana/Prometheus observability API, embedded migrations)
+- **E2E smoke**: `./scripts/e2e_smoke.sh` — 57 checks against release binary; 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED (placeholder: vlans) (measured 2026-12-22)
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
 - **Test DB isolation**: each test uses `tempfile::tempdir()` for SQLite
@@ -161,7 +173,7 @@ Key sections:
 | Area | Status | Notes |
 |------|--------|-------|
 | ICMP monitoring | ✅ | System `ping` binary; Linux only; no raw socket fallback |
-| TCP/DNS/HTTP/TLS | ✅ | Full per-phase latency (DNS, TCP, TLS, TTFB) |
+| TCP/DNS/HTTP/TLS | ✅ | Total duration by protocol; per-phase HTTP latency (DNS, TCP, TLS, TTFB) is not measured |
 | SNMP | ✅/⚠️ | v2c/v3 polling, rates, API; no counter history or inventory model |
 | Discovery | ✅ | Linux `/sys/class/net` + `/proc/net/route` |
 | Topology | ✅ | Graph from discovery; Mermaid/DOT/JSON export; `DependsOn`/`GatewayOf` edges for incident correlation |
@@ -193,7 +205,7 @@ Key sections:
 - **`${VAR}` is expanded in the whole YAML text, comments included**: a commented `"${X}"` without default makes startup fail if `X` is unset.
 - **Migrations are embedded** (`storage::MIGRATOR` = `sqlx::migrate!`, `build.rs` reruns on `migrations/` changes): the binary works from any directory; a stale `/data/migrations` in an old Docker volume is ignored.
 - **Grafana in the web UI needs `GF_SECURITY_ALLOW_EMBEDDING=true`** (set in `compose.yaml`); a Grafana container created before that keeps `X-Frame-Options: deny` until recreated.
-- **Default bind is 0.0.0.0:8080** — binds to all interfaces; change to 127.0.0.1 in production or use firewall.
+- **Default bind is 127.0.0.1:8080** (`config.rs`, `config.example.yaml`); `compose.yaml` sets `0.0.0.0:8080` inside the container.
 
 ---
 
@@ -214,7 +226,7 @@ Key sections:
 
 ## ⚠️ Estado actual (2026-11-22)
 
-**BUILD VERIFICADO** — 348 tests pass (medido 2026-12-22), 52/55 E2E checks pass (3 NOT IMPLEMENTED), build clean.
+**BUILD VERIFICADO** — 399 tests pass (medido 2026-12-23), 56/57 E2E checks pass (1 NOT IMPLEMENTED: `/vlans`), build clean.
 
 | Component | Status |
 |-----------|--------|

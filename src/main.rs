@@ -116,13 +116,18 @@ enum CapacityKind {
     },
 }
 
-/// Run service checks for all services due for checking
-async fn run_service_checks(service_store: &ServiceStore, event_bus: &Arc<EventBus>) -> Result<()> {
+/// Run service checks for all services due for checking. Every probe goes
+/// through the SSRF policy, like the synthetic checks.
+async fn run_service_checks(
+    service_store: &ServiceStore,
+    event_bus: &Arc<EventBus>,
+    ssrf_policy: &netwatch::ssrf::SsrfPolicy,
+) -> Result<()> {
     use netwatch::events::{CheckEvidence, EntityType};
     use netwatch::monitoring::metrics::{
         HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
     };
-    use netwatch::monitoring::{check_tcp, ping, HealthCheckResult};
+    use netwatch::monitoring::HealthCheckResult;
 
     let services = service_store.get_due_for_check().await?;
 
@@ -137,57 +142,71 @@ async fn run_service_checks(service_store: &ServiceStore, event_bus: &Arc<EventB
                     service.protocol, service.device_id, service.port
                 );
                 let timeout = 5000;
-                let res =
-                    netwatch::monitoring::http::check_http(&url, timeout, Some(200), None, None)
-                        .await
-                        .unwrap_or_else(|e| HealthCheckResult {
-                            target: url.clone(),
-                            protocol: service.protocol.clone(),
-                            timestamp: Utc::now(),
-                            success: false,
-                            latency_ms: None,
-                            error: Some(e.to_string()),
-                            observed_at: Utc::now(),
-                            timeout_ms: timeout,
-                            evidence: "http_probe".to_string(),
-                        });
+                let res = netwatch::monitoring::http::check_http_with_ssrf(
+                    ssrf_policy,
+                    &url,
+                    timeout,
+                    Some(200),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| HealthCheckResult {
+                    target: url.clone(),
+                    protocol: service.protocol.clone(),
+                    timestamp: Utc::now(),
+                    success: false,
+                    latency_ms: None,
+                    error: Some(e.to_string()),
+                    observed_at: Utc::now(),
+                    timeout_ms: timeout,
+                    evidence: "http_probe".to_string(),
+                });
                 (res, service.protocol.clone())
             }
             "tcp" => {
                 // For TCP services, we need the host/IP
                 // This would require looking up the device
                 let timeout = 5000;
-                let res = check_tcp(&service.device_id, service.port as u16, timeout)
-                    .await
-                    .unwrap_or_else(|e| HealthCheckResult {
-                        target: format!("{}:{}", service.device_id, service.port),
-                        protocol: "tcp".to_string(),
-                        timestamp: Utc::now(),
-                        success: false,
-                        latency_ms: None,
-                        error: Some(e.to_string()),
-                        observed_at: Utc::now(),
-                        timeout_ms: timeout,
-                        evidence: "tcp_probe".to_string(),
-                    });
+                let res = netwatch::monitoring::tcp::check_tcp_with_ssrf(
+                    ssrf_policy,
+                    &service.device_id,
+                    service.port as u16,
+                    timeout,
+                )
+                .await
+                .unwrap_or_else(|e| HealthCheckResult {
+                    target: format!("{}:{}", service.device_id, service.port),
+                    protocol: "tcp".to_string(),
+                    timestamp: Utc::now(),
+                    success: false,
+                    latency_ms: None,
+                    error: Some(e.to_string()),
+                    observed_at: Utc::now(),
+                    timeout_ms: timeout,
+                    evidence: "tcp_probe".to_string(),
+                });
                 (res, "tcp".to_string())
             }
             "icmp" => {
                 let timeout = 5000;
-                let res =
-                    ping(&service.device_id, timeout)
-                        .await
-                        .unwrap_or_else(|e| HealthCheckResult {
-                            target: service.device_id.clone(),
-                            protocol: "icmp".to_string(),
-                            timestamp: Utc::now(),
-                            success: false,
-                            latency_ms: None,
-                            error: Some(e.to_string()),
-                            observed_at: Utc::now(),
-                            timeout_ms: timeout,
-                            evidence: "icmp".to_string(),
-                        });
+                let res = netwatch::monitoring::icmp::ping_with_ssrf(
+                    ssrf_policy,
+                    &service.device_id,
+                    timeout,
+                )
+                .await
+                .unwrap_or_else(|e| HealthCheckResult {
+                    target: service.device_id.clone(),
+                    protocol: "icmp".to_string(),
+                    timestamp: Utc::now(),
+                    success: false,
+                    latency_ms: None,
+                    error: Some(e.to_string()),
+                    observed_at: Utc::now(),
+                    timeout_ms: timeout,
+                    evidence: "icmp".to_string(),
+                });
                 (res, "icmp".to_string())
             }
             _ => {
@@ -246,7 +265,8 @@ async fn main() -> Result<()> {
     let mut config = if let Some(config_path) = cli.config {
         Config::from_path(&config_path)?
     } else {
-        Config::default()
+        // No YAML is read without --config; the NETWATCH_* overrides still apply.
+        Config::from_env_defaults()
     };
     // NETWATCH_{GRAFANA,PROMETHEUS}_{URL,INTERNAL_URL}; invalid URLs fail startup.
     config
@@ -254,6 +274,10 @@ async fn main() -> Result<()> {
         .apply_env_overrides(|key| std::env::var(key).ok());
     config.observability.validate()?;
     config.auth.validate().map_err(anyhow::Error::msg)?;
+    config
+        .synthetic_checks
+        .validate()
+        .map_err(anyhow::Error::msg)?;
 
     match cli.command {
         Some(NetwatchCommand::Monitor { kind }) => {
@@ -370,7 +394,14 @@ async fn main() -> Result<()> {
         }
         Some(NetwatchCommand::Capacity { kind }) => match kind {
             CapacityKind::Report { format } => {
-                let storage = Storage::connect(&Config::default().storage.path).await?;
+                // Same database as `serve` with this config; never create an empty one.
+                if !std::path::Path::new(&config.storage.path).exists() {
+                    anyhow::bail!(
+                        "database not found at {} (use --config or NETWATCH_STORAGE_PATH)",
+                        config.storage.path
+                    );
+                }
+                let storage = Storage::connect(&config.storage.path).await?;
                 let config = CapacityConfig::default();
                 let mut planner = CapacityPlanner::new(Arc::new(storage), config);
                 let report = planner.analyze_capacity().await?;
@@ -405,6 +436,7 @@ async fn main() -> Result<()> {
                 let options = netwatch::incident_report::ReportOptions {
                     before: chrono::Duration::minutes(before_minutes),
                     after: chrono::Duration::minutes(after_minutes),
+                    labels: netwatch::silences::EntityLabels::from_config(&config),
                 };
                 let report = netwatch::incident_report::build_report(
                     &storage,
@@ -427,7 +459,7 @@ async fn main() -> Result<()> {
     }
 
     // Initialize logging from config
-    init_logging(&config.logging.level);
+    init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
     config.slo.validate()?;
     config.snmp.validate()?;
 
@@ -441,7 +473,9 @@ async fn main() -> Result<()> {
     let topology_store = Arc::new(topology_store);
 
     // Initialize topology builder
-    let topology_builder = TopologyBuilder::new(topology_store.clone());
+    let topology_builder = TopologyBuilder::new(topology_store.clone()).with_services(
+        netwatch::topology_builder::ServiceSpec::from_checks(&config.synthetic_checks.checks),
+    );
 
     // Initialize anomaly detector
     let anomaly_config: AnomalyDetectorConfig = config.anomaly.clone().into();
@@ -502,6 +536,9 @@ async fn main() -> Result<()> {
         .with_silence_store(Arc::new(netwatch::silences::SilenceStore::new(
             storage.pool.clone(),
         )))
+        .with_entity_labels(Arc::new(netwatch::silences::EntityLabels::from_config(
+            &config,
+        )))
         .with_notification_manager(notification_manager.clone());
 
     // Initialize service store
@@ -531,6 +568,12 @@ async fn main() -> Result<()> {
     let check_result_writer_handle = tokio::spawn(async move {
         check_result_writer.run().await;
     });
+
+    // Persist every bus event in events_v2 (history for /api/v1/events and incident reports)
+    let event_recorder_handle = tokio::spawn(netwatch::event_recorder::run(
+        event_bus.subscribe(),
+        check_result_tx.clone(),
+    ));
 
     // Register health check jobs from config
     register_monitoring_jobs(
@@ -580,10 +623,12 @@ async fn main() -> Result<()> {
     };
     scheduler.add_job(job);
 
-    // Register topology discovery job
+    // Register topology discovery job: incremental reconciliation; a snapshot and a
+    // topology_changed event (event history, incident reports) only on change.
     if config.discovery.enabled && config.discovery.interval > 0 {
         let topology_builder = topology_builder.clone();
         let interval = Duration::from_secs(config.discovery.interval);
+        let bus = event_bus.clone();
         let job = netwatch::scheduler::Job {
             name: "topology_discovery".to_string(),
             interval,
@@ -591,12 +636,24 @@ async fn main() -> Result<()> {
                 let builder = topology_builder.clone();
                 Arc::new(move || {
                     let builder = builder.clone();
+                    let bus = bus.clone();
                     Box::pin(async move {
-                        if let Err(e) = builder.build_from_discovery().await {
-                            tracing::error!("Topology discovery failed: {}", e);
-                        }
-                        if let Err(e) = builder.create_snapshot().await {
-                            tracing::error!("Failed to create topology snapshot: {}", e);
+                        match builder.build_from_discovery().await {
+                            Ok(outcome) if outcome.changed() => {
+                                tracing::info!(
+                                    "Topology changed: +{} -{} ~{} nodes, +{} -{} edges",
+                                    outcome.diff.added_nodes.len(),
+                                    outcome.diff.removed_nodes.len(),
+                                    outcome.diff.changed_nodes.len(),
+                                    outcome.diff.added_edges.len(),
+                                    outcome.diff.removed_edges.len()
+                                );
+                                if let Err(e) = bus.emit(outcome.to_event()).await {
+                                    tracing::warn!("Topology change event not published: {}", e);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => tracing::error!("Topology discovery failed: {}", e),
                         }
                         Ok(())
                     })
@@ -608,6 +665,7 @@ async fn main() -> Result<()> {
 
     // Gauges derived from persisted state (incidents, silences, SNMP, latest checks)
     netwatch::state_metrics::init();
+    netwatch::metrics::init_operational_metrics();
     {
         let pool = storage.pool.clone();
         scheduler.add_job(netwatch::scheduler::Job {
@@ -662,10 +720,10 @@ async fn main() -> Result<()> {
 
     // Register SLO burn-rate job
     if config.slo.enabled && !config.slo.objectives.is_empty() {
-        let monitor = Arc::new(tokio::sync::Mutex::new(netwatch::slo::SloMonitor::new(
-            storage.pool.clone(),
-            event_bus.clone(),
-        )));
+        let monitor = Arc::new(tokio::sync::Mutex::new(
+            netwatch::slo::SloMonitor::new(storage.pool.clone(), event_bus.clone())
+                .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
+        ));
         let objectives = Arc::new(config.slo.objectives.clone());
         let job = netwatch::scheduler::Job {
             name: "slo_burn_rate".to_string(),
@@ -710,6 +768,7 @@ async fn main() -> Result<()> {
     if config.synthetic_checks.enabled.unwrap_or(true) {
         let service_store = service_store.clone();
         let event_bus = event_bus.clone();
+        let ssrf_policy = ssrf_policy.clone();
         let interval = Duration::from_secs(config.synthetic_checks.interval.unwrap_or(60));
         let job = netwatch::scheduler::Job {
             name: "service_check".to_string(),
@@ -717,9 +776,12 @@ async fn main() -> Result<()> {
             task: Arc::new(move || {
                 let service_store = service_store.clone();
                 let event_bus = event_bus.clone();
+                let ssrf_policy = ssrf_policy.clone();
                 Box::pin(async move {
                     tracing::info!("Running service checks...");
-                    if let Err(e) = run_service_checks(&service_store, &event_bus).await {
+                    if let Err(e) =
+                        run_service_checks(&service_store, &event_bus, &ssrf_policy).await
+                    {
                         tracing::error!("Service checks failed: {}", e);
                     }
                     Ok(())
@@ -777,24 +839,6 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Set up graceful shutdown
-    let check_result_tx_shutdown = check_result_tx.clone();
-    let bot_shutdown_signal = bot_shutdown.clone();
-    let shutdown_signal = async move {
-        signal::ctrl_c()
-            .await
-            .expect("Failed to install Ctrl+C handler");
-        tracing::info!("Shutdown signal received");
-        // Signal check result writer to shutdown
-        let _ = check_result_tx_shutdown
-            .send(CheckResultMessage::Shutdown)
-            .await;
-        // Cancel Telegram bot
-        bot_shutdown_signal.cancel();
-        // Give scheduler time to finish current jobs
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    };
-
     // Initialize auth state
     let auth_state = Arc::new(AuthState::new(config.auth.clone()));
 
@@ -814,7 +858,8 @@ async fn main() -> Result<()> {
         rate_limiter.clone(),
         config.clone().into(),
     )
-    .with_telegram(notification_manager.telegram_notifier());
+    .with_telegram(notification_manager.telegram_notifier())
+    .with_notifications(Some(notification_manager.clone()));
 
     let app = api_router(app_state).merge(Router::new().route(
         "/metrics",
@@ -844,20 +889,71 @@ async fn main() -> Result<()> {
         result = serve(listener, app.into_make_service()) => {
             result?;
         }
-        _ = shutdown_signal => {
-            tracing::info!("Shutting down gracefully...");
+        _ = shutdown_requested() => {
+            tracing::info!("Shutdown signal received; shutting down gracefully...");
         }
     }
 
-    // Shutdown scheduler
+    // Stop producing new work first, then let the writer drain what is queued.
     scheduler_handle.abort();
+    bot_shutdown.cancel();
+    // Jobs already running get a moment to hand their results to the writer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     incident_engine_handle.abort();
-    // Wait for check result writer to finish
-    let _ = check_result_writer_handle.await;
+    event_recorder_handle.abort();
+    // The writer processes everything sent before Shutdown (FIFO) and exits. Bounded
+    // wait: if SQLite is unavailable the writer keeps retrying and would never finish.
+    let flush = async {
+        let _ = check_result_tx.send(CheckResultMessage::Shutdown).await;
+        let _ = check_result_writer_handle.await;
+    };
+    if tokio::time::timeout(WRITER_FLUSH_TIMEOUT, flush)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "Storage writer did not finish within {} s; queued writes are lost",
+            WRITER_FLUSH_TIMEOUT.as_secs()
+        );
+    }
     // Wait for Telegram bot to finish (with timeout)
     if let Some(handle) = telegram_bot_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
     }
 
     Ok(())
+}
+
+/// Upper bound for flushing queued writes at shutdown (Docker's default stop grace
+/// period is 10 s before SIGKILL).
+const WRITER_FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Resolves on Ctrl+C (SIGINT) or SIGTERM. `docker stop` and systemd send SIGTERM:
+/// without it the process was killed after the grace period without flushing the
+/// writer queue.
+async fn shutdown_requested() {
+    let interrupt = async {
+        if let Err(e) = signal::ctrl_c().await {
+            tracing::error!("Failed to listen for Ctrl+C: {}", e);
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("Failed to listen for SIGTERM: {}", e);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
 }

@@ -8,11 +8,11 @@ Netwatch uses a multi-layered testing approach:
 
 | Layer | Location | Count | Purpose |
 |-------|----------|-------|---------|
-| Unit tests | `src/*_test.rs`, inline `#[cfg(test)]` | ~50 | Module-level logic |
-| Integration tests | `tests/*.rs` | ~146 | API, database, workflows |
-| E2E smoke tests | `scripts/e2e_smoke.sh` | 52 checks | Full system validation |
+| Unit tests | `src/*_test.rs`, inline `#[cfg(test)]` | 105 | Module-level logic |
+| Integration tests | `tests/*.rs` (30 files) | 294 | API, database, workflows |
+| E2E smoke tests | `scripts/e2e_smoke.sh` | 57 checks | Full system validation |
 
-**Total: 348 automated tests (measured 2026-12-22, `cargo test --locked --all-targets --all-features --no-fail-fast`: 348 passed, 0 failed) + 18 web UI tests + 9 Python script tests + 55 E2E checks (52 PASS, 0 FAIL, 3 NOT IMPLEMENTED; 2026-12-22) + `scripts/backup_restore_drill.sh`**
+**Total: 399 automated Rust tests (measured 2026-12-23, `cargo test --locked --all-targets --all-features --no-fail-fast`: 399 passed, 0 failed, 0 ignored; the unit and integration counts above come from the same run) + 18 web UI tests + 9 Python script tests + 57 E2E checks (56 PASS, 0 FAIL, 1 NOT IMPLEMENTED; 2026-12-23) + `scripts/backup_restore_drill.sh` (also against the API with `NETWATCH_BIN`)**
 
 ## Running Tests
 
@@ -50,6 +50,31 @@ leaked, that the Grafana shortcuts point at provisioned dashboard `uid`s and
 that `compose.yaml` enables embedding and the internal URLs. URL validation and
 frame-header parsing are unit tests in `src/observability.rs`. The browser side
 is in `tests/web_ui.test.cjs`.
+
+### Prometheus rules and Alertmanager config
+
+`./scripts/check_observability.sh` runs, with the tools of the images that
+`compose.yaml` pins (Docker needed, containers without network):
+`promtool check config` (Prometheus config and the rule files it loads),
+`promtool test rules prometheus/tests/netwatch_rules_test.yml` (alert unit
+tests: each alert fires with the expected labels and annotations, and not
+before its `for`) and `amtool check-config`. The CI docker job and
+`scripts/check.sh` (step `promtool`) run it.
+
+### Docker Compose stack
+
+`./scripts/compose_smoke.sh` builds `netwatch-smoke:local` (`--no-build` reuses
+it) and starts `--profile full` as an isolated copy: project `nwsmoke`, its own
+network, container names, volumes and ports (18185, 19190, 13100, 19193...;
+`SMOKE_*_PORT` to change), so a stack already running from the checkout is not
+touched. It checks that all six services run and netwatch is healthy, that
+Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
+dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
+to Alertmanager reaches `/api/v1/alerts/webhook`, that SQLite, Prometheus and
+Grafana data survive `stop`/`start`, and that `down -v` + `up` starts clean. It
+always ends with `down -v`. Telegram credentials are emptied for the run.
+Not in CI (it pulls about 1 GB of images); run it after touching `compose.yaml`,
+`prometheus/`, `grafana/` or `alertmanager/`.
 
 ### Telegram and Alertmanager tests
 
@@ -119,6 +144,26 @@ The script exits with:
 - Exit code 130: Interrupted (INT)
 - Exit code 143: Terminated (TERM)
 
+### Load test (manual)
+
+`./scripts/load_test.sh` starts the release binary with 1000 synthetic TCP checks
+every 10 s against a local listener (`scheduler.concurrency: 50`) and, meanwhile,
+16 clients request `/health`, `/api/v1/checks`, `/api/v1/incidents`,
+`/api/v1/silences`, `/api/v1/topology` and `/metrics` without pause for 60 s. It
+prints p50/p95/p99/max per endpoint, errors, peak RSS (`VmHWM`), the check results
+written and the runs the scheduler skipped. It exits 1 unless p99 < 100 ms,
+RSS < 500 MB, no HTTP errors and at least one full round of checks was written
+(`LOAD_*` variables change the sizes and limits). Not in CI: shared runners give
+unreliable timings.
+
+Measured on 2026-12-22 (i7-9750H, 12 threads, WSL2): 160 012 requests (2664/s),
+0 errors, p50 5.0 ms, p95 13.2 ms, **p99 17.5 ms**, max 41.6 ms; **peak RSS
+39.3 MB**; 6254 check results (≈ 6.3 rounds of 1000), 0 skipped runs. The local
+target answers at once: with slow or unreachable targets a round takes about
+`checks × timeout / scheduler.concurrency` (1000 × 2 s / 50 = 40 s, more than a
+10 s interval), and the scheduler skips the ticks of checks still running
+(`netwatch_scheduler_skipped_total`). Size the concurrency for that.
+
 ### Pre-push Validation
 
 ```bash
@@ -184,19 +229,16 @@ Run: `cargo test --tests`
 ### E2E Smoke Tests (`scripts/e2e_smoke.sh`)
 
 Bash script that:
-1. Starts netwatch server on random port
-2. Runs 48 checks against live server
-3. Verifies CLI, HTTP API, and metrics
-4. Cleans up on exit
+1. Starts the release binary on `127.0.0.1:8080` with its own temporary database
+   (it fails if the port is taken)
+2. Checks the CLI commands, the HTTP API (inventory, events, topology, incidents,
+   subnets, gateways, monitor endpoints, error handling) and the Prometheus metrics
+   (counters, histograms, bounded labels)
+3. Cleans up on exit (`E2E_KEEP_LOGS=1` keeps the logs)
 
-**Checks (48 total = 44 PASS + 4 NOT IMPLEMENTED):**
-- CLI: version, help, ping, tcp, discover (5)
-- HTTP: health, interfaces, routes, hosts, monitor/ping, monitor/tcp (success/failure), placeholders (vlans, subnets, gateways, topology - 4 NOT IMPLEMENTED), events, devices, invalid Content-Type (13 total = 9 PASS + 4 NOT IMPLEMENTED)
-- Metrics: before/after checks, cardinality, labels (10)
-- Metrics: ICMP/TCP counters and histograms (10)
-- Metrics: AppMetrics (2)
-- Metrics: Scheduler metrics (2)
-- Metrics: Synthetic check metrics (11)
+Result on 2026-12-22: **57 checks: 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED** (`/api/v1/vlans`,
+which still returns `[]`). `/api/v1/events` is not required to be empty: the first
+discovery records a `topology_changed` event.
 
 ---
 

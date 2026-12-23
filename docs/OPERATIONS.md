@@ -241,8 +241,15 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `netwatch_health_checks_total` | counter | Total checks by protocol | N/A |
 | `netwatch_health_check_failures_total` | counter | Failed checks by protocol | Rate > 0.1 |
 | `netwatch_health_check_latency_seconds` | histogram | Check latency | p95 > 1s |
-| `netwatch_scheduler_jobs_total` | counter | Jobs started by job name | N/A |
-| `netwatch_scheduler_errors_total` | counter | Job errors by job name | Rate > 0 |
+| `netwatch_scheduler_jobs_total` | counter | Jobs started, by job name (see the note below) | N/A |
+| `netwatch_scheduler_errors_total` | counter | Job errors, by job name | Rate > 0 |
+| `netwatch_scheduler_skipped_total` | counter | Ticks skipped because the job's previous run was still going, by job name | N/A |
+| `netwatch_synthetic_checks_total` | counter | Synthetic checks by `protocol` and `result` | N/A |
+| `netwatch_synthetic_check_total_duration_seconds` | histogram | Synthetic check duration by `protocol`; only the total is measured, there are no DNS/TCP/TLS/TTFB phases | N/A |
+
+The scheduler counters label the job name `job`. The scrape also sets `job` (to
+`netwatch`), so Prometheus stores netwatch's label as `exported_job`: group with
+`by (exported_job)`, since `by (job)` yields a single `netwatch` series.
 
 Gauges refreshed every 30 s from the database (fixed enumeration labels only, so cardinality is bounded; no entity, host or target labels):
 
@@ -307,7 +314,14 @@ Default routes:
 - **Warning**: 30s wait, repeat 4h
 - **Info**: 24h repeat
 
-Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`
+Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`. Like every
+`/api/v1/*` path it needs a token when `auth.enabled: true`: put a Netwatch token
+in a file and uncomment `http_config.authorization.credentials_file` in
+`alertmanager/alertmanager.yml`, or (trusted network only) add the path to
+`auth.public_paths`. Otherwise Alertmanager gets `401` and nothing arrives.
+
+Kafka is not scraped: neither the broker nor kafka-ui exposes Prometheus
+metrics; that needs a JMX exporter, which is not part of the stack.
 
 ## Log Analysis
 
@@ -512,11 +526,13 @@ docker run -e NETWATCH_LOG_LEVEL=debug netwatch
 
 `restore.sh` verifies sha256, integrity and row counts *before* touching the destination, refuses to overwrite without `--force`, and keeps the previous database as `<db>.pre-restore-<UTC>`. Stop netwatch before restoring.
 
-`scripts/backup_restore_drill.sh` automates the drill (real schema from `migrations/`, backup under an active writer, restore, tamper rejection, retention); it runs in `scripts/check.sh` and in CI.
+`scripts/backup_restore_drill.sh` automates the drill (real schema from `migrations/`, backup under an active writer, restore, tamper rejection, retention); it runs in `scripts/check.sh` and in CI. With `NETWATCH_BIN=target/release/netwatch` it also runs the binary: netwatch writes check results, a silence is created through the API, the database is backed up hot, deleted and restored, and the API must serve both again. It prints the measured RTO. `check.sh` does this after the release build and CI in the e2e job.
 
-Cron example (daily, 30 kept): `0 3 * * * cd /opt/netwatch && ./scripts/backup.sh --db /data/netwatch.sqlite --out /backup/netwatch --keep 30`
+**RPO and RTO (SQLite).** The RPO is the time between backups: the cron line below runs hourly (RPO ≤ 1 h); a daily `0 3 * * *` gives 24 h. Measured on 2026-12-22 (WSL2) with a 342 MB database of 1 000 001 check results: backup 17.7 s (94 MB archive), restore 9.8 s, netwatch up and serving the data 0.1 s later: **RTO ≈ 10 s**. The restore time grows with the database (sha256, `integrity_check` and row counts read all of it).
 
-**Not covered by the scripts (manual):** Prometheus (snapshot via `POST /api/v1/admin/tsdb/snapshot`, enabled in `compose.yaml`), Grafana (dashboards are versioned in `grafana/`), Kafka. No RPO/RTO has been measured and no full-stack restore (Docker) has been verified.
+Cron example (hourly, 48 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup.sh --db /data/netwatch.sqlite --out /backup/netwatch --keep 48`
+
+**Not covered by the scripts (manual):** Prometheus (snapshot via `POST /api/v1/admin/tsdb/snapshot`, enabled in `compose.yaml`; its RPO/RTO have not been measured), Grafana (dashboards are provisioned from `grafana/`, so a fresh stack has them; anything created by hand in the UI lives in the `grafana-data` volume), Kafka (netwatch does not use it). No full-stack restore (Docker volumes from backups) has been verified.
 
 ### Backup Strategy
 

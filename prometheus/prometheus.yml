@@ -34,6 +34,6 @@ scrape_configs:
     static_configs:
       - targets: ['grafana:3000']
 
-  - job_name: 'kafka'
-    static_configs:
-      - targets: ['kafka:9092', 'kafka-ui:8080']
+  # Kafka exposes no Prometheus endpoint: kafka:9092 is the broker protocol and
+  # kafka-ui:8080/metrics answers 404, so both targets were always down. Scraping
+  # Kafka needs a JMX exporter (not part of this stack).

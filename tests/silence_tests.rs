@@ -6,7 +6,9 @@ use netwatch::config::Config;
 use netwatch::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use netwatch::incidents::{IncidentEngine, IncidentStore};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
-use netwatch::silences::{NewSilence, Recurrence, SilenceError, SilenceStore};
+use netwatch::silences::{
+    EntityLabels, NewSilence, Recurrence, SilenceError, SilenceStore, SilenceTarget,
+};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
 use reqwest::Client;
@@ -30,6 +32,7 @@ fn new_silence(entity_id: Option<&str>, entity_type: Option<&str>, secs: i64) ->
         starts_at: None,
         expires_at: Utc::now() + Duration::seconds(secs),
         recurrence: None,
+        ..Default::default()
     }
 }
 
@@ -90,23 +93,26 @@ async fn store_matching_cancel_and_audit() {
     let now = Utc::now();
 
     assert!(store
-        .find_active_for("device-1", "Device", now)
+        .find_active_for(&SilenceTarget::new("device-1", "Device"), now)
         .await
         .unwrap()
         .is_some());
     assert!(store
-        .find_active_for("device-2", "Device", now)
+        .find_active_for(&SilenceTarget::new("device-2", "Device"), now)
         .await
         .unwrap()
         .is_none());
     assert!(store
-        .find_active_for("api", "Service", now)
+        .find_active_for(&SilenceTarget::new("api", "Service"), now)
         .await
         .unwrap()
         .is_some());
     // After the window the silence no longer applies
     assert!(store
-        .find_active_for("device-1", "Device", now + Duration::seconds(61))
+        .find_active_for(
+            &SilenceTarget::new("device-1", "Device"),
+            now + Duration::seconds(61)
+        )
         .await
         .unwrap()
         .is_none());
@@ -114,7 +120,7 @@ async fn store_matching_cancel_and_audit() {
     let cancelled = store.cancel(&by_id.id, "admin").await.unwrap();
     assert_eq!(cancelled.cancelled_by.as_deref(), Some("admin"));
     assert!(store
-        .find_active_for("device-1", "Device", now)
+        .find_active_for(&SilenceTarget::new("device-1", "Device"), now)
         .await
         .unwrap()
         .is_none());
@@ -239,6 +245,7 @@ fn weekly(days: &[&str], start: &str, minutes: u32) -> Recurrence {
         days: days.iter().map(|d| d.to_string()).collect(),
         start: start.to_string(),
         duration_minutes: minutes,
+        ..Default::default()
     }
 }
 
@@ -298,17 +305,17 @@ async fn recurring_silence_only_applies_inside_its_window() {
     }
     let at = |h, m| chrono::TimeZone::from_utc_datetime(&Utc, &day.and_hms_opt(h, m, 0).unwrap());
     assert!(store
-        .find_active_for("device-1", "Device", at(3, 0))
+        .find_active_for(&SilenceTarget::new("device-1", "Device"), at(3, 0))
         .await
         .unwrap()
         .is_some());
     assert!(store
-        .find_active_for("device-1", "Device", at(12, 0))
+        .find_active_for(&SilenceTarget::new("device-1", "Device"), at(12, 0))
         .await
         .unwrap()
         .is_none());
     assert!(store
-        .find_active_for("device-2", "Device", at(3, 0))
+        .find_active_for(&SilenceTarget::new("device-2", "Device"), at(3, 0))
         .await
         .unwrap()
         .is_none());
@@ -510,6 +517,366 @@ async fn silence_api_lifecycle_and_roles() {
         v["recurrence"]["days"] = json!(["funday"]);
         v
     }] {
+        let resp = client
+            .post(&url)
+            .bearer_auth(OPERATOR)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
+}
+
+fn selector(subnet: Option<&str>, tag: Option<&str>) -> NewSilence {
+    NewSilence {
+        subnet: subnet.map(String::from),
+        tag: tag.map(String::from),
+        ..new_silence(None, None, 600)
+    }
+}
+
+#[tokio::test]
+async fn subnet_and_tag_silences_match_addresses_and_labels() {
+    let dir = tempdir().unwrap();
+    let store = SilenceStore::new(storage(&dir).await.pool.clone());
+
+    // Host bits are cleared and a bare IP becomes /32.
+    let subnet = store
+        .create(selector(Some("10.1.2.3/16"), None))
+        .await
+        .unwrap();
+    assert_eq!(subnet.subnet.as_deref(), Some("10.1.0.0/16"));
+    let single = store
+        .create(selector(Some("192.0.2.7"), None))
+        .await
+        .unwrap();
+    assert_eq!(single.subnet.as_deref(), Some("192.0.2.7/32"));
+    for bad in [
+        selector(Some("10.1.0.0/40"), None),
+        selector(Some("not-a-net"), None),
+        selector(None, Some(&"x".repeat(65))),
+        selector(None, Some("bad\ntag")),
+    ] {
+        assert!(matches!(
+            store.create(bad).await,
+            Err(SilenceError::Invalid(_))
+        ));
+    }
+    // A silence starts when it is created, stored to the millisecond: an instant
+    // taken before the insert can fall before that start.
+    let now = Utc::now();
+
+    // The id gives the address of discovered devices and gateways.
+    for (entity, kind, silenced) in [
+        ("10.1.200.9", "Device", true),
+        ("gateway-10.1.0.1", "Gateway", true),
+        ("10.2.0.1", "Device", false),
+        ("web", "Service", false),
+    ] {
+        let found = store
+            .find_active_for(&SilenceTarget::new(entity, kind), now)
+            .await
+            .unwrap();
+        assert_eq!(found.is_some(), silenced, "{entity}");
+    }
+    // A check target in the subnet (URL, host:port, IP) also matches.
+    for target in ["https://10.1.4.4/health", "10.1.4.4:443", "10.1.4.4"] {
+        let mut web = SilenceTarget::new("web", "Service");
+        web.add_address_of(target);
+        assert!(store.find_active_for(&web, now).await.unwrap().is_some());
+    }
+    let mut named = SilenceTarget::new("web", "Service");
+    named.add_address_of("example.com:443"); // host names are not resolved
+    assert!(store.find_active_for(&named, now).await.unwrap().is_none());
+
+    // Tags come from the configuration (synthetic checks, SNMP targets).
+    store.create(selector(None, Some("Edge"))).await.unwrap();
+    let now = Utc::now(); // the tag silence starts when it is created
+    let mut labels = EntityLabels::default();
+    labels.insert("api", vec![], vec!["edge".to_string()]);
+    labels.insert("db", vec![], vec!["core".to_string()]);
+    let api = labels.target("api", "Service");
+    assert!(store.find_active_for(&api, now).await.unwrap().is_some());
+    let db = labels.target("db", "Service");
+    assert!(store.find_active_for(&db, now).await.unwrap().is_none());
+
+    // Every selector given must match.
+    let both = NewSilence {
+        entity_type: Some("service".to_string()),
+        ..selector(Some("172.16.0.0/12"), Some("core"))
+    };
+    let both = store.create(both).await.unwrap();
+    let mut db_in_net = labels.target("db", "Service");
+    db_in_net.add_address_of("172.16.5.5");
+    assert!(both.matches_target(&db_in_net));
+    let mut db_as_device = labels.target("db", "Device");
+    db_as_device.add_address_of("172.16.5.5");
+    assert!(!both.matches_target(&db_as_device));
+    assert!(!both.matches_target(&labels.target("db", "Service")));
+}
+
+#[test]
+fn entity_labels_come_from_checks_and_snmp_targets() {
+    let config: Config = serde_yaml_ng_or_json(
+        r#"{
+          "synthetic_checks": {"enabled": true, "interval": 30, "checks": [
+            {"id": "web", "name": "web", "check_type": "http", "target": "https://10.9.0.5/health",
+             "enabled": true, "tags": ["edge", "public"]}
+          ]},
+          "snmp": {"enabled": true, "targets": [
+            {"id": "core-sw", "address": "10.8.0.2", "version": "v2c", "community": "x", "tags": ["core"]}
+          ]}
+        }"#,
+    );
+    let labels = EntityLabels::from_config(&config);
+    let web = labels.target("web", "Service");
+    assert_eq!(
+        web.addresses,
+        vec!["10.9.0.5".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(web.tags, vec!["edge", "public"]);
+    let sw = labels.target("core-sw", "Device");
+    assert_eq!(
+        sw.addresses,
+        vec!["10.8.0.2".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(sw.tags, vec!["core"]);
+    assert!(labels.target("other", "Device").tags.is_empty());
+}
+
+/// Config::default() overlaid with a JSON document (JSON is valid YAML).
+fn serde_yaml_ng_or_json(overlay: &str) -> Config {
+    let mut base = serde_json::to_value(Config::default()).unwrap();
+    let overlay: Value = serde_json::from_str(overlay).unwrap();
+    fn merge(base: &mut Value, overlay: Value) {
+        match (base, overlay) {
+            (Value::Object(b), Value::Object(o)) => {
+                for (k, v) in o {
+                    merge(b.entry(k).or_insert(Value::Null), v);
+                }
+            }
+            (b, o) => *b = o,
+        }
+    }
+    merge(&mut base, overlay);
+    serde_json::from_value(base).unwrap()
+}
+
+#[tokio::test]
+async fn a_subnet_silence_holds_back_incidents_of_checks_in_it() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    let bus = Arc::new(EventBus::new());
+    let incidents = Arc::new(IncidentStore::new(st.pool.clone()));
+    let silences = Arc::new(SilenceStore::new(st.pool.clone()));
+    let mut labels = EntityLabels::default();
+    labels.insert("billing", vec![], vec!["finance".to_string()]);
+    let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
+        .with_silence_store(silences.clone())
+        .with_entity_labels(Arc::new(labels));
+    silences
+        .create(selector(Some("10.20.0.0/16"), None))
+        .await
+        .unwrap();
+    silences
+        .create(selector(None, Some("finance")))
+        .await
+        .unwrap();
+
+    let check_event = |entity: &str, target: &str| {
+        let mut e = event(entity, EventType::CheckFailed);
+        e.entity_type = EntityType::Service;
+        e.evidence.check_result = Some(netwatch::events::CheckEvidence {
+            target: target.to_string(),
+            protocol: "tcp".to_string(),
+            success: false,
+            latency_ms: None,
+            error: Some("connection refused".to_string()),
+        });
+        e
+    };
+    engine
+        .process_event(check_event("erp", "10.20.3.4:443"))
+        .await?;
+    engine
+        .process_event(check_event("billing", "198.51.100.1:443"))
+        .await?;
+    assert!(incidents.list_open().await?.is_empty(), "both are silenced");
+
+    engine
+        .process_event(check_event("crm", "10.30.0.1:443"))
+        .await?;
+    let open = incidents.list_open().await?;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].entity_id, "crm");
+    Ok(())
+}
+
+fn utc_at(s: &str) -> chrono::DateTime<Utc> {
+    s.parse().unwrap()
+}
+
+#[test]
+fn monthly_and_nth_weekday_recurrences() {
+    // 1st and 31st of every month at 02:00 UTC for an hour.
+    let by_date = Recurrence {
+        days_of_month: vec![1, 31],
+        start: "02:00".to_string(),
+        duration_minutes: 60,
+        ..Default::default()
+    };
+    assert!(by_date.validate().is_ok());
+    assert!(by_date.is_in_window(utc_at("2027-01-31T02:30:00Z")));
+    assert!(by_date.is_in_window(utc_at("2027-02-01T02:00:00Z")));
+    assert!(!by_date.is_in_window(utc_at("2027-02-02T02:30:00Z")));
+    // February has no 31st: no window on the 28th either.
+    assert!(!by_date.is_in_window(utc_at("2027-02-28T02:30:00Z")));
+
+    // Second Tuesday ("patch Tuesday") and last Sunday of the month.
+    let patch_tuesday = Recurrence {
+        days: vec!["tue".to_string()],
+        weeks_of_month: vec![2],
+        start: "22:00".to_string(),
+        duration_minutes: 180,
+        ..Default::default()
+    };
+    assert!(patch_tuesday.validate().is_ok());
+    assert!(patch_tuesday.is_in_window(utc_at("2027-01-12T23:00:00Z"))); // 2nd Tuesday
+    assert!(patch_tuesday.is_in_window(utc_at("2027-01-13T00:30:00Z"))); // past midnight
+    assert!(!patch_tuesday.is_in_window(utc_at("2027-01-05T23:00:00Z"))); // 1st Tuesday
+    assert!(!patch_tuesday.is_in_window(utc_at("2027-01-19T23:00:00Z"))); // 3rd Tuesday
+    let last_sunday = Recurrence {
+        days: vec!["sun".to_string()],
+        weeks_of_month: vec![-1],
+        start: "03:00".to_string(),
+        duration_minutes: 60,
+        ..Default::default()
+    };
+    assert!(last_sunday.is_in_window(utc_at("2027-01-31T03:10:00Z")));
+    assert!(!last_sunday.is_in_window(utc_at("2027-01-24T03:10:00Z")));
+
+    for bad in [
+        Recurrence {
+            days: vec!["sun".to_string()],
+            days_of_month: vec![1],
+            ..by_date.clone()
+        },
+        Recurrence {
+            days_of_month: vec![0],
+            ..by_date.clone()
+        },
+        Recurrence {
+            days_of_month: vec![32],
+            ..by_date.clone()
+        },
+        Recurrence {
+            weeks_of_month: vec![1],
+            ..by_date.clone()
+        },
+        Recurrence {
+            weeks_of_month: vec![6],
+            ..patch_tuesday.clone()
+        },
+        Recurrence {
+            weeks_of_month: vec![0],
+            ..patch_tuesday.clone()
+        },
+        Recurrence {
+            days_of_month: vec![],
+            ..by_date.clone()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn recurrences_follow_their_time_zone_across_dst() {
+    let sunday_night = Recurrence {
+        days: vec!["sun".to_string()],
+        start: "02:30".to_string(),
+        duration_minutes: 60,
+        timezone: Some("Europe/Madrid".to_string()),
+        ..Default::default()
+    };
+    assert!(sunday_night.validate().is_ok());
+    // Winter (UTC+1): 02:30 local is 01:30 UTC.
+    assert!(sunday_night.is_in_window(utc_at("2027-01-10T01:30:00Z")));
+    assert!(!sunday_night.is_in_window(utc_at("2027-01-10T02:30:00Z")));
+    // Summer (UTC+2): 02:30 local is 00:30 UTC.
+    assert!(sunday_night.is_in_window(utc_at("2027-07-11T00:30:00Z")));
+    assert!(!sunday_night.is_in_window(utc_at("2027-07-11T01:30:00Z")));
+    // 2027-03-28: 02:00 jumps to 03:00, so 02:30 does not exist; the window
+    // starts when the clock resumes (03:00 local = 01:00 UTC).
+    assert!(!sunday_night.is_in_window(utc_at("2027-03-28T00:59:00Z")));
+    assert!(sunday_night.is_in_window(utc_at("2027-03-28T01:00:00Z")));
+    assert!(!sunday_night.is_in_window(utc_at("2027-03-28T02:00:00Z")));
+    // 2027-10-31: 02:30 happens twice; the first one (UTC+2) is used.
+    assert!(sunday_night.is_in_window(utc_at("2027-10-31T00:30:00Z")));
+    assert!(!sunday_night.is_in_window(utc_at("2027-10-31T01:30:00Z")));
+
+    // The weekday is the local one: Sunday 00:30 in Tokyo is Saturday in UTC.
+    let tokyo = Recurrence {
+        days: vec!["sun".to_string()],
+        start: "00:30".to_string(),
+        duration_minutes: 30,
+        timezone: Some("Asia/Tokyo".to_string()),
+        ..Default::default()
+    };
+    assert!(tokyo.is_in_window(utc_at("2027-01-09T15:40:00Z")));
+
+    let unknown = Recurrence {
+        timezone: Some("Mars/Olympus_Mons".to_string()),
+        ..sunday_night.clone()
+    };
+    assert!(unknown.validate().is_err());
+}
+
+#[tokio::test]
+async fn silence_api_accepts_subnet_tag_and_monthly_recurrence() {
+    let (base, _dir, _h) = spawn_api().await;
+    let client = Client::new();
+    let url = format!("{}/api/v1/silences", base);
+    let resp = client
+        .post(&url)
+        .bearer_auth(OPERATOR)
+        .json(
+            &json!({"subnet": "10.4.5.6/24", "tag": "edge", "reason": "rack move",
+                      "duration_minutes": 30}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let created: Value = resp.json().await.unwrap();
+    assert_eq!(created["subnet"], "10.4.5.0/24");
+    assert_eq!(created["tag"], "edge");
+
+    let expires = (Utc::now() + Duration::days(60)).to_rfc3339();
+    let resp = client
+        .post(&url)
+        .bearer_auth(OPERATOR)
+        .json(
+            &json!({"entity_type": "device", "reason": "monthly patching",
+                      "expires_at": expires,
+                      "recurrence": {"days": ["tue"], "weeks_of_month": [2], "start": "22:00",
+                                     "duration_minutes": 120, "timezone": "Europe/Madrid"}}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let created: Value = resp.json().await.unwrap();
+    assert_eq!(created["recurrence"]["timezone"], "Europe/Madrid");
+    assert_eq!(created["recurrence"]["weeks_of_month"], json!([2]));
+
+    for bad in [
+        json!({"subnet": "10.0.0.0/33", "reason": "x", "duration_minutes": 5}),
+        json!({"entity_type": "device", "reason": "x", "expires_at": expires,
+               "recurrence": {"days_of_month": [1], "start": "02:00", "duration_minutes": 60,
+                              "timezone": "Nowhere/City"}}),
+    ] {
         let resp = client
             .post(&url)
             .bearer_auth(OPERATOR)

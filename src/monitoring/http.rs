@@ -7,13 +7,11 @@ use reqwest::Client;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
-/// Phase timing information for synthetic HTTP checks
+/// Timing of a synthetic HTTP check. Only the total is measured: reqwest does not
+/// expose DNS, connect, TLS or time-to-first-byte durations. Until 2026-12-22 those
+/// were reported as fixed fractions of the total, i.e. made-up numbers.
 #[derive(Debug, Clone, Default)]
 pub struct HttpPhaseTimings {
-    pub dns_ms: Option<u128>,
-    pub tcp_ms: Option<u128>,
-    pub tls_ms: Option<u128>,
-    pub ttfb_ms: Option<u128>,
     pub total_ms: u128,
 }
 
@@ -148,7 +146,8 @@ pub async fn check_http_with_phases(
 
     match result {
         Ok(Ok(response)) => {
-            status_code = Some(response.status().as_u16());
+            let code = response.status().as_u16();
+            status_code = Some(code);
             body_text = response.text().await.ok();
 
             let status_ok = expected_status.is_none_or(|expected| status_code == Some(expected));
@@ -161,8 +160,7 @@ pub async fn check_http_with_phases(
             if !status_ok {
                 error = Some(format!(
                     "unexpected status: got {}, expected {:?}",
-                    status_code.unwrap(),
-                    expected_status
+                    code, expected_status
                 ));
             } else if !body_ok {
                 error = Some("expected body content not found".to_string());
@@ -174,29 +172,6 @@ pub async fn check_http_with_phases(
         Err(_) => {
             error = Some("timeout".to_string());
         }
-    }
-
-    // Estimate phase timings based on total time and protocol
-    // In a production system, we'd use a lower-level HTTP client that exposes phase timings
-    if is_https {
-        // HTTPS: DNS -> TCP -> TLS -> TTFB
-        // Rough estimates: DNS 10%, TCP 15%, TLS 35%, TTFB 40%
-        phase_timings.dns_ms = Some((phase_timings.total_ms as f64 * 0.10) as u128);
-        phase_timings.tcp_ms = Some((phase_timings.total_ms as f64 * 0.15) as u128);
-        phase_timings.tls_ms = Some((phase_timings.total_ms as f64 * 0.35) as u128);
-        phase_timings.ttfb_ms = Some(
-            phase_timings.total_ms
-                - phase_timings.dns_ms.unwrap()
-                - phase_timings.tcp_ms.unwrap()
-                - phase_timings.tls_ms.unwrap(),
-        );
-    } else {
-        // HTTP: DNS -> TCP -> TTFB
-        phase_timings.dns_ms = Some((phase_timings.total_ms as f64 * 0.15) as u128);
-        phase_timings.tcp_ms = Some((phase_timings.total_ms as f64 * 0.25) as u128);
-        phase_timings.ttfb_ms = Some(
-            phase_timings.total_ms - phase_timings.dns_ms.unwrap() - phase_timings.tcp_ms.unwrap(),
-        );
     }
 
     let latency_ms = if success {
@@ -367,7 +342,8 @@ pub async fn check_http_with_phases_ssrf(
 
     match result {
         Ok(Ok(response)) => {
-            status_code = Some(response.status().as_u16());
+            let code = response.status().as_u16();
+            status_code = Some(code);
             body_text = response.text().await.ok();
 
             let status_ok = expected_status.is_none_or(|expected| status_code == Some(expected));
@@ -380,8 +356,7 @@ pub async fn check_http_with_phases_ssrf(
             if !status_ok {
                 error = Some(format!(
                     "unexpected status: got {}, expected {:?}",
-                    status_code.unwrap(),
-                    expected_status
+                    code, expected_status
                 ));
             } else if !body_ok {
                 error = Some("expected body content not found".to_string());
@@ -395,25 +370,7 @@ pub async fn check_http_with_phases_ssrf(
         }
     }
 
-    // Estimate phase timings based on total time and protocol
     let is_https = url.starts_with("https");
-    if is_https {
-        phase_timings.dns_ms = Some((phase_timings.total_ms as f64 * 0.10) as u128);
-        phase_timings.tcp_ms = Some((phase_timings.total_ms as f64 * 0.15) as u128);
-        phase_timings.tls_ms = Some((phase_timings.total_ms as f64 * 0.35) as u128);
-        phase_timings.ttfb_ms = Some(
-            phase_timings.total_ms
-                - phase_timings.dns_ms.unwrap()
-                - phase_timings.tcp_ms.unwrap()
-                - phase_timings.tls_ms.unwrap(),
-        );
-    } else {
-        phase_timings.dns_ms = Some((phase_timings.total_ms as f64 * 0.15) as u128);
-        phase_timings.tcp_ms = Some((phase_timings.total_ms as f64 * 0.25) as u128);
-        phase_timings.ttfb_ms = Some(
-            phase_timings.total_ms - phase_timings.dns_ms.unwrap() - phase_timings.tcp_ms.unwrap(),
-        );
-    }
 
     let latency_ms = if success {
         Some(phase_timings.total_ms)

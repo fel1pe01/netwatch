@@ -1,0 +1,187 @@
+# CLAUDE.md — Netwatch
+
+Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL. Un solo binario
+hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
+funciona como CLI: `discover local`, `monitor ping|tcp`, `capacity report` e `incident report`.
+
+Este archivo sustituye a `AGENTS.md` para Claude Code. Si se cargan los dos y no coinciden, manda
+este: los datos de abajo se comprobaron contra el código el 2026-12-22.
+
+## Reglas que no se negocian
+
+- **Ninguna cifra de memoria.** Totales de tests, checks E2E, hashes y listados se miden y se pega la
+  salida literal. Los totales escritos en `docs/` caducan: hay documentos que aún dicen "93 tests" y
+  "42 checks".
+- **No hay nada terminado sin verificar.** Solo se marca "hecho" lo que está conectado, probado y
+  verificado. Lo que no se pudo verificar (Docker, Grafana, Telegram real) se dice explícitamente.
+- **Los cambios ajenos no se tocan.** Si el working tree trae cambios que no son tuyos, no los
+  formatees, no los commitees y no los descartes: dilo en el informe.
+
+## Comandos
+
+Son los mismos que ejecuta la CI (`.github/workflows/ci.yml`). Si cambias uno, cambia también el
+otro y `scripts/check.sh`.
+
+| Qué | Comando |
+|---|---|
+| Formato | `cargo fmt --all -- --check` |
+| Lint | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
+| Tests Rust | `cargo test --locked --all-targets --all-features --no-fail-fast` |
+| Doc tests | `cargo test --locked --doc --all-features` |
+| Release | `cargo build --locked --release` |
+| UI web (Playwright) | `npm run test:web` (la primera vez: `npm ci && npx playwright install --only-shell chromium`) |
+| Scripts Python | `python3 -m unittest discover -s tests -p '*_test.py' -v` |
+| Backup/restore | `./scripts/backup_restore_drill.sh` (el job e2e lo repite con `NETWATCH_BIN=target/release/netwatch`: arranca el binario sobre la base restaurada) |
+| E2E (necesita release) | `./scripts/e2e_smoke.sh` |
+| Validación completa | `./scripts/check.sh` (en WSL sin Docker: `--skip-docker`) |
+
+Para medir el total de tests Rust, ejecuta:
+
+```bash
+cargo test --locked --all-targets --all-features --no-fail-fast 2>&1 \
+  | grep '^test result:' | awk '{p+=$4; f+=$6; i+=$8} END {print "passed="p, "failed="f, "ignored="i}'
+```
+
+Detalles de `scripts/check.sh` (ver `--help`):
+
+- Códigos de salida: `0` apto para push, `1` falló algún paso, `2` no pudo empezar (poco disco u otro
+  `cargo` en marcha) y `3` sin fallos pero incompleto.
+- Con el working tree sucio da `3` salvo con `--allow-dirty`. Los modos `--quick` y `--no-clean` también
+  dan `3`.
+- Avisa si tu `rustc` no coincide con el `RUST_TOOLCHAIN` fijado en la CI.
+
+## Cuándo está terminado
+
+Una tarea de código se cierra cuando pasan fmt, clippy, tests, doc tests y el build release. Según lo
+que toques, añade estas comprobaciones:
+
+| Si tocas… | Ejecuta además |
+|---|---|
+| `web/` | `npm run test:web` (los assets van con `include_str!`, así que hay que recompilar para verlos) |
+| `scripts/*.py` | tests de scripts Python |
+| CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
+| `storage.rs`, `migrations/` o `scripts/backup.sh` y `scripts/restore.sh` | `./scripts/backup_restore_drill.sh` |
+
+Antes de un push, ejecuta `./scripts/check.sh` completo.
+
+## Mapa del código (`src/`)
+
+- **Entrada:** `main.rs` contiene la CLI (clap), el cableado del servidor, el registro de jobs y el
+  drenado al recibir SIGTERM. `config.rs` define la configuración y `lib.rs` hace los re-exports.
+- **API:** `api.rs` tiene el router Axum, todos los `/api/v1/*` y sirve `web/` en `/` y `/ui/*`.
+  Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer`), `rate_limit.rs` y `tls.rs`.
+- **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter`, poda de datos antiguos y
+  `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`.
+- **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
+  TLS; solo se mide la duración total, sin fases). `state_tracker.rs` aplica la histéresis (caído tras N fallos, recuperado
+  tras M éxitos). `service.rs` hace los checks por servicio.
+- **Eventos e incidentes:** `events.rs` (EventBus broadcast) → `event_recorder.rs` (persiste los
+  eventos) → `incidents.rs`, que hace la correlación con `root_cause.rs` y las aristas de topología.
+  `incident_report.rs` genera los informes de incidente.
+- **Alertas y avisos:** `alerts.rs` (6 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
+  `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`
+  (webhook).
+- **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `traffic.rs`,
+  `capacity_interfaces.rs`, `capacity_planning.rs` y `anomaly.rs`.
+- **Red:** `discovery/` (lee `/sys/class/net` y `/proc/net/route`), `topology*.rs` (grafo y exportación
+  a Mermaid, DOT o JSON), `drift.rs` y `ssrf.rs`.
+- **Métricas:** `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs` (gauges calculados a partir
+  de la BD) y `observability.rs` (enlaces de Grafana y Prometheus para la UI).
+- **Endpoint de relleno:** `/api/v1/vlans` devuelve una lista vacía (no hay modelo de VLAN). El E2E lo
+  marca como NOT IMPLEMENTED; no lo documentes como funcionalidad. `/subnets` y `/gateways` sirven
+  datos reales desde el 2026-12-22.
+
+Los tests de integración están en `tests/*.rs`, la UI se prueba con `tests/web_ui.test.cjs` y los
+scripts con `tests/*_test.py`. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador
+externo.
+
+## Reglas de código
+
+- Nada de `unwrap()` ni `expect()` fuera de los tests. La única excepción es el registro estático de
+  métricas con `Lazy`. Usa `thiserror` en la librería y `anyhow` en el binario.
+- Los logs van con `tracing`. `println!` solo se usa para la salida de comandos CLI.
+- La cardinalidad de las métricas está acotada. En las métricas de health check la única etiqueta es
+  `protocol`: nada de IPs, hosts, targets ni ids. Lo vigilan `tests/metrics_cardinality_test.rs` y
+  `tests/observability_assets_tests.rs`; este último comprueba que dashboards y reglas solo usan
+  métricas exportadas.
+- Todo tráfico saliente (HTTP, DNS, TCP, TLS y SNMP) pasa por `SsrfPolicy`.
+- Toda entrada de red, SNMP o configuración se trata como no fiable: valida, limita tamaños y pon
+  timeouts.
+- Las migraciones son append-only: nunca edites una ya aplicada, añade un archivo nuevo en
+  `migrations/`.
+- Toda dependencia nueva se justifica y se comprueba que no sea redundante. `cargo deny` vigila
+  licencias, bans y fuentes, y las excepciones de advisories van en `.cargo/audit.toml` con su
+  justificación.
+- Un cambio de API o de configuración lleva tests y actualiza `docs/API.md`, `docs/CONFIGURATION.md`,
+  `config.example.yaml` y la tabla de estado del `README.md`.
+
+## Configuración y entorno (verificado en el código)
+
+- **Sin `--config` no se lee ningún YAML.** El binario usa `Config::default()` (más los overrides de entorno) y no busca `config.yaml`
+  ni `netwatch.yaml`. Arranca siempre con `./target/release/netwatch --config config.yaml`.
+  `config.yaml` es local y está en `.gitignore`; la plantilla es `config.example.yaml`.
+- **`NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL` y `NETWATCH_LISTEN` se aplican con y sin `--config`**
+  (`Config::apply_env_overrides`; sin `--config`, sobre los valores por defecto). Hasta el 2026-12-22
+  solo se aplicaban con `--config`.
+- `.env` se carga siempre al arrancar (`config::load_env_file`, con dotenvy, buscándolo desde el
+  directorio de trabajo hacia arriba). Si una variable ya está en el entorno del proceso, gana esa.
+- `${VAR}` y `${VAR:-default}` se expanden en todo el texto del YAML, comentarios incluidos: un
+  `"${X}"` comentado y sin valor por defecto hace fallar el arranque si `X` no existe.
+- El bind por defecto es `127.0.0.1:8080`. Dentro del contenedor, `compose.yaml` lo cambia a
+  `0.0.0.0:8080`.
+- Sin autenticación solo quedan los `auth.public_paths` (por defecto `/health` y `/metrics`), que se
+  comparan por prefijo.
+- TLS en la API no está implementado. Con TLS configurado el servidor se niega a arrancar
+  (fail-closed, `main.rs`).
+- Las migraciones van embebidas en el binario: `build.rs` recompila cuando cambia `migrations/`. El
+  binario funciona desde cualquier directorio.
+- Los secretos se pasan solo por entorno o `.env`. Las credenciales de Telegram nunca salen del YAML.
+  Los tokens de API se gestionan con `./scripts/api_token.py` (ver `docs/AUTH.md`).
+
+## Trampas conocidas
+
+- SSRF bloquea por defecto los destinos privados y loopback. Para checks a `10.x`, `192.168.x` o
+  `127.0.0.1` hace falta `allow_loopback: true` o `allowed_cidrs`.
+- ICMP usa el binario `ping` del sistema (paquete `iputils-ping`), sin fallback a raw sockets.
+- El E2E falla si el puerto 8080 está ocupado (por ejemplo, por otro netwatch o por `web_demo.sh`).
+- Hay tests con `sleep` fijo que fallan a veces con la máquina cargada (por ejemplo
+  `discovery_persist_*` e `inventory_empty_db_*`). Repite el test aislado antes de dar por hecha una
+  regresión. `scripts/known-failures.txt` solo etiqueta los fallos; los tests siguen ejecutándose.
+- Para ver Grafana embebido en la UI hace falta `GF_SECURITY_ALLOW_EMBEDDING=true`. Un contenedor
+  creado antes de ese ajuste mantiene `X-Frame-Options: deny` hasta que se recrea.
+- El modo WAL de SQLite genera `netwatch.sqlite-wal` y `-shm`.
+
+## Archivos que no debes tomar como referencia
+
+- **Restos del proyecto antiguo:** `lib.rs` de la raíz (ignorado, no es el crate), `replace.md`,
+  `rustup.sh`, `fix_main.py`, `test_api.sh`, `Dockerfile.backup`, `netwatch.yaml` (plantilla vieja; la
+  vigente es `config.example.yaml`), `test-config.yaml`, `tmp_sqlx/`, `backups/` y los
+  `netwatch.sqlite*` de la raíz.
+- **Documentos históricos con cifras viejas:** `AUDIT_REPORT.md`, `docs/CHANGES_MADE.md`,
+  `docs/audits/`, `docs/checkpoints/` y los recuentos de `docs/DEVELOPMENT.md` y
+  `docs/PROJECT_STRUCTURE.md`.
+- **Documentos vigentes:** `README.md`, `docs/COMMANDS.md`, `docs/CONFIGURATION.md`, `docs/API.md`,
+  `docs/AUTH.md`, `docs/TESTING.md`, `docs/OPERATIONS.md` y `docs/ARCHITECTURE.md`.
+
+## Flujo de trabajo
+
+1. Al empezar una tarea de código, ejecuta `cargo clean`. Repítelo si los resultados de build o tests
+   parecen raros.
+2. Lee antes de editar y comprueba tus suposiciones con `rg`.
+3. Haz cambios pequeños, con un tema lógico por commit. Los mensajes van en inglés y en imperativo, con
+   el formato `tipo(ámbito): asunto` (`feat`, `fix`, `docs`, `test`, `chore`), y el cuerpo explica el
+   porqué.
+4. Cada cambio de comportamiento lleva sus tests, y cada test usa su propia BD en
+   `tempfile::tempdir()`.
+5. Actualiza `docs/`, `README.md` y `AUDIT_FINAL_REPORT.md` cuando cambie el estado real.
+6. Nunca commitees `.env`, `config.yaml` ni `netwatch.sqlite*`.
+
+## Informe de cierre
+
+- Constrúyelo pegando la salida **literal** de `git show --stat HEAD`, de `ls tests/` y del total de
+  tests medido en esta sesión.
+- No menciones archivos, tests ni cifras que no aparezcan en esa salida. Si un archivo o endpoint no
+  existe, dilo.
+- No escribas de memoria hashes, totales ni listados.
+- No des por cerrado un sub-paso con `git status --short` no vacío. Si lo que queda son cambios ajenos,
+  dilo en lugar de commitearlos.

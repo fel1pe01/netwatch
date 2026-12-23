@@ -790,3 +790,87 @@ async fn discovery_persist_writer_actor_channel() {
 //    - Relies on SQLite WAL mode for concurrent access
 //
 // These are documented here for visibility. Tests above verify what IS implemented.
+
+fn interface(name: &str, ipv4: Option<&str>) -> LocalInterface {
+    LocalInterface {
+        name: name.to_string(),
+        oper_state: Some("up".to_string()),
+        ipv4: ipv4.map(str::to_string),
+        ipv6: None,
+        mac: None,
+        mtu: Some(1500),
+        evidence: "local_interface",
+    }
+}
+
+#[tokio::test]
+async fn discovery_persist_keeps_loopback_and_interfaces_without_ipv4() {
+    let (storage, _tempdir) = create_test_storage().await;
+    let discovery_source = Arc::new(MockDiscoverySource {
+        interfaces: vec![
+            // 127.0.0.1 already belongs to the built-in "local" device.
+            interface("lo", Some("127.0.0.1")),
+            interface("eth0", Some("192.168.1.10")),
+            interface("veth1", None),
+            interface("veth2", None),
+        ],
+        routes: vec![],
+        should_fail_interfaces: false,
+        should_fail_routes: false,
+    });
+    let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
+    let writer_handle = tokio::spawn(writer.run());
+    let task = create_discovery_persist_task(storage.clone(), tx.clone(), discovery_source);
+    task().await.unwrap();
+    task().await.unwrap();
+    // The writer handles messages in order: after Shutdown every upsert is done.
+    tx.send(netwatch::storage::CheckResultMessage::Shutdown)
+        .await
+        .unwrap();
+    writer_handle.await.unwrap();
+
+    let interfaces = get_interfaces(
+        &storage.pool,
+        InterfacesFilter {
+            limit: 100,
+            offset: 0,
+            ..Default::default()
+        },
+        900,
+    )
+    .await
+    .unwrap();
+    let by_name = |name: &str| {
+        interfaces
+            .items
+            .iter()
+            .find(|i| i.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name} not persisted: {:?}", interfaces.items))
+    };
+    assert_eq!(interfaces.total, 4, "{:?}", interfaces.items);
+    assert_eq!(by_name("lo").device_id, "local");
+    assert_eq!(by_name("eth0").device_id, "192.168.1.10");
+    for name in ["lo", "eth0", "veth1", "veth2"] {
+        let observed_at = by_name(name).observed_at.clone().unwrap();
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&observed_at).is_ok(),
+            "observed_at of {name} is not a timestamp: {observed_at}"
+        );
+    }
+
+    let ips: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, ip FROM devices WHERE id IN ('veth1', 'veth2') ORDER BY id")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ips,
+        vec![("veth1".to_string(), None), ("veth2".to_string(), None)]
+    );
+    let local_devices: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE ip = '127.0.0.1'")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+    assert_eq!(local_devices, 1);
+}

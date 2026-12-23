@@ -1,30 +1,625 @@
+//! Topology from local discovery and configured services, reconciled incrementally
+//! (Objective 2).
+//!
+//! Every run computes the part of the graph this module owns (local devices,
+//! interfaces, subnets and gateways from discovery; service nodes from the synthetic
+//! checks) with deterministic ids, compares it with what is stored and applies only
+//! the difference: new nodes/edges are added, vanished ones removed, the rest
+//! refreshed. A snapshot and a `topology_changed` event are produced only when the
+//! structure changed. Nodes and edges written by other sources (SNMP) are left alone.
+
 use anyhow::Result;
-use chrono::Utc;
-use std::collections::HashMap;
+use chrono::{DateTime, Duration, Utc};
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
-use crate::discovery::interfaces::discover_interfaces;
-use crate::discovery::routing::discover_routes;
+use crate::config::SyntheticCheck;
+use crate::discovery::interfaces::{discover_interfaces, LocalInterface};
+use crate::discovery::routing::{discover_routes, RouteEntry};
+use crate::events::{EntityType, Event, EventEvidence, EventType, Severity, TopologyDiffEvidence};
 use crate::topology::{
-    NodeState, Provenance, TopologyDiff, TopologyEdge, TopologyGraph, TopologyNode,
-    TopologyNodeType, TopologySnapshot,
+    NodeState, Provenance, TopologyDiff, TopologyEdge, TopologyEdgeType, TopologyGraph,
+    TopologyNode, TopologyNodeType, TopologySnapshot,
 };
 use crate::topology_store::TopologyStore;
-use futures::executor::block_on;
+
+/// Property naming the source that owns a node.
+pub const MANAGED_BY: &str = "managed_by";
+const BY_DISCOVERY: &str = "discovery";
+const BY_CONFIG: &str = "config";
+/// `evidence` values of nodes written by older versions (random ids, duplicated
+/// edges): treated as owned so the first reconciliation cleans them up.
+const LEGACY_EVIDENCE: [&str; 3] = ["local_interface", "routing_table", "health_check"];
+/// Prefix of the deterministic ids of the edges owned here.
+pub const EDGE_PREFIX: &str = "nw:";
+/// Snapshots kept; one is written per structural change.
+pub const SNAPSHOTS_KEPT: u32 = 200;
+
+/// Deterministic edge id: the same relationship always gets the same id.
+pub fn edge_id(edge_type: &TopologyEdgeType, source: &str, target: &str) -> String {
+    format!("{EDGE_PREFIX}{edge_type}:{source}->{target}")
+}
+
+pub fn gateway_node_id(ip: &str) -> String {
+    format!("gateway-{ip}")
+}
+
+/// A configured service (synthetic check) and what it depends on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceSpec {
+    pub id: String,
+    pub label: String,
+    pub protocol: String,
+    pub target: String,
+    pub port: Option<u16>,
+    /// Explicit topology node id (`depends_on` of the check).
+    pub depends_on: Option<String>,
+}
+
+impl ServiceSpec {
+    pub fn from_checks(checks: &[SyntheticCheck]) -> Vec<Self> {
+        checks
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| ServiceSpec {
+                id: c.id.clone(),
+                label: c.name.clone(),
+                protocol: serde_json::to_value(&c.check_type)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                target: c.target.clone(),
+                port: c.port,
+                depends_on: c.depends_on.clone(),
+            })
+            .collect()
+    }
+}
+
+/// The owned part of the graph as discovery and configuration describe it now.
+#[derive(Debug, Clone, Default)]
+pub struct DesiredTopology {
+    pub nodes: Vec<TopologyNode>,
+    pub edges: Vec<TopologyEdge>,
+}
+
+/// Structural changes applied by one reconciliation.
+#[derive(Debug, Clone)]
+pub struct ReconcileOutcome {
+    pub diff: TopologyDiff,
+    /// Snapshot written for this change (`None` when nothing changed).
+    pub snapshot_id: Option<String>,
+}
+
+impl ReconcileOutcome {
+    pub fn changed(&self) -> bool {
+        let d = &self.diff;
+        !(d.added_nodes.is_empty()
+            && d.removed_nodes.is_empty()
+            && d.changed_nodes.is_empty()
+            && d.added_edges.is_empty()
+            && d.removed_edges.is_empty()
+            && d.changed_edges.is_empty())
+    }
+
+    /// `topology_changed` event for the bus (recorded in the event history and
+    /// shown in incident reports as a configuration change).
+    pub fn to_event(&self) -> Event {
+        let ids = |nodes: &[TopologyNode]| nodes.iter().map(|n| n.id.clone()).collect();
+        let edge_ids = |edges: &[TopologyEdge]| edges.iter().map(|e| e.id.clone()).collect();
+        let changed: Vec<String> = self
+            .diff
+            .changed_nodes
+            .iter()
+            .map(|(_, new)| new.id.clone())
+            .collect();
+        let summary = format!(
+            "+{} -{} ~{} nodes, +{} -{} edges",
+            self.diff.added_nodes.len(),
+            self.diff.removed_nodes.len(),
+            self.diff.changed_nodes.len(),
+            self.diff.added_edges.len(),
+            self.diff.removed_edges.len()
+        );
+        Event::new(
+            EventType::TopologyChanged,
+            "local".to_string(),
+            EntityType::System,
+            Severity::Info,
+            "discovery".to_string(),
+            EventEvidence {
+                topology_diff: Some(TopologyDiffEvidence {
+                    added_nodes: ids(&self.diff.added_nodes),
+                    removed_nodes: ids(&self.diff.removed_nodes),
+                    added_edges: edge_ids(&self.diff.added_edges),
+                    removed_edges: edge_ids(&self.diff.removed_edges),
+                }),
+                ..Default::default()
+            },
+        )
+        .with_metadata("changed_nodes".to_string(), serde_json::json!(changed))
+        .with_metadata("summary".to_string(), serde_json::json!(summary))
+        .with_metadata(
+            "snapshot_id".to_string(),
+            serde_json::json!(self.snapshot_id),
+        )
+    }
+}
+
+fn props(pairs: &[(&str, serde_json::Value)], owner: &str) -> HashMap<String, serde_json::Value> {
+    let mut map: HashMap<String, serde_json::Value> = pairs
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    map.insert(MANAGED_BY.to_string(), serde_json::json!(owner));
+    map
+}
+
+fn node(
+    id: String,
+    node_type: TopologyNodeType,
+    label: String,
+    properties: HashMap<String, serde_json::Value>,
+    state: NodeState,
+    now: DateTime<Utc>,
+) -> TopologyNode {
+    TopologyNode {
+        id,
+        node_type,
+        label,
+        properties,
+        state,
+        observed_at: now,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn edge(
+    edge_type: TopologyEdgeType,
+    source: &str,
+    target: &str,
+    provenance: Provenance,
+    confidence: f64,
+    now: DateTime<Utc>,
+) -> TopologyEdge {
+    TopologyEdge {
+        id: edge_id(&edge_type, source, target),
+        source: source.to_string(),
+        target: target.to_string(),
+        edge_type,
+        provenance,
+        confidence,
+        observed_at: now,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// `a.b.c.d/len` of a route mask string as written by the route parser.
+fn route_prefix(route: &RouteEntry) -> Option<(Ipv4Addr, u32)> {
+    let destination: Ipv4Addr = route.destination.parse().ok()?;
+    let prefix = match &route.mask {
+        Some(mask) => mask.rsplit('/').next()?.parse().ok()?,
+        None => 0, // 0.0.0.0/0: default route
+    };
+    Some((destination, prefix))
+}
+
+fn contains(network: Ipv4Addr, prefix: u32, ip: Ipv4Addr) -> bool {
+    if prefix == 0 {
+        return true;
+    }
+    let mask = u32::MAX.checked_shl(32 - prefix.min(32)).unwrap_or(0);
+    u32::from(network) & mask == u32::from(ip) & mask
+}
+
+/// Longest-prefix route for `ip` (what the kernel would use).
+fn route_for(routes: &[RouteEntry], ip: Ipv4Addr) -> Option<&RouteEntry> {
+    routes
+        .iter()
+        .filter_map(|r| route_prefix(r).map(|(net, len)| (r, net, len)))
+        .filter(|(_, net, len)| contains(*net, *len, ip))
+        .max_by_key(|(_, _, len)| *len)
+        .map(|(r, _, _)| r)
+}
+
+fn oper_state(state: Option<&str>) -> NodeState {
+    match state {
+        Some("up") => NodeState::Online,
+        Some("down") => NodeState::Offline,
+        _ => NodeState::Unknown,
+    }
+}
+
+/// Builds the owned part of the graph from discovery and configured services.
+pub fn desired_topology(
+    interfaces: &[LocalInterface],
+    routes: &[RouteEntry],
+    services: &[ServiceSpec],
+    now: DateTime<Utc>,
+) -> DesiredTopology {
+    let mut nodes: Vec<TopologyNode> = Vec::new();
+    let mut edges: Vec<TopologyEdge> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_node = |nodes: &mut Vec<TopologyNode>, n: TopologyNode| {
+        if seen.insert(n.id.clone()) {
+            nodes.push(n);
+        }
+    };
+
+    for iface in interfaces {
+        let device_id = format!("device-{}", iface.name);
+        let iface_id = format!("iface-{}", iface.name);
+        let state = oper_state(iface.oper_state.as_deref());
+        push_node(
+            &mut nodes,
+            node(
+                device_id.clone(),
+                TopologyNodeType::Device,
+                iface.name.clone(),
+                props(
+                    &[
+                        ("mac", serde_json::json!(iface.mac)),
+                        ("mtu", serde_json::json!(iface.mtu)),
+                        ("evidence", serde_json::json!("local_interface")),
+                    ],
+                    BY_DISCOVERY,
+                ),
+                state.clone(),
+                now,
+            ),
+        );
+        push_node(
+            &mut nodes,
+            node(
+                iface_id.clone(),
+                TopologyNodeType::Interface,
+                iface.name.clone(),
+                props(
+                    &[
+                        ("mac", serde_json::json!(iface.mac)),
+                        ("mtu", serde_json::json!(iface.mtu)),
+                        ("ipv4", serde_json::json!(iface.ipv4)),
+                        ("ipv6", serde_json::json!(iface.ipv6)),
+                        ("evidence", serde_json::json!("local_interface")),
+                    ],
+                    BY_DISCOVERY,
+                ),
+                state,
+                now,
+            ),
+        );
+        edges.push(edge(
+            TopologyEdgeType::Contains,
+            &device_id,
+            &iface_id,
+            Provenance::Discovery,
+            1.0,
+            now,
+        ));
+
+        // IPv4 subnet: from the connected route of this interface when there is one
+        // (real prefix), otherwise assumed /24 with lower confidence.
+        if let Some(ip) = iface
+            .ipv4
+            .as_deref()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        {
+            let connected = routes.iter().find_map(|r| {
+                let (net, len) = route_prefix(r)?;
+                (r.gateway.is_none()
+                    && r.interface == iface.name
+                    && len > 0
+                    && contains(net, len, ip))
+                .then_some((net, len))
+            });
+            let (cidr, confidence, evidence) = match connected {
+                Some((net, len)) => (format!("{net}/{len}"), 1.0, "routing_table"),
+                None => {
+                    let o = ip.octets();
+                    (
+                        format!("{}.{}.{}.0/24", o[0], o[1], o[2]),
+                        0.5,
+                        "assumed_prefix",
+                    )
+                }
+            };
+            let subnet_id = format!("subnet-{}", cidr.replace(['.', '/'], "-"));
+            push_node(
+                &mut nodes,
+                node(
+                    subnet_id.clone(),
+                    TopologyNodeType::Subnet,
+                    cidr.clone(),
+                    props(
+                        &[
+                            ("cidr", serde_json::json!(cidr)),
+                            ("evidence", serde_json::json!(evidence)),
+                        ],
+                        BY_DISCOVERY,
+                    ),
+                    NodeState::Online,
+                    now,
+                ),
+            );
+            edges.push(edge(
+                TopologyEdgeType::ConnectedTo,
+                &iface_id,
+                &subnet_id,
+                Provenance::Discovery,
+                confidence,
+                now,
+            ));
+        }
+        if let Some(ip) = iface
+            .ipv6
+            .as_deref()
+            .and_then(|s| s.parse::<Ipv6Addr>().ok())
+        {
+            let s = ip.segments();
+            let cidr = format!("{}/64", Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0));
+            let subnet_id = format!("subnet-{}", cidr.replace([':', '/'], "-"));
+            push_node(
+                &mut nodes,
+                node(
+                    subnet_id.clone(),
+                    TopologyNodeType::Subnet,
+                    cidr.clone(),
+                    props(
+                        &[
+                            ("cidr", serde_json::json!(cidr)),
+                            ("evidence", serde_json::json!("assumed_prefix")),
+                        ],
+                        BY_DISCOVERY,
+                    ),
+                    NodeState::Online,
+                    now,
+                ),
+            );
+            edges.push(edge(
+                TopologyEdgeType::ConnectedTo,
+                &iface_id,
+                &subnet_id,
+                Provenance::Discovery,
+                0.5,
+                now,
+            ));
+        }
+    }
+
+    let known_ifaces: HashSet<&str> = interfaces.iter().map(|i| i.name.as_str()).collect();
+    for route in routes {
+        let (Some(gateway), true) = (
+            &route.gateway,
+            known_ifaces.contains(route.interface.as_str()),
+        ) else {
+            continue;
+        };
+        let is_default = route.destination == "0.0.0.0" && route.mask.is_none();
+        let gateway_id = gateway_node_id(gateway);
+        push_node(
+            &mut nodes,
+            node(
+                gateway_id.clone(),
+                TopologyNodeType::Gateway,
+                gateway.clone(),
+                props(
+                    &[
+                        ("ip", serde_json::json!(gateway)),
+                        ("interface", serde_json::json!(route.interface)),
+                        ("evidence", serde_json::json!("routing_table")),
+                    ],
+                    BY_DISCOVERY,
+                ),
+                NodeState::Unknown,
+                now,
+            ),
+        );
+        let iface_id = format!("iface-{}", route.interface);
+        edges.push(edge(
+            TopologyEdgeType::RoutesThrough,
+            &iface_id,
+            &gateway_id,
+            Provenance::RoutingTable,
+            0.95,
+            now,
+        ));
+        if is_default {
+            // The default gateway serves the device of the interface it is reached by.
+            edges.push(edge(
+                TopologyEdgeType::GatewayOf,
+                &gateway_id,
+                &format!("device-{}", route.interface),
+                Provenance::RoutingTable,
+                0.95,
+                now,
+            ));
+        }
+    }
+
+    for service in services {
+        push_node(
+            &mut nodes,
+            node(
+                service.id.clone(),
+                TopologyNodeType::Service,
+                service.label.clone(),
+                props(
+                    &[
+                        ("protocol", serde_json::json!(service.protocol)),
+                        ("target", serde_json::json!(service.target)),
+                        ("port", serde_json::json!(service.port)),
+                        ("evidence", serde_json::json!("synthetic_check")),
+                    ],
+                    BY_CONFIG,
+                ),
+                NodeState::Unknown,
+                now,
+            ),
+        );
+        // Explicit dependency, or the gateway the routing table sends an IP target to.
+        // Host names are not resolved here: no edge without evidence.
+        let dependency = match &service.depends_on {
+            Some(id) => Some((id.clone(), Provenance::Manual, 1.0)),
+            None => service
+                .target
+                .parse::<Ipv4Addr>()
+                .ok()
+                .and_then(|ip| route_for(routes, ip))
+                .and_then(|r| r.gateway.as_deref())
+                .map(|gw| (gateway_node_id(gw), Provenance::RoutingTable, 0.9)),
+        };
+        if let Some((upstream, provenance, confidence)) = dependency {
+            if upstream != service.id {
+                edges.push(edge(
+                    TopologyEdgeType::DependsOn,
+                    &service.id,
+                    &upstream,
+                    provenance,
+                    confidence,
+                    now,
+                ));
+            }
+        }
+    }
+
+    DesiredTopology { nodes, edges }
+}
+
+/// Visual states: gateways and services from their latest check; anything that
+/// depends on an offline gateway/upstream is `degraded` (not `offline`): the
+/// problem is upstream.
+pub fn apply_states(desired: &mut DesiredTopology, latest_checks: &HashMap<String, bool>) {
+    for n in desired.nodes.iter_mut() {
+        if matches!(
+            n.node_type,
+            TopologyNodeType::Gateway | TopologyNodeType::Service
+        ) {
+            n.state = match latest_checks.get(&n.id) {
+                Some(true) => NodeState::Online,
+                Some(false) => NodeState::Offline,
+                None => NodeState::Unknown,
+            };
+        }
+    }
+    let offline: HashSet<String> = desired
+        .nodes
+        .iter()
+        .filter(|n| n.state == NodeState::Offline)
+        .map(|n| n.id.clone())
+        .collect();
+    let degraded: HashSet<String> = desired
+        .edges
+        .iter()
+        .filter_map(|e| match e.edge_type {
+            TopologyEdgeType::GatewayOf if offline.contains(&e.source) => Some(e.target.clone()),
+            TopologyEdgeType::DependsOn if offline.contains(&e.target) => Some(e.source.clone()),
+            _ => None,
+        })
+        .collect();
+    for n in desired.nodes.iter_mut() {
+        if degraded.contains(&n.id) {
+            n.state = NodeState::Degraded;
+        }
+    }
+}
+
+fn owned_node(n: &TopologyNode) -> bool {
+    match n.properties.get(MANAGED_BY).and_then(|v| v.as_str()) {
+        Some(owner) => owner == BY_DISCOVERY || owner == BY_CONFIG,
+        None => n
+            .properties
+            .get("evidence")
+            .and_then(|v| v.as_str())
+            .is_some_and(|e| LEGACY_EVIDENCE.contains(&e)),
+    }
+}
+
+fn owned_edge(e: &TopologyEdge) -> bool {
+    e.id.starts_with(EDGE_PREFIX)
+        || matches!(
+            e.provenance,
+            Provenance::Discovery | Provenance::RoutingTable
+        )
+}
+
+/// Structure only: state and timestamps change without being a topology change.
+fn same_node(a: &TopologyNode, b: &TopologyNode) -> bool {
+    a.node_type == b.node_type && a.label == b.label && a.properties == b.properties
+}
+
+fn same_edge(a: &TopologyEdge, b: &TopologyEdge) -> bool {
+    a.source == b.source
+        && a.target == b.target
+        && a.edge_type == b.edge_type
+        && a.provenance == b.provenance
+        && (a.confidence - b.confidence).abs() < f64::EPSILON
+}
+
+/// Structural diff between the stored owned part and the desired one.
+pub fn structural_diff(
+    stored_nodes: &[TopologyNode],
+    stored_edges: &[TopologyEdge],
+    desired: &DesiredTopology,
+) -> TopologyDiff {
+    let stored_n: HashMap<&str, &TopologyNode> =
+        stored_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let stored_e: HashMap<&str, &TopologyEdge> =
+        stored_edges.iter().map(|e| (e.id.as_str(), e)).collect();
+    let desired_n: HashSet<&str> = desired.nodes.iter().map(|n| n.id.as_str()).collect();
+    let desired_e: HashSet<&str> = desired.edges.iter().map(|e| e.id.as_str()).collect();
+    let mut diff = TopologyDiff {
+        added_nodes: Vec::new(),
+        removed_nodes: Vec::new(),
+        added_edges: Vec::new(),
+        removed_edges: Vec::new(),
+        changed_nodes: Vec::new(),
+        changed_edges: Vec::new(),
+    };
+    for n in &desired.nodes {
+        match stored_n.get(n.id.as_str()) {
+            None => diff.added_nodes.push(n.clone()),
+            Some(old) if !same_node(old, n) => diff.changed_nodes.push(((*old).clone(), n.clone())),
+            Some(_) => {}
+        }
+    }
+    for n in stored_nodes {
+        if !desired_n.contains(n.id.as_str()) {
+            diff.removed_nodes.push(n.clone());
+        }
+    }
+    for e in &desired.edges {
+        match stored_e.get(e.id.as_str()) {
+            None => diff.added_edges.push(e.clone()),
+            Some(old) if !same_edge(old, e) => diff.changed_edges.push(((*old).clone(), e.clone())),
+            Some(_) => {}
+        }
+    }
+    for e in stored_edges {
+        if !desired_e.contains(e.id.as_str()) {
+            diff.removed_edges.push(e.clone());
+        }
+    }
+    diff
+}
 
 pub struct TopologyBuilder {
     store: Arc<TopologyStore>,
-    graph: Arc<Mutex<TopologyGraph>>,
+    services: Arc<Vec<ServiceSpec>>,
+    /// One reconciliation at a time.
+    running: Arc<Mutex<()>>,
 }
 
 impl Clone for TopologyBuilder {
     fn clone(&self) -> Self {
         Self {
             store: Arc::clone(&self.store),
-            graph: Arc::clone(&self.graph),
+            services: Arc::clone(&self.services),
+            running: Arc::clone(&self.running),
         }
     }
 }
@@ -33,584 +628,218 @@ impl TopologyBuilder {
     pub fn new(store: Arc<TopologyStore>) -> Self {
         Self {
             store,
-            graph: Arc::new(Mutex::new(TopologyGraph::new())),
+            services: Arc::new(Vec::new()),
+            running: Arc::new(Mutex::new(())),
         }
     }
 
-    /// Helper to lock graph for sync methods
-    fn graph_lock(&self) -> tokio::sync::MutexGuard<'_, TopologyGraph> {
-        block_on(self.graph.lock())
+    /// Service nodes (and their dependencies) to keep in the graph.
+    pub fn with_services(mut self, services: Vec<ServiceSpec>) -> Self {
+        self.services = Arc::new(services);
+        self
     }
 
-    pub async fn build_from_discovery(&self) -> Result<TopologySnapshot> {
-        // Load existing graph from storage
-        self.load_from_storage().await?;
-
-        // Discover local interfaces
+    /// Discovers the local interfaces and routes and reconciles the graph.
+    pub async fn build_from_discovery(&self) -> Result<ReconcileOutcome> {
         let interfaces = discover_interfaces().await?;
         let routes = discover_routes().await?;
-
-        // Build topology from discovered data
-        self.process_interfaces(&interfaces).await?;
-        self.process_routes(&routes).await?;
-
-        // Persist all changes
-        self.persist_all().await?;
-
-        // Create and return snapshot
-        let snapshot = self.graph_lock().to_snapshot();
-        Ok(snapshot)
+        self.reconcile(&interfaces, &routes).await
     }
 
-    pub async fn build_from_snmp(&self, snmp_data: &[SnmpDeviceData]) -> Result<TopologySnapshot> {
-        // Load existing graph from storage
-        self.load_from_storage().await?;
-
-        // Process SNMP data
-        self.process_snmp_devices(snmp_data).await?;
-
-        // Persist all changes
-        self.persist_all().await?;
-
-        let snapshot = self.graph_lock().to_snapshot();
-        Ok(snapshot)
-    }
-
-    async fn load_from_storage(&self) -> Result<()> {
-        let nodes = self.store.list_nodes().await?;
-        let edges = self.store.list_edges().await?;
-
-        let mut graph = self.graph_lock();
-        for node in nodes {
-            graph.add_node(node);
-        }
-        for edge in edges {
-            graph.add_edge(edge)?;
-        }
-        Ok(())
-    }
-
-    async fn process_interfaces(
+    /// Reconciles the stored graph with the given discovery data (see module docs).
+    pub async fn reconcile(
         &self,
-        interfaces: &[crate::discovery::interfaces::LocalInterface],
-    ) -> Result<()> {
-        for iface in interfaces {
-            // Create or update device node for this interface
-            let device_id = format!("device-{}", iface.name);
-            let device_node = TopologyNode {
-                id: device_id.clone(),
-                node_type: TopologyNodeType::Device,
-                label: iface.name.clone(),
-                properties: {
-                    let mut props = HashMap::new();
-                    if let Some(mac) = &iface.mac {
-                        props.insert("mac".to_string(), serde_json::Value::String(mac.clone()));
-                    }
-                    if let Some(mtu) = iface.mtu {
-                        props.insert("mtu".to_string(), serde_json::Value::Number(mtu.into()));
-                    }
-                    props.insert(
-                        "evidence".to_string(),
-                        serde_json::Value::String("local_interface".to_string()),
-                    );
-                    props
-                },
-                state: match iface.oper_state.as_deref() {
-                    Some("up") => NodeState::Online,
-                    Some("down") => NodeState::Offline,
-                    Some("unknown") => NodeState::Unknown,
-                    _ => NodeState::Unknown,
-                },
-                observed_at: Utc::now(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            };
+        interfaces: &[LocalInterface],
+        routes: &[RouteEntry],
+    ) -> Result<ReconcileOutcome> {
+        let _running = self.running.lock().await;
+        let now = Utc::now();
+        let mut desired = desired_topology(interfaces, routes, &self.services, now);
+        apply_states(&mut desired, &self.latest_checks(now).await?);
 
-            // Create interface node
-            let iface_id = format!("iface-{}", iface.name);
-            let mut props = HashMap::new();
-            if let Some(mac) = &iface.mac {
-                props.insert("mac".to_string(), serde_json::Value::String(mac.clone()));
-            }
-            if let Some(mtu) = iface.mtu {
-                props.insert("mtu".to_string(), serde_json::Value::Number(mtu.into()));
-            }
-            if let Some(ipv4) = &iface.ipv4 {
-                props.insert("ipv4".to_string(), serde_json::Value::String(ipv4.clone()));
-            }
-            if let Some(ipv6) = &iface.ipv6 {
-                props.insert("ipv6".to_string(), serde_json::Value::String(ipv6.clone()));
-            }
-            props.insert(
-                "evidence".to_string(),
-                serde_json::Value::String("local_interface".to_string()),
-            );
+        let all_nodes = self.store.list_nodes().await?;
+        let all_edges = self.store.list_edges().await?;
+        let (stored_nodes, foreign_nodes): (Vec<_>, Vec<_>) =
+            all_nodes.into_iter().partition(owned_node);
+        let stored_edges: Vec<TopologyEdge> = all_edges.into_iter().filter(owned_edge).collect();
 
-            let iface_node = TopologyNode {
-                id: iface_id.clone(),
-                node_type: TopologyNodeType::Interface,
-                label: iface.name.clone(),
-                properties: props,
-                state: match iface.oper_state.as_deref() {
-                    Some("up") => NodeState::Online,
-                    Some("down") => NodeState::Offline,
-                    Some("unknown") => NodeState::Unknown,
-                    _ => NodeState::Unknown,
-                },
-                observed_at: Utc::now(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            };
-
-            // Add nodes to graph
-            {
-                let mut graph = self.graph_lock();
-                graph.add_node(device_node);
-                graph.add_node(iface_node);
-
-                // Add contains edge: device contains interface
-                let contains_edge = TopologyEdge {
-                    id: Uuid::new_v4().to_string(),
-                    source: device_id,
-                    target: iface_id.clone(),
-                    edge_type: crate::topology::TopologyEdgeType::Contains,
-                    provenance: Provenance::Discovery,
-                    confidence: 1.0,
-                    observed_at: Utc::now(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                };
-                graph.add_edge(contains_edge)?;
+        // Edges need both ends (foreign keys): an explicit depends_on may point at a
+        // node another source owns (an SNMP device) or at nothing at all.
+        let existing: HashSet<String> = desired
+            .nodes
+            .iter()
+            .map(|n| n.id.clone())
+            .chain(foreign_nodes.iter().map(|n| n.id.clone()))
+            .collect();
+        desired.edges.retain(|e| {
+            let ok = existing.contains(&e.source) && existing.contains(&e.target);
+            if !ok {
+                tracing::warn!(
+                    "Topology edge {} skipped: {} or {} is not a known node",
+                    e.id,
+                    e.source,
+                    e.target
+                );
             }
+            ok
+        });
 
-            // Process IPs - create subnet nodes
-            self.process_interface_ips(&iface_id, iface).await?;
+        let diff = structural_diff(&stored_nodes, &stored_edges, &desired);
+        let created: HashMap<&str, DateTime<Utc>> = stored_nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.created_at))
+            .collect();
+        let edge_created: HashMap<&str, DateTime<Utc>> = stored_edges
+            .iter()
+            .map(|e| (e.id.as_str(), e.created_at))
+            .collect();
+
+        for e in &diff.removed_edges {
+            self.store.delete_edge(&e.id).await?;
         }
-        Ok(())
+        for n in &diff.removed_nodes {
+            self.store.delete_node(&n.id).await?;
+        }
+        for n in &mut desired.nodes {
+            if let Some(at) = created.get(n.id.as_str()) {
+                n.created_at = *at;
+            }
+            self.store.upsert_node(n).await?;
+        }
+        for e in &mut desired.edges {
+            if let Some(at) = edge_created.get(e.id.as_str()) {
+                e.created_at = *at;
+            }
+            self.store.upsert_edge(e).await?;
+        }
+
+        let mut outcome = ReconcileOutcome {
+            diff,
+            snapshot_id: None,
+        };
+        if outcome.changed() {
+            let snapshot = self.graph().await?.to_snapshot();
+            self.store.create_snapshot(&snapshot).await?;
+            self.store.prune_snapshots(SNAPSHOTS_KEPT).await?;
+            outcome.snapshot_id = Some(snapshot.id);
+        }
+        Ok(outcome)
     }
 
-    async fn process_interface_ips(
-        &self,
-        iface_id: &str,
-        iface: &crate::discovery::interfaces::LocalInterface,
-    ) -> Result<()> {
-        // Process IPv4
-        if let Some(ipv4_str) = &iface.ipv4 {
-            if let Ok(ip) = ipv4_str.parse::<Ipv4Addr>() {
-                // Create subnet node (assuming /24 for now)
-                let ip_str = ip.to_string();
-                let subnet_str = format!("{}/24", &ip_str[..ip_str.rfind('.').unwrap_or(0) + 1]);
-                let subnet_id = format!("subnet-{}", subnet_str.replace(['.', '/'], "-"));
-
-                let subnet_node = TopologyNode {
-                    id: subnet_id.clone(),
-                    node_type: TopologyNodeType::Subnet,
-                    label: subnet_str.clone(),
-                    properties: {
-                        let mut props = HashMap::new();
-                        props.insert("cidr".to_string(), serde_json::Value::String(subnet_str));
-                        props.insert(
-                            "evidence".to_string(),
-                            serde_json::Value::String("local_interface".to_string()),
-                        );
-                        props
-                    },
-                    state: NodeState::Online,
-                    observed_at: Utc::now(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                };
-
-                {
-                    let mut graph = self.graph_lock();
-                    graph.add_node(subnet_node);
-
-                    // Add edge: interface connected to subnet
-                    let edge = TopologyEdge {
-                        id: Uuid::new_v4().to_string(),
-                        source: iface_id.to_string(),
-                        target: subnet_id,
-                        edge_type: crate::topology::TopologyEdgeType::ConnectedTo,
-                        provenance: Provenance::Discovery,
-                        confidence: 0.9,
-                        observed_at: Utc::now(),
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
-                    graph.add_edge(edge)?;
-                }
-            }
-        }
-
-        // Process IPv6
-        if let Some(ipv6_str) = &iface.ipv6 {
-            if let Ok(_ip) = ipv6_str.parse::<Ipv6Addr>() {
-                // Create subnet node for IPv6 (assuming /64)
-                let subnet_str =
-                    format!("{}/64", &ipv6_str[..ipv6_str.rfind(':').unwrap_or(0) + 1]);
-                let subnet_id = format!("subnet-{}", subnet_str.replace([':', '/'], "-"));
-
-                let subnet_node = TopologyNode {
-                    id: subnet_id.clone(),
-                    node_type: TopologyNodeType::Subnet,
-                    label: subnet_str.clone(),
-                    properties: {
-                        let mut props = HashMap::new();
-                        props.insert("cidr".to_string(), serde_json::Value::String(subnet_str));
-                        props.insert(
-                            "evidence".to_string(),
-                            serde_json::Value::String("local_interface".to_string()),
-                        );
-                        props
-                    },
-                    state: NodeState::Online,
-                    observed_at: Utc::now(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                };
-
-                {
-                    let mut graph = self.graph_lock();
-                    graph.add_node(subnet_node);
-
-                    // Add edge: interface connected to subnet
-                    let edge = TopologyEdge {
-                        id: Uuid::new_v4().to_string(),
-                        source: iface_id.to_string(),
-                        target: subnet_id,
-                        edge_type: crate::topology::TopologyEdgeType::ConnectedTo,
-                        provenance: Provenance::Discovery,
-                        confidence: 0.9,
-                        observed_at: Utc::now(),
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
-                    graph.add_edge(edge)?;
-                }
-            }
-        }
-        Ok(())
+    /// Latest result (up/down) of every entity checked in the last hour.
+    async fn latest_checks(&self, now: DateTime<Utc>) -> Result<HashMap<String, bool>> {
+        let since = (now - Duration::hours(1)).to_rfc3339();
+        let rows: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT c.entity_id, c.success FROM check_results c JOIN \
+             (SELECT entity_id, MAX(observed_at) AS last FROM check_results \
+              WHERE observed_at >= ? GROUP BY entity_id) l \
+             ON c.entity_id = l.entity_id AND c.observed_at = l.last",
+        )
+        .bind(since)
+        .fetch_all(self.store.pool())
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
-    async fn process_routes(&self, routes: &[crate::discovery::routing::RouteEntry]) -> Result<()> {
-        for route in routes {
-            // Skip default route for now
-            if route.destination == "0.0.0.0" || route.destination == "::" {
-                continue;
-            }
-
-            // Find gateway node if exists
-            if let Some(gateway_ip) = &route.gateway {
-                let gateway_id = format!("gateway-{}", gateway_ip);
-
-                // Create or update gateway node
-                let gateway_node = crate::topology::TopologyNode {
-                    id: gateway_id.clone(),
-                    node_type: crate::topology::TopologyNodeType::Gateway,
-                    label: gateway_ip.clone(),
-                    properties: {
-                        let mut props = std::collections::HashMap::new();
-                        props.insert(
-                            "ip".to_string(),
-                            serde_json::Value::String(gateway_ip.clone()),
-                        );
-                        props.insert(
-                            "evidence".to_string(),
-                            serde_json::Value::String("routing_table".to_string()),
-                        );
-                        props
-                    },
-                    state: crate::topology::NodeState::Online,
-                    observed_at: Utc::now(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                };
-
-                {
-                    let mut graph = self.graph_lock();
-                    graph.add_node(gateway_node);
-
-                    // Find interface node
-                    let iface_id = format!("iface-{}", route.interface);
-
-                    // Add edge: interface routes through gateway
-                    let edge = crate::topology::TopologyEdge {
-                        id: Uuid::new_v4().to_string(),
-                        source: iface_id,
-                        target: gateway_id,
-                        edge_type: crate::topology::TopologyEdgeType::RoutesThrough,
-                        provenance: Provenance::RoutingTable,
-                        confidence: 0.95,
-                        observed_at: Utc::now(),
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
-                    graph.add_edge(edge)?;
-                }
-            }
+    /// The persisted graph (all sources).
+    pub async fn graph(&self) -> Result<TopologyGraph> {
+        let mut graph = TopologyGraph::new();
+        for n in self.store.list_nodes().await? {
+            graph.add_node(n);
         }
-        Ok(())
+        for e in self.store.list_edges().await? {
+            graph.add_edge(e)?;
+        }
+        Ok(graph)
     }
 
-    async fn process_snmp_devices(&self, snmp_data: &[SnmpDeviceData]) -> Result<()> {
+    pub async fn snapshot(&self) -> Result<TopologySnapshot> {
+        Ok(self.graph().await?.to_snapshot())
+    }
+
+    pub async fn export_mermaid(&self) -> Result<String> {
+        Ok(self.graph().await?.to_mermaid())
+    }
+
+    pub async fn export_dot(&self) -> Result<String> {
+        Ok(self.graph().await?.to_dot())
+    }
+
+    pub async fn export_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(&self.snapshot().await?)?)
+    }
+
+    /// Adds SNMP devices and their interfaces (deterministic ids, provenance `snmp`).
+    pub async fn build_from_snmp(&self, snmp_data: &[SnmpDeviceData]) -> Result<()> {
+        let _running = self.running.lock().await;
+        let now = Utc::now();
         for device in snmp_data {
             let device_id = format!("device-{}", device.address);
-
-            let device_node = crate::topology::TopologyNode {
-                id: device_id.clone(),
-                node_type: crate::topology::TopologyNodeType::Device,
-                label: device
+            let device_node = node(
+                device_id.clone(),
+                TopologyNodeType::Device,
+                device
                     .sys_name
                     .clone()
                     .unwrap_or_else(|| device.address.to_string()),
-                properties: {
-                    let mut props = HashMap::new();
-                    props.insert(
-                        "sys_descr".to_string(),
-                        serde_json::Value::String(device.sys_descr.clone()),
-                    );
-                    props.insert(
-                        "sys_object_id".to_string(),
-                        serde_json::Value::String(device.sys_object_id.clone()),
-                    );
-                    props.insert(
-                        "sys_up_time".to_string(),
-                        serde_json::Value::Number(device.sys_up_time.into()),
-                    );
-                    if let Some(name) = &device.sys_name {
-                        props.insert(
-                            "sys_name".to_string(),
-                            serde_json::Value::String(name.clone()),
-                        );
-                    }
-                    if let Some(location) = &device.sys_location {
-                        props.insert(
-                            "sys_location".to_string(),
-                            serde_json::Value::String(location.clone()),
-                        );
-                    }
-                    props.insert(
-                        "evidence".to_string(),
-                        serde_json::Value::String("snmp".to_string()),
-                    );
-                    props
-                },
-                state: crate::topology::NodeState::Online,
-                observed_at: Utc::now(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            };
-
-            {
-                let mut graph = self.graph_lock();
-                graph.add_node(device_node);
-
-                // Add interfaces from SNMP
-                for iface in &device.interfaces {
-                    let iface_id = format!("iface-{}-{}", device.address, iface.if_index);
-
-                    let iface_node = crate::topology::TopologyNode {
-                        id: iface_id.clone(),
-                        node_type: crate::topology::TopologyNodeType::Interface,
-                        label: iface
-                            .if_name
-                            .clone()
-                            .unwrap_or_else(|| format!("if{}", iface.if_index)),
-                        properties: {
-                            let mut props = HashMap::new();
-                            props.insert(
-                                "if_descr".to_string(),
-                                serde_json::Value::String(iface.if_descr.clone()),
-                            );
-                            props.insert(
-                                "if_type".to_string(),
-                                serde_json::Value::Number(iface.if_type.into()),
-                            );
-                            props.insert(
-                                "if_mtu".to_string(),
-                                serde_json::Value::Number(iface.if_mtu.into()),
-                            );
-                            props.insert(
-                                "if_speed".to_string(),
-                                serde_json::Value::Number(iface.if_speed.into()),
-                            );
-                            props.insert(
-                                "if_admin_status".to_string(),
-                                serde_json::Value::Number(iface.if_admin_status.into()),
-                            );
-                            props.insert(
-                                "if_oper_status".to_string(),
-                                serde_json::Value::Number(iface.if_oper_status.into()),
-                            );
-                            props.insert(
-                                "if_high_speed".to_string(),
-                                iface
-                                    .if_high_speed
-                                    .map(|v| serde_json::Value::Number(v.into()))
-                                    .unwrap_or(serde_json::Value::Null),
-                            );
-                            props.insert(
-                                "evidence".to_string(),
-                                serde_json::Value::String("snmp".to_string()),
-                            );
-                            props
-                        },
-                        state: match iface.if_oper_status {
-                            1 => NodeState::Online,   // up
-                            2 => NodeState::Offline,  // down
-                            3 => NodeState::Degraded, // testing
-                            _ => NodeState::Unknown,
-                        },
-                        observed_at: Utc::now(),
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
-                    graph.add_node(iface_node);
-
-                    // Add contains edge: device contains interface
-                    let contains_edge = crate::topology::TopologyEdge {
-                        id: Uuid::new_v4().to_string(),
-                        source: device_id.clone(),
-                        target: iface_id.clone(),
-                        edge_type: crate::topology::TopologyEdgeType::Contains,
-                        provenance: Provenance::Snmp,
-                        confidence: 1.0,
-                        observed_at: Utc::now(),
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
-                    graph.add_edge(contains_edge)?;
-                }
+                props(
+                    &[
+                        ("sys_descr", serde_json::json!(device.sys_descr)),
+                        ("sys_object_id", serde_json::json!(device.sys_object_id)),
+                        ("sys_up_time", serde_json::json!(device.sys_up_time)),
+                        ("sys_name", serde_json::json!(device.sys_name)),
+                        ("sys_location", serde_json::json!(device.sys_location)),
+                        ("evidence", serde_json::json!("snmp")),
+                    ],
+                    "snmp",
+                ),
+                NodeState::Online,
+                now,
+            );
+            self.store.upsert_node(&device_node).await?;
+            for iface in &device.interfaces {
+                let iface_id = format!("iface-{}-{}", device.address, iface.if_index);
+                let iface_node = node(
+                    iface_id.clone(),
+                    TopologyNodeType::Interface,
+                    iface
+                        .if_name
+                        .clone()
+                        .unwrap_or_else(|| format!("if{}", iface.if_index)),
+                    props(
+                        &[
+                            ("if_descr", serde_json::json!(iface.if_descr)),
+                            ("if_type", serde_json::json!(iface.if_type)),
+                            ("if_mtu", serde_json::json!(iface.if_mtu)),
+                            ("if_speed", serde_json::json!(iface.if_speed)),
+                            ("if_high_speed", serde_json::json!(iface.if_high_speed)),
+                            ("if_admin_status", serde_json::json!(iface.if_admin_status)),
+                            ("if_oper_status", serde_json::json!(iface.if_oper_status)),
+                            ("evidence", serde_json::json!("snmp")),
+                        ],
+                        "snmp",
+                    ),
+                    match iface.if_oper_status {
+                        1 => NodeState::Online,
+                        2 => NodeState::Offline,
+                        3 => NodeState::Degraded,
+                        _ => NodeState::Unknown,
+                    },
+                    now,
+                );
+                self.store.upsert_node(&iface_node).await?;
+                self.store
+                    .upsert_edge(&edge(
+                        TopologyEdgeType::Contains,
+                        &device_id,
+                        &iface_id,
+                        Provenance::Snmp,
+                        1.0,
+                        now,
+                    ))
+                    .await?;
             }
         }
-        Ok(())
-    }
-
-    async fn persist_all(&self) -> Result<()> {
-        // Persist nodes
-        {
-            let graph = self.graph_lock();
-            for node in graph.nodes() {
-                self.store.upsert_node(node).await?;
-            }
-
-            // Persist edges
-            for edge in graph.edges() {
-                self.store.upsert_edge(edge).await?;
-            }
-        }
-        Ok(())
-    }
-
-    // Create and persist a snapshot
-    pub async fn create_snapshot(&self) -> Result<TopologySnapshot> {
-        let snapshot = self.graph_lock().to_snapshot();
-        self.store.create_snapshot(&snapshot).await?;
-        Ok(snapshot)
-    }
-
-    // Compare with another snapshot
-    pub async fn diff_with_latest(&self) -> Result<TopologyDiff> {
-        if let Some(latest_snapshot) = self.store.get_latest_snapshot().await? {
-            // Reconstruct graph from snapshot
-            let mut other_graph = TopologyGraph::new();
-            for node in &latest_snapshot.nodes {
-                other_graph.add_node(node.clone());
-            }
-            for edge in &latest_snapshot.edges {
-                other_graph.add_edge(edge.clone())?;
-            }
-
-            let diff = self.graph_lock().diff(&other_graph);
-            Ok(diff)
-        } else {
-            // No previous snapshot
-            let diff = crate::topology::TopologyDiff {
-                added_nodes: self.graph_lock().nodes().into_iter().cloned().collect(),
-                removed_nodes: Vec::new(),
-                added_edges: self.graph_lock().edges().into_iter().cloned().collect(),
-                removed_edges: Vec::new(),
-                changed_nodes: Vec::new(),
-                changed_edges: Vec::new(),
-            };
-            Ok(diff)
-        }
-    }
-
-    // Export to Mermaid
-    pub fn export_mermaid(&self) -> String {
-        self.graph_lock().to_mermaid()
-    }
-
-    // Export to Graphviz DOT
-    pub fn export_dot(&self) -> String {
-        self.graph_lock().to_dot()
-    }
-
-    // Export to JSON
-    pub fn export_json(&self) -> Result<String> {
-        let snapshot = self.graph_lock().to_snapshot();
-        Ok(serde_json::to_string_pretty(&snapshot)?)
-    }
-
-    /// Add or update a service node and its dependency on a device/gateway
-    /// This creates a service node and a DependsOn edge from service to the entity it depends on
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_service_dependency(
-        &mut self,
-        service_id: &str,
-        service_label: &str,
-        service_type: &str,
-        depends_on_id: &str,
-        state: NodeState,
-        protocol: &str,
-        port: Option<u16>,
-    ) -> Result<()> {
-        // Create or update service node
-        let mut props = HashMap::new();
-        props.insert(
-            "service_type".to_string(),
-            serde_json::Value::String(service_type.to_string()),
-        );
-        props.insert(
-            "protocol".to_string(),
-            serde_json::Value::String(protocol.to_string()),
-        );
-        if let Some(port) = port {
-            props.insert("port".to_string(), serde_json::Value::Number(port.into()));
-        }
-        props.insert(
-            "evidence".to_string(),
-            serde_json::Value::String("health_check".to_string()),
-        );
-
-        let service_node = TopologyNode {
-            id: service_id.to_string(),
-            node_type: TopologyNodeType::Service,
-            label: service_label.to_string(),
-            properties: props,
-            state,
-            observed_at: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        self.graph_lock().add_node(service_node);
-
-        // Add DependsOn edge: service -> depends_on_id (device/gateway)
-        let edge = TopologyEdge {
-            id: Uuid::new_v4().to_string(),
-            source: service_id.to_string(),
-            target: depends_on_id.to_string(),
-            edge_type: crate::topology::TopologyEdgeType::DependsOn,
-            provenance: Provenance::Discovery,
-            confidence: 0.9,
-            observed_at: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-        self.graph_lock().add_edge(edge)?;
-
         Ok(())
     }
 }
@@ -647,7 +876,7 @@ pub struct SnmpInterfaceData {
 impl Default for SnmpDeviceData {
     fn default() -> Self {
         Self {
-            address: "0.0.0.0".parse().unwrap(),
+            address: std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             sys_descr: String::new(),
             sys_object_id: String::new(),
             sys_up_time: 0,

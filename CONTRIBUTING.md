@@ -10,8 +10,9 @@ cp .env.example .env && cp config.example.yaml config.yaml
 cargo build --locked --release
 ```
 
-Run the binary from the repository root (migrations are read from `./migrations`). All commands are
-in [docs/COMMANDS.md](docs/COMMANDS.md).
+Run the binary from the repository root: `storage.path` in `config.example.yaml` is relative to the
+working directory. Migrations are embedded in the binary. All commands are in
+[docs/COMMANDS.md](docs/COMMANDS.md).
 
 ## Before you push
 

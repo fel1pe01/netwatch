@@ -19,12 +19,13 @@ env:
 jobs:
   verify:
     name: Verify (fmt, clippy, tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"   # igual que RUST_TOOLCHAIN en ci.yml
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: |
@@ -37,7 +38,7 @@ jobs:
   image:
     name: Build, push, sign
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -88,10 +89,12 @@ jobs:
   release:
     name: GitHub release
     needs: image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - run: |
           sudo apt-get update

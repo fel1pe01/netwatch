@@ -1649,7 +1649,7 @@
       "datasource": "Prometheus",
       "description": "",
       "id": 29,
-      "title": "Synthetic check total duration p95 by target",
+      "title": "Synthetic check total duration p95 by protocol",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -1715,8 +1715,8 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_total_duration_seconds_bucket[5m])) by (le, target))",
-          "legendFormat": "{{target}}",
+          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_total_duration_seconds_bucket[5m])) by (le, protocol))",
+          "legendFormat": "{{protocol}}",
           "refId": "A"
         }
       ]
@@ -1725,7 +1725,7 @@
       "datasource": "Prometheus",
       "description": "",
       "id": 30,
-      "title": "Synthetic phases p95 (DNS / TCP / TLS / TTFB)",
+      "title": "Synthetic check total duration p50 / p95 / p99",
       "type": "timeseries",
       "gridPos": {
         "h": 8,
@@ -1791,24 +1791,19 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_dns_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "dns",
+          "expr": "histogram_quantile(0.5, sum(rate(netwatch_synthetic_check_total_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_tcp_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "tcp",
+          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_total_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95",
           "refId": "B"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_tls_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "tls",
+          "expr": "histogram_quantile(0.99, sum(rate(netwatch_synthetic_check_total_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p99",
           "refId": "C"
-        },
-        {
-          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_ttfb_duration_seconds_bucket[5m])) by (le))",
-          "legendFormat": "ttfb",
-          "refId": "D"
         }
       ]
     },
@@ -1882,8 +1877,8 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "sum(rate(netwatch_scheduler_jobs_total[5m])) by (job)",
-          "legendFormat": "{{job}}",
+          "expr": "sum(rate(netwatch_scheduler_jobs_total[5m])) by (exported_job)",
+          "legendFormat": "{{exported_job}}",
           "refId": "A"
         }
       ]
@@ -1958,8 +1953,8 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "sum(rate(netwatch_scheduler_errors_total[5m])) by (job)",
-          "legendFormat": "{{job}}",
+          "expr": "sum(rate(netwatch_scheduler_errors_total[5m])) by (exported_job)",
+          "legendFormat": "{{exported_job}}",
           "refId": "A"
         }
       ]

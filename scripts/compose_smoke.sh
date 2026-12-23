@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Smoke test of the Docker Compose stack (Objective 4) on an isolated copy:
+# its own project name, network, container names, ports, volumes and image tag,
+# so a stack already running from this directory is never touched.
+#
+#   ./scripts/compose_smoke.sh            # builds netwatch-smoke:local first
+#   ./scripts/compose_smoke.sh --no-build # reuses netwatch-smoke:local
+#
+# Checks: every service of --profile full running and netwatch healthy;
+# Prometheus scrapes netwatch and loads the rules; Grafana provisions the
+# dashboards and queries Prometheus; an alert posted to Alertmanager reaches
+# /api/v1/alerts/webhook; data (SQLite, Prometheus, Grafana) survives
+# stop/start; `down -v` + `up` starts from a clean slate. Always torn down
+# (down -v) on exit. Telegram is not involved: its credentials are emptied.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PROJECT=nwsmoke
+IMAGE=netwatch-smoke:local
+BUILD=1
+[ "${1:-}" = "--no-build" ] && BUILD=0
+
+WORK=$(mktemp -d)
+FAILS=0
+pass() { echo "  ok   $*"; }
+fail() { echo "  FAIL $*"; FAILS=$((FAILS + 1)); }
+
+export COMPOSE_PROJECT_NAME=$PROJECT
+export NETWATCH_PORT=${SMOKE_NETWATCH_PORT:-18185} PROMETHEUS_PORT=${SMOKE_PROMETHEUS_PORT:-19190}
+export GRAFANA_PORT=${SMOKE_GRAFANA_PORT:-13100} ALERTMANAGER_PORT=${SMOKE_ALERTMANAGER_PORT:-19193}
+export KAFKA_PORT=${SMOKE_KAFKA_PORT:-19192} KAFKA_UI_PORT=${SMOKE_KAFKA_UI_PORT:-18181}
+# Never let a real bot token from .env reach the smoke stack
+export TELEGRAM_BOT_TOKEN= TELEGRAM_CHAT_ID=
+export NETWATCH_CONFIG_FILE=$WORK/netwatch.yaml
+
+cat >"$WORK/override.yaml" <<EOF
+services:
+  netwatch: {image: $IMAGE, build: !reset null, container_name: !reset null}
+  prometheus: {container_name: !reset null}
+  grafana: {container_name: !reset null}
+  alertmanager: {container_name: !reset null}
+  kafka: {container_name: !reset null}
+  kafka-ui: {container_name: !reset null}
+networks:
+  default: {name: ${PROJECT}-network}
+EOF
+compose() { docker compose -f compose.yaml -f "$WORK/override.yaml" --profile full "$@"; }
+cleanup() {
+  compose down -v >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# Test config: the example plus a random admin token and the webhook as a public
+# path (one of the two documented ways to let Alertmanager in).
+TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+python3 - "$TOKEN" "$NETWATCH_CONFIG_FILE" <<'PY'
+import pathlib, sys
+token, out = sys.argv[1], sys.argv[2]
+s = pathlib.Path("config.example.yaml").read_text()
+s = s.replace("  tokens: {}\n", f'  tokens:\n    "{token}":\n      username: "smoke"\n'
+              '      role: "administrator"\n      permissions: ["Read", "Write", "Configure", "Admin"]\n', 1)
+s = s.replace('    - "/metrics"\n', '    - "/metrics"\n    - "/api/v1/alerts/webhook"\n', 1)
+pathlib.Path(out).write_text(s)
+PY
+
+j() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+api() { curl -sf -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$NETWATCH_PORT$1"; }
+# prom QUERY [EVAL_TIME]
+prom() {
+  curl -sf --get "http://127.0.0.1:$PROMETHEUS_PORT/api/v1/query" --data-urlencode "query=$1" \
+    ${2:+--data-urlencode "time=$2"}
+}
+graf() { curl -sf -u admin:admin "http://127.0.0.1:$GRAFANA_PORT$1"; }
+
+wait_healthy() {
+  local s=""
+  for _ in $(seq 1 90); do
+    s=$(docker inspect -f '{{.State.Health.Status}}' "${PROJECT}-netwatch-1" 2>/dev/null || true)
+    [ "$s" = healthy ] && return 0
+    sleep 2
+  done
+  return 1
+}
+wait_grafana() {
+  for _ in $(seq 1 60); do
+    [ "$(graf /api/search 2>/dev/null | j 'len([x for x in d if x["type"] == "dash-db"])' 2>/dev/null || echo 0)" -gt 0 ] && return 0
+    sleep 2
+  done
+  return 1
+}
+wait_scraped() {
+  for _ in $(seq 1 30); do
+    [ "$(prom 'up{job="netwatch"}' | j 'd["data"]["result"][0]["value"][1] if d["data"]["result"] else 0' 2>/dev/null)" = 1 ] && return 0
+    sleep 2
+  done
+  return 1
+}
+
+if [ "$BUILD" -eq 1 ]; then
+  echo "== docker build -t $IMAGE"
+  docker build -q -t "$IMAGE" . >/dev/null
+fi
+
+echo "== up (project $PROJECT, netwatch on :$NETWATCH_PORT)"
+compose up -d >/dev/null 2>&1
+wait_healthy && pass "netwatch healthy" || fail "netwatch not healthy"
+running=$(compose ps --format '{{.State}}' | grep -c running || true)
+[ "$running" -eq 6 ] && pass "6/6 services running" || fail "$running/6 services running"
+
+wait_scraped && pass "Prometheus scrapes netwatch" || fail "netwatch target not up"
+rules=$(curl -sf "http://127.0.0.1:$PROMETHEUS_PORT/api/v1/rules" | j 'sum(len(g["rules"]) for g in d["data"]["groups"])' || echo 0)
+[ "$rules" -gt 0 ] && pass "Prometheus loaded $rules rules" || fail "no rules loaded"
+wait_grafana || true
+expected=$(find grafana/dashboards -name '*.json' | wc -l)
+for _ in $(seq 1 30); do
+  dashboards=$(graf /api/search | j 'len([x for x in d if x["type"] == "dash-db"])' || echo 0)
+  [ "$dashboards" -ge "$expected" ] && break
+  sleep 2
+done
+[ "$dashboards" -eq "$expected" ] && pass "Grafana provisioned $dashboards/$expected dashboards" \
+  || fail "Grafana provisioned $dashboards/$expected dashboards"
+uid=$(graf /api/datasources | j 'd[0]["uid"]' || echo none)
+up=$(graf "/api/datasources/proxy/uid/$uid/api/v1/query?query=up%7Bjob%3D%22netwatch%22%7D" | j 'd["data"]["result"][0]["value"][1]' || echo 0)
+[ "$up" = 1 ] && pass "Grafana queries Prometheus" || fail "Grafana datasource query"
+
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -sf -X POST "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"NetwatchSmoke\",\"severity\":\"critical\",\"instance\":\"smoke\"},\"startsAt\":\"$now\"}]" >/dev/null
+got=0
+for _ in $(seq 1 30); do
+  got=$(api /api/v1/alerts/received | j 'sum(1 for n in d["items"] for a in n["payload"]["alerts"] if a["labels"].get("alertname") == "NetwatchSmoke")' || echo 0)
+  [ "$got" -ge 1 ] && break
+  sleep 2
+done
+[ "$got" -ge 1 ] && pass "Alertmanager delivered to /api/v1/alerts/webhook" || fail "alert not received by netwatch"
+
+sid=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"entity_type":"device","reason":"compose smoke","duration_minutes":120}' \
+  "http://127.0.0.1:$NETWATCH_PORT/api/v1/silences" | j 'd["id"]' || echo none)
+# Samples of the hour before EVAL_TIME: evaluated before the stop, it only counts
+# history, which a restart must not lose.
+samples() { prom 'count_over_time(up{job="netwatch"}[1h])' "${1:-}" | j 'int(d["data"]["result"][0]["value"][1]) if d["data"]["result"] else 0' || echo 0; }
+for _ in $(seq 1 30); do
+  mark=$(date +%s)
+  first=$(samples "$mark")
+  [ "$first" -ge 3 ] && break
+  sleep 2
+done
+curl -sf -u admin:admin -X POST -H 'Content-Type: application/json' -d '{"title":"smoke-marker"}' \
+  "http://127.0.0.1:$GRAFANA_PORT/api/folders" >/dev/null
+
+echo "== stop / start"
+compose stop >/dev/null 2>&1
+compose start >/dev/null 2>&1
+wait_healthy || fail "netwatch not healthy after restart"
+wait_scraped || fail "netwatch not scraped after restart"
+wait_grafana || true
+api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep -q True \
+  && pass "SQLite data kept" || fail "silence lost after restart"
+after=$(samples "$mark")
+[ "$first" -ge 3 ] && [ "$after" -ge "$first" ] && pass "Prometheus data kept ($first -> $after samples)" \
+  || fail "Prometheus history lost ($first -> $after samples)"
+graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep -q True \
+  && pass "Grafana data kept" || fail "Grafana folder lost"
+
+echo "== down -v / up"
+compose down -v >/dev/null 2>&1
+left=$(docker volume ls -q | grep -c "^${PROJECT}_" || true)
+[ "$left" -eq 0 ] && pass "down -v removed the volumes" || fail "$left volumes left"
+compose up -d >/dev/null 2>&1
+wait_healthy || fail "netwatch not healthy after down -v"
+[ "$(api /api/v1/silences | j 'd["total"]' || echo -1)" -eq 0 ] && pass "clean slate after up" || fail "old silences after down -v"
+
+echo
+if [ "$FAILS" -eq 0 ]; then echo "compose smoke: all checks passed"; else echo "compose smoke: $FAILS check(s) failed"; fi
+exit $(( FAILS > 0 ))

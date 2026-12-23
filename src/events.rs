@@ -223,13 +223,47 @@ impl EventType {
     }
 }
 
+/// Default number of events buffered per subscriber.
+pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 1000;
+
+/// Events a subscriber lost because it fell behind the broadcast buffer. Label:
+/// the subscriber name (a fixed set chosen in code, so cardinality stays bounded).
+pub static EVENTS_DROPPED_TOTAL: once_cell::sync::Lazy<prometheus::IntCounterVec> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter_vec!(
+            "netwatch_eventbus_dropped_events_total",
+            "Events lost by a subscriber that lagged behind the event bus buffer",
+            &["subscriber"]
+        )
+        .expect("failed to create counter")
+    });
+
+/// Records events lost by a lagging subscriber (`RecvError::Lagged`). The broadcast
+/// channel cannot apply backpressure to its sender, so loss is made visible instead
+/// of silent: a warning, the counter above and the `NetwatchEventsDropped` alert.
+pub fn record_lagged(subscriber: &'static str, missed: u64) {
+    EVENTS_DROPPED_TOTAL
+        .with_label_values(&[subscriber])
+        .inc_by(missed);
+    tracing::warn!(
+        "{} lagged behind the event bus; {} events dropped",
+        subscriber,
+        missed
+    );
+}
+
 pub struct EventBus {
     sender: Sender<Event>,
 }
 
 impl EventBus {
     pub fn new() -> Self {
-        let (sender, _receiver) = channel(1000);
+        Self::with_capacity(DEFAULT_EVENT_BUS_CAPACITY)
+    }
+
+    /// Bus that buffers `capacity` events per subscriber (minimum 1).
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (sender, _receiver) = channel(capacity.max(1));
         Self { sender }
     }
 

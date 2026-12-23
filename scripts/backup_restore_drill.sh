@@ -4,12 +4,29 @@
 # Crea una base con el esquema real (migrations/*.sql) y datos, la respalda mientras
 # hay un escritor activo, restaura en otra ruta y comprueba: filas idénticas, rechazo
 # de archivos manipulados, negativa a sobrescribir sin --force y retención (--keep).
-# No necesita el binario de netwatch ni Docker; sí python3 y sha256sum.
+# No necesita Docker; sí python3 y sha256sum.
+#
+# Con NETWATCH_BIN (p. ej. NETWATCH_BIN=target/release/netwatch) hace además el
+# simulacro con el binario real: netwatch genera datos (resultados de un check TCP y
+# un silencio creado por la API), se respalda en caliente, se borra la base, se
+# restaura y la API debe servir esos datos. Mide el RTO (de empezar la restauración a
+# la primera respuesta de la API con los datos). Necesita curl.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+SERVER_PID=""
+LISTENER_PID=""
+cleanup() {
+  for pid in "$SERVER_PID" "$LISTENER_PID"; do
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "ok: $*"; }
@@ -87,5 +104,138 @@ done
 count="$(ls -1 "$TMP"/out/netwatch-*.tar.gz | wc -l)"
 [ "$count" = "2" ] || fail "retención: esperados 2 backups, hay $count"
 ok "retención --keep 2"
+
+# --- Con el binario: la API sirve los datos restaurados -------------------------
+if [ -z "${NETWATCH_BIN:-}" ]; then
+  echo "omitido: simulacro con la API (NETWATCH_BIN=target/release/netwatch para hacerlo)"
+  echo "Simulacro de backup/restore: OK"
+  exit 0
+fi
+[ -x "$NETWATCH_BIN" ] || fail "NETWATCH_BIN no es un ejecutable: $NETWATCH_BIN"
+command -v curl >/dev/null || fail "falta curl"
+BIN="$(realpath "$NETWATCH_BIN")"
+TOKEN="drill-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+API_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+API="http://127.0.0.1:$API_PORT"
+
+# Destino del check TCP: acepta y cierra conexiones hasta que se le mata.
+python3 - "$TMP/listener.port" <<'LISTENER' &
+import socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(64)
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+while True:
+    s.accept()[0].close()
+LISTENER
+LISTENER_PID=$!
+for _ in $(seq 50); do [ -s "$TMP/listener.port" ] && break; sleep 0.1; done
+[ -s "$TMP/listener.port" ] || fail "no arrancó el destino TCP"
+
+cat > "$TMP/api.yaml" <<CONFIG
+agent: {name: "drill", listen: "127.0.0.1:$API_PORT"}
+storage: {path: "$TMP/api.sqlite"}
+metrics: {enabled: true}
+api: {enabled: true}
+logging: {level: "warn"}
+discovery: {enabled: false, interval: 300}
+health: {interval: 15}
+snmp: {enabled: false, interval: 60}
+scheduler: {concurrency: 4}
+capacity: {enabled: false, interval: 3600}
+anomaly:
+  enabled: false
+  interval: 300
+  min_samples: 10
+  lookback_window_seconds: 3600
+  sensitivity: 1.0
+  min_z_score: 3.0
+  enable_spike_detection: true
+  enable_drift_detection: true
+  enable_pattern_break_detection: false
+  anomaly_cooldown_seconds: 300
+  min_absolute_change: 10.0
+alert: {enabled: false, interval: 60, rules: []}
+synthetic_checks:
+  enabled: true
+  interval: 1
+  checks:
+    - {id: "drill-tcp", name: "Drill TCP", check_type: "tcp", target: "127.0.0.1",
+       port: $(cat "$TMP/listener.port"), timeout_ms: 1000, enabled: true}
+telegram: {enabled: false, bot_token: "", chat_id: "", parse_mode: "HTML",
+           timeout_seconds: 10, max_retries: 3, retry_backoff_seconds: 5}
+telegram_bot: {commands_enabled: false, polling_timeout_seconds: 30, per_user_rate_limit: 20,
+               per_chat_rate_limit: 20, max_rows: 50, command_timeout_seconds: 5,
+               max_concurrent_commands: 3}
+auth:
+  enabled: true
+  tokens:
+    "$TOKEN": {username: "drill", role: "administrator", permissions: ["Read", "Write", "Configure", "Admin"]}
+  public_paths: ["/health"]
+  token_header: "Authorization"
+tls: {enabled: false}
+ssrf: {enabled: true, allow_loopback: true, allow_private_ips: false}
+rate_limit: {enabled: false}
+CONFIG
+
+# Arranca desde $TMP (sin el .env del repositorio) y sin variables que pisen el YAML.
+start_server() {
+  ( cd "$TMP" && exec env -u NETWATCH_STORAGE_PATH -u NETWATCH_LISTEN -u NETWATCH_LOG_LEVEL \
+      -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u TELEGRAM_ALLOWED_USER_IDS \
+      "$BIN" --config "$TMP/api.yaml" ) >>"$TMP/server.log" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 200); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      cat "$TMP/server.log" >&2
+      fail "netwatch terminó al arrancar"
+    fi
+    curl -fsS --max-time 2 "$API/health" >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  cat "$TMP/server.log" >&2
+  fail "netwatch no respondió en 20 s"
+}
+stop_server() {
+  kill -TERM "$SERVER_PID"
+  wait "$SERVER_PID" || true
+  SERVER_PID=""
+}
+api() { curl -fsS --max-time 5 -H "Authorization: Bearer $TOKEN" "$@"; }
+check_ids() {
+  api "$API/api/v1/checks?limit=500" \
+    | python3 -c 'import json,sys; print("\n".join(sorted(str(i["id"]) for i in json.load(sys.stdin)["items"])))'
+}
+
+start_server
+for _ in $(seq 100); do
+  [ "$(check_ids | wc -l)" -ge 3 ] && break
+  sleep 0.2
+done
+[ "$(check_ids | wc -l)" -ge 3 ] || fail "netwatch no registró resultados del check TCP"
+SILENCE="$(api -X POST -H 'Content-Type: application/json' \
+  -d '{"entity_id":"drill-tcp","reason":"backup drill","duration_minutes":60}' \
+  "$API/api/v1/silences" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+check_ids > "$TMP/before.ids"
+ok "netwatch en marcha con datos: $(wc -l < "$TMP/before.ids") resultados de check y el silencio $SILENCE"
+
+# Backup en caliente (netwatch sigue escribiendo), parada y pérdida de la base.
+API_ARCHIVE="$("$ROOT/scripts/backup.sh" --db "$TMP/api.sqlite" --out "$TMP/api-out")"
+stop_server
+rm -f "$TMP/api.sqlite" "$TMP/api.sqlite-wal" "$TMP/api.sqlite-shm"
+ok "backup en caliente; netwatch parado y base borrada"
+
+T0="$(date +%s.%N)"
+"$ROOT/scripts/restore.sh" "$API_ARCHIVE" --db "$TMP/api.sqlite" >/dev/null
+start_server
+api "$API/api/v1/silences" > "$TMP/silences.json"
+T1="$(date +%s.%N)"
+check_ids > "$TMP/after.ids"
+missing="$(comm -23 "$TMP/before.ids" "$TMP/after.ids" | wc -l)"
+[ "$missing" = "0" ] || fail "faltan $missing resultados de check tras restaurar"
+python3 -c 'import json,sys; ids=[str(s["id"]) for s in json.load(open(sys.argv[1]))["items"]]; sys.exit(0 if sys.argv[2] in ids else 1)' \
+  "$TMP/silences.json" "$SILENCE" || fail "el silencio $SILENCE no está tras restaurar"
+ok "la API sirve los datos restaurados ($(wc -l < "$TMP/before.ids") resultados y el silencio)"
+ok "RTO medido (restaurar + arrancar + primera respuesta): $(python3 -c 'import sys; print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$T0" "$T1") s"
+stop_server
 
 echo "Simulacro de backup/restore: OK"

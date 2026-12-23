@@ -589,6 +589,78 @@ pub async fn confirm_root_cause(
     Ok(())
 }
 
+/// Dedup key of the incident a recovery event closes. `Event::new` derives the
+/// default key from the event type, so a recovery (`check_completed:<entity>`)
+/// never matched the incident opened by the failure (`check_failed:<entity>`) and
+/// check incidents were never auto-resolved. Custom keys shared by both events (SLO
+/// burn, alert rules) are used as they are.
+pub fn firing_dedup_key(event: &crate::events::Event) -> String {
+    use crate::events::EventType;
+    let default_key = format!("{}:{}", event.event_type.as_str(), event.entity_id);
+    if event.dedup_key != default_key {
+        return event.dedup_key.clone();
+    }
+    match event.event_type {
+        EventType::CheckCompleted => {
+            format!("{}:{}", EventType::CheckFailed.as_str(), event.entity_id)
+        }
+        EventType::ThresholdRecovered => format!(
+            "{}:{}",
+            EventType::ThresholdBreached.as_str(),
+            event.entity_id
+        ),
+        _ => event.dedup_key.clone(),
+    }
+}
+
+/// Notification payload of an incident (engine transitions and API actions).
+pub fn notification_for(incident: &Incident) -> IncidentNotification {
+    // Extract protocol from evidence if available
+    let protocol = incident
+        .evidence
+        .first()
+        .and_then(|e| e.get("protocol"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    IncidentNotification {
+        id: incident.id.clone(),
+        title: incident.title.clone(),
+        severity: incident.severity.to_string().to_string(),
+        entity_id: incident.entity_id.clone(),
+        entity_type: incident.entity_type.clone(),
+        protocol,
+        description: incident.description.clone(),
+        timestamp: incident.created_at,
+        acknowledged_by: incident.acknowledged_by.clone(),
+        acknowledged_reason: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Acknowledged)
+            .and_then(|t| t.reason.clone()),
+        resolved_by: incident.resolved_by.clone(),
+        resolved_reason: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Resolved)
+            .and_then(|t| t.reason.clone()),
+        closed_by: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Closed)
+            .and_then(|t| t.actor.clone()),
+        closed_reason: incident
+            .transitions
+            .iter()
+            .find(|t| t.to == IncidentState::Closed)
+            .and_then(|t| t.reason.clone()),
+    }
+}
+
+/// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
+pub const SUBSCRIBER: &str = "incident_engine";
+
 /// Incident Engine - consumes events from EventBus and manages incident lifecycle
 pub struct IncidentEngine {
     pub store: Arc<IncidentStore>,
@@ -599,6 +671,8 @@ pub struct IncidentEngine {
     /// Firing events held back by a silence are kept in the store (latest per dedup_key) and
     /// re-evaluated once the silence ends, so a condition that persists still alerts.
     silence_store: Option<Arc<SilenceStore>>,
+    /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
+    entity_labels: Arc<crate::silences::EntityLabels>,
 }
 
 impl IncidentEngine {
@@ -614,7 +688,14 @@ impl IncidentEngine {
             topology_store: None,
             notification_manager: None,
             silence_store: None,
+            entity_labels: Arc::new(crate::silences::EntityLabels::default()),
         }
+    }
+
+    /// Addresses and tags of configured entities, used to match `subnet`/`tag` silences.
+    pub fn with_entity_labels(mut self, labels: Arc<crate::silences::EntityLabels>) -> Self {
+        self.entity_labels = labels;
+        self
     }
 
     /// Enable maintenance silences: matching firing events create no incident/notification.
@@ -649,7 +730,7 @@ impl IncidentEngine {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::warn!("Incident engine lagged; {} events dropped", missed);
+                        crate::events::record_lagged(SUBSCRIBER, missed);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -693,12 +774,18 @@ impl IncidentEngine {
         use crate::events::{EventType, Severity};
 
         let entity_type_str = format!("{:?}", event.entity_type);
+        // Topology correlation works with lowercase kinds ("gateway", "device",
+        // "service"); comparing them with the Debug spelling ("Gateway") never matched.
+        let kind = entity_type_str.to_lowercase();
 
         if let Some(silences) = &self.silence_store {
-            if let Some(silence) = silences
-                .find_active_for(&event.entity_id, &entity_type_str, Utc::now())
-                .await?
-            {
+            let mut target = self
+                .entity_labels
+                .target(&event.entity_id, &entity_type_str);
+            if let Some(check) = &event.evidence.check_result {
+                target.add_address_of(&check.target);
+            }
+            if let Some(silence) = silences.find_active_for(&target, Utc::now()).await? {
                 tracing::debug!(
                     "Silenced {} ({}) by silence {} until {}",
                     event.entity_id,
@@ -713,7 +800,7 @@ impl IncidentEngine {
 
         // Check if this entity is suppressed by an upstream root cause
         if self
-            .is_suppressed_by_root_cause(&event.entity_id, &entity_type_str)
+            .is_suppressed_by_root_cause(&event.entity_id, &kind)
             .await?
         {
             tracing::debug!(
@@ -724,8 +811,15 @@ impl IncidentEngine {
             return Ok(());
         }
 
-        // Check cooldown
-        if let Some(mut existing) = self.store.find_by_dedup_key(&event.dedup_key).await? {
+        // Only an open or acknowledged incident absorbs the event. Once it is resolved
+        // or closed, a new failure opens a new incident: appending it to the resolved
+        // one meant a recurring failure never alerted again.
+        let active = self
+            .store
+            .find_by_dedup_key(&event.dedup_key)
+            .await?
+            .filter(|i| matches!(i.state, IncidentState::Open | IncidentState::Acknowledged));
+        if let Some(mut existing) = active {
             if existing.is_in_cooldown() {
                 return Ok(());
             }
@@ -802,8 +896,8 @@ impl IncidentEngine {
         }
 
         // If this is a gateway or device failure, suppress downstream dependents
-        if entity_type_str == "gateway" || entity_type_str == "device" {
-            self.suppress_downstream_incidents(&event.entity_id, &entity_type_str)
+        if kind == "gateway" || kind == "device" {
+            self.suppress_downstream_incidents(&event.entity_id, &kind)
                 .await?;
         }
 
@@ -811,13 +905,14 @@ impl IncidentEngine {
     }
 
     async fn handle_recovery_event(&mut self, event: crate::events::Event) -> Result<()> {
-        // The condition cleared: a silenced firing event for this entity is obsolete.
+        let key = firing_dedup_key(&event);
+        // The condition cleared: the silenced firing event it answers is obsolete. Only
+        // that one: another condition of the same entity (a different alert rule, the
+        // check itself) may still be failing and must alert when the silence ends.
         if let Some(silences) = &self.silence_store {
-            silences
-                .discard_deferred(&event.entity_id, &format!("{:?}", event.entity_type))
-                .await?;
+            silences.discard_deferred(&key).await?;
         }
-        if let Some(mut existing) = self.store.find_by_dedup_key(&event.dedup_key).await? {
+        if let Some(mut existing) = self.store.find_by_dedup_key(&key).await? {
             if existing.state == IncidentState::Open
                 || existing.state == IncidentState::Acknowledged
             {
@@ -841,47 +936,7 @@ impl IncidentEngine {
 
     /// Convert an Incident to an IncidentNotification for Telegram
     fn incident_to_notification(&self, incident: &Incident) -> IncidentNotification {
-        // Extract protocol from evidence if available
-        let protocol = incident
-            .evidence
-            .first()
-            .and_then(|e| e.get("protocol"))
-            .and_then(|p| p.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        IncidentNotification {
-            id: incident.id.clone(),
-            title: incident.title.clone(),
-            severity: incident.severity.to_string().to_string(),
-            entity_id: incident.entity_id.clone(),
-            entity_type: incident.entity_type.clone(),
-            protocol,
-            description: incident.description.clone(),
-            timestamp: incident.created_at,
-            acknowledged_by: incident.acknowledged_by.clone(),
-            acknowledged_reason: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Acknowledged)
-                .and_then(|t| t.reason.clone()),
-            resolved_by: incident.resolved_by.clone(),
-            resolved_reason: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Resolved)
-                .and_then(|t| t.reason.clone()),
-            closed_by: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Closed)
-                .and_then(|t| t.actor.clone()),
-            closed_reason: incident
-                .transitions
-                .iter()
-                .find(|t| t.to == IncidentState::Closed)
-                .and_then(|t| t.reason.clone()),
-        }
+        notification_for(incident)
     }
 
     /// Find all downstream entities that depend on the given entity via topology
@@ -919,8 +974,15 @@ impl IncidentEngine {
             };
 
             if is_downstream {
-                // Get the dependent node to determine its type
-                if let Ok(Some(node)) = topology_store.get_node(&edge.target).await {
+                // The dependent is the other end: the device a gateway serves
+                // (GatewayOf gateway -> device) or the service that depends on the
+                // failed entity (DependsOn service -> entity). Taking `edge.target` for
+                // both marked the failed device's own incident as suppressed.
+                let dependent = match edge.edge_type {
+                    TopologyEdgeType::GatewayOf => &edge.target,
+                    _ => &edge.source,
+                };
+                if let Ok(Some(node)) = topology_store.get_node(dependent).await {
                     dependents.push((node.id, format!("{:?}", node.node_type)));
                 }
             }
@@ -1003,8 +1065,14 @@ impl IncidentEngine {
             };
 
             if is_upstream {
-                // Check if upstream entity has an active incident
-                let upstream_dedup_key = format!("check_failed:{}", edge.source);
+                // The upstream entity is the gateway (GatewayOf gateway -> device) or
+                // what the service depends on (DependsOn service -> entity); the old
+                // code looked up the service's own incident.
+                let upstream = match edge.edge_type {
+                    TopologyEdgeType::GatewayOf => &edge.source,
+                    _ => &edge.target,
+                };
+                let upstream_dedup_key = format!("check_failed:{}", upstream);
                 if let Some(upstream_incident) =
                     self.store.find_by_dedup_key(&upstream_dedup_key).await?
                 {

@@ -509,15 +509,19 @@ test_http_monitor_tcp_failure() {
 }
 
 test_http_placeholder_endpoints() {
-    # Placeholder endpoints - NOT IMPLEMENTED (return empty arrays)
-    local placeholder_endpoints=(
-        "/api/v1/vlans"
-        "/api/v1/subnets"
-        "/api/v1/gateways"
-    )
+    # Placeholder endpoint - NOT IMPLEMENTED (returns an empty array)
+    not_implemented "HTTP GET /api/v1/vlans: placeholder endpoint (returns empty array)"
+
+    # Subnets and gateways - IMPLEMENTED (from the discovered topology)
     local ep
-    for ep in "${placeholder_endpoints[@]}"; do
-        not_implemented "HTTP GET ${ep}: placeholder endpoint (returns empty array)"
+    for ep in "/api/v1/subnets" "/api/v1/gateways"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e '(.items | type == "array") and (.total == (.items | length))' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: { items, total } from the topology"
+        else
+            fail "HTTP ${ep}: expected { items, total }, got: ${resp}"
+        fi
     done
 
     # Topology endpoint - IMPLEMENTED ({ nodes, edges } from the persisted graph)
@@ -544,10 +548,11 @@ test_http_placeholder_endpoints() {
     local ep="/api/v1/events"
     assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
     resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
-    if jq -e '(.items | type == "array" and length == 0) and (.total | type == "number") and (.limit | type == "number") and (.offset | type == "number")' >/dev/null 2>&1 <<< "${resp}"; then
-        pass "HTTP ${ep}: paginated response with empty items array"
+    # Not necessarily empty: the first discovery records a topology_changed event.
+    if jq -e '(.items | type == "array") and (.total | type == "number") and (.limit | type == "number") and (.offset | type == "number") and all(.items[]; (.event_type | type == "string") and .schema_version == 1)' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: paginated response of v1 events"
     else
-        fail "HTTP ${ep}: expected paginated response with empty items array, got: ${resp}"
+        fail "HTTP ${ep}: expected paginated v1 events, got: ${resp}"
     fi
 
     # Test /api/v1/devices returns format { items, total, limit, offset }

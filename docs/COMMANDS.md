@@ -146,6 +146,8 @@ Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.ex
 | Backup SQLite (consistente, con manifiesto) | `./scripts/backup.sh --db netwatch.sqlite --out backups --keep 30` |
 | Restaurar (con el servidor parado) | `./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db netwatch.sqlite --force` |
 | Simulacro automático de backup/restore | `./scripts/backup_restore_drill.sh` |
+| Simulacro con el binario (la API sirve lo restaurado; mide el RTO) | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` |
+| Prueba de carga (1000 checks + API; p99 < 100 ms, RSS < 500 MB; manual) | `./scripts/load_test.sh` |
 | Parar el servidor | `Ctrl+C` (apagado ordenado con SIGINT/SIGTERM) |
 | Más logs | `NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml` |
 

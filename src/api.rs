@@ -140,6 +140,8 @@ pub struct AppState {
     pub received_alerts: Arc<ReceivedAlerts>,
     /// Client for Grafana/Prometheus health probes (`None` if it failed to build).
     pub observability_client: Option<reqwest::Client>,
+    /// Incident notifications for transitions made through the API (ack/resolve/close).
+    pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
 }
 
 impl AppState {
@@ -161,7 +163,17 @@ impl AppState {
             observability_client: crate::observability::probe_client()
                 .map_err(|e| tracing::warn!("observability probe client unavailable: {e}"))
                 .ok(),
+            notifications: None,
         }
+    }
+
+    /// Attaches the notification manager used for incident transitions.
+    pub fn with_notifications(
+        mut self,
+        notifications: Option<Arc<crate::notifications::NotificationManager>>,
+    ) -> Self {
+        self.notifications = notifications;
+        self
     }
 
     /// Attaches the Telegram notifier (from `NotificationManager::telegram_notifier`).
@@ -270,6 +282,105 @@ pub async fn devices_handler(
 /// Empty handler for placeholder endpoints
 async fn empty_handler() -> Json<Value> {
     Json(json!([]))
+}
+
+/// Topology nodes of one type with the edges that touch them (subnets, gateways).
+async fn topology_items(
+    state: &AppState,
+    node_type: crate::topology::TopologyNodeType,
+) -> Result<
+    (
+        Vec<crate::topology::TopologyNode>,
+        Vec<crate::topology::TopologyEdge>,
+    ),
+    ApiError,
+> {
+    let store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
+    let unavailable = |e: anyhow::Error| {
+        tracing::error!("Failed to load topology: {}", e);
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+    };
+    let mut nodes: Vec<_> = store
+        .list_nodes()
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .filter(|n| n.node_type == node_type)
+        .collect();
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let edges = store.list_edges().await.map_err(unavailable)?;
+    Ok((nodes, edges))
+}
+
+/// GET /api/v1/subnets - subnets of the local interfaces (topology discovery)
+pub async fn subnets_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    use crate::topology::{TopologyEdgeType, TopologyNodeType};
+    let (nodes, edges) = topology_items(&state, TopologyNodeType::Subnet).await?;
+    let items: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            let links: Vec<&crate::topology::TopologyEdge> = edges
+                .iter()
+                .filter(|e| e.target == n.id && e.edge_type == TopologyEdgeType::ConnectedTo)
+                .collect();
+            json!({
+                "id": n.id,
+                "cidr": n.properties.get("cidr").cloned().unwrap_or_else(|| json!(n.label)),
+                "evidence": n.properties.get("evidence"),
+                "confidence": links.iter().map(|e| e.confidence).fold(0.0, f64::max),
+                "interfaces": links.iter().map(|e| e.source.clone()).collect::<Vec<_>>(),
+                "observed_at": n.observed_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "total": items.len(), "items": items })))
+}
+
+/// GET /api/v1/gateways - next hops of the routing table, with their last check
+pub async fn gateways_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    use crate::topology::{TopologyEdgeType, TopologyNodeType};
+    let (nodes, edges) = topology_items(&state, TopologyNodeType::Gateway).await?;
+    let mut items = Vec::with_capacity(nodes.len());
+    for n in &nodes {
+        let serves: Vec<String> = edges
+            .iter()
+            .filter(|e| e.source == n.id && e.edge_type == TopologyEdgeType::GatewayOf)
+            .map(|e| e.target.clone())
+            .collect();
+        let dependents: Vec<String> = edges
+            .iter()
+            .filter(|e| e.target == n.id && e.edge_type == TopologyEdgeType::DependsOn)
+            .map(|e| e.source.clone())
+            .collect();
+        let last_check: Option<(bool, Option<i64>, Option<f64>, String)> = sqlx::query_as(
+            "SELECT success, latency_ms, packet_loss_pct, observed_at FROM check_results \
+             WHERE entity_id = ? ORDER BY observed_at DESC LIMIT 1",
+        )
+        .bind(&n.id)
+        .fetch_optional(&state.storage.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to load gateway check: {}", e);
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+        })?;
+        items.push(json!({
+            "id": n.id,
+            "ip": n.properties.get("ip").cloned().unwrap_or_else(|| json!(n.label)),
+            "interface": n.properties.get("interface"),
+            "default": !serves.is_empty(),
+            "state": n.state.to_string(),
+            "serves": serves,
+            "dependents": dependents,
+            "observed_at": n.observed_at,
+            "last_check": last_check.map(|(success, latency_ms, loss, at)| json!({
+                "success": success,
+                "latency_ms": latency_ms,
+                "packet_loss_pct": loss,
+                "observed_at": at,
+            })),
+        }));
+    }
+    Ok(Json(json!({ "total": items.len(), "items": items })))
 }
 
 /// Alias for devices_handler - GET /api/v1/hosts
@@ -1150,7 +1261,7 @@ async fn incident_transition(
             ));
         }
     };
-    match incident.transition(to, Some(actor), reason) {
+    match incident.transition(to.clone(), Some(actor), reason) {
         Ok(()) => {}
         Err(IncidentError::InvalidTransition { from, to }) => {
             return Err(api_error(
@@ -1172,6 +1283,20 @@ async fn incident_transition(
             StatusCode::SERVICE_UNAVAILABLE,
             "Internal server error",
         ));
+    }
+    // Same notifications as the engine's automatic transitions (queued, never blocks).
+    if let Some(nm) = &state.notifications {
+        use crate::incidents::IncidentState;
+        let notification = crate::incidents::notification_for(&incident);
+        let sent = match to {
+            IncidentState::Acknowledged => nm.notify_incident_acknowledged(&notification).await,
+            IncidentState::Resolved => nm.notify_incident_resolved(&notification).await,
+            IncidentState::Closed => nm.notify_incident_closed(&notification).await,
+            IncidentState::Open => Ok(()),
+        };
+        if let Err(e) = sent {
+            tracing::error!("Failed to queue incident notification: {}", e);
+        }
     }
     Ok(Json(json!(incident)))
 }
@@ -1245,6 +1370,8 @@ pub async fn topology_handler(State(state): State<AppState>) -> Result<Json<Valu
 pub struct SilenceCreateRequest {
     entity_id: Option<String>,
     entity_type: Option<String>,
+    subnet: Option<String>,
+    tag: Option<String>,
     reason: String,
     starts_at: Option<DateTime<Utc>>,
     expires_at: Option<DateTime<Utc>>,
@@ -1314,6 +1441,8 @@ pub async fn silence_create_handler(
         .create(crate::silences::NewSilence {
             entity_id: req.entity_id,
             entity_type: req.entity_type,
+            subnet: req.subnet,
+            tag: req.tag,
             reason: req.reason,
             created_by: actor,
             starts_at,
@@ -1414,6 +1543,7 @@ pub async fn slo_handler(
     let exclude = params.exclude_maintenance.unwrap_or(true);
     let now = Utc::now();
     let pool = &state.storage.pool;
+    let labels = crate::silences::EntityLabels::from_config(&state.config);
     let run = |window: chrono::Duration| {
         compute_slo(
             pool,
@@ -1424,6 +1554,7 @@ pub async fn slo_handler(
                 window,
                 now,
                 exclude_maintenance: exclude,
+                labels: Some(&labels),
             },
         )
     };
@@ -1721,8 +1852,8 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/devices", get(devices_handler))
         .route("/api/v1/hosts", get(hosts_handler))
         .route("/api/v1/vlans", get(empty_handler))
-        .route("/api/v1/subnets", get(empty_handler))
-        .route("/api/v1/gateways", get(empty_handler))
+        .route("/api/v1/subnets", get(subnets_handler))
+        .route("/api/v1/gateways", get(gateways_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/checks", get(checks_handler))
         .route("/api/v1/interfaces", get(interfaces_handler))

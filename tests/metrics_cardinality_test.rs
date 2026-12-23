@@ -224,14 +224,7 @@ async fn test_no_dynamic_labels_on_app_metrics() {
         .unwrap();
     let body = resp.text().await.unwrap();
 
-    let app_metrics = [
-        "netwatch_info",
-        "netwatch_uptime_seconds",
-        "netwatch_scheduler_jobs_total",
-        "netwatch_scheduler_errors_total",
-    ];
-
-    for metric_name in app_metrics {
+    for metric_name in ["netwatch_info", "netwatch_uptime_seconds"] {
         let labels_list = parse_metric_labels(&body, metric_name);
         for labels in labels_list {
             assert!(
@@ -239,6 +232,22 @@ async fn test_no_dynamic_labels_on_app_metrics() {
                 "AppMetric '{}' should have no labels, found: {:?}",
                 metric_name,
                 labels
+            );
+        }
+    }
+
+    // Scheduler counters carry only `job` (one series per registered job; the
+    // dashboards group by it). Any test of this binary that runs a scheduler
+    // creates such series, so an empty label set cannot be required here.
+    for metric_name in [
+        "netwatch_scheduler_jobs_total",
+        "netwatch_scheduler_errors_total",
+        "netwatch_scheduler_skipped_total",
+    ] {
+        for labels in parse_metric_labels(&body, metric_name) {
+            assert!(
+                labels.iter().all(|l| l.starts_with("job=")),
+                "'{metric_name}' should only have the job label, found: {labels:?}"
             );
         }
     }
@@ -420,4 +429,107 @@ fn test_tcp_success_metrics() {
     assert!(body.contains("netwatch_health_checks_total{protocol=\"tcp\"}"));
     // Verify latency recorded
     assert!(body.contains("netwatch_health_check_latency_seconds_bucket{protocol=\"tcp\""));
+}
+
+/// The synthetic check histograms are labelled by `protocol` only. They used the
+/// check's `target`, which put every configured host and URL (query string
+/// included) into /metrics: unbounded by design and a leak of whatever the URL
+/// carries.
+#[tokio::test]
+async fn synthetic_check_metrics_carry_no_target() {
+    use netwatch::config::{SyntheticCheck, SyntheticCheckType, SyntheticChecksConfig};
+    use netwatch::storage::CheckResultMessage;
+
+    let web = axum::Router::new().route("/private-path", axum::routing::get(|| async { "ok" }));
+    let web_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_port = web_listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(web_listener, web).await.unwrap() });
+
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(
+        Storage::connect(dir.path().join("t.sqlite").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let config = Config {
+        synthetic_checks: SyntheticChecksConfig {
+            enabled: Some(true),
+            interval: Some(30),
+            checks: vec![SyntheticCheck {
+                id: "web-private".to_string(),
+                name: "Web".to_string(),
+                check_type: SyntheticCheckType::Http,
+                target: format!("127.0.0.1:{web_port}/private-path?key=s3cret"),
+                port: None,
+                expected_status: Some(200),
+                expected_body: None,
+                headers: None,
+                timeout_ms: Some(2000),
+                record_type: None,
+                check_expiry_days: None,
+                verify_hostname: None,
+                enabled: true,
+                count: None,
+                depends_on: None,
+                tags: vec![],
+            }],
+        },
+        ssrf: SsrfConfig {
+            allow_loopback: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (writer, tx) = netwatch::storage::CheckResultWriter::new(storage.pool.clone(), 16);
+    let writer_handle = tokio::spawn(writer.run());
+    let mut scheduler = netwatch::scheduler::Scheduler::new(2);
+    let policy = Arc::new((*SsrfState::new(config.ssrf.clone()).unwrap().policy()).clone());
+    netwatch::monitoring_jobs::register_monitoring_jobs(
+        &mut scheduler,
+        storage.clone(),
+        Arc::new(netwatch::events::EventBus::new()),
+        tx.clone(),
+        &config,
+        policy,
+    )
+    .await
+    .unwrap();
+    let scheduler_handle = tokio::spawn(async move { scheduler.run().await });
+
+    let mut success = None;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        success = sqlx::query_scalar::<_, bool>(
+            "SELECT success FROM check_results WHERE entity_id = 'web-private'",
+        )
+        .fetch_optional(&storage.pool)
+        .await
+        .unwrap();
+        if success.is_some() {
+            break;
+        }
+    }
+    scheduler_handle.abort();
+    tx.send(CheckResultMessage::Shutdown).await.unwrap();
+    writer_handle.await.unwrap();
+    assert_eq!(success, Some(true), "the HTTP check ran and succeeded");
+
+    let text = prometheus::TextEncoder::new()
+        .encode_to_string(&prometheus::gather())
+        .unwrap();
+    let series: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("netwatch_synthetic_check"))
+        .collect();
+    assert!(
+        series.iter().any(|l| l.contains("duration_seconds")),
+        "the check recorded its phase histograms: {series:?}"
+    );
+    for line in series {
+        assert!(!line.contains("target="), "{line}");
+        assert!(
+            !line.contains("127.0.0.1") && !line.contains("s3cret"),
+            "{line}"
+        );
+    }
 }

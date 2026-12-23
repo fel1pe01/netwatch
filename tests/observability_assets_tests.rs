@@ -195,12 +195,14 @@ async fn state_gauges_reflect_database() {
     );
 }
 
-/// Every `netwatch_*` metric used by a dashboard or an alert rule must be exported.
+/// Every `netwatch_*` metric used by a dashboard or an alert rule must be exported, and
+/// every label the expression groups by must exist on the series Prometheus stores.
 #[test]
 fn dashboards_and_rules_only_use_exported_metrics() {
     // Make every metric family exist
     let _app = AppMetrics::new();
     state_metrics::init();
+    netwatch::metrics::init_operational_metrics();
     HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc();
     HEALTH_CHECK_FAILURES_TOTAL
         .with_label_values(&["icmp"])
@@ -208,15 +210,9 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     HEALTH_CHECK_LATENCY_SECONDS
         .with_label_values(&["icmp"])
         .observe(0.1);
-    for h in [
-        &SYNTHETIC_CHECK_DNS_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TCP_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TLS_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TTFB_DURATION_SECONDS,
-        &SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
-    ] {
-        h.with_label_values(&["example.com"]).observe(0.1);
-    }
+    SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
+        .with_label_values(&["http"])
+        .observe(0.1);
     SYNTHETIC_CHECK_TOTAL
         .with_label_values(&["http", "success"])
         .inc();
@@ -227,9 +223,24 @@ fn dashboards_and_rules_only_use_exported_metrics() {
         .with_label_values(&["job"])
         .inc();
 
-    let exported: BTreeSet<String> = prometheus::gather()
+    let gathered = prometheus::gather();
+    let exported: BTreeSet<String> = gathered.iter().map(|f| f.name().to_string()).collect();
+    // Label names of each family as Prometheus stores them: a scraped `job` or
+    // `instance` label clashes with the target labels and becomes `exported_*`.
+    let labels_of: HashMap<String, BTreeSet<String>> = gathered
         .iter()
-        .map(|f| f.name().to_string())
+        .map(|f| {
+            let names = f
+                .metric
+                .iter()
+                .flat_map(|m| m.label.iter().map(|l| l.name().to_string()))
+                .map(|n| match n.as_str() {
+                    "job" | "instance" => format!("exported_{n}"),
+                    _ => n,
+                })
+                .collect();
+            (f.name().to_string(), names)
+        })
         .collect();
 
     let root = env!("CARGO_MANIFEST_DIR");
@@ -264,8 +275,28 @@ fn dashboards_and_rules_only_use_exported_metrics() {
         "expected to find dashboard and rule expressions"
     );
 
+    // Labels every netwatch series gets from the scrape: job, instance and the
+    // static labels of the netwatch job in prometheus/prometheus.yml.
+    let prometheus_config: Value = yaml_serde::from_str(
+        &std::fs::read_to_string(format!("{root}/prometheus/prometheus.yml")).unwrap(),
+    )
+    .unwrap();
+    let mut target_labels: BTreeSet<String> = ["job", "instance"].map(String::from).into();
+    for scrape in prometheus_config["scrape_configs"].as_array().unwrap() {
+        if scrape["job_name"] == "netwatch" {
+            for config in scrape["static_configs"].as_array().into_iter().flatten() {
+                if let Some(labels) = config["labels"].as_object() {
+                    target_labels.extend(labels.keys().cloned());
+                }
+            }
+        }
+    }
+
     let re = regex::Regex::new(r"netwatch_[a-z0-9_]+").unwrap();
+    let grouping = regex::Regex::new(r"\b(?:by|without)\s*\(([^)]*)\)").unwrap();
     for (file, expr) in exprs {
+        let mut allowed = target_labels.clone();
+        let mut own_labels = BTreeSet::new();
         for m in re.find_iter(&expr) {
             let name = m.as_str();
             let base = ["_bucket", "_sum", "_count"]
@@ -277,6 +308,30 @@ fn dashboards_and_rules_only_use_exported_metrics() {
                 exported.contains(base),
                 "{file}: metric '{name}' is not exported by netwatch (expr: {expr})"
             );
+            if name.ends_with("_bucket") {
+                allowed.insert("le".to_string());
+            }
+            own_labels.extend(labels_of.get(base).into_iter().flatten().cloned());
+        }
+        if !re.is_match(&expr) {
+            continue;
+        }
+        allowed.extend(own_labels.iter().cloned());
+        for clause in grouping.captures_iter(&expr) {
+            for label in clause[1]
+                .split(',')
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+            {
+                assert!(
+                    allowed.contains(label),
+                    "{file}: groups by '{label}', which the metrics of this expression do not have (expr: {expr})"
+                );
+                assert!(
+                    !(label == "job" && own_labels.contains("exported_job")),
+                    "{file}: netwatch's own `job` label arrives as `exported_job`; `by (job)` groups by the scrape job (expr: {expr})"
+                );
+            }
         }
     }
 }

@@ -4,19 +4,20 @@ This guide explains all configuration options for Netwatch, how to create config
 
 ## Configuration Files
 
-Netwatch uses YAML configuration files with the following priority (highest to lowest):
+Netwatch reads one YAML file, the one given with `--config`. Values are taken with this priority (highest to lowest):
 
-1. **CLI `--config` flag** - Explicit path provided at startup
-2. **Environment variables** - Override specific fields
+1. **Environment variables** - `NETWATCH_*` overrides and the Telegram credentials (see [Environment Variable Overrides](#environment-variable-overrides)); applied with and without `--config`
+2. **The `--config` file** - Explicit path provided at startup
 3. **Default values** - Built-in defaults for all options
 
 ### File Locations
 
-| Context | Default Path |
-|---------|--------------|
-| Local development | `./netwatch.yaml` (current directory) |
-| Docker container | `/data/netwatch.yaml` (mounted volume) |
-| CLI default | `./netwatch.yaml` |
+No file is looked up automatically: without `--config` no YAML is read and the built-in defaults are used (plus the environment overrides).
+
+| Context | Path |
+|---------|------|
+| Local development | `--config config.yaml` (a copy of `config.example.yaml`; local and gitignored) |
+| Docker container | `/data/netwatch.yaml` (mounted by `compose.yaml`; the image runs `--config /data/netwatch.yaml`) |
 
 ### Example Files
 
@@ -221,13 +222,17 @@ discovery:
   enabled: true
   interval: 300
   absence_multiplier: 3
+  monitor_gateways: true
+  gateway_check_interval: 30
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable network discovery |
-| `interval` | u64 | `300` | Discovery interval in seconds |
+| `interval` | u64 | `300` | Discovery interval in seconds (topology reconciliation runs at the same interval) |
 | `absence_multiplier` | u64 | `3` | Absence detection threshold multiplier. An element is considered absent if `last_seen > interval * absence_multiplier` |
+| `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and suppresses the incidents of what depends on it. The address comes from the kernel routing table, so it is not checked against `ssrf` |
+| `gateway_check_interval` | u64 | `30` | Seconds between gateway checks (minimum 5) |
 
 ### Health Check Configuration (Legacy)
 
@@ -240,7 +245,7 @@ health:
 |-------|------|---------|-------------|
 | `interval` | u64 | `15` | Legacy ICMP health check interval (seconds) |
 
-> **Note**: This is used only when `synthetic_checks.checks` is empty. Prefer `synthetic_checks` for new configurations.
+> **Note**: The legacy check pings 127.0.0.1. It runs only when `synthetic_checks.checks` is empty **and** the SSRF policy allows loopback (`ssrf.allow_loopback: true`); with the default policy it is not scheduled (it could only fail, and opened a false `local` incident). Prefer `synthetic_checks` for new configurations.
 
 ### SNMP Configuration
 
@@ -446,7 +451,7 @@ synthetic_checks:
 |-------|------|----------|-------------|
 | `id` | string | Yes | Unique check identifier |
 | `name` | string | Yes | Human-readable name |
-| `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls` |
+| `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls`, `icmp` |
 | `target` | string | Yes | Target hostname/IP |
 | `port` | Option<u16> | No | Port (for tcp, tls) |
 | `expected_status` | Option<u16> | No | Expected HTTP status |
@@ -457,6 +462,11 @@ synthetic_checks:
 | `check_expiry_days` | Option<u64> | No | TLS cert expiry warning days |
 | `verify_hostname` | Option<bool> | No | TLS hostname verification |
 | `enabled` | bool | Yes | Enable/disable this check |
+| `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
+| `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency |
+| `tags` | Vec<string> | No | Labels for selective silences (`tag` of `POST /api/v1/silences`); at most 16, each 1-64 printable characters (startup fails otherwise). SNMP targets have the same `tags` field |
+
+`icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 
 ### Telegram Configuration
 
@@ -661,7 +671,7 @@ The following environment variables override configuration file values:
 | `NETWATCH_PROMETHEUS_URL` | `observability.prometheus.url` | Prometheus URL for the browser |
 | `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
 
-These are applied after YAML parsing, so they take precedence over file values.
+These are applied after YAML parsing, so they take precedence over file values. Without `--config` they apply on top of the built-in defaults (until 2026-12-22 they were ignored in that case).
 
 ## Configuration Loading
 
@@ -669,8 +679,8 @@ The application loads configuration in this order:
 
 1. Parse CLI arguments (`--config` flag)
 2. If `--config` provided, load that file
-3. Otherwise use `Config::default()`
-4. Apply environment variable overrides
+3. Otherwise use `Config::default()` (no YAML is looked up)
+4. Apply environment variable overrides (in both cases)
 5. Validate and use
 
 ## Creating a Custom Configuration

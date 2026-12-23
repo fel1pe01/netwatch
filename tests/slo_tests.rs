@@ -72,6 +72,7 @@ fn query<'a>(entity: &'a str, exclude: bool) -> SloQuery<'a> {
         window: Duration::hours(24),
         now: Utc::now(),
         exclude_maintenance: exclude,
+        labels: None,
     }
 }
 
@@ -136,6 +137,62 @@ async fn maintenance_window_is_excluded_when_requested() {
         .unwrap();
     assert_eq!(without.excluded_maintenance_checks, 0);
     assert_eq!((without.total_checks, without.successful_checks), (100, 90));
+}
+
+#[tokio::test]
+async fn subnet_and_tag_silences_exclude_maintenance_of_the_entities_they_match() {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    seed(&st).await;
+    // Same window as above, but selected by tag (labels come from the config).
+    let f = |m: i64| {
+        (Utc::now() - Duration::seconds(m * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true)
+    };
+    sqlx::query(
+        "INSERT INTO silences (id, tag, reason, created_by, created_at, starts_at, expires_at) \
+         VALUES ('s1', 'rack-4', 'planned work', 'ops', ?, ?, ?)",
+    )
+    .bind(f(27))
+    .bind(f(22))
+    .bind(f(8))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
+    let mut labels = netwatch::silences::EntityLabels::default();
+    labels.insert("device-1", vec![], vec!["rack-4".to_string()]);
+    let with_labels = SloQuery {
+        labels: Some(&labels),
+        ..query("device-1", true)
+    };
+    let r = compute_slo(&st.pool, with_labels).await.unwrap();
+    assert_eq!(r.excluded_maintenance_checks, 14);
+    // Without the labels the tag is unknown and nothing is excluded.
+    let r = compute_slo(&st.pool, query("device-1", true))
+        .await
+        .unwrap();
+    assert_eq!(r.excluded_maintenance_checks, 0);
+
+    // A subnet silence matches a device whose id is its IP: the checks 5-9
+    // minutes ago failed during the maintenance and are excluded.
+    for i in 0..10 {
+        insert_check(&st, "10.7.0.9", "icmp", i < 5, i).await;
+    }
+    sqlx::query(
+        "INSERT INTO silences (id, subnet, reason, created_by, created_at, starts_at, expires_at) \
+         VALUES ('s2', '10.7.0.0/16', 'planned work', 'ops', ?, ?, ?)",
+    )
+    .bind(f(15))
+    .bind(f(10))
+    .bind(f(4))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let r = compute_slo(&st.pool, query("10.7.0.9", true))
+        .await
+        .unwrap();
+    assert_eq!(r.excluded_maintenance_checks, 5);
+    assert_eq!((r.total_checks, r.successful_checks), (5, 5));
 }
 
 #[tokio::test]
@@ -389,4 +446,139 @@ mod burn_alerts {
         assert_eq!(cfg.slo.objectives[0].entity_type, "device");
         assert!(cfg.slo.validate().is_ok());
     }
+}
+
+/// Independent `percentile_cont` (linear interpolation between closest ranks).
+fn expected_percentile(sorted: &[f64], p: f64) -> f64 {
+    let rank = p / 100.0 * (sorted.len() - 1) as f64;
+    let (lo, hi) = (rank.floor() as usize, rank.ceil() as usize);
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo as f64)
+}
+
+/// 24 hours of ICMP bursts, one per minute, written through the production writer:
+/// an outage 3 h ago (30 min), planned maintenance 10-11 h ago (failing, excluded)
+/// and a degradation going on right now (2 min). The SLO endpoint (what the web UI
+/// shows) must report exactly the values computed by hand below.
+#[tokio::test]
+async fn a_simulated_day_produces_the_expected_slo_values() {
+    use netwatch::storage::{CheckResult, CheckResultMessage, CheckResultWriter};
+
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    let maintenance = 601..=660;
+    let failed = |i: i64| i < 2 || (180..210).contains(&i) || maintenance.contains(&i);
+    let loss = |i: i64| {
+        if failed(i) {
+            100.0
+        } else if i % 10 == 0 {
+            20.0
+        } else {
+            0.0
+        }
+    };
+    let jitter = |i: i64| (!failed(i)).then_some((i % 4) as f64 * 0.5);
+    let latency = |i: i64| (!failed(i)).then_some(10 + (i % 50) as u128);
+
+    let (writer, tx) = CheckResultWriter::new(st.pool.clone(), 256);
+    let writer_handle = tokio::spawn(writer.run());
+    let now = Utc::now();
+    for i in 0..1440i64 {
+        let at = now - Duration::minutes(i);
+        tx.send(CheckResultMessage::WriteCheckResult(CheckResult {
+            id: uuid::Uuid::new_v4().to_string(),
+            entity_id: "web".to_string(),
+            entity_type: "Service".to_string(),
+            target: "10.0.0.1".to_string(),
+            protocol: "icmp".to_string(),
+            success: !failed(i),
+            latency_ms: latency(i),
+            error: failed(i).then(|| "no reply".to_string()),
+            consecutive_failures: 0,
+            consecutive_successes: 0,
+            last_state_change: false,
+            previous_state: None,
+            packet_loss_pct: Some(loss(i)),
+            jitter_ms: jitter(i),
+            observed_at: at,
+            created_at: at,
+        }))
+        .await
+        .unwrap();
+    }
+    tx.send(CheckResultMessage::Shutdown).await.unwrap();
+    writer_handle.await.unwrap();
+    insert_past_silence(&st, "web", 660, 600).await;
+
+    // Expected values, by hand.
+    let counted: Vec<i64> = (0..1440).filter(|i| !maintenance.contains(i)).collect();
+    let failures = counted.iter().filter(|&&i| failed(i)).count() as f64;
+    assert_eq!((counted.len(), failures as usize), (1380, 32));
+    let availability = (1380.0 - failures) / 1380.0;
+    let consumed = (1.0 - availability) / (1.0 - 0.999);
+    let mut latencies: Vec<f64> = counted
+        .iter()
+        .filter_map(|&i| latency(i).map(|v| v as f64))
+        .collect();
+    latencies.sort_by(f64::total_cmp);
+    let mean_loss = counted.iter().map(|&i| loss(i)).sum::<f64>() / 1380.0;
+    let jitters: Vec<f64> = counted.iter().filter_map(|&i| jitter(i)).collect();
+    let mean_jitter = jitters.iter().sum::<f64>() / jitters.len() as f64;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let state = AppState::new(
+        st,
+        Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+        Arc::new(AuthState::new(AuthConfig {
+            enabled: false,
+            ..AuthConfig::default()
+        })),
+        Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        Arc::new(Config::default()),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, router(state).into_make_service())
+            .await
+            .unwrap();
+    });
+    let body: Value = Client::new()
+        .get(format!(
+            "{base}/api/v1/slo?entity_id=web&target=99.9&protocol=icmp&window=24h"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let report = &body["report"];
+    let close = |v: &Value, expected: f64| (v.as_f64().unwrap() - expected).abs() < 1e-9;
+
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["total_checks"], 1380);
+    assert_eq!(report["successful_checks"], 1348);
+    assert_eq!(report["excluded_maintenance_checks"], 60);
+    assert!(close(&report["availability"], availability), "{report}");
+    assert!(close(&report["error_budget"]["consumed_ratio"], consumed));
+    assert_eq!(report["latency_ms"]["samples"], 1348);
+    for (key, p) in [("p50", 50.0), ("p95", 95.0), ("p99", 99.0)] {
+        let expected = expected_percentile(&latencies, p);
+        assert!(
+            close(&report["latency_ms"][key], expected),
+            "{key}: {report}"
+        );
+    }
+    assert!(close(&report["packet_loss_pct"], mean_loss), "{report}");
+    assert!(close(&report["jitter_ms"], mean_jitter), "{report}");
+
+    // Burn: last hour 2 failures in 60 checks, last 6 h 32 in 360 -> fast burn.
+    assert!(
+        close(&body["burn"]["rate_1h"], (2.0 / 60.0) / 0.001),
+        "{body}"
+    );
+    assert!(
+        close(&body["burn"]["rate_6h"], (32.0 / 360.0) / 0.001),
+        "{body}"
+    );
+    assert_eq!(body["burn"]["status"], "fast_burn");
 }

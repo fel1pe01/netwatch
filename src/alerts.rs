@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::{AlertCondition, AlertConfig as ConfigAlertConfig, AlertRule, AlertSeverity};
-use crate::events::{CheckEvidence, EntityType, EventBus, EventType, Severity};
+use crate::events::{
+    EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
+};
 use crate::storage::Storage;
 
 /// Alert evaluation result
@@ -288,7 +290,6 @@ impl AlertEngine {
                     }),
                     evaluated_at: Utc::now(),
                 };
-                self.active_alerts.remove(alert_key);
                 self.maybe_emit_event(&eval, alert_key).await?;
                 return Ok(Some(eval));
             }
@@ -343,7 +344,6 @@ impl AlertEngine {
                             }),
                             evaluated_at: Utc::now(),
                         };
-                        self.active_alerts.remove(alert_key);
                         self.maybe_emit_event(&eval, alert_key).await?;
                         return Ok(Some(eval));
                     }
@@ -426,7 +426,6 @@ impl AlertEngine {
                         }),
                         evaluated_at: Utc::now(),
                     };
-                    self.active_alerts.remove(alert_key);
                     self.maybe_emit_event(&eval, alert_key).await?;
                     return Ok(Some(eval));
                 }
@@ -513,7 +512,6 @@ impl AlertEngine {
                         }),
                         evaluated_at: Utc::now(),
                     };
-                    self.active_alerts.remove(alert_key);
                     self.maybe_emit_event(&eval, alert_key).await?;
                     return Ok(Some(eval));
                 }
@@ -600,7 +598,6 @@ impl AlertEngine {
                         }),
                         evaluated_at: Utc::now(),
                     };
-                    self.active_alerts.remove(alert_key);
                     self.maybe_emit_event(&eval, alert_key).await?;
                     return Ok(Some(eval));
                 }
@@ -692,7 +689,6 @@ impl AlertEngine {
                     }),
                     evaluated_at: Utc::now(),
                 };
-                self.active_alerts.remove(alert_key);
                 self.maybe_emit_event(&eval, alert_key).await?;
                 return Ok(Some(eval));
             }
@@ -701,87 +697,60 @@ impl AlertEngine {
         Ok(None)
     }
 
-    /// Emit event to EventBus if alert state changed
+    /// Emits `ThresholdBreached` when a rule starts firing and `ThresholdRecovered`
+    /// when it clears, both with the dedup key `alert:<rule>:<entity>:<protocol>`, so
+    /// the incident engine opens one incident per rule and entity and resolves it on
+    /// recovery. The state is compared before it is updated: removing the active alert
+    /// first (as the recovery paths used to) meant the recovery was never emitted.
     async fn maybe_emit_event(&mut self, eval: &AlertEvaluation, alert_key: &str) -> Result<()> {
-        let should_emit = match self.active_alerts.get(alert_key) {
-            Some(active) => active.fired != eval.fired,
-            None => eval.fired,
-        };
-
-        if should_emit {
-            let _event_type = if eval.fired {
-                EventType::ThresholdBreached
-            } else {
-                EventType::ThresholdRecovered
-            };
-
-            let _severity = match eval.severity {
-                AlertSeverity::Info => Severity::Info,
-                AlertSeverity::Warning => Severity::Warning,
-                AlertSeverity::Critical => Severity::Critical,
-            };
-
-            let entity_type = match eval.entity_type.as_str() {
-                "device" => EntityType::Device,
-                "interface" => EntityType::Interface,
-                "service" => EntityType::Service,
-                _ => EntityType::Device,
-            };
-
-            let check_evidence = CheckEvidence {
-                target: eval.entity_id.clone(),
-                protocol: eval.protocol.clone(),
-                success: !eval.fired,
-                latency_ms: eval
-                    .evidence
-                    .get("value")
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v as u128),
-                error: if eval.fired {
-                    Some(eval.message.clone())
-                } else {
-                    None
-                },
-            };
-
-            let event = self
-                .event_bus
-                .emit_check_completed(eval.entity_id.clone(), entity_type, check_evidence)
-                .await;
-
-            if let Err(e) = event {
-                tracing::error!("Failed to emit alert event: {}", e);
-            } else {
-                if eval.fired {
-                    self.active_alerts
-                        .insert(alert_key.to_string(), eval.clone());
-                } else {
-                    self.active_alerts.remove(alert_key);
-                }
-            }
+        let was_firing = self.active_alerts.get(alert_key).is_some_and(|a| a.fired);
+        if was_firing == eval.fired {
+            return Ok(());
         }
-
+        let event = alert_event(eval, alert_key);
+        if let Err(e) = self.event_bus.emit(event).await {
+            // State unchanged: the transition is emitted again on the next evaluation.
+            tracing::error!("Failed to emit alert event: {}", e);
+            return Ok(());
+        }
+        if eval.fired {
+            self.active_alerts
+                .insert(alert_key.to_string(), eval.clone());
+        } else {
+            self.active_alerts.remove(alert_key);
+        }
         Ok(())
     }
 
-    /// Run evaluation for all monitored entities
+    /// Run evaluation for all monitored entities: those with check results in the last
+    /// 5 minutes (with their stored entity type) plus legacy `observations` rows.
     pub async fn run_evaluation(&mut self) -> Result<()> {
-        // Get all unique entity/protocol combinations from recent observations
+        // observed_at is RFC3339: bind an RFC3339 cutoff (datetime('now', ...) has a
+        // different format and sorts before any timestamp of the same day).
+        let since = (Utc::now() - Duration::minutes(5)).to_rfc3339();
         let rows = sqlx::query(
             r#"
-            SELECT DISTINCT device_id, metric FROM observations
-            WHERE observed_at >= datetime('now', '-5 minutes')
-            AND metric LIKE '%_latency_ms'
+            SELECT DISTINCT entity_id, lower(entity_type) AS entity_type, protocol
+            FROM check_results WHERE observed_at >= ?
+            UNION
+            SELECT DISTINCT device_id, 'device', substr(metric, 1, length(metric) - 11)
+            FROM observations WHERE observed_at >= ? AND metric LIKE '%\_latency\_ms' ESCAPE '\'
             "#,
         )
+        .bind(&since)
+        .bind(&since)
         .fetch_all(&self.storage.pool)
         .await?;
 
         for row in rows {
-            let device_id: String = row.get("device_id");
-            let metric: String = row.get("metric");
-            if let Some(protocol) = metric.strip_suffix("_latency_ms") {
-                let _ = self.evaluate_entity(&device_id, "device", protocol).await;
+            let entity_id: String = row.get("entity_id");
+            let entity_type: String = row.get("entity_type");
+            let protocol: String = row.get("protocol");
+            if let Err(e) = self
+                .evaluate_entity(&entity_id, &entity_type, &protocol)
+                .await
+            {
+                tracing::error!("Alert evaluation failed for {}: {}", entity_id, e);
             }
         }
 
@@ -792,6 +761,53 @@ impl AlertEngine {
     pub fn get_active_alerts(&self) -> Vec<AlertEvaluation> {
         self.active_alerts.values().cloned().collect()
     }
+}
+
+/// Event for a rule transition (see [`AlertEngine::maybe_emit_event`]).
+fn alert_event(eval: &AlertEvaluation, alert_key: &str) -> Event {
+    let entity_type = match eval.entity_type.as_str() {
+        "interface" => EntityType::Interface,
+        "service" => EntityType::Service,
+        "gateway" => EntityType::Gateway,
+        _ => EntityType::Device,
+    };
+    let (event_type, severity) = if eval.fired {
+        let severity = match eval.severity {
+            AlertSeverity::Info => Severity::Info,
+            AlertSeverity::Warning => Severity::Warning,
+            AlertSeverity::Critical => Severity::Critical,
+        };
+        (EventType::ThresholdBreached, severity)
+    } else {
+        (EventType::ThresholdRecovered, Severity::Info)
+    };
+    let number = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| eval.evidence.get(*k).and_then(|v| v.as_f64()))
+            .unwrap_or(0.0)
+    };
+    let threshold = ThresholdEvidence {
+        metric: format!("{} ({})", eval.rule_name, eval.protocol),
+        value: number(&["value", "failure_rate", "consecutive_failures"]),
+        threshold: number(&["threshold"]),
+        operator: if eval.fired { ">" } else { "<=" }.to_string(),
+    };
+    let mut event = Event::new(
+        event_type,
+        eval.entity_id.clone(),
+        entity_type,
+        severity,
+        "alert_engine".to_string(),
+        EventEvidence {
+            threshold: Some(threshold),
+            raw: Some(eval.evidence.clone()),
+            ..Default::default()
+        },
+    )
+    .with_metadata("rule_id".to_string(), serde_json::json!(eval.rule_id))
+    .with_metadata("message".to_string(), serde_json::json!(eval.message));
+    event.dedup_key = format!("alert:{}", alert_key);
+    event
 }
 
 /// Alert engine configuration

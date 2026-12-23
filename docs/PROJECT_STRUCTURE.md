@@ -51,7 +51,7 @@ netwatch/
 │       ├── icmp.rs            # ICMP ping checks
 │       ├── tcp.rs             # TCP connection checks
 │       ├── dns.rs             # DNS resolution checks
-│       ├── http.rs            # HTTP/HTTPS checks with phase timing
+│       ├── http.rs            # HTTP/HTTPS checks (total duration)
 │       └── tls.rs             # TLS certificate checks
 ├── migrations/                # SQL migrations for SQLite
 │   ├── 20231006000000_initial.sql
@@ -210,7 +210,7 @@ Services:
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Core monitoring (ICMP, TCP, DNS, HTTP, TLS) | ✅ Implemented | Full health checks with metrics |
-| Synthetic checks | ✅ Implemented | Config-driven with per-phase metrics |
+| Synthetic checks | ✅ Implemented | Config-driven, total duration by protocol |
 | Scheduler | ✅ Implemented | Multi-job, concurrent, graceful shutdown |
 | SQLite persistence | ✅ Implemented | Migrations, observations, incidents |
 | Alert engine | ✅ Implemented | 6 rule types, cooldown, dedup |

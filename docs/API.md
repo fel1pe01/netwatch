@@ -395,6 +395,8 @@ List check results with pagination. Requires authentication (Viewer role minimum
       "success": true,
       "latency_ms": 1.23,
       "error": null,
+      "packet_loss_pct": 0.0,
+      "jitter_ms": 0.04,
       "observed_at": "2024-01-15T10:30:00Z",
       "created_at": "2024-01-15T10:30:00Z"
     }
@@ -414,6 +416,8 @@ List check results with pagination. Requires authentication (Viewer role minimum
 - `success` (`true`|`false`) — Filter by result
 - `since` — Filter by observed_at (RFC3339)
 - `until` — Filter by observed_at (RFC3339)
+
+`packet_loss_pct` and `jitter_ms` are only set by `icmp` synthetic checks (`null` otherwise).
 
 ---
 
@@ -499,14 +503,35 @@ Requires **Operator** role. Body:
 
 | Field | Description |
 |-------|-------------|
-| `entity_id` | Exact entity id (e.g. `device-1`). Optional if `entity_type` is given |
-| `entity_type` | `device`, `interface`, `service`, `subnet`, `gateway`... (case-insensitive). Optional if `entity_id` is given |
+| `entity_id` | Exact entity id (e.g. `device-1`) |
+| `entity_type` | `device`, `interface`, `service`, `subnet`, `gateway`... (case-insensitive) |
+| `subnet` | CIDR, IPv4 or IPv6 (a bare IP means /32 or /128; host bits are cleared, `10.1.2.3/16` is stored as `10.1.0.0/16`). Matches entities with an address inside it, see below |
+| `tag` | Matches entities carrying this tag (case-insensitive; max 64 printable chars): `tags` of a synthetic check or of an SNMP target |
 | `reason` | Required, max 500 chars |
 | `duration_minutes` **or** `expires_at` | Exactly one (RFC 3339 for `expires_at`); max window 30 days. With `recurrence`, only `expires_at` is accepted and it is the end of the validity (max 365 days) |
-| `recurrence` | Optional weekly schedule, evaluated in UTC: `{"days": ["sat","sun"], "start": "02:00", "duration_minutes": 180}` (days `mon`..`sun`, `HH:MM`, 1-1440 minutes; a window may run past midnight). The silence is only active inside those windows between `starts_at` and `expires_at` |
+| `recurrence` | Optional schedule, see below. The silence is only active inside its windows between `starts_at` and `expires_at` |
 | `starts_at` | Optional, RFC 3339; defaults to now (use it to schedule a future window) |
 
-`201` with the silence (`id`, matchers, `reason`, `created_by`, `created_at`, `starts_at`, `expires_at`, `cancelled_at`, `cancelled_by`); `400` on invalid input.
+At least one of `entity_id`, `entity_type`, `subnet` or `tag` is required, and every one given must match (AND).
+
+**Addresses of an entity** (for `subnet`): its id when it is an IP (discovered devices) or `gateway-<ip>`; the target of a synthetic check or the address of an SNMP target, when written as an IP literal (`10.0.0.5`, `10.0.0.5:443`, `[2001:db8::1]:443`, `https://10.0.0.5/health`); and the target in the event of a failed check. Host names are not resolved, so a check against `example.com` only matches a `subnet` silence through its id or a `tag`.
+
+**`recurrence`**: on each matching day the silence is active from `start` (`HH:MM`) for `duration_minutes` (1-1440; a window may run past midnight).
+
+| Field | Description |
+|-------|-------------|
+| `days` | Weekly: `mon`..`sun` |
+| `weeks_of_month` | With `days`: only these occurrences of the weekday in its month, 1-5 or `-1` for the last one (`{"days": ["tue"], "weeks_of_month": [2]}` = second Tuesday) |
+| `days_of_month` | Monthly by date, 1-31, instead of `days` (a day a month lacks, such as the 31st in April, does not occur) |
+| `timezone` | IANA name of `days` and `start`, e.g. `Europe/Madrid`; default UTC. Windows keep their local time across daylight-saving changes: a start inside the skipped hour begins when the clock resumes, and in the repeated hour the first occurrence is used |
+
+```json
+{"entity_type": "device", "reason": "monthly patching", "expires_at": "2027-06-30T00:00:00Z",
+ "recurrence": {"days": ["tue"], "weeks_of_month": [2], "start": "22:00",
+                "duration_minutes": 180, "timezone": "Europe/Madrid"}}
+```
+
+`201` with the silence (`id`, matchers, `reason`, `created_by`, `created_at`, `starts_at`, `expires_at`, `cancelled_at`, `cancelled_by`, `recurrence`); `400` on invalid input.
 
 #### GET /api/v1/silences
 
@@ -522,7 +547,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   http://127.0.0.1:8080/api/v1/silences
 ```
 
-One-off silences active for more than 3 days are counted in `netwatch_silences_stale` (alert `NetwatchStaleSilence`). SLO calculations exclude only the instants a silence actually covered (recurrence and early cancellation included). Not implemented yet: matching by subnet/tag and time zones other than UTC.
+One-off silences active for more than 3 days are counted in `netwatch_silences_stale` (alert `NetwatchStaleSilence`). SLO calculations and incident reports use the same matching (subnet and tag included) and exclude only the instants a silence actually covered (recurrence and early cancellation included).
 
 ---
 
@@ -546,7 +571,9 @@ Viewer role. Computed on demand from persisted `check_results`.
   "report": {
     "entity_id": "device-1", "total_checks": 100, "successful_checks": 90,
     "excluded_maintenance_checks": 0, "status": "ok", "availability": 0.9,
-    "error_budget": { "target": 0.99, "availability": 0.9, "consumed_ratio": 10.0, "remaining_ratio": 0.0 }
+    "error_budget": { "target": 0.99, "availability": 0.9, "consumed_ratio": 10.0, "remaining_ratio": 0.0 },
+    "latency_ms": { "samples": 90, "p50": 12.0, "p95": 30.5, "p99": 41.1 },
+    "packet_loss_pct": 10.4, "jitter_ms": 0.8
   },
   "burn": { "rate_1h": 16.7, "rate_6h": 10.0, "status": "slow_burn" }
 }
@@ -555,7 +582,8 @@ Viewer role. Computed on demand from persisted `check_results`.
 * `availability = successful / total`; with no observations `status` is `no_data` and availability/budget are `null` (not treated as an outage).
 * `consumed_ratio = (1 - availability) / (1 - target)`; `>= 1` means the budget is exhausted. This is also the burn rate of that window.
 * `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= 14.4`; `slow_burn` when both are `>= 6`; otherwise `ok` (`null` without data). Thresholds are fixed constants (`src/slo.rs`).
-* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md). Not implemented: packet loss and jitter, configurable thresholds, materialised aggregates (computed from raw rows each call).
+* `latency_ms`: p50/p95/p99 of the raw latency of the successful checks counted in the window, by linear interpolation between closest ranks (`percentile_cont`), `null` without samples. `packet_loss_pct` / `jitter_ms`: mean over the counted checks that measured them (`icmp` checks), `null` otherwise.
+* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md). Not implemented: configurable thresholds, materialised aggregates (computed from raw rows each call).
 
 ---
 
@@ -671,22 +699,25 @@ Persisted topology graph built by the discovery/topology job. Requires authentic
 
 **Response:** `{ "nodes": [...], "edges": [...] }`. Nodes carry `id`, `node_type` (device, interface, subnet, gateway, service), `label`, `state` (online, degraded, offline, unknown) and `properties`; edges carry `source`, `target`, `edge_type`, `provenance`, `confidence` and `observed_at`. Both arrays are empty until the first topology cycle has run.
 
+The discovery job reconciles the graph incrementally (deterministic ids: `device-<if>`, `iface-<if>`, `subnet-<cidr>`, `gateway-<ip>`, services by check id; edges `nw:<type>:<source>-><target>`): vanished interfaces, routes and checks are removed, nodes of other sources (SNMP) are kept, and a snapshot plus a `topology_changed` event are written only when the structure changes. Gateways of default routes get `gateway_of` edges to the device they serve; synthetic checks get `depends_on` edges (explicit `depends_on`, or the gateway of the route of an IPv4 target). States: gateways and services from their latest check; anything depending on an offline gateway/upstream is `degraded`.
+
+#### GET /api/v1/subnets
+
+Viewer role. Subnets of the local interfaces: `{ "total": 1, "items": [ { "id": "subnet-192-168-1-0-24", "cidr": "192.168.1.0/24", "evidence": "routing_table", "confidence": 1.0, "interfaces": ["iface-eth0"], "observed_at": "..." } ] }`. The prefix comes from the connected route of the interface (`evidence: routing_table`, confidence 1.0); without one it is assumed (`/24` IPv4, `/64` IPv6, `evidence: assumed_prefix`, confidence 0.5).
+
+#### GET /api/v1/gateways
+
+Viewer role. Next hops of the routing table: `{ "total": 1, "items": [ { "id": "gateway-192.168.1.1", "ip": "192.168.1.1", "interface": "eth0", "default": true, "state": "online", "serves": ["device-eth0"], "dependents": ["web"], "observed_at": "...", "last_check": { "success": true, "latency_ms": 1, "packet_loss_pct": 0.0, "observed_at": "..." } } ] }`. `last_check` comes from the gateway check (`discovery.monitor_gateways`), `null` until it has run.
+
 ---
 
 ### Placeholder Endpoints
 
-These endpoints are placeholders (not yet implemented, return an empty JSON array):
+Not implemented (returns an empty JSON array `[]`):
 
 | Endpoint | Description | Status |
 |----------|-------------|--------|
-| `GET /api/v1/vlans` | VLAN inventory | Placeholder |
-| `GET /api/v1/subnets` | Subnet inventory | Placeholder |
-| `GET /api/v1/gateways` | Gateway inventory | Placeholder |
-
-**Response for placeholders** (verificado 2026-12-18):
-```json
-[]
-```
+| `GET /api/v1/vlans` | VLAN inventory | Placeholder (no VLAN model: SNMP Q-BRIDGE-MIB is not collected) |
 
 ---
 
@@ -703,25 +734,36 @@ Generate a capacity planning report. Requires authentication (Operator role mini
 }
 ```
 
-**Response (markdown):**
+**Response (markdown)** — real output for two synthetic 30-day series, one doubling weekly and one linear (trimmed):
 ```markdown
 # Capacity Planning Report
 
-## Summary
-- Generated: 2024-01-15T10:30:00Z
-- Analysis window: 30 days
+**Generated:** 2026-12-22 21:07:00 UTC
+**Analysis Period:** 30 days
+**Trends Analyzed:** 2
+**Critical Resources:** 0
+**Insufficient Data:** 2
 
-## Resources
-| Resource | Current Usage | Projected Saturation |
-|----------|---------------|----------------------|
-| cpu | 45% | 2024-06-15 |
-| memory | 62% | 2024-04-20 |
-| disk | 38% | 2025-01-10 |
+## All Trends
 
-## Recommendations
-- Monitor memory growth rate
-- Plan disk expansion by Q4 2024
+| Resource | Entity | Trend | R² | Samples | Capacity Source | Warning |
+|----------|--------|-------|-----|---------|-----------------|--------|
+| icmp_latency_ms | router-1 | exponential, x2 every 168.0 h | 1.000 | 29 | max_observed_proxy |  |
+| icmp_latency_ms | switch-1 | linear, 0.000046/s | 1.000 | 29 | max_observed_proxy |  |
 ```
+
+Resources with a time to saturation are also listed, most urgent first, under `## Critical Resources (Time to Saturation)`.
+
+**Response (json):** `{ generated_at, analysis_period_days, trends, critical_resources, insufficient_data, config_used }`. Each trend:
+
+| Field | Description |
+|-------|-------------|
+| `model` | Model used for `time_to_saturation`: `linear`, or `exponential` when the exponential fit at least halves the squared error of the line (so a linear series keeps `linear`) |
+| `slope`, `intercept`, `r_squared`, `std_error` | Linear regression over the window (x in seconds since `window_start`) |
+| `exponential` | Fit of `y = initial_value · e^(growth_rate · x)` on ln(y): `initial_value`, `growth_rate` (per second), `r_squared` (on the original values, comparable with the linear one), `sse`, `doubling_time_seconds`; `null` when a sample is not positive |
+| `time_to_saturation` | When the chosen model reaches `saturation_threshold` from `current_value`; `null` if it is not growing, is already above the threshold or the date is out of range |
+| `saturation_threshold`, `capacity_source` | `saturation_threshold_pct` of `nominal_capacity`, or of the maximum observed value (`max_observed_proxy`) |
+| `insufficient_data_warning` | Fewer than 10 samples, R² of the chosen model below 0.3, or unordered samples |
 
 **Request Fields:**
 | Field | Type | Default | Description |

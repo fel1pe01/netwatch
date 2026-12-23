@@ -6,285 +6,123 @@ This document describes the **current architecture** (as implemented) and the **
 
 ## Current Architecture (Implemented)
 
+Checked against the code on 2026-12-22. One binary: without a subcommand it runs the
+server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
+`monitor ping|tcp`, `capacity report`, `incident report`).
+
 ### Module Map
 
-```
-src/
-├── main.rs              # CLI entry point, HTTP server bootstrap, wiring
-├── lib.rs               # Module declarations
-├── config.rs            # YAML configuration structures (WIRED)
-├── logging.rs           # Tracing subscriber init
-├── api.rs               # Axum router + handlers
-├── metrics.rs           # AppMetrics (Prometheus)
-├── storage.rs           # SQLite pool + migrations (WIRED)
-├── scheduler.rs         # Job queue + worker pool (RUNNING)
-├── events.rs            # Broadcast EventBus (EMITTING events)
-├── incidents.rs         # Incident state machine + persistence
-├── drift.rs             # Drift detection (expected vs actual)
-├── topology.rs          # Topology graph models
-├── topology_builder.rs  # Topology construction from discovery/SNMP
-├── topology_store.rs    # Topology persistence + snapshots
-├── snmp.rs              # SNMP v2c/v3 collector
-├── snmp_jobs.rs         # per-target polling jobs
-├── snmp_store.rs        # snmp_devices / snmp_interfaces
-├── monitoring/
-│   ├── mod.rs           # HealthCheckResult, re-exports
-│   ├── icmp.rs          # ping() via system `ping` binary
-│   ├── tcp.rs           # check_tcp() via Tokio TcpStream
-│   ├── dns.rs           # check_dns() via hickory-resolver
-│   ├── http.rs          # check_http() with phase timing
-│   ├── tls.rs           # check_tls() with cert validation
-│   └── metrics.rs       # Health check Prometheus metrics (lazy)
-├── discovery/
-│   ├── mod.rs           # Re-exports
-│   ├── interfaces.rs    # discover_interfaces() via if_addrs + /sys
-│   └── routing.rs       # discover_routes() via /proc/net/route
-```
+| Area | Modules |
+|------|---------|
+| Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `lib.rs` |
+| API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer), `rate_limit.rs`, `tls.rs` (TLS configured → refuses to start), `observability.rs` (Grafana/Prometheus links for the UI) |
+| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `service.rs` |
+| Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; only the total duration is measured: reqwest exposes no DNS/connect/TLS/TTFB timings), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
+| Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
+| Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
+| SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `traffic.rs`, `capacity_interfaces.rs`, `capacity_planning.rs`, `anomaly.rs` |
+| Network | `discovery/` (`/sys/class/net`, `/proc/net/route`), `topology.rs`, `topology_builder.rs`, `drift.rs` |
+| Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
-### Component Responsibilities
+### Server Startup and Shutdown
 
-| Module | Responsibility | Status |
-|--------|----------------|--------|
-| `main.rs` | CLI parsing, command dispatch, HTTP server startup, wiring all components | ✅ Working |
-| `config.rs` | Typed YAML config with defaults, env overrides, `--config` flag | ✅ Wired |
-| `api.rs` | HTTP routes, request/response, metrics side-effects, DB queries | ✅ Core + devices working |
-| `metrics.rs` | AppMetrics (uptime, info, scheduler counters) | ✅ Working |
-| `monitoring/*` | ICMP/TCP/DNS/HTTP/TLS checks, HealthCheckResult, Prometheus metrics | ✅ Working |
-| `discovery/*` | Local interface & route discovery | ✅ Working (Linux-only) |
-| `storage.rs` | SQLite connection, migrations, WAL + FK | ✅ Wired |
-| `scheduler.rs` | Periodic job execution, concurrency control, graceful shutdown | ✅ Running |
-| `events.rs` | In-memory broadcast event bus, typed events, emission helpers | ✅ Emitting |
-| `incidents.rs` | Incident state machine, persistence, cooldown/silence fields | ✅ Implemented |
-| `drift.rs` | Expected vs actual topology comparison, JSON/Markdown export | ✅ Complete |
-| `topology.rs` | Graph models (nodes, edges, snapshots, diffs) | ✅ Implemented |
-| `topology_builder.rs` | Build graph from discovery/SNMP, Mermaid/DOT/JSON export | ✅ Working |
-| `topology_store.rs` | Persist topology nodes/edges, snapshots, diff with latest | ✅ Working |
-| `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs` | SNMP v2c/v3 polling, rates, persistence | ✅ (no history/inventory model) |
-
-### Execution Flows
-
-#### CLI ICMP Check
 ```
 main()
-  → Cli::parse()
-  → match MonitorKind::Ping { target }
-  → monitoring::ping(&target, 2000).await
-  → tokio::process::Command::new("ping") -c 1 -w <sec> <target>
-  → parse stdout regex `time=([\d.]+)`
-  → HealthCheckResult { protocol: "icmp", ... }
-  → HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc()
-  → if !success: HEALTH_CHECK_FAILURES_TOTAL.inc()
-  → if latency: HEALTH_CHECK_LATENCY_SECONDS.observe(latency_sec)
-  → println!(JSON)
+  → Config: --config <yaml> (no file is looked up without it) or the built-in
+    defaults, plus .env and the NETWATCH_* / TELEGRAM_* overrides; validated
+  → Storage::connect → embedded migrations (migrations/, append-only)
+  → CheckResultWriter task (the single SQLite writer) and event_recorder task
+  → Scheduler with the jobs below; IncidentEngine task; Telegram bot task (if enabled)
+  → Axum server (TLS configured → refuses to start)
+  → SIGINT/SIGTERM: stop the scheduler and the bot, give running jobs a moment,
+    drain the writer queue, exit 0
 ```
 
-#### HTTP ICMP Check
-```
-POST /api/v1/monitor/ping
-  → ping_handler(Json(req))
-  → monitoring::ping(&req.target, req.timeout_ms).await
-  → same as CLI → Json(res)
-  → metrics recorded via same static counters
-```
+### Scheduled Jobs
 
-#### Scheduled Monitoring (Server Mode)
-```
-main()
-  → Config loaded (file + env)
-  → Storage::connect() → migrations run
-  → TopologyStore + TopologyBuilder initialized
-  → EventBus created
-  → Scheduler instantiated (concurrency from config)
-  → register_monitoring_jobs():
-      - health_check_icmp (interval from config.health.interval) — target: 127.0.0.1 (hardcoded)
-      - health_check_http (interval from config.health.interval) — target: http://127.0.0.1:8080/health (hardcoded)
-      - health_check_dns (interval from config.health.interval) — target: localhost (hardcoded)
-      - health_check_tls (interval from config.health.interval) — target: localhost:8080 (hardcoded)
-      - topology_discovery (if config.discovery.enabled)
-      - snmp_poll_<target> (one per `snmp.targets` entry when `snmp.enabled`)
-  → Each job:
-      → runs check (ping/http/dns/tls)
-      → records metrics
-      → persists observation to SQLite
-      → emits CheckCompleted/CheckFailed event via EventBus
-  → Topology job:
-      → build_from_discovery() → create_snapshot()
-      → emits TopologyChanged events
-  → Scheduler runs in background tokio task
-  → Graceful shutdown on SIGINT
-```
+At most `scheduler.concurrency` runs execute at once. A job never overlaps with itself:
+while a run is queued or executing its next ticks are skipped
+(`netwatch_scheduler_skipped_total{job}`).
 
-**Note:** Health check targets are currently hardcoded to localhost/127.0.0.1. Per-device/service scheduling requires inventory population (Objective 5) and is planned for P1+.
+| Job | Registered when | Interval |
+|-----|-----------------|----------|
+| `synthetic_check_<id>` (one per enabled check) | `synthetic_checks.enabled` | `synthetic_checks.interval` |
+| `health_check_icmp` (legacy ping to 127.0.0.1) | no synthetic checks **and** the SSRF policy allows loopback | `health.interval` |
+| `gateway_checks` (ping of the default-route gateways, entity `gateway-<ip>`) | `discovery.enabled` and `discovery.monitor_gateways` | `discovery.gateway_check_interval` (≥ 5 s) |
+| `discovery_persist` (interfaces, routes, devices) | `discovery.enabled` and `discovery.interval > 0` | `discovery.interval` |
+| `topology_discovery` (incremental reconcile; snapshot and `topology_changed` only on change) | same | `discovery.interval` |
+| `snmp_poll_<target id>` | `snmp.enabled`, one per target | `snmp.interval` |
+| `service_check` (rows of the `services` table; nothing fills it in production yet) | `synthetic_checks.enabled` | `synthetic_checks.interval` |
+| `alert_evaluation` | `alert.enabled` | `alert.interval` |
+| `anomaly_detection` | `anomaly.enabled` | `anomaly.interval` |
+| `slo_burn_rate` | `slo.enabled` with objectives | `slo.interval` |
+| `capacity_planning` | `capacity.enabled` | `capacity.interval` |
+| `state_metrics` | always | 30 s |
+| `retention_prune` | always | `scheduler.retention_prune_interval` (3600 s) |
 
-#### Metrics Exposition
-```
-GET /metrics
-  → AppMetrics::metrics_handler(uptime, start_time)
-  → Updates uptime gauge from Instant::elapsed()
-  → prometheus::default_registry().gather()
-  → TextEncoder::encode()
-  → Returns: AppMetrics + health check metrics (if registered)
-```
-
-### Data Flow Diagram (Current)
+### Path of a Check Result
 
 ```mermaid
-graph TB
-    subgraph CLI["CLI Entry Points"]
-        CLI_PING["monitor ping"]
-        CLI_TCP["monitor tcp"]
-        CLI_DISC["discover local"]
-        CLI_SERVER["server mode"]
-    end
-
-    subgraph HTTP["HTTP Server (Axum)"]
-        API_ROUTER["api::router(storage)"]
-        HEALTH["GET /health"]
-        INTERFACES["GET /api/v1/interfaces"]
-        ROUTES["GET /api/v1/routes"]
-        DEVICES["GET /api/v1/devices (from DB)"]
-        PING_API["POST /api/v1/monitor/ping"]
-        TCP_API["POST /api/v1/monitor/tcp"]
-        METRICS_EP["GET /metrics"]
-        PLACEHOLDERS["Empty endpoints: vlans, subnets, gateways, events, topology"]
-    end
-
-    subgraph MONITORING["Monitoring Core"]
-        PING_FN["monitoring::ping()"]
-        TCP_FN["monitoring::check_tcp()"]
-        DNS_FN["monitoring::check_dns()"]
-        HTTP_FN["monitoring::check_http()"]
-        TLS_FN["monitoring::check_tls()"]
-        HC_RESULT["HealthCheckResult"]
-        HC_METRICS["monitoring::metrics\nHEALTH_CHECK_*"]
-    end
-
-    subgraph DISCOVERY["Discovery"]
-        IF_DISC["discovery::interfaces"]
-        RT_DISC["discovery::routing"]
-    end
-
-    subgraph TOPOLOGY["Topology & Drift"]
-        TOPO_BUILDER["topology_builder::TopologyBuilder"]
-        TOPO_STORE["topology_store::TopologyStore"]
-        DRIFT["drift::DriftDetector"]
-        TOPO_EXPORTS["Mermaid / DOT / JSON"]
-    end
-
-    subgraph INFRA["Infrastructure (Wired)"]
-        CONFIG["config::Config"]
-        STORAGE["storage::Storage"]
-        SCHEDULER["scheduler::Scheduler"]
-        EVENTS["events::EventBus"]
-        INCIDENTS["incidents::IncidentStore"]
-    end
-
-    subgraph METRICS_SYS["Metrics System"]
-        APP_METRICS["metrics::AppMetrics"]
-        DEFAULT_REG["prometheus::default_registry"]
-    end
-
-    CLI_PING --> PING_FN
-    CLI_TCP --> TCP_FN
-    CLI_DISC --> IF_DISC
-    CLI_DISC --> RT_DISC
-    CLI_SERVER --> API_ROUTER
-
-    API_ROUTER --> HEALTH
-    API_ROUTER --> INTERFACES
-    API_ROUTER --> ROUTES
-    API_ROUTER --> DEVICES
-    API_ROUTER --> PING_API
-    API_ROUTER --> TCP_API
-    API_ROUTER --> METRICS_EP
-    API_ROUTER --> PLACEHOLDERS
-
-    PING_API --> PING_FN
-    TCP_API --> TCP_FN
-    INTERFACES --> IF_DISC
-    ROUTES --> RT_DISC
-    DEVICES --> STORAGE
-
-    PING_FN --> HC_RESULT
-    TCP_FN --> HC_RESULT
-    DNS_FN --> HC_RESULT
-    HTTP_FN --> HC_RESULT
-    TLS_FN --> HC_RESULT
-    PING_FN --> HC_METRICS
-    TCP_FN --> HC_METRICS
-    DNS_FN --> HC_METRICS
-    HTTP_FN --> HC_METRICS
-    TLS_FN --> HC_METRICS
-
-    SCHEDULER --> PING_FN
-    SCHEDULER --> HTTP_FN
-    SCHEDULER --> DNS_FN
-    SCHEDULER --> TLS_FN
-    SCHEDULER --> TOPO_BUILDER
-
-    TOPO_BUILDER --> IF_DISC
-    TOPO_BUILDER --> RT_DISC
-    TOPO_BUILDER --> TOPO_STORE
-    TOPO_BUILDER --> EVENTS
-    TOPO_BUILDER --> DRIFT
-    TOPO_BUILDER --> TOPO_EXPORTS
-
-    EVENTS -.->|CheckCompleted/Failed| INCIDENTS
-    EVENTS -.->|TopologyChanged| INCIDENTS
-
-    HC_RESULT --> STORAGE
-    HC_RESULT --> EVENTS
-
-    METRICS_EP --> APP_METRICS
-    APP_METRICS --> DEFAULT_REG
-    HC_METRICS --> DEFAULT_REG
-
-    CONFIG --> SCHEDULER
-    CONFIG --> STORAGE
-    CONFIG --> TOPO_BUILDER
+graph LR
+    JOB["check job<br/>(SSRF policy)"] --> TRACKER["StateTracker<br/>(hysteresis)"]
+    TRACKER --> WRITER["CheckResultWriter<br/>bounded queue, single writer,<br/>retries transient errors"]
+    TRACKER --> BUS["EventBus<br/>(broadcast, 1000)"]
+    BUS --> RECORDER["event_recorder"] --> WRITER
+    BUS --> ENGINE["IncidentEngine<br/>dedup, topology correlation,<br/>silences, root cause"]
+    ENGINE --> STORE["IncidentStore"]
+    ENGINE --> NOTIFY["NotificationManager<br/>queue, retry on 429/5xx"] --> TG["Telegram"]
+    WRITER --> DB[("SQLite")]
+    STORE --> DB
+    AM["Alertmanager"] -->|"POST /api/v1/alerts/webhook"| API["API"] --> TG
 ```
 
-### Persistence Schema (Migrations)
+- When the writer queue is full, producers wait (backpressure). The writer retries
+  transient errors such as a locked database (`netwatch_storage_write_retries_total`);
+  a write that fails for good (constraint violation, malformed row) is dropped and
+  counted (`netwatch_storage_write_failures_total`).
+- A subscriber that falls behind the broadcast channel loses the oldest events. The
+  loss is counted (`netwatch_eventbus_dropped_events_total{subscriber}`) and alerted
+  (`NetwatchEventsDropped`), not prevented.
+- Notifications never block the engine: they go through a queue; Telegram is retried
+  on 429 (honouring `retry_after`) and 5xx, not on other 4xx.
 
-`migrations/20231006000000_initial.sql` creates 11 tables:
+### Persistence
 
-| Table | Purpose | Key Columns |
-|-------|---------|-------------|
-| `sites` | Physical/logical locations | id, name |
-| `networks` | CIDR blocks | id, cidr |
-| `vlans` | VLAN definitions | id, number, name |
-| `devices` | Discovered/inventoried devices | id, hostname, ip, mac, type, source, confidence |
-| `interfaces` | Device interfaces | id, device_id (FK), name, mac, mtu, state |
-| `services` | Monitored services/ports | id, device_id (FK), port, protocol, name, status |
-| `events` | Incident/event log | id, device_id (FK), type, severity, timestamp, message |
-| `topology_edges` | Graph relationships (legacy) | id, source_id, target_id, relationship, confidence, evidence |
-| `observations` | Metric samples | id, device_id (FK), metric, value, source, confidence |
-
-`migrations/20241009000000_topology.sql` adds topology tables:
-
-| Table | Purpose |
-|-------|---------|
-| `topology_nodes` | Current topology nodes with properties, state |
-| `topology_edges` | Current topology edges with provenance, confidence |
-| `topology_snapshots` | Versioned topology snapshots (JSON) |
-
-Indexes on: `devices(ip)`, `interfaces(name)`, `services(port)`, `events(timestamp)`, `topology_nodes(type)`, `topology_nodes(state)`, `topology_edges(source)`, `topology_edges(target)`, `topology_snapshots(timestamp)`.
-
-**Current status:** Scheduler writes observations; API `/devices` queries devices table; topology builder persists nodes/edges/snapshots; drift detector compares expected vs actual.
+`migrations/` holds 17 append-only files embedded in the binary (`sqlx::migrate!`;
+`build.rs` recompiles when the folder changes). A fresh database has these tables:
+`check_results`, `deferred_alerts`, `devices`, `events`, `events_v2`, `incidents`,
+`interfaces`, `networks`, `observations`, `routes`, `services`, `silences`, `sites`,
+`snmp_devices`, `snmp_interface_history`, `snmp_interfaces`, `topology_edges`,
+`topology_nodes`, `topology_snapshots`, `vlans` (plus `_sqlx_migrations`).
+`scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with
+verification (`docs/OPERATIONS.md`).
 
 ### Metrics Catalog (Current)
 
-| Metric | Type | Labels | Trigger |
-|--------|------|--------|---------|
-| `netwatch_info` | Gauge | — | Server start |
-| `netwatch_uptime_seconds` | Gauge | — | Each `/metrics` scrape |
-| `netwatch_scheduler_jobs_total` | Counter | — | Scheduler job start (via AppMetrics) |
-| `netwatch_scheduler_errors_total` | Counter | — | Scheduler error (via AppMetrics) |
-| `netwatch_health_checks_total` | Counter | `protocol` | Every ping/tcp/dns/http/tls check |
-| `netwatch_health_check_failures_total` | Counter | `protocol` | Failed check |
-| `netwatch_health_check_latency_seconds` | Histogram | `protocol` | Successful check with latency |
+| Metric | Type | Labels |
+|--------|------|--------|
+| `netwatch_info`, `netwatch_uptime_seconds` | gauge | — |
+| `netwatch_health_checks_total`, `netwatch_health_check_failures_total` | counter | `protocol` |
+| `netwatch_health_check_latency_seconds` | histogram | `protocol` |
+| `netwatch_synthetic_checks_total` | counter | `protocol`, `result` |
+| `netwatch_synthetic_check_total_duration_seconds` | histogram | `protocol` |
+| `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`, `netwatch_scheduler_skipped_total` | counter | `job` (stored by Prometheus as `exported_job`: the scrape sets its own `job`) |
+| `netwatch_storage_write_retries_total`, `netwatch_storage_write_failures_total` | counter | — |
+| `netwatch_eventbus_dropped_events_total` | counter | `subscriber` |
+| `netwatch_notifications_total` | counter | `channel`, `outcome` |
+| `netwatch_notification_retries_total` | counter | `channel` |
+| `netwatch_incidents` / `netwatch_incidents_open` | gauge | `state` / `severity` |
+| `netwatch_monitored_checks` | gauge | `state` |
+| `netwatch_silences_active`, `netwatch_silences_stale` | gauge | — |
+| `netwatch_slo_objectives` | gauge | `status` |
+| `netwatch_snmp_targets` / `netwatch_snmp_interfaces` | gauge | `state` / `oper_status` |
 
-**Cardinality policy:** Only `protocol` (values: "icmp", "tcp", "dns", "http", "https", "tls") is a dynamic label. Enforced by tests.
+**Cardinality policy:** health-check metrics carry only `protocol`. The other labels
+take a closed set of values, except `job`, whose values are the registered job names
+(they include check and SNMP target ids, so they are bounded by the configuration).
+`tests/metrics_cardinality_test.rs` and `tests/observability_assets_tests.rs` (every
+metric used by the dashboards and rules is exported, and every label they group by
+exists on it) enforce it.
 
 ---
 
@@ -477,20 +315,20 @@ Requires restart: listen address, storage path, TLS certs.
 | 3 | ~~Instantiate `Scheduler`, register monitoring jobs~~ **DONE** | Periodic checks |
 | 4 | ~~Persist `CheckResult` to `observations` table~~ **DONE** | Historical data |
 | 5 | ~~Implement `EventBus` emitters in monitoring/scheduler~~ **DONE** | Event-driven core |
-| 6 | Build `IncidentEngine` consuming events | Alerting |
-| 7 | Add Telegram notifier + Alertmanager integration | Notifications |
-| 8 | Dockerfile + compose profiles | Deployable stack |
-| 9 | Prometheus rules + Grafana dashboards | Observability |
-| 10 | SNMP collector + inventory enrichment | Infrastructure visibility |
+| 6 | ~~Build `IncidentEngine` consuming events~~ **DONE** | Alerting |
+| 7 | ~~Add Telegram notifier + Alertmanager integration~~ **DONE** | Notifications |
+| 8 | ~~Dockerfile + compose profiles~~ **DONE** (`scripts/compose_smoke.sh`) | Deployable stack |
+| 9 | ~~Prometheus rules + Grafana dashboards~~ **DONE** (rules unit-tested with promtool) | Observability |
+| 10 | ~~SNMP collector + inventory enrichment~~ **DONE** (no traps, no VLAN model) | Infrastructure visibility |
 | 11 | ~~Topology graph builder + exports~~ **DONE** | Live map |
-| 12 | SLA/SLO calculator + error budget alerts | Objective 1 |
-| 13 | Maintenance/silence engine | Objective 12 |
+| 12 | ~~SLA/SLO calculator + error budget alerts~~ **DONE** | Objective 1 |
+| 13 | ~~Maintenance/silence engine~~ **DONE** | Objective 12 |
 | 14 | ~~Change audit + drift detection~~ **DONE** | Objective 11 |
-| 15 | Incident report generator | Objective 15 |
-| 16 | Backup/restore scripts + CI drill | Objective 16 |
+| 15 | ~~Incident report generator~~ **DONE** | Objective 15 |
+| 16 | ~~Backup/restore scripts + CI drill~~ **DONE** (SQLite) | Objective 16 |
 | 17 | ~~Synthetic collectors (HTTP, DNS, TLS)~~ **DONE** | Objective 13 |
 | 18 | ~~Anomaly detectors + baselines~~ **DONE** | Objective 7 |
-| 19 | Root cause hypotheses | Objective 10 |
+| 19 | ~~Root cause hypotheses~~ **DONE** | Objective 10 |
 | 20 | Distributed agent protocol | Objective 9 |
 | 21 | Traffic analysis (NetFlow/sFlow) | Objective 6 |
 
@@ -506,22 +344,22 @@ Requires restart: listen address, storage path, TLS certs.
 | System `ping` for ICMP | No CAP_NET_RAW needed; works in containers with `--cap-add=NET_RAW` | Raw socket implementation for portability |
 | Linux-only discovery (`/sys`, `/proc`) | MVP scope; cross-platform later via `rtnetlink`/`getifaddrs` | Windows/macOS agent requirement |
 | Broadcast channel for events | In-process, zero-dep, sufficient for single-node | Multi-node → Kafka/NATS |
-| No auth in MVP | Internal tool assumption; add when exposing externally | Public/network exposure |
+| Static Bearer tokens with three roles (no OIDC) | Simple to operate; tokens come from the configuration (usually `${VAR}` from the environment) and are kept in memory as is (`docs/AUTH.md`) | SSO requirement |
 
 ---
 
 ## Limitations (Current)
 
-1. **No authentication/TLS** — All endpoints open, HTTP only
-2. **No config hot-reload** — Restart required for any change
+1. **No TLS on the API** — the server refuses to start with TLS configured; terminate TLS in a reverse proxy
+2. **No config hot-reload** — restart required for any change
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
-4. **ICMP requires `ping` binary** — No raw socket fallback
-5. **SNMP**: polling works (v2c/v3) but only latest values are kept (no counter history) and there is no inventory model
-6. **Placeholders for 5 API endpoints** — `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology`
-7. **No SLA/SLO calculations** — Availability/percentiles not computed from observations
-8. **No incident engine consuming events** — EventBus emits but no subscriber creates incidents
-9. **No Telegram/Alertmanager notifiers** — Alerting not implemented
-10. **Stack deployment untested** — Docker Compose profiles exist but not validated in CI
+4. **ICMP requires the `ping` binary** — no raw socket fallback
+5. **SNMP** — no traps/informs, no VLAN model (`/api/v1/vlans` returns `[]`), no UCD-SNMP MIB; CPU/memory keep only the latest value
+6. **Single node** — no distributed agents (objective 9); no NetFlow/sFlow, PCAP or scan detectors (objective 6)
+7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
+8. **Backups** — scripted for SQLite only; Prometheus snapshots are manual
+9. **Telegram** — verified against a mock Bot API, not the real service
+10. **`services` table** — nothing fills it in production, so the `service_check` job has nothing to check
 
 ---
 

@@ -173,3 +173,74 @@ fn redact_masks_secret_keys_and_values() {
     assert_eq!(v["nested"][0]["ok"], "fine");
     assert!(!v["text"].as_str().unwrap().contains("AAAA"));
 }
+
+/// Objective 11: a topology change recorded shortly before the incident opened is
+/// in its timeline as "configuration change detected at T-5min".
+#[tokio::test]
+async fn timeline_includes_configuration_changes_before_the_incident() {
+    use netwatch::discovery::interfaces::LocalInterface;
+    use netwatch::storage::{CheckResultMessage, CheckResultWriter};
+    use netwatch::topology_builder::TopologyBuilder;
+    use netwatch::topology_store::TopologyStore;
+    use std::sync::Arc;
+
+    let (st, _dir) = storage().await;
+    let id = seed(&st, true).await;
+    let incident = IncidentStore::new(st.pool.clone())
+        .find_by_id(&id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A real reconciliation: eth1 disappears.
+    let builder = TopologyBuilder::new(Arc::new(TopologyStore::new(st.pool.clone())));
+    let iface = |name: &str| LocalInterface {
+        name: name.to_string(),
+        oper_state: Some("up".to_string()),
+        ipv4: None,
+        ipv6: None,
+        mac: None,
+        mtu: None,
+        evidence: "local_interface",
+    };
+    builder
+        .reconcile(&[iface("eth0"), iface("eth1")], &[])
+        .await
+        .unwrap();
+    let outcome = builder.reconcile(&[iface("eth0")], &[]).await.unwrap();
+    assert!(outcome.changed());
+
+    // Recorded as the event recorder does, 5 minutes before the incident opened.
+    let mut row = netwatch::event_recorder::to_event_v2(&outcome.to_event());
+    row.event_ts = incident.created_at - Duration::minutes(5);
+    let (writer, tx) = CheckResultWriter::new(st.pool.clone(), 10);
+    let handle = tokio::spawn(writer.run());
+    tx.send(CheckResultMessage::WriteEvent(row)).await.unwrap();
+    tx.send(CheckResultMessage::Shutdown).await.unwrap();
+    handle.await.unwrap();
+
+    let report = build_report(&st, &id, &ReportOptions::default(), Utc::now())
+        .await
+        .unwrap();
+    let change = report
+        .timeline
+        .iter()
+        .find(|t| t.kind == "config_change")
+        .expect("configuration change in the timeline");
+    assert!(
+        change
+            .summary
+            .contains("detected at T-5min (topology_changed)"),
+        "{}",
+        change.summary
+    );
+    assert!(
+        change.summary.contains("removed_nodes: "),
+        "{}",
+        change.summary
+    );
+    assert!(change.summary.contains("iface-eth1"), "{}", change.summary);
+    assert!(report
+        .to_markdown()
+        .contains("Configuration change detected at T-5min"));
+}
