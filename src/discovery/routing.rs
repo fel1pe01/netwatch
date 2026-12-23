@@ -11,6 +11,13 @@ pub struct RouteEntry {
     pub evidence: &'static str, // "routing_table"
 }
 
+impl RouteEntry {
+    /// The route of everything that has no other (`0.0.0.0/0`).
+    pub fn is_default(&self) -> bool {
+        self.destination == "0.0.0.0" && self.mask.is_none()
+    }
+}
+
 pub async fn discover_routes() -> Result<Vec<RouteEntry>> {
     let data = std::fs::read_to_string("/proc/net/route")?;
     parse_proc_net_route(&data)

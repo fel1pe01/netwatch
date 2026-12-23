@@ -20,8 +20,8 @@ use crate::discovery::interfaces::{discover_interfaces, LocalInterface};
 use crate::discovery::routing::{discover_routes, RouteEntry};
 use crate::events::{EntityType, Event, EventEvidence, EventType, Severity, TopologyDiffEvidence};
 use crate::topology::{
-    NodeState, Provenance, TopologyDiff, TopologyEdge, TopologyEdgeType, TopologyGraph,
-    TopologyNode, TopologyNodeType, TopologySnapshot,
+    Dependencies, NodeState, Provenance, TopologyDiff, TopologyEdge, TopologyEdgeType,
+    TopologyGraph, TopologyNode, TopologyNodeType, TopologySnapshot,
 };
 use crate::topology_store::TopologyStore;
 
@@ -399,7 +399,6 @@ pub fn desired_topology(
         ) else {
             continue;
         };
-        let is_default = route.destination == "0.0.0.0" && route.mask.is_none();
         let gateway_id = gateway_node_id(gateway);
         push_node(
             &mut nodes,
@@ -428,7 +427,7 @@ pub fn desired_topology(
             0.95,
             now,
         ));
-        if is_default {
+        if route.is_default() {
             // The default gateway serves the device of the interface it is reached by.
             edges.push(edge(
                 TopologyEdgeType::GatewayOf,
@@ -490,9 +489,54 @@ pub fn desired_topology(
     DesiredTopology { nodes, edges }
 }
 
+/// Keeps the default gateways that are still being checked, and what hangs from them, when the
+/// last default route disappears. A link that goes down takes its routes with it, and then the
+/// gateway is what explains the failures behind it.
+fn keep_last_gateways(
+    desired: &mut DesiredTopology,
+    stored_nodes: &[TopologyNode],
+    stored_edges: &[TopologyEdge],
+    latest_checks: &HashMap<String, bool>,
+) {
+    let gateways: HashSet<&str> = stored_edges
+        .iter()
+        .filter(|e| e.edge_type == TopologyEdgeType::GatewayOf)
+        .map(|e| e.source.as_str())
+        .filter(|id| latest_checks.contains_key(*id))
+        .collect();
+    let mut nodes: HashSet<String> = desired.nodes.iter().map(|n| n.id.clone()).collect();
+    for n in stored_nodes {
+        if gateways.contains(n.id.as_str()) && nodes.insert(n.id.clone()) {
+            desired.nodes.push(TopologyNode {
+                state: NodeState::Unknown,
+                ..n.clone()
+            });
+        }
+    }
+    let known: HashSet<String> = desired.edges.iter().map(|e| e.id.clone()).collect();
+    // A service that depends on something else by now no longer needs the gateway
+    let depends: HashSet<String> = desired
+        .edges
+        .iter()
+        .filter(|e| e.edge_type == TopologyEdgeType::DependsOn)
+        .map(|e| e.source.clone())
+        .collect();
+    desired.edges.extend(
+        stored_edges
+            .iter()
+            .filter(|e| {
+                gateways.contains(e.source.as_str()) || gateways.contains(e.target.as_str())
+            })
+            .filter(|e| nodes.contains(&e.source) && nodes.contains(&e.target))
+            .filter(|e| !known.contains(&e.id) && !depends.contains(&e.source))
+            .cloned(),
+    );
+}
+
 /// Visual states: gateways and services from their latest check; anything that
-/// depends on an offline gateway/upstream is `degraded` (not `offline`): the
-/// problem is upstream.
+/// depends on an offline gateway/upstream, also through others, is `degraded`
+/// (not `offline`): the problem is upstream. What passes its own check is not:
+/// it was seen working.
 pub fn apply_states(desired: &mut DesiredTopology, latest_checks: &HashMap<String, bool>) {
     for n in desired.nodes.iter_mut() {
         if matches!(
@@ -512,17 +556,13 @@ pub fn apply_states(desired: &mut DesiredTopology, latest_checks: &HashMap<Strin
         .filter(|n| n.state == NodeState::Offline)
         .map(|n| n.id.clone())
         .collect();
-    let degraded: HashSet<String> = desired
-        .edges
+    let dependencies = Dependencies::new(desired.edges.iter().cloned());
+    let degraded: HashSet<String> = offline
         .iter()
-        .filter_map(|e| match e.edge_type {
-            TopologyEdgeType::GatewayOf if offline.contains(&e.source) => Some(e.target.clone()),
-            TopologyEdgeType::DependsOn if offline.contains(&e.target) => Some(e.source.clone()),
-            _ => None,
-        })
+        .flat_map(|id| dependencies.downstream(id))
         .collect();
     for n in desired.nodes.iter_mut() {
-        if degraded.contains(&n.id) {
+        if degraded.contains(&n.id) && latest_checks.get(&n.id) != Some(&true) {
             n.state = NodeState::Degraded;
         }
     }
@@ -654,14 +694,18 @@ impl TopologyBuilder {
     ) -> Result<ReconcileOutcome> {
         let _running = self.running.lock().await;
         let now = Utc::now();
-        let mut desired = desired_topology(interfaces, routes, &self.services, now);
-        apply_states(&mut desired, &self.latest_checks(now).await?);
-
         let all_nodes = self.store.list_nodes().await?;
         let all_edges = self.store.list_edges().await?;
         let (stored_nodes, foreign_nodes): (Vec<_>, Vec<_>) =
             all_nodes.into_iter().partition(owned_node);
         let stored_edges: Vec<TopologyEdge> = all_edges.into_iter().filter(owned_edge).collect();
+
+        let latest_checks = self.latest_checks(now).await?;
+        let mut desired = desired_topology(interfaces, routes, &self.services, now);
+        if !routes.iter().any(RouteEntry::is_default) {
+            keep_last_gateways(&mut desired, &stored_nodes, &stored_edges, &latest_checks);
+        }
+        apply_states(&mut desired, &latest_checks);
 
         // Edges need both ends (foreign keys): an explicit depends_on may point at a
         // node another source owns (an SNMP device) or at nothing at all.

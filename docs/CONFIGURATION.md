@@ -231,7 +231,7 @@ discovery:
 | `enabled` | bool | `true` | Enable network discovery |
 | `interval` | u64 | `300` | Discovery interval in seconds (topology reconciliation runs at the same interval) |
 | `absence_multiplier` | u64 | `3` | Absence detection threshold multiplier. An element is considered absent if `last_seen > interval * absence_multiplier` |
-| `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and suppresses the incidents of what depends on it. The address comes from the kernel routing table, so it is not checked against `ssrf` |
+| `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and holds back the incidents of what depends on it (`docs/API.md`, Incidents). A gateway that has never answered a ping is not recorded, because many routers and those of public clouds ignore them; if there is no default route left, the last known gateways are still checked. The address comes from the kernel routing table, so it is not checked against `ssrf` |
 | `gateway_check_interval` | u64 | `30` | Seconds between gateway checks (minimum 5) |
 
 ### Health Check Configuration (Legacy)
@@ -525,7 +525,7 @@ synthetic_checks:
 | `verify_hostname` | Option<bool> | No | `tls` (default `true`): the certificate must name `target` (wildcards and IP SANs are honoured). `false` still verifies the chain and the dates, and accepts a certificate issued for another name |
 | `enabled` | bool | Yes | Enable/disable this check |
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
-| `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency |
+| `depends_on` | Option<string> | No | Topology node the service depends on (e.g. `gateway-192.168.1.1`, an SNMP device `device-10.0.0.1`). Unset: the gateway of the route of an IPv4 target; host names get no dependency. While that node is down, the alerts of this service open no incident (`docs/API.md`, Incidents) |
 | `tags` | Vec<string> | No | Labels for selective silences (`tag` of `POST /api/v1/silences`); at most 16, each 1-64 printable characters (startup fails otherwise). SNMP targets have the same `tags` field |
 | `ca_file` | Option<string> | No | `https` and `tls`: CA certificates (PEM) trusted on top of the system store, for services signed by an internal CA. Must contain a certificate (startup fails otherwise) |
 

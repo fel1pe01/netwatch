@@ -503,6 +503,17 @@ List incidents (newest first). Requires authentication (Viewer role minimum).
 
 **Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and the root-cause fields.
 
+The `description` of a check incident says what failed and who needs it: `icmp 10.9.0.1: no reply to 10 echo requests (100% packet loss). Needed by device-eth0, db, web` (five names at most).
+
+**One outage, one incident.** An alert opens no incident while something its entity depends on is down: the topology edges `depends_on` and `gateway_of` count, also through others. The alert is kept with those of the silences and looked at again every 5 seconds:
+
+- If the entity recovers with the outage, the alert is dropped.
+- A failed check that outlives the outage opens its incident after `scheduler.consecutive_failures_threshold` more failures. Alert rules, SLOs and anomalies have 10 minutes to clear.
+- If what the entity depends on is failing but has not reached the threshold yet, the alert waits 3 minutes at most.
+- An entity whose dependents passed checks while it was already failing (a router that ignores pings) is not blamed for anything, and neither is one that has not been checked for an hour.
+
+An incident that opened up to 15 minutes before the outage of what it depends on was confirmed stays open and is marked as its symptom while the outage lasts: `labels.suppressed` is `"true"`, `labels.root_cause_entity` is the entity to blame and `correlation_id` is `suppressed_by:<entity>`.
+
 #### GET /api/v1/incidents/:incident_id
 
 One incident, or `404 {"error":"incident not found"}`.
@@ -524,7 +535,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ### Silences (maintenance windows)
 
-A silence suppresses incident creation and notifications for matching entities. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. Silences are never deleted: the history records who created and who cancelled them.
+A silence suppresses incident creation and notifications for matching entities. A silenced entity that is down still explains the alerts of what depends on it, so silencing a router during its maintenance also covers what is behind it. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. Silences are never deleted: the history records who created and who cancelled them.
 
 #### POST /api/v1/silences
 

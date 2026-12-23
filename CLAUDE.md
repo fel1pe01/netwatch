@@ -82,7 +82,10 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   tras N fallos, recuperado tras M éxitos) dice que cambia el estado. Nadie más filtra esa decisión.
   `service.rs` hace los checks por servicio.
 - **Eventos e incidentes:** `events.rs` (EventBus broadcast) → `event_recorder.rs` (persiste los
-  eventos) → `incidents.rs`, que hace la correlación con `root_cause.rs` y las aristas de topología.
+  eventos) → `incidents.rs`, que correlaciona con las aristas de topología (`topology::Dependencies`):
+  la alerta que explica una caída de la que depende la entidad se guarda en `deferred_alerts`, como
+  las silenciadas, y se vuelve a mirar cada 5 s. No se descarta: `CheckFailed` solo se emite una vez
+  por caída.
   `incident_report.rs` genera los informes de incidente.
 - **Alertas y avisos:** `alerts.rs` (6 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
   `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`

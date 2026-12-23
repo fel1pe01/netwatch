@@ -79,6 +79,7 @@ graph LR
     TRACKER --> BUS["EventBus<br/>(broadcast, 1000)"]
     BUS --> RECORDER["event_recorder"] --> WRITER
     BUS --> ENGINE["IncidentEngine<br/>dedup, topology correlation,<br/>silences, root cause"]
+    ENGINE <-->|"alerts held back,<br/>looked at every 5 s"| DEFER[("deferred_alerts")]
     ENGINE --> STORE["IncidentStore"]
     ENGINE --> NOTIFY["NotificationManager<br/>queue, retry on 429/5xx"] --> TG["Telegram"]
     WRITER --> DB[("SQLite")]
@@ -133,6 +134,11 @@ graph LR
 - A subscriber that falls behind the broadcast channel loses the oldest events. The
   loss is counted (`netwatch_eventbus_dropped_events_total{subscriber}`) and alerted
   (`NetwatchEventsDropped`), not prevented.
+- The engine opens no incident for an alert that a silence covers or that the outage of
+  something the entity depends on explains. It keeps the alert, because `CheckFailed` is
+  emitted only once per outage, and opens the incident if the condition outlives the
+  silence or the outage. In case of doubt the alert goes out: an entity is only blamed if
+  what depends on it did not work while it was failing (`IncidentStore::can_break`).
 - Notifications never block the engine: they go through a queue; Telegram is retried
   on 429 (honouring `retry_after`) and 5xx, not on other 4xx.
 
@@ -300,9 +306,10 @@ Scheduler (tick)
 ```
 ThresholdBreached / CheckFailed / TopologyChange
   → IncidentEngine::process(event)
+  → silence, or outage of something the entity depends on: keep the alert and look again later
   → dedup_key + cooldown check
-  → correlation: find related open incidents (shared gateway/subnet)
   → create Incident { state: Open, evidence: [...] }
+  → incidents of its dependents opened just before: mark them as symptoms
   → Events::emit(IncidentOpened { incident })
   → Notifier::notify(incident, IncidentEvent::Opened)
   → ...

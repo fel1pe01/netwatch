@@ -352,9 +352,59 @@ fn failure(target: &str) -> CheckEvidence {
 }
 
 #[tokio::test]
-async fn discovered_edges_drive_incident_correlation() {
+async fn the_gateway_stays_while_its_link_is_down() {
     let dir = tempfile::tempdir().unwrap();
     let (storage, store, builder) = setup(&dir).await;
+    let ifaces = [iface("eth0", Some("192.168.1.10"))];
+    builder
+        .reconcile(&ifaces, &routes("192.168.1.1"))
+        .await
+        .unwrap();
+    let before = store.list_edges().await.unwrap().len();
+
+    // The link goes down and takes its address and its routes with it
+    insert_check(&storage, "gateway-192.168.1.1", "Gateway", false).await;
+    let no_link = [iface("eth0", None)];
+    let outcome = builder.reconcile(&no_link, &[]).await.unwrap();
+    let removed: Vec<&str> = outcome
+        .diff
+        .removed_nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(removed, ["subnet-192-168-1-0-24"]);
+    let edges = store.list_edges().await.unwrap();
+    assert_eq!(edges.len(), before - 1, "only the edge to the subnet goes");
+    assert!(has_edge(
+        &edges,
+        TopologyEdgeType::DependsOn,
+        "web",
+        "gateway-192.168.1.1"
+    ));
+    let state = |id: &'static str| {
+        let store = store.clone();
+        async move { store.get_node(id).await.unwrap().map(|n| n.state) }
+    };
+    assert_eq!(state("gateway-192.168.1.1").await, Some(NodeState::Offline));
+    assert_eq!(state("web").await, Some(NodeState::Degraded));
+    assert!(!builder.reconcile(&no_link, &[]).await.unwrap().changed());
+
+    // Another way out replaces it, and a gateway that nobody checks does not stay
+    builder
+        .reconcile(&ifaces, &routes("192.168.1.254"))
+        .await
+        .unwrap();
+    assert_eq!(state("gateway-192.168.1.1").await, None);
+    builder.reconcile(&no_link, &[]).await.unwrap();
+    assert_eq!(state("gateway-192.168.1.254").await, None);
+    let edges = store.list_edges().await.unwrap();
+    assert!(!edges.iter().any(|e| e.source == "web"));
+}
+
+#[tokio::test]
+async fn discovered_edges_drive_incident_correlation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, _store, builder) = setup(&dir).await;
     builder
         .reconcile(
             &[iface("eth0", Some("192.168.1.10"))],
@@ -366,9 +416,12 @@ async fn discovered_edges_drive_incident_correlation() {
     let bus = EventBus::new();
     let mut rx = bus.subscribe();
     let incidents = Arc::new(IncidentStore::new(storage.pool.clone()));
-    let mut engine =
-        IncidentEngine::new(incidents.clone(), bus.subscribe(), 0).with_topology_store(store);
-    // What the gateway job and the synthetic check job emit.
+    let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 0);
+    // What the gateway job and the synthetic check job store and emit.
+    for _ in 0..3 {
+        insert_check(&storage, "gateway-192.168.1.1", "Gateway", false).await;
+        insert_check(&storage, "web", "Service", false).await;
+    }
     bus.emit_check_state_change(
         "gateway-192.168.1.1".into(),
         EntityType::Gateway,

@@ -741,6 +741,20 @@ already in progress: they are announced by the first failed check after the star
 notifications of whatever is down at that moment, and create a silence first for what should not
 notify.
 
+A router that goes down opens one incident, and what is behind it none: those alerts are held
+back until it returns (`docs/API.md`, Incidents). To see what is waiting and why nothing was
+notified:
+
+```bash
+sqlite3 -header -column "file:netwatch.sqlite?mode=ro" \
+  "SELECT dedup_key, entity_id, deferred_at FROM deferred_alerts ORDER BY deferred_at;"
+```
+
+The log says the reason of each one at level `debug` (`Alert check_failed:web deferred:
+gateway-10.9.0.1 is down`). If the link of the host itself goes down, its routes disappear with
+it: the last default gateway stays in the topology, and is still checked, until there is another
+default route or it has not been checked for an hour.
+
 ### Rolling Upgrade (Zero Downtime)
 
 Not currently supported (single instance). Plan maintenance window.

@@ -1,5 +1,6 @@
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::{Config, SyntheticCheckType};
+use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
 use crate::events::{EntityType, EventBus};
 use crate::monitoring::metrics::{
@@ -10,10 +11,13 @@ use crate::monitoring::metrics::{
 use crate::monitoring::validation::validation_error_result;
 use crate::scheduler::{Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
-use crate::storage::{CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage};
+use crate::storage::{
+    has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -188,14 +192,14 @@ pub async fn register_monitoring_jobs(
         let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
         let storage = storage.clone();
         let recorder = recorder.clone();
-        let loaded = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        let known = Arc::new(tokio::sync::Mutex::new(KnownGateways::default()));
         scheduler.add_job(Job {
             name: "gateway_checks".to_string(),
             interval,
             task: Arc::new(move || {
                 let storage = storage.clone();
                 let recorder = recorder.clone();
-                let loaded = loaded.clone();
+                let known = known.clone();
                 Box::pin(async move {
                     let routes = match crate::discovery::routing::discover_routes().await {
                         Ok(routes) => routes,
@@ -207,22 +211,27 @@ pub async fn register_monitoring_jobs(
                             return Ok(());
                         }
                     };
-                    let gateways: std::collections::BTreeSet<String> = routes
-                        .iter()
-                        .filter(|r| r.destination == "0.0.0.0" && r.mask.is_none())
-                        .filter_map(|r| r.gateway.clone())
-                        .collect();
-                    for gateway in gateways {
+                    let mut known = known.lock().await;
+                    for gateway in known.update(&routes) {
                         let entity_id = crate::topology_builder::gateway_node_id(&gateway);
-                        if loaded.lock().await.insert(entity_id.clone()) {
+                        if !known.answered.contains_key(&entity_id) {
                             recorder
                                 .restore(&storage.pool, &entity_id, &EntityType::Gateway)
                                 .await?;
+                            let answered = has_passed_a_check(&storage.pool, &entity_id).await?;
+                            known.answered.insert(entity_id.clone(), answered);
                         }
                         // No SSRF policy: the address is the kernel's next hop for the
                         // default route, not user input (the policy refuses private
                         // addresses, which gateways usually are).
                         let (res, quality) = icmp_check(None, &gateway, 3, 1000).await;
+                        if !known.says_something(&entity_id, res.success) {
+                            tracing::debug!(
+                                "{} has never answered a ping: its silence is no outage",
+                                entity_id
+                            );
+                            continue;
+                        }
                         HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc();
                         if !res.success {
                             HEALTH_CHECK_FAILURES_TOTAL
@@ -320,6 +329,40 @@ pub async fn register_monitoring_jobs(
     }
 
     Ok(())
+}
+
+/// What the gateway job remembers between runs.
+#[derive(Default)]
+struct KnownGateways {
+    /// The default gateways of the last run that found any.
+    current: BTreeSet<String>,
+    /// Entity id -> whether it has ever answered a ping.
+    answered: HashMap<String, bool>,
+}
+
+impl KnownGateways {
+    /// The gateways to ping now. A link that goes down can take the default route with it: with
+    /// no default route at all, the gateways of before are still the ones to look at.
+    fn update(&mut self, routes: &[RouteEntry]) -> Vec<String> {
+        let found: BTreeSet<String> = routes
+            .iter()
+            .filter(|r| r.is_default())
+            .filter_map(|r| r.gateway.clone())
+            .collect();
+        if !found.is_empty() {
+            self.current = found;
+        }
+        self.current.iter().cloned().collect()
+    }
+
+    /// Whether the result of a ping says something about the gateway. Many routers, and those of
+    /// the public clouds, never answer: taking that for an outage would open a false incident
+    /// and blame the gateway for whatever fails behind it.
+    fn says_something(&mut self, entity_id: &str, success: bool) -> bool {
+        let answered = self.answered.entry(entity_id.to_string()).or_default();
+        *answered |= success;
+        *answered
+    }
 }
 
 // Discovery persist task struct
@@ -584,5 +627,43 @@ async fn icmp_check(
             (result, Some(quality))
         }
         Err(e) => (validation_error_result(target, "icmp", timeout_ms, e), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(destination: &str, gateway: Option<&str>, mask: Option<&str>) -> RouteEntry {
+        RouteEntry {
+            destination: destination.to_string(),
+            gateway: gateway.map(str::to_string),
+            interface: "eth0".to_string(),
+            metric: None,
+            mask: mask.map(str::to_string),
+            evidence: "routing_table",
+        }
+    }
+
+    #[test]
+    fn the_last_known_gateways_are_checked_while_there_is_no_default_route() {
+        let mut known = KnownGateways::default();
+        let lan = route("10.0.0.0", None, Some("255.255.255.0/24"));
+        let vpn = route("10.8.0.0", Some("10.0.0.9"), Some("255.255.255.0/24"));
+        assert!(known.update(std::slice::from_ref(&lan)).is_empty());
+        let default = route("0.0.0.0", Some("10.0.0.1"), None);
+        assert_eq!(known.update(&[default, vpn, lan]), ["10.0.0.1"]);
+        assert_eq!(known.update(&[]), ["10.0.0.1"]);
+        let other = route("0.0.0.0", Some("10.0.0.2"), None);
+        assert_eq!(known.update(&[other]), ["10.0.0.2"]);
+    }
+
+    #[test]
+    fn the_silence_of_a_gateway_that_never_answered_says_nothing() {
+        let mut known = KnownGateways::default();
+        assert!(!known.says_something("gateway-10.0.0.1", false));
+        assert!(known.says_something("gateway-10.0.0.1", true));
+        assert!(known.says_something("gateway-10.0.0.1", false));
+        assert!(!known.says_something("gateway-10.0.0.2", false));
     }
 }

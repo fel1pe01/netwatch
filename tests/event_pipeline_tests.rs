@@ -82,6 +82,7 @@ struct Checks {
     recorder: CheckRecorder,
     tx: tokio::sync::mpsc::Sender<CheckResultMessage>,
     writer: tokio::task::JoinHandle<()>,
+    pool: sqlx::SqlitePool,
 }
 
 impl Checks {
@@ -91,19 +92,40 @@ impl Checks {
             recorder: CheckRecorder::new(thresholds, tx.clone(), bus.clone()),
             tx,
             writer: tokio::spawn(writer.run()),
+            pool: storage.pool.clone(),
         }
     }
 
     async fn run(&self, entity: &str, success: bool, times: u32) {
         for _ in 0..times {
-            self.recorder
-                .record(
-                    entity,
-                    &EntityType::Service,
-                    CheckOutcome::new(evidence(success), Utc::now()),
-                )
-                .await;
+            self.run_at(entity, success, Utc::now()).await;
         }
+    }
+
+    /// One check at a given moment; returns once its result is stored.
+    async fn run_at(&self, entity: &str, success: bool, at: chrono::DateTime<Utc>) {
+        let before = self.stored().await;
+        let kind = match entity.starts_with("gw") {
+            true => EntityType::Gateway,
+            false => EntityType::Service,
+        };
+        self.recorder
+            .record(entity, &kind, CheckOutcome::new(evidence(success), at))
+            .await;
+        for _ in 0..500 {
+            if self.stored().await > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("the result was not stored");
+    }
+
+    async fn stored(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM check_results")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
     }
 
     /// Ends the "process" once every result is stored.
@@ -198,8 +220,7 @@ async fn a_restart_during_an_outage_does_not_announce_it_twice() {
         })
         .await
         .unwrap();
-    let mut engine =
-        IncidentEngine::new(store.clone(), bus.subscribe(), 0).with_silence_store(silences);
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
     let thresholds = StateTrackerConfig {
         consecutive_failures_threshold: 3,
         consecutive_successes_threshold: 2,
@@ -591,47 +612,237 @@ fn edge(source: &str, target: &str, edge_type: TopologyEdgeType) -> TopologyEdge
     }
 }
 
+/// `web` and `db` are behind `gw-1`, and `shop` needs `web`. Everything worked half an hour ago.
+struct Network {
+    store: Arc<IncidentStore>,
+    engine: IncidentEngine,
+    checks: Checks,
+    rx: Receiver<Event>,
+    bus: Arc<EventBus>,
+    storage: Arc<Storage>,
+    _dir: TempDir,
+}
+
+impl Network {
+    async fn new(extra_edges: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = storage(&dir).await;
+        let topology = TopologyStore::new(storage.pool.clone());
+        topology
+            .upsert_node(&node("gw-1", TopologyNodeType::Gateway))
+            .await
+            .unwrap();
+        for id in ["web", "shop", "db"] {
+            topology
+                .upsert_node(&node(id, TopologyNodeType::Service))
+                .await
+                .unwrap();
+        }
+        for (dependent, dependency) in [("web", "gw-1"), ("db", "gw-1"), ("shop", "web")]
+            .iter()
+            .chain(extra_edges)
+        {
+            topology
+                .upsert_edge(&edge(dependent, dependency, TopologyEdgeType::DependsOn))
+                .await
+                .unwrap();
+        }
+        let bus = Arc::new(EventBus::new());
+        let rx = bus.subscribe();
+        let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+        let engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+        let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+        let network = Self {
+            store,
+            engine,
+            checks,
+            rx,
+            bus,
+            storage,
+            _dir: dir,
+        };
+        let at_first = Utc::now() - ChronoDuration::minutes(30);
+        for id in ["gw-1", "web", "shop", "db"] {
+            network.checks.run_at(id, true, at_first).await;
+        }
+        network
+    }
+
+    /// Runs checks and lets the engine see what they announce, and look again at what it
+    /// holds back.
+    async fn run(&mut self, entity: &str, success: bool, times: u32) {
+        self.checks.run(entity, success, times).await;
+        drain(&mut self.engine, &mut self.rx).await;
+        self.engine.process_deferred().await.unwrap();
+    }
+
+    /// Entities with an active incident, sorted.
+    async fn alerting(&self) -> Vec<String> {
+        let mut ids: Vec<String> = active(&self.store)
+            .await
+            .into_iter()
+            .map(|i| i.entity_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    async fn incident(&self, entity: &str) -> netwatch::incidents::Incident {
+        self.store
+            .find_by_dedup_key(&format!("check_failed:{entity}"))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
 #[tokio::test]
-async fn a_gateway_outage_suppresses_incidents_of_what_depends_on_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = storage(&dir).await;
-    let topology = Arc::new(TopologyStore::new(storage.pool.clone()));
-    topology
-        .upsert_node(&node("gw-1", TopologyNodeType::Gateway))
-        .await
-        .unwrap();
-    topology
-        .upsert_node(&node("web", TopologyNodeType::Service))
-        .await
-        .unwrap();
-    topology
-        .upsert_edge(&edge("web", "gw-1", TopologyEdgeType::DependsOn))
-        .await
-        .unwrap();
+async fn an_outage_opens_one_incident_and_what_outlives_it_opens_its_own() {
+    let mut net = Network::new(&[]).await;
 
-    let bus = EventBus::new();
-    let mut rx = bus.subscribe();
-    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
-    let mut engine =
-        IncidentEngine::new(store.clone(), bus.subscribe(), 0).with_topology_store(topology);
+    net.run("gw-1", false, 3).await;
+    for id in ["web", "shop", "db"] {
+        net.run(id, false, 4).await;
+    }
+    assert_eq!(net.alerting().await, ["gw-1"], "one incident for the cause");
+    let cause = net.incident("gw-1").await;
+    assert!(!cause.labels.contains_key("suppressed"));
+    assert_eq!(
+        cause.description.as_deref(),
+        Some("http web.example:443: timeout. Needed by db, web, shop")
+    );
 
-    // The gateway goes down first: one incident for the root cause.
-    bus.emit_check_state_change("gw-1".into(), EntityType::Gateway, evidence(false))
+    // The gateway is back and so is the database, but the web server never recovers.
+    net.run("gw-1", true, 1).await;
+    net.run("db", true, 1).await;
+    net.run("web", false, 2).await;
+    net.run("shop", false, 3).await;
+    assert!(
+        net.alerting().await.is_empty(),
+        "two failures after the outage may still be its tail, and shop needs web"
+    );
+    net.run("web", false, 1).await;
+    assert_eq!(net.alerting().await, ["web"]);
+    net.run("shop", false, 3).await;
+    assert_eq!(net.alerting().await, ["web"], "shop fails because of web");
+
+    net.run("web", true, 1).await;
+    net.run("shop", true, 1).await;
+    assert!(net.alerting().await.is_empty());
+    assert_eq!(net.store.list_all(10, 0).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_symptom_that_alerts_first_is_marked_while_the_outage_explains_it() {
+    let mut net = Network::new(&[]).await;
+    // Its check happens to run before those of the gateway.
+    net.run("web", false, 3).await;
+    assert_eq!(net.alerting().await, ["web"]);
+    net.run("gw-1", false, 3).await;
+    assert_eq!(net.alerting().await, ["gw-1", "web"]);
+    let web = net.incident("web").await;
+    assert_eq!(web.labels["root_cause_entity"], "gw-1");
+    assert_eq!(web.labels["suppressed"], "true");
+    assert_eq!(web.correlation_id.as_deref(), Some("suppressed_by:gw-1"));
+
+    net.run("gw-1", true, 1).await;
+    net.run("web", false, 2).await;
+    assert!(net.incident("web").await.labels.contains_key("suppressed"));
+    net.run("web", false, 1).await;
+    let web = net.incident("web").await;
+    assert_eq!(web.state, IncidentState::Open);
+    assert!(web.labels.is_empty(), "{:?}", web.labels);
+    assert_eq!(web.correlation_id, None);
+}
+
+#[tokio::test]
+async fn an_alert_waits_until_the_outage_it_would_be_a_symptom_of_is_confirmed_or_not() {
+    let mut net = Network::new(&[]).await;
+    net.run("gw-1", false, 1).await;
+    net.run("web", false, 3).await;
+    assert!(net.alerting().await.is_empty(), "the gateway fails too");
+    net.run("gw-1", false, 2).await;
+    assert_eq!(net.alerting().await, ["gw-1"]);
+
+    let mut net = Network::new(&[]).await;
+    net.run("gw-1", false, 1).await;
+    net.run("web", false, 3).await;
+    assert!(net.alerting().await.is_empty());
+    net.run("gw-1", true, 1).await;
+    assert_eq!(net.alerting().await, ["web"], "it was a lost ping");
+}
+
+#[tokio::test]
+async fn entities_that_need_each_other_both_alert() {
+    let mut net = Network::new(&[("web", "shop")]).await;
+    net.run("web", false, 3).await;
+    net.run("shop", false, 3).await;
+    assert_eq!(net.alerting().await, ["shop", "web"]);
+}
+
+#[tokio::test]
+async fn the_silence_of_a_gateway_covers_the_failures_it_causes() {
+    let mut net = Network::new(&[]).await;
+    SilenceStore::new(net.storage.pool.clone())
+        .create(NewSilence {
+            entity_id: Some("gw-1".to_string()),
+            reason: "new firmware".to_string(),
+            created_by: "test".to_string(),
+            starts_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+            ..Default::default()
+        })
         .await
         .unwrap();
-    drain(&mut engine, &mut rx).await;
-    // The service behind it fails too: no second incident.
-    bus.emit_check_state_change("web".into(), EntityType::Service, evidence(false))
-        .await
-        .unwrap();
-    drain(&mut engine, &mut rx).await;
+    net.run("gw-1", false, 3).await;
+    net.run("web", false, 3).await;
+    assert!(net.alerting().await.is_empty());
+    net.run("gw-1", true, 1).await;
+    net.run("web", true, 1).await;
+    net.engine.process_deferred().await.unwrap();
+    assert!(net.store.list_all(10, 0).await.unwrap().is_empty());
+}
 
-    let open = active(&store).await;
-    assert_eq!(open.len(), 1, "only the root cause opens an incident");
-    assert_eq!(open[0].entity_id, "gw-1");
-    assert_ne!(
-        open[0].labels.get("suppressed").map(String::as_str),
-        Some("true")
+#[tokio::test]
+async fn a_gateway_that_fails_while_the_rest_works_is_not_to_blame() {
+    let mut net = Network::new(&[]).await;
+    let ago = |minutes| Utc::now() - ChronoDuration::minutes(minutes);
+    // Someone made the gateway stop answering pings; it still routes.
+    for minutes in [20, 15, 10, 5] {
+        net.checks.run_at("gw-1", false, ago(minutes)).await;
+        net.checks.run_at("web", true, ago(minutes)).await;
+    }
+    drain(&mut net.engine, &mut net.rx).await;
+    assert_eq!(net.alerting().await, ["gw-1"]);
+    net.run("web", false, 3).await;
+    assert_eq!(net.alerting().await, ["gw-1", "web"], "web must alert");
+    assert!(!net.incident("web").await.labels.contains_key("suppressed"));
+}
+
+#[tokio::test]
+async fn an_alert_rule_that_fires_during_the_outage_and_clears_leaves_nothing() {
+    let mut net = Network::new(&[]).await;
+    net.run("gw-1", false, 3).await;
+    let mut slow = Event::new(
+        EventType::ThresholdBreached,
+        "web".into(),
+        EntityType::Service,
+        netwatch::events::Severity::Critical,
+        "alert_engine".into(),
+        Default::default(),
+    );
+    slow.dedup_key = "alert:web-latency:web:http".to_string();
+    let mut cleared = slow.clone();
+    cleared.event_type = EventType::ThresholdRecovered;
+    net.bus.emit(slow).await.unwrap();
+    net.run("gw-1", true, 1).await;
+    assert!(net.alerting().await.is_empty(), "it may still clear");
+    net.bus.emit(cleared).await.unwrap();
+    net.run("gw-1", true, 1).await;
+    assert_eq!(
+        net.store.list_all(10, 0).await.unwrap().len(),
+        1,
+        "only the incident of the gateway"
     );
 }
 
@@ -656,8 +867,7 @@ async fn a_recovery_discards_only_the_matching_silenced_event() {
     let bus = Arc::new(EventBus::new());
     let mut rx = bus.subscribe();
     let store = Arc::new(IncidentStore::new(storage.pool.clone()));
-    let mut engine =
-        IncidentEngine::new(store.clone(), bus.subscribe(), 0).with_silence_store(silences.clone());
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
 
     // During the silence: the check fails and a latency rule fires and recovers.
     bus.emit_check_state_change("web".into(), EntityType::Service, evidence(false))
@@ -681,7 +891,7 @@ async fn a_recovery_discards_only_the_matching_silenced_event() {
     assert!(active(&store).await.is_empty(), "silenced");
 
     // The check failure is still pending: it must alert when the silence ends.
-    let deferred = silences.take_deferred().await.unwrap();
+    let deferred = silences.deferred().await.unwrap();
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].dedup_key, "check_failed:web");
 }

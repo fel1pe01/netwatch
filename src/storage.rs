@@ -816,6 +816,16 @@ pub async fn outage_announced(
     Ok(announced)
 }
 
+/// Whether an entity has passed a check at least once (within the retention period).
+pub async fn has_passed_a_check(pool: &SqlitePool, entity_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM check_results WHERE entity_id = ? AND success = 1)",
+    )
+    .bind(entity_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Prune old check_results and events_v2 based on retention config
 pub async fn prune_old_data(
     pool: &SqlitePool,

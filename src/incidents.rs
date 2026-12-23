@@ -8,9 +8,10 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::events::{CheckEvidence, Event, EventType};
 use crate::notifications::{IncidentNotification, NotificationManager};
-use crate::silences::SilenceStore;
-use crate::topology::TopologyEdgeType;
+use crate::silences::{EntityLabels, Silence, SilenceStore};
+use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
 
 #[derive(Debug, Error)]
@@ -567,6 +568,174 @@ impl IncidentStore {
     }
 }
 
+/// The failure of an entity that others depend on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outage {
+    /// Its last check failed, but not enough of them in a row to call it an outage.
+    Unconfirmed,
+    Confirmed,
+}
+
+/// What an entity that others depend on is going through.
+struct Upstream {
+    /// Its failure, if it is failing now and can be what breaks its dependents.
+    outage: Option<Outage>,
+    /// When its last outage ended.
+    recovered_at: Option<DateTime<Utc>>,
+}
+
+/// What the engine asks before it opens an incident.
+impl IncidentStore {
+    /// The entities that others depend on, with what their recent checks say about them.
+    async fn upstreams(
+        &self,
+        dependencies: &Dependencies,
+        failures_threshold: u32,
+        now: DateTime<Utc>,
+    ) -> Result<HashMap<String, Upstream>, IncidentError> {
+        type Row = (String, String, bool, i64, bool, Option<String>);
+        // With the incident still active, a first success is not a recovery yet
+        // (`consecutive_successes_threshold`).
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT e.value, c.observed_at, c.success, c.consecutive_failures, \
+                    EXISTS (SELECT 1 FROM incidents i \
+                            WHERE i.dedup_key = 'check_failed:' || e.value \
+                              AND i.state IN ('open', 'acknowledged')), \
+                    (SELECT MAX(observed_at) FROM check_results \
+                     WHERE entity_id = e.value AND observed_at > ?2 \
+                       AND last_state_change = 1 AND success = 1) \
+             FROM json_each(?1) e \
+             JOIN check_results c ON c.id = (SELECT id FROM check_results \
+                                             WHERE entity_id = e.value \
+                                             ORDER BY observed_at DESC LIMIT 1) \
+             WHERE c.observed_at > ?2",
+        )
+        .bind(serde_json::to_string(&dependencies.needed())?)
+        .bind((now - ABANDONED).to_rfc3339())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut upstreams = HashMap::new();
+        for (id, checked_at, success, failures, incident, recovered_at) in rows {
+            let confirmed = incident || (!success && failures >= i64::from(failures_threshold));
+            let outage = match (confirmed, success) {
+                (true, _) => Some(Outage::Confirmed),
+                (false, false) => Some(Outage::Unconfirmed),
+                (false, true) => None,
+            };
+            let fresh = checked_at.parse::<DateTime<Utc>>()? > now - FRESH;
+            let to_blame = outage.is_some()
+                && fresh
+                && self
+                    .can_break(&id, &dependencies.downstream(&id), now)
+                    .await?;
+            let upstream = Upstream {
+                outage: outage.filter(|_| to_blame),
+                recovered_at: recovered_at.map(|at| at.parse()).transpose()?,
+            };
+            upstreams.insert(id, upstream);
+        }
+        Ok(upstreams)
+    }
+
+    /// Whether the failure of `entity` can be what breaks its `dependents`: it cannot if one of
+    /// them passed a check when `entity` had long been failing. That is how a router that does
+    /// not answer pings, or a check that never worked, looks from the entities behind it.
+    async fn can_break(
+        &self,
+        entity: &str,
+        dependents: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<bool, IncidentError> {
+        let worked: Option<String> = sqlx::query_scalar(
+            "SELECT MAX((SELECT observed_at FROM check_results \
+                         WHERE entity_id = d.value AND success = 1 AND observed_at > ?2 \
+                         ORDER BY observed_at DESC LIMIT 1)) \
+             FROM json_each(?1) d",
+        )
+        .bind(serde_json::to_string(dependents)?)
+        .bind((now - ABANDONED).to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?;
+        let Some(worked) = worked else {
+            return Ok(true);
+        };
+        let before = worked.parse::<DateTime<Utc>>()? - SIMULTANEOUS;
+        let was_failing: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT success = 0 FROM check_results \
+                              WHERE entity_id = ?1 AND observed_at <= ?2 \
+                              ORDER BY observed_at DESC LIMIT 1), 0) \
+                AND NOT EXISTS (SELECT 1 FROM check_results \
+                                WHERE entity_id = ?1 AND observed_at > ?2 AND success = 1)",
+        )
+        .bind(entity)
+        .bind(before.to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(!was_failing)
+    }
+
+    /// Checks of an entity after `since`: (all, failed).
+    async fn checks_since(
+        &self,
+        entity_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<(i64, i64), IncidentError> {
+        Ok(sqlx::query_as(
+            "SELECT COUNT(*), COUNT(CASE WHEN success = 0 THEN 1 END) FROM check_results \
+             WHERE entity_id = ? AND observed_at > ?",
+        )
+        .bind(entity_id)
+        .bind(since.to_rfc3339())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn last_failure(&self, entity_id: &str) -> Result<Option<CheckEvidence>, IncidentError> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT target, protocol, error FROM check_results \
+             WHERE entity_id = ? AND success = 0 ORDER BY observed_at DESC LIMIT 1",
+        )
+        .bind(entity_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(target, protocol, error)| CheckEvidence {
+            target,
+            protocol,
+            success: false,
+            latency_ms: None,
+            error,
+        }))
+    }
+
+    /// Active incidents of `entities` opened since `since`.
+    async fn active_of(
+        &self,
+        entities: &[String],
+        since: DateTime<Utc>,
+    ) -> Result<Vec<Incident>, IncidentError> {
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents WHERE entity_id IN (SELECT value FROM json_each(?1)) \
+               AND state IN ('open', 'acknowledged') AND created_at >= ?2",
+        )
+        .bind(serde_json::to_string(entities)?)
+        .bind(since.to_rfc3339())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|r| r.to_incident()).collect()
+    }
+
+    /// Active incidents marked as a symptom of the outage of another entity.
+    async fn symptoms(&self) -> Result<Vec<Incident>, IncidentError> {
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents WHERE state IN ('open', 'acknowledged') \
+               AND correlation_id LIKE 'suppressed_by:%'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|r| r.to_incident()).collect()
+    }
+}
+
 /// Confirm or reject a root cause hypothesis for an incident
 pub async fn confirm_root_cause(
     store: &IncidentStore,
@@ -594,8 +763,7 @@ pub async fn confirm_root_cause(
 /// never matched the incident opened by the failure (`check_failed:<entity>`) and
 /// check incidents were never auto-resolved. Custom keys shared by both events (SLO
 /// burn, alert rules) are used as they are.
-pub fn firing_dedup_key(event: &crate::events::Event) -> String {
-    use crate::events::EventType;
+pub fn firing_dedup_key(event: &Event) -> String {
     let default_key = format!("{}:{}", event.event_type.as_str(), event.entity_id);
     if event.dedup_key != default_key {
         return event.dedup_key.clone();
@@ -661,46 +829,79 @@ pub fn notification_for(incident: &Incident) -> IncidentNotification {
 /// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
 pub const SUBSCRIBER: &str = "incident_engine";
 
-/// Incident Engine - consumes events from EventBus and manages incident lifecycle
+/// How long an alert waits for the outage of something the entity depends on to be confirmed:
+/// that entity already fails, but not `consecutive_failures_threshold` times in a row.
+const UNCONFIRMED_WAIT: chrono::Duration = chrono::Duration::minutes(3);
+/// What an outage held back that is not a failed check (alert rules, SLO, anomalies) has this
+/// long to clear on its own once the outage ends.
+const SETTLE: chrono::Duration = chrono::Duration::minutes(10);
+/// Checks run at different moments: what is this close together may be the same outage.
+const SIMULTANEOUS: chrono::Duration = chrono::Duration::minutes(2);
+/// A check result older than this says nothing about the present.
+const FRESH: chrono::Duration = chrono::Duration::hours(1);
+/// Incidents opened this long before the outage of what they depend on are its first symptoms.
+const SYMPTOM_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
+/// Results older than this are not looked at, and the deferred failure of an entity that has
+/// not been checked for this long is dropped.
+const ABANDONED: chrono::Duration = chrono::Duration::hours(24);
+
+/// What decides whether an alert opens its incident now.
+struct Situation {
+    now: DateTime<Utc>,
+    silences: Vec<Silence>,
+    dependencies: Dependencies,
+    upstreams: HashMap<String, Upstream>,
+}
+
+/// Incident Engine - consumes events from EventBus and manages incident lifecycle.
+///
+/// An alert covered by a silence, or explained by the outage of something the entity depends on
+/// (topology `DependsOn` and `GatewayOf` edges, also through others), opens no incident. It is
+/// kept in the store (latest per dedup key) and looked at again every few seconds: a recovery
+/// discards it, and a condition that outlives the silence or the outage alerts then. In case of
+/// doubt the alert goes out: see [`IncidentStore::can_break`].
 pub struct IncidentEngine {
     pub store: Arc<IncidentStore>,
-    event_bus: broadcast::Receiver<crate::events::Event>,
+    event_bus: broadcast::Receiver<Event>,
     cooldown_seconds: u64,
-    topology_store: Option<Arc<TopologyStore>>,
+    failures_threshold: u32,
+    started_at: DateTime<Utc>,
+    topology: TopologyStore,
+    silences: SilenceStore,
     notification_manager: Option<Arc<NotificationManager>>,
-    /// Firing events held back by a silence are kept in the store (latest per dedup_key) and
-    /// re-evaluated once the silence ends, so a condition that persists still alerts.
-    silence_store: Option<Arc<SilenceStore>>,
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
-    entity_labels: Arc<crate::silences::EntityLabels>,
+    entity_labels: Arc<EntityLabels>,
 }
 
 impl IncidentEngine {
     pub fn new(
         store: Arc<IncidentStore>,
-        event_bus: broadcast::Receiver<crate::events::Event>,
+        event_bus: broadcast::Receiver<Event>,
         cooldown_seconds: u64,
     ) -> Self {
         Self {
-            store,
             event_bus,
             cooldown_seconds,
-            topology_store: None,
+            failures_threshold: crate::state_tracker::StateTrackerConfig::default()
+                .consecutive_failures_threshold,
+            started_at: Utc::now(),
+            topology: TopologyStore::new(store.pool.clone()),
+            silences: SilenceStore::new(store.pool.clone()),
+            store,
             notification_manager: None,
-            silence_store: None,
-            entity_labels: Arc::new(crate::silences::EntityLabels::default()),
+            entity_labels: Arc::new(EntityLabels::default()),
         }
     }
 
-    /// Addresses and tags of configured entities, used to match `subnet`/`tag` silences.
-    pub fn with_entity_labels(mut self, labels: Arc<crate::silences::EntityLabels>) -> Self {
-        self.entity_labels = labels;
+    /// Failures in a row that make an outage (`scheduler.consecutive_failures_threshold`).
+    pub fn with_failures_threshold(mut self, threshold: u32) -> Self {
+        self.failures_threshold = threshold.max(1);
         self
     }
 
-    /// Enable maintenance silences: matching firing events create no incident/notification.
-    pub fn with_silence_store(mut self, silence_store: Arc<SilenceStore>) -> Self {
-        self.silence_store = Some(silence_store);
+    /// Addresses and tags of configured entities, used to match `subnet`/`tag` silences.
+    pub fn with_entity_labels(mut self, labels: Arc<EntityLabels>) -> Self {
+        self.entity_labels = labels;
         self
     }
 
@@ -713,30 +914,24 @@ impl IncidentEngine {
         self
     }
 
-    /// Set topology store for correlation logic
-    pub fn with_topology_store(mut self, topology_store: Arc<TopologyStore>) -> Self {
-        self.topology_store = Some(topology_store);
-        self
-    }
-
     pub async fn run(mut self) -> Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tokio::select! {
-                received = self.event_bus.recv() => match received {
-                    Ok(event) => {
-                        if let Err(e) = self.process_event(event).await {
+                events = self.next_events() => {
+                    let Some(events) = events else {
+                        break;
+                    };
+                    let mut situation = None;
+                    for event in events {
+                        if let Err(e) = self.handle_event(event, &mut situation).await {
                             tracing::error!("Incident engine error processing event: {}", e);
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        crate::events::record_lagged(SUBSCRIBER, missed);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
+                }
                 _ = tick.tick() => {
                     if let Err(e) = self.process_deferred().await {
-                        tracing::error!("Incident engine error re-evaluating silenced events: {}", e);
+                        tracing::error!("Incident engine error re-evaluating deferred alerts: {}", e);
                     }
                 }
             }
@@ -744,72 +939,220 @@ impl IncidentEngine {
         Ok(())
     }
 
-    /// Re-evaluates events held back by silences: those whose silence is over are
-    /// processed now (unless a recovery arrived meanwhile); the rest stay deferred.
+    /// Everything that waits in the bus, so that a burst of alerts is judged against the same
+    /// situation instead of reading the topology once for each. `None` once the bus is closed.
+    async fn next_events(&mut self) -> Option<Vec<Event>> {
+        use broadcast::error::{RecvError, TryRecvError};
+
+        let mut events = Vec::new();
+        let mut received = self.event_bus.recv().await;
+        loop {
+            match received {
+                Ok(event) => events.push(event),
+                Err(RecvError::Lagged(missed)) => crate::events::record_lagged(SUBSCRIBER, missed),
+                Err(RecvError::Closed) => return (!events.is_empty()).then_some(events),
+            }
+            received = match self.event_bus.try_recv() {
+                Ok(event) => Ok(event),
+                Err(TryRecvError::Lagged(missed)) => Err(RecvError::Lagged(missed)),
+                Err(TryRecvError::Empty) => return Some(events),
+                Err(TryRecvError::Closed) => Err(RecvError::Closed),
+            };
+        }
+    }
+
+    async fn situation(&self) -> Result<Situation> {
+        let now = Utc::now();
+        let dependencies = Dependencies::new(self.topology.list_edges().await?);
+        Ok(Situation {
+            now,
+            silences: self.silences.active_at(now).await?,
+            upstreams: self
+                .store
+                .upstreams(&dependencies, self.failures_threshold, now)
+                .await?,
+            dependencies,
+        })
+    }
+
+    /// Looks again at what is held back: the deferred alerts that nothing explains any more open
+    /// their incident, and the incidents that outlive the outage they were a symptom of stop
+    /// being marked as such.
     pub async fn process_deferred(&mut self) -> Result<()> {
-        let Some(silences) = self.silence_store.clone() else {
+        let deferred = self.silences.deferred().await?;
+        let symptoms = self.store.symptoms().await?;
+        if deferred.is_empty() && symptoms.is_empty() {
             return Ok(());
-        };
-        for event in silences.take_deferred().await? {
-            self.handle_firing_event(event).await?;
+        }
+        let situation = self.situation().await?;
+        for event in deferred {
+            let key = event.dedup_key.clone();
+            if let Err(e) = self.review_deferred(event, &situation).await {
+                tracing::error!("Deferred alert {} not re-evaluated: {}", key, e);
+            }
+        }
+        for incident in symptoms {
+            let is_check = incident.dedup_key.starts_with("check_failed:");
+            let held = self
+                .held_by_outage(
+                    &incident.entity_id,
+                    is_check,
+                    incident.created_at,
+                    &situation,
+                )
+                .await?;
+            if held.is_none() {
+                self.unmark_symptom(incident).await?;
+            }
         }
         Ok(())
     }
 
-    pub async fn process_event(&mut self, event: crate::events::Event) -> Result<()> {
-        use crate::events::EventType;
-
-        match event.event_type {
-            EventType::CheckFailed | EventType::ThresholdBreached | EventType::AnomalyDetected => {
-                self.handle_firing_event(event).await
-            }
-            EventType::CheckCompleted | EventType::ThresholdRecovered => {
-                self.handle_recovery_event(event).await
-            }
-            _ => Ok(()),
-        }
-    }
-
-    async fn handle_firing_event(&mut self, event: crate::events::Event) -> Result<()> {
-        use crate::events::{EventType, Severity};
-
-        let entity_type_str = format!("{:?}", event.entity_type);
-        // Topology correlation works with lowercase kinds ("gateway", "device",
-        // "service"); comparing them with the Debug spelling ("Gateway") never matched.
-        let kind = entity_type_str.to_lowercase();
-
-        if let Some(silences) = &self.silence_store {
-            let mut target = self
-                .entity_labels
-                .target(&event.entity_id, &entity_type_str);
-            if let Some(check) = &event.evidence.check_result {
-                target.add_address_of(&check.target);
-            }
-            if let Some(silence) = silences.find_active_for(&target, Utc::now()).await? {
-                tracing::debug!(
-                    "Silenced {} ({}) by silence {} until {}",
-                    event.entity_id,
-                    entity_type_str,
-                    silence.id,
-                    silence.expires_at
-                );
-                silences.defer_event(&event, &entity_type_str).await?;
-                return Ok(());
-            }
-        }
-
-        // Check if this entity is suppressed by an upstream root cause
-        if self
-            .is_suppressed_by_root_cause(&event.entity_id, &kind)
-            .await?
+    async fn review_deferred(&mut self, mut event: Event, situation: &Situation) -> Result<()> {
+        let is_check = event.event_type == EventType::CheckFailed;
+        let abandoned = situation.now - ABANDONED;
+        if is_check
+            && self.started_at < abandoned
+            && self
+                .store
+                .checks_since(&event.entity_id, abandoned)
+                .await?
+                .0
+                == 0
         {
-            tracing::debug!(
-                "Skipping incident creation for {} ({}) - suppressed by upstream root cause",
-                event.entity_id,
-                entity_type_str
+            tracing::info!(
+                "{} is no longer checked: its deferred alert is dropped",
+                event.entity_id
             );
+            return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
+        }
+        if self.hold_reason(&event, situation).await?.is_some() {
             return Ok(());
         }
+        // The incident tells what fails now, not what failed when the outage began
+        if is_check {
+            if let Some(latest) = self.store.last_failure(&event.entity_id).await? {
+                event.evidence.check_result = Some(latest);
+            }
+        }
+        self.open_incident(event, situation).await
+    }
+
+    pub async fn process_event(&mut self, event: Event) -> Result<()> {
+        self.handle_event(event, &mut None).await
+    }
+
+    /// Handles an event of a burst. `situation` is read by the first alert that needs it, and
+    /// again after an event about something that others depend on.
+    async fn handle_event(
+        &mut self,
+        event: Event,
+        situation: &mut Option<Situation>,
+    ) -> Result<()> {
+        let entity_id = event.entity_id.clone();
+        match event.event_type {
+            EventType::CheckFailed | EventType::ThresholdBreached | EventType::AnomalyDetected => {
+                let current = match situation.take() {
+                    Some(known) => known,
+                    None => self.situation().await?,
+                };
+                self.handle_firing_event(event, situation.insert(current))
+                    .await?;
+            }
+            EventType::CheckCompleted | EventType::ThresholdRecovered => {
+                self.handle_recovery_event(event).await?;
+            }
+            _ => return Ok(()),
+        }
+        if situation
+            .as_ref()
+            .is_some_and(|s| !s.dependencies.downstream(&entity_id).is_empty())
+        {
+            *situation = None;
+        }
+        Ok(())
+    }
+
+    async fn handle_firing_event(&mut self, event: Event, situation: &Situation) -> Result<()> {
+        if let Some(reason) = self.hold_reason(&event, situation).await? {
+            tracing::debug!("Alert {} deferred: {}", event.dedup_key, reason);
+            let entity_type = format!("{:?}", event.entity_type);
+            return Ok(self.silences.defer_event(&event, &entity_type).await?);
+        }
+        self.open_incident(event, situation).await
+    }
+
+    /// Why an alert opens no incident for now, if there is a reason.
+    async fn hold_reason(&self, event: &Event, situation: &Situation) -> Result<Option<String>> {
+        let mut target = self
+            .entity_labels
+            .target(&event.entity_id, &format!("{:?}", event.entity_type));
+        if let Some(check) = &event.evidence.check_result {
+            target.add_address_of(&check.target);
+        }
+        if let Some(silence) = situation
+            .silences
+            .iter()
+            .find(|s| s.matches_target(&target))
+        {
+            return Ok(Some(format!(
+                "silence {} until {}",
+                silence.id, silence.expires_at
+            )));
+        }
+        self.held_by_outage(
+            &event.entity_id,
+            event.event_type == EventType::CheckFailed,
+            event.observed_ts,
+            situation,
+        )
+        .await
+    }
+
+    /// The outage that explains an alert of `entity_id` raised at `raised_at`: something it
+    /// depends on is down, is about to be confirmed as down, or has recovered so recently that
+    /// its symptoms may not have cleared yet.
+    async fn held_by_outage(
+        &self,
+        entity_id: &str,
+        is_check: bool,
+        raised_at: DateTime<Utc>,
+        situation: &Situation,
+    ) -> Result<Option<String>> {
+        let now = situation.now;
+        let mut ended = None;
+        for id in situation.dependencies.upstream(entity_id) {
+            let Some(upstream) = situation.upstreams.get(&id) else {
+                continue;
+            };
+            match upstream.outage {
+                Some(Outage::Confirmed) => return Ok(Some(format!("{id} is down"))),
+                Some(Outage::Unconfirmed) if now < raised_at + UNCONFIRMED_WAIT => {
+                    return Ok(Some(format!("{id} is failing too")));
+                }
+                _ => {}
+            }
+            ended = ended.max(upstream.recovered_at.filter(|at| *at > raised_at - SETTLE));
+        }
+        // An alert from before the restart: the entity may have recovered meanwhile
+        if raised_at < self.started_at {
+            ended = ended.max(Some(self.started_at));
+        }
+        let Some(ended) = ended else {
+            return Ok(None);
+        };
+        let persists = if is_check {
+            let (_, failed) = self.store.checks_since(entity_id, ended).await?;
+            failed >= i64::from(self.failures_threshold)
+        } else {
+            now >= ended + SETTLE
+        };
+        Ok((!persists).then(|| format!("not confirmed since {ended}")))
+    }
+
+    /// Opens the incident of an alert, or adds it to the one that is active.
+    async fn open_incident(&mut self, event: Event, situation: &Situation) -> Result<()> {
+        use crate::events::Severity;
 
         // Only an open or acknowledged incident absorbs the event. Once it is resolved
         // or closed, a new failure opens a new incident: appending it to the resolved
@@ -820,20 +1163,15 @@ impl IncidentEngine {
             .await?
             .filter(|i| matches!(i.state, IncidentState::Open | IncidentState::Acknowledged));
         if let Some(mut existing) = active {
-            if existing.is_in_cooldown() {
-                return Ok(());
+            if !existing.is_in_cooldown() && !existing.is_silenced() {
+                existing
+                    .evidence
+                    .push(serde_json::to_value(&event.evidence)?);
+                existing.updated_at = Utc::now();
+                existing.set_cooldown(self.cooldown_seconds);
+                self.store.update(&existing).await?;
             }
-            if existing.is_silenced() {
-                return Ok(());
-            }
-            // Update existing incident with new evidence
-            existing
-                .evidence
-                .push(serde_json::to_value(&event.evidence)?);
-            existing.updated_at = Utc::now();
-            existing.set_cooldown(self.cooldown_seconds);
-            self.store.update(&existing).await?;
-            return Ok(());
+            return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
         }
 
         // Determine severity from event
@@ -869,9 +1207,11 @@ impl IncidentEngine {
             _ => format!("Event: {}", event.entity_id),
         };
 
-        // Notifications show the description: for an anomaly, what was measured
-        let description = match &event.evidence.anomaly {
-            Some(anomaly) if !anomaly.description.is_empty() => anomaly.description.clone(),
+        // Notifications show the description: what was measured or what failed
+        let dependents = situation.dependencies.downstream(&event.entity_id);
+        let description = match (&event.evidence.anomaly, &event.evidence.check_result) {
+            (Some(anomaly), _) if !anomaly.description.is_empty() => anomaly.description.clone(),
+            (_, Some(check)) => describe_failure(check, &dependents),
             _ => format!("{:?}", event.event_type),
         };
 
@@ -889,6 +1229,7 @@ impl IncidentEngine {
         incident.set_cooldown(self.cooldown_seconds);
 
         self.store.create(&incident).await?;
+        self.silences.discard_deferred(&event.dedup_key).await?;
 
         // Send Telegram notification for incident opened
         if let Some(ref nm) = self.notification_manager {
@@ -901,23 +1242,19 @@ impl IncidentEngine {
             }
         }
 
-        // If this is a gateway or device failure, suppress downstream dependents
-        if kind == "gateway" || kind == "device" {
-            self.suppress_downstream_incidents(&event.entity_id, &kind)
+        if event.event_type == EventType::CheckFailed {
+            self.mark_symptoms(&event.entity_id, &dependents, situation.now)
                 .await?;
         }
-
         Ok(())
     }
 
-    async fn handle_recovery_event(&mut self, event: crate::events::Event) -> Result<()> {
+    async fn handle_recovery_event(&mut self, event: Event) -> Result<()> {
         let key = firing_dedup_key(&event);
-        // The condition cleared: the silenced firing event it answers is obsolete. Only
+        // The condition cleared: the deferred firing event it answers is obsolete. Only
         // that one: another condition of the same entity (a different alert rule, the
         // check itself) may still be failing and must alert when the silence ends.
-        if let Some(silences) = &self.silence_store {
-            silences.discard_deferred(&key).await?;
-        }
+        self.silences.discard_deferred(&key).await?;
         if let Some(mut existing) = self.store.find_by_dedup_key(&key).await? {
             if existing.state == IncidentState::Open
                 || existing.state == IncidentState::Acknowledged
@@ -945,152 +1282,316 @@ impl IncidentEngine {
         notification_for(incident)
     }
 
-    /// Find all downstream entities that depend on the given entity via topology
-    /// Returns a list of (entity_id, entity_type) tuples that are downstream dependents
-    async fn find_downstream_dependents(
+    /// What depends on `cause` and alerted just before its outage was confirmed: those
+    /// incidents stay open, marked as symptoms.
+    async fn mark_symptoms(
         &self,
-        entity_id: &str,
-        entity_type: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let Some(topology_store) = &self.topology_store else {
-            return Ok(Vec::new());
-        };
-
-        let edges = topology_store.list_edges().await?;
-        let mut dependents = Vec::new();
-
-        // Find edges where the source is the failed entity and edge type indicates dependency
-        // GatewayOf: gateway -> device (gateway is gateway of device)
-        // DependsOn: service -> device/gateway (service depends on device/gateway)
-        for edge in &edges {
-            let is_downstream = match entity_type {
-                "gateway" => {
-                    // Gateway failed: find devices that use this gateway (GatewayOf edge from gateway to device)
-                    edge.source == entity_id && edge.edge_type == TopologyEdgeType::GatewayOf
-                }
-                "device" => {
-                    // Device failed: find services that depend on this device (DependsOn edge from service to device)
-                    edge.target == entity_id && edge.edge_type == TopologyEdgeType::DependsOn
-                }
-                "service" => {
-                    // Service failed: find services that depend on this service (DependsOn edge from service to service)
-                    edge.target == entity_id && edge.edge_type == TopologyEdgeType::DependsOn
-                }
-                _ => false,
-            };
-
-            if is_downstream {
-                // The dependent is the other end: the device a gateway serves
-                // (GatewayOf gateway -> device) or the service that depends on the
-                // failed entity (DependsOn service -> entity). Taking `edge.target` for
-                // both marked the failed device's own incident as suppressed.
-                let dependent = match edge.edge_type {
-                    TopologyEdgeType::GatewayOf => &edge.target,
-                    _ => &edge.source,
-                };
-                if let Ok(Some(node)) = topology_store.get_node(dependent).await {
-                    dependents.push((node.id, format!("{:?}", node.node_type)));
-                }
-            }
-        }
-
-        Ok(dependents)
-    }
-
-    /// Suppress incidents for downstream dependents when a root cause is identified
-    async fn suppress_downstream_incidents(
-        &mut self,
-        root_entity_id: &str,
-        root_entity_type: &str,
+        cause: &str,
+        dependents: &[String],
+        now: DateTime<Utc>,
     ) -> Result<()> {
-        let dependents = self
-            .find_downstream_dependents(root_entity_id, root_entity_type)
-            .await?;
-
-        for (dependent_id, dependent_type) in dependents {
-            // Create a dedup_key that matches what would be generated for this dependent
-            // We use a special correlation_id to mark these as suppressed
-            let dedup_key = format!("check_failed:{}", dependent_id);
-
-            // Check if there's already an incident for this dependent
-            if let Some(mut existing) = self.store.find_by_dedup_key(&dedup_key).await? {
-                // If the incident is open or acknowledged, mark it as suppressed by updating its correlation_id
-                // and adding evidence that it's suppressed due to root cause
-                if existing.state == IncidentState::Open
-                    || existing.state == IncidentState::Acknowledged
-                {
-                    existing.correlation_id = Some(format!("suppressed_by:{}", root_entity_id));
-                    existing
-                        .labels
-                        .insert("suppressed".to_string(), "true".to_string());
-                    existing
-                        .labels
-                        .insert("root_cause_entity".to_string(), root_entity_id.to_string());
-                    existing.updated_at = Utc::now();
-                    self.store.update(&existing).await?;
-
-                    tracing::info!(
-                        "Suppressed incident for dependent {} ({}) due to root cause {} ({})",
-                        dependent_id,
-                        dependent_type,
-                        root_entity_id,
-                        root_entity_type
-                    );
-                }
-            }
+        if dependents.is_empty() || !self.store.can_break(cause, dependents, now).await? {
+            return Ok(());
         }
-
+        for mut incident in self
+            .store
+            .active_of(dependents, now - SYMPTOM_WINDOW)
+            .await?
+        {
+            incident.correlation_id = Some(format!("suppressed_by:{cause}"));
+            incident
+                .labels
+                .insert("suppressed".to_string(), "true".to_string());
+            incident
+                .labels
+                .insert("root_cause_entity".to_string(), cause.to_string());
+            incident.updated_at = Utc::now();
+            self.store.update(&incident).await?;
+            tracing::info!(
+                "Incident {} of {} marked as a symptom of the outage of {}",
+                incident.id,
+                incident.entity_id,
+                cause
+            );
+        }
         Ok(())
     }
 
-    /// Check if an entity has an active root cause incident that should suppress new incidents
-    async fn is_suppressed_by_root_cause(
-        &self,
-        entity_id: &str,
-        entity_type: &str,
-    ) -> Result<bool> {
-        // Check if there's a gateway or device upstream that has an active incident
-        let Some(topology_store) = &self.topology_store else {
-            return Ok(false);
-        };
+    async fn unmark_symptom(&self, mut incident: Incident) -> Result<()> {
+        incident.correlation_id = None;
+        incident.labels.remove("suppressed");
+        let cause = incident.labels.remove("root_cause_entity");
+        incident.updated_at = Utc::now();
+        self.store.update(&incident).await?;
+        tracing::info!(
+            "Incident {} of {} outlives the outage of {}: no longer a symptom",
+            incident.id,
+            incident.entity_id,
+            cause.as_deref().unwrap_or("what it depends on")
+        );
+        Ok(())
+    }
+}
 
-        let edges = topology_store.list_edges().await?;
-
-        // Find upstream entities (gateways/devices this entity depends on)
-        for edge in &edges {
-            let is_upstream = match entity_type {
-                "device" => {
-                    // Device depends on gateway (GatewayOf edge from gateway to device)
-                    edge.target == entity_id && edge.edge_type == TopologyEdgeType::GatewayOf
-                }
-                "service" => {
-                    // Service depends on device/gateway (DependsOn edge from service to device/gateway)
-                    edge.source == entity_id && edge.edge_type == TopologyEdgeType::DependsOn
-                }
-                _ => false,
-            };
-
-            if is_upstream {
-                // The upstream entity is the gateway (GatewayOf gateway -> device) or
-                // what the service depends on (DependsOn service -> entity); the old
-                // code looked up the service's own incident.
-                let upstream = match edge.edge_type {
-                    TopologyEdgeType::GatewayOf => &edge.source,
-                    _ => &edge.target,
-                };
-                let upstream_dedup_key = format!("check_failed:{}", upstream);
-                if let Some(upstream_incident) =
-                    self.store.find_by_dedup_key(&upstream_dedup_key).await?
-                {
-                    if upstream_incident.state == IncidentState::Open
-                        || upstream_incident.state == IncidentState::Acknowledged
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
+/// `tcp 10.0.0.5:443: connection refused`, and what depends on it.
+fn describe_failure(check: &CheckEvidence, dependents: &[String]) -> String {
+    const NAMED: usize = 5;
+    let mut text = format!(
+        "{} {}: {}",
+        check.protocol,
+        check.target,
+        check.error.as_deref().unwrap_or("check failed")
+    );
+    if !dependents.is_empty() {
+        let named: Vec<&str> = dependents.iter().take(NAMED).map(String::as_str).collect();
+        text.push_str(&format!(". Needed by {}", named.join(", ")));
+        if dependents.len() > NAMED {
+            text.push_str(&format!(" and {} more", dependents.len() - NAMED));
         }
+    }
+    text
+}
 
-        Ok(false)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{EntityType, EventEvidence, Severity};
+    use crate::storage::Storage;
+    use crate::topology::{NodeState, TopologyNode, TopologyNodeType};
+
+    fn ago(minutes: i64) -> DateTime<Utc> {
+        Utc::now() - chrono::Duration::minutes(minutes)
+    }
+
+    /// `web` depends on `gw`; the engine has been running for days.
+    async fn engine(dir: &tempfile::TempDir) -> IncidentEngine {
+        let path = dir.path().join("t.sqlite");
+        let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+        let topology = TopologyStore::new(storage.pool.clone());
+        let now = Utc::now();
+        for (id, node_type) in [
+            ("gw", TopologyNodeType::Gateway),
+            ("web", TopologyNodeType::Service),
+        ] {
+            topology
+                .upsert_node(&TopologyNode {
+                    id: id.to_string(),
+                    node_type,
+                    label: id.to_string(),
+                    properties: HashMap::new(),
+                    state: NodeState::Unknown,
+                    observed_at: now,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+        }
+        topology
+            .upsert_edge(&crate::topology::TopologyEdge {
+                id: "web->gw".to_string(),
+                source: "web".to_string(),
+                target: "gw".to_string(),
+                edge_type: crate::topology::TopologyEdgeType::DependsOn,
+                provenance: crate::topology::Provenance::Manual,
+                confidence: 1.0,
+                observed_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let bus = crate::events::EventBus::new();
+        let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+        let mut engine = IncidentEngine::new(store, bus.subscribe(), 0);
+        engine.started_at = ago(3 * 24 * 60);
+        engine
+    }
+
+    /// Stores a check result; `failures` in a row, 0 for a check that passed.
+    async fn check(engine: &IncidentEngine, entity: &str, at: DateTime<Utc>, failures: i64) {
+        // A recovery is the first success after an outage
+        let recovery: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT consecutive_failures >= 3 FROM check_results \
+             WHERE entity_id = ? ORDER BY observed_at DESC LIMIT 1), 0)",
+        )
+        .bind(entity)
+        .fetch_one(&engine.store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             consecutive_failures, last_state_change, observed_at) \
+             VALUES (?, ?, 'Service', 'x', 'icmp', ?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(entity)
+        .bind(failures == 0)
+        .bind(failures)
+        .bind(failures == 3 || (failures == 0 && recovery))
+        .bind(at.to_rfc3339())
+        .execute(&engine.store.pool)
+        .await
+        .unwrap();
+    }
+
+    fn alert(event_type: EventType, raised_at: DateTime<Utc>) -> Event {
+        let mut event = Event::new(
+            event_type,
+            "web".to_string(),
+            EntityType::Service,
+            Severity::Warning,
+            "test".to_string(),
+            EventEvidence::default(),
+        );
+        event.observed_ts = raised_at;
+        event
+    }
+
+    async fn active(engine: &IncidentEngine) -> usize {
+        engine
+            .store
+            .active_of(&["web".to_string()], ago(60 * 24 * 7))
+            .await
+            .unwrap()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn an_alert_that_outlives_the_outage_opens_ten_minutes_after_it() {
+        for (ended, opened) in [(5, 0), (11, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut engine = engine(&dir).await;
+            for failures in 1..=3 {
+                check(&engine, "gw", ago(ended + 4 - failures), failures).await;
+            }
+            check(&engine, "gw", ago(ended), 0).await;
+            check(&engine, "gw", ago(0), 0).await;
+            engine
+                .process_event(alert(EventType::ThresholdBreached, ago(ended + 1)))
+                .await
+                .unwrap();
+            assert_eq!(active(&engine).await, opened, "ended {ended} min ago");
+            let held = engine.silences.deferred().await.unwrap().len();
+            assert_eq!(held, 1 - opened);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_outage_delays_an_alert_three_minutes_at_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        check(&engine, "gw", ago(2), 1).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(2)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 0);
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(4)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 1);
+        assert!(engine.silences.deferred().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_result_of_what_it_depends_on_explains_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        // The gateway was down when its checks stopped two hours ago
+        for failures in 1..=3 {
+            check(&engine, "gw", ago(124 - failures), failures).await;
+        }
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_deferred_failure_of_a_check_that_no_longer_runs_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        for failures in 1..=3 {
+            check(&engine, "gw", ago(4 - failures), failures).await;
+        }
+        engine
+            .silences
+            .defer_event(&alert(EventType::CheckFailed, ago(2)), "Service")
+            .await
+            .unwrap();
+        engine.process_deferred().await.unwrap();
+        assert!(engine.silences.deferred().await.unwrap().is_empty());
+        assert_eq!(active(&engine).await, 0);
+
+        // After a restart it takes a day without results to say so
+        engine.started_at = ago(1);
+        engine
+            .silences
+            .defer_event(&alert(EventType::CheckFailed, ago(2)), "Service")
+            .await
+            .unwrap();
+        engine.process_deferred().await.unwrap();
+        assert_eq!(engine.silences.deferred().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_burst_is_taken_from_the_bus_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let bus = crate::events::EventBus::with_capacity(4);
+        engine.event_bus = bus.subscribe();
+        for _ in 0..6 {
+            bus.emit(alert(EventType::CheckFailed, ago(0)))
+                .await
+                .unwrap();
+        }
+        // Two were lost before the engine looked, and what is left still arrives
+        assert_eq!(engine.next_events().await.unwrap().len(), 4);
+        bus.emit(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        drop(bus);
+        assert_eq!(engine.next_events().await.unwrap().len(), 1);
+        assert!(engine.next_events().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_burst_sees_the_outage_that_one_of_its_events_announces() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        engine.failures_threshold = 1;
+        let mut situation = Some(engine.situation().await.unwrap());
+        // Read before the gateway failed: on its own it would let the alert of `web` through
+        check(&engine, "gw", ago(0), 1).await;
+        let mut gateway = alert(EventType::CheckFailed, ago(0));
+        gateway.entity_id = "gw".to_string();
+        gateway.dedup_key = "check_failed:gw".to_string();
+        engine.handle_event(gateway, &mut situation).await.unwrap();
+        engine
+            .handle_event(alert(EventType::CheckFailed, ago(0)), &mut situation)
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 0);
+        assert_eq!(engine.silences.deferred().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_long_list_of_dependents_is_cut() {
+        let check = CheckEvidence {
+            target: "10.0.0.1".to_string(),
+            protocol: "icmp".to_string(),
+            success: false,
+            latency_ms: None,
+            error: None,
+        };
+        assert_eq!(describe_failure(&check, &[]), "icmp 10.0.0.1: check failed");
+        let many: Vec<String> = (1..=7).map(|n| format!("s{n}")).collect();
+        assert_eq!(
+            describe_failure(&check, &many),
+            "icmp 10.0.0.1: check failed. Needed by s1, s2, s3, s4, s5 and 2 more"
+        );
     }
 }

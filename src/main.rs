@@ -614,10 +614,10 @@ async fn main() -> Result<()> {
     };
 
     let incident_engine = IncidentEngine::new(incident_store.clone(), event_bus.subscribe(), 300)
-        .with_topology_store(topology_store.clone())
-        .with_silence_store(Arc::new(netwatch::silences::SilenceStore::new(
-            storage.pool.clone(),
-        )))
+        .with_failures_threshold(
+            netwatch::state_tracker::StateTrackerConfig::from(&config.scheduler)
+                .consecutive_failures_threshold,
+        )
         .with_entity_labels(Arc::new(netwatch::silences::EntityLabels::from_config(
             &config,
         )))

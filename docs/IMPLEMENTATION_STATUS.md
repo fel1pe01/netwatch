@@ -135,8 +135,8 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | Typed event schema (versioned) | ✅ | `Event` struct with schema v1 in `src/events.rs:16-55`; includes id, schema_version, event_type, timestamps, entity, severity, state, source, evidence, dedup_key, correlation_id, trace_id, metadata |
 | Incident lifecycle (open/ack/resolved/closed) | ✅ | `IncidentState` enum with valid transitions in `src/incidents.rs:16-27`; `Incident::transition()` enforces valid transitions |
 | Alert rules (down, latency, loss, degradation) | ✅ | `AlertEngine` in `src/alerts.rs` with 6 rule types: Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation |
-| Correlation (gateway/subnet grouping) | ✅ | `IncidentEngine` suppresses downstream incidents when gateway/device fails; uses topology `GatewayOf`/`DependsOn` edges (`src/incidents.rs:704-790`) |
-| Silences & maintenance windows | ❌ | No silence model |
+| Correlation (gateway/subnet grouping) | ✅ | `IncidentEngine` holds back the alerts of what depends on something that is down (`GatewayOf`/`DependsOn` edges, transitive) and opens them if they outlive the outage; `tests/event_pipeline_tests.rs` and the unit tests of `src/incidents.rs` |
+| Silences & maintenance windows | ✅ | `src/silences.rs` (Objective 12) |
 | Cooldowns & deduplication | ✅ | `IncidentEngine` enforces 5-min cooldown via `cooldown_until`; dedup_key prevents duplicates; `AlertEngine` has per-rule cooldown and dedup |
 | ACK with identity/timestamp | ✅ | `Incident::acknowledge(actor, reason)` in `src/incidents.rs:251` |
 | Auto-resolve on recovery | ✅ | `IncidentEngine` resolves incidents on CheckCompleted/ThresholdRecovered events |

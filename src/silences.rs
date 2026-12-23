@@ -627,7 +627,8 @@ impl SilenceStore {
         })
     }
 
-    /// Remembers a firing event suppressed by a silence (latest per dedup_key).
+    /// Remembers a firing event that opens no incident for now, because of a silence or of the
+    /// outage of something the entity depends on (latest per dedup_key).
     pub async fn defer_event(
         &self,
         event: &crate::events::Event,
@@ -658,28 +659,41 @@ impl SilenceStore {
         Ok(())
     }
 
-    /// Removes and returns every deferred event. Undecodable rows are dropped with a warning.
-    pub async fn take_deferred(&self) -> Result<Vec<crate::events::Event>, SilenceError> {
+    /// The deferred events, oldest first. Undecodable rows are dropped with a warning.
+    pub async fn deferred(&self) -> Result<Vec<crate::events::Event>, SilenceError> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT dedup_key, event_json FROM deferred_alerts ORDER BY deferred_at",
         )
         .fetch_all(&self.pool)
         .await?;
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(rows.len());
         for (key, json) in rows {
-            let removed = sqlx::query("DELETE FROM deferred_alerts WHERE dedup_key = ?")
-                .bind(&key)
-                .execute(&self.pool)
-                .await?;
-            if removed.rows_affected() == 0 {
-                continue;
-            }
             match serde_json::from_str(&json) {
                 Ok(event) => events.push(event),
-                Err(e) => tracing::warn!("Dropping undecodable deferred alert {}: {}", key, e),
+                Err(e) => {
+                    tracing::warn!("Dropping undecodable deferred alert {}: {}", key, e);
+                    self.discard_deferred(&key).await?;
+                }
             }
         }
         Ok(events)
+    }
+
+    /// Silences in force at `now`, newest first.
+    pub async fn active_at(&self, now: DateTime<Utc>) -> Result<Vec<Silence>, SilenceError> {
+        let rows = sqlx::query_as::<_, SilenceRow>(
+            "SELECT * FROM silences WHERE cancelled_at IS NULL AND expires_at > ? \
+             ORDER BY created_at DESC",
+        )
+        .bind(ts(now))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut silences = rows
+            .into_iter()
+            .map(SilenceRow::into_silence)
+            .collect::<Result<Vec<_>, _>>()?;
+        silences.retain(|s| s.is_active_at(now));
+        Ok(silences)
     }
 
     /// First silence active at `now` that matches the target, if any.
@@ -688,20 +702,8 @@ impl SilenceStore {
         target: &SilenceTarget,
         now: DateTime<Utc>,
     ) -> Result<Option<Silence>, SilenceError> {
-        let rows = sqlx::query_as::<_, SilenceRow>(
-            "SELECT * FROM silences WHERE cancelled_at IS NULL AND expires_at > ? \
-             ORDER BY created_at DESC",
-        )
-        .bind(ts(now))
-        .fetch_all(&self.pool)
-        .await?;
-        for row in rows {
-            let silence = row.into_silence()?;
-            if silence.is_active_at(now) && silence.matches_target(target) {
-                return Ok(Some(silence));
-            }
-        }
-        Ok(None)
+        let active = self.active_at(now).await?;
+        Ok(active.into_iter().find(|s| s.matches_target(target)))
     }
 }
 
