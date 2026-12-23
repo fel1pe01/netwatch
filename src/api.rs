@@ -142,6 +142,8 @@ pub struct AppState {
     pub observability_client: Option<reqwest::Client>,
     /// Incident notifications for transitions made through the API (ack/resolve/close).
     pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
+    /// Packet captures (`None` unless `capture.enabled`).
+    pub captures: Option<crate::capture::Captures>,
 }
 
 impl AppState {
@@ -164,7 +166,14 @@ impl AppState {
                 .map_err(|e| tracing::warn!("observability probe client unavailable: {e}"))
                 .ok(),
             notifications: None,
+            captures: None,
         }
+    }
+
+    /// Attaches the packet captures.
+    pub fn with_captures(mut self, captures: Option<crate::capture::Captures>) -> Self {
+        self.captures = captures;
+        self
     }
 
     /// Attaches the notification manager used for incident transitions.
@@ -2292,6 +2301,189 @@ pub async fn flow_rules_handler(
     })))
 }
 
+// ---- Packet captures (Objective 6) ----------------------------------------
+
+/// Body of `POST /api/v1/captures`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureBody {
+    interface: String,
+    duration_seconds: u64,
+    /// `capture.max_bytes` unless a smaller one is given
+    max_bytes: Option<u64>,
+    host: Option<std::net::IpAddr>,
+    port: Option<u16>,
+    protocol: Option<crate::capture::Protocol>,
+    #[serde(default)]
+    payload: bool,
+    /// Why; it is kept with the capture
+    reason: String,
+}
+
+#[derive(Deserialize)]
+pub struct CaptureListParams {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+fn capture_refusal(refusal: crate::capture::Refusal) -> ApiError {
+    use crate::capture::Refusal;
+    let status = match &refusal {
+        Refusal::Invalid(_) => StatusCode::BAD_REQUEST,
+        Refusal::NotAllowed(_) => StatusCode::FORBIDDEN,
+        Refusal::NotFound => StatusCode::NOT_FOUND,
+        Refusal::Conflict(_) => StatusCode::CONFLICT,
+        Refusal::Failed(e) => return storage_failure("Packet capture failed", format!("{e:#}")),
+    };
+    api_error(status, &refusal.to_string())
+}
+
+fn captures_of(state: &AppState) -> Result<&crate::capture::Captures, ApiError> {
+    state.captures.as_ref().ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Packet captures are turned off (capture.enabled)",
+        )
+    })
+}
+
+/// POST /api/v1/captures - starts a packet capture (Administrator). It goes on in the
+/// background: 202 with its row
+pub async fn capture_start_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(body): Json<CaptureBody>,
+) -> Result<(StatusCode, Json<crate::capture::CaptureRecord>), ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let captures = captures_of(&state)?;
+    let request = crate::capture::CaptureRequest {
+        interface: body.interface,
+        filter: crate::capture::Filter {
+            host: body.host,
+            port: body.port,
+            protocol: body.protocol,
+        },
+        seconds: body.duration_seconds,
+        max_bytes: body.max_bytes.unwrap_or(captures.config().max_bytes),
+        payload: body.payload,
+    };
+    let record = captures
+        .start(request, &body.reason, &actor)
+        .await
+        .map_err(capture_refusal)?;
+    Ok((StatusCode::ACCEPTED, Json(record)))
+}
+
+/// GET /api/v1/captures - what can be captured and the captures, newest first (Administrator)
+pub async fn capture_list_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<CaptureListParams>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let limit = params.limit.unwrap_or(50);
+    let offset = params.offset.unwrap_or(0);
+    if !(1..=500).contains(&limit) || offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500 and offset must not be negative",
+        ));
+    }
+    let (items, total) = crate::capture::list(&state.storage.pool, limit, offset)
+        .await
+        .map_err(|e| storage_failure("Failed to list the captures", e))?;
+    let config = &state.config.capture;
+    Ok(Json(json!({
+        "enabled": state.captures.is_some(),
+        "interfaces": config.interfaces,
+        "max_duration_seconds": config.max_duration_seconds,
+        "max_bytes": config.max_bytes,
+        "allow_payload": config.allow_payload,
+        "retention_hours": config.retention_hours,
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+/// GET /api/v1/captures/:id (Administrator)
+pub async fn capture_detail_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::capture::CaptureRecord>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    crate::capture::find(&state.storage.pool, &id)
+        .await
+        .map_err(|e| storage_failure("Failed to read a capture", e))?
+        .map(Json)
+        .ok_or_else(|| capture_refusal(crate::capture::Refusal::NotFound))
+}
+
+/// POST /api/v1/captures/:id/stop - ends a capture before its time (Administrator)
+pub async fn capture_stop_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::capture::CaptureRecord>, ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let record = captures_of(&state)?
+        .stop(&id)
+        .await
+        .map_err(capture_refusal)?;
+    tracing::info!(user = %actor, capture = %id, "Packet capture stopped");
+    Ok(Json(record))
+}
+
+/// DELETE /api/v1/captures/:id - deletes the packets; the row stays (Administrator)
+pub async fn capture_delete_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::capture::CaptureRecord>, ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let record = captures_of(&state)?
+        .delete(&id, &actor)
+        .await
+        .map_err(capture_refusal)?;
+    tracing::info!(user = %actor, capture = %id, "Packet capture deleted");
+    Ok(Json(record))
+}
+
+/// GET /api/v1/captures/:id/pcap - the file (Administrator)
+pub async fn capture_file_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt;
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let (record, file) = captures_of(&state)?
+        .read(&id)
+        .await
+        .map_err(capture_refusal)?;
+    tracing::info!(user = %actor, capture = %id, "Packet capture downloaded");
+    let chunks = futures::stream::try_unfold(file, |mut file| async move {
+        let mut chunk = vec![0; 64 * 1024];
+        let read = file.read(&mut chunk).await?;
+        chunk.truncate(read);
+        Ok::<_, std::io::Error>((read > 0).then_some((chunk, file)))
+    });
+    let name = format!("netwatch-{}-{}.pcap", record.interface, record.id);
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/vnd.tcpdump.pcap")
+        .header(header::CONTENT_LENGTH, record.bytes)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(axum::body::Body::from_stream(chunks))
+        .map_err(|e| storage_failure("Failed to send a capture", e))
+}
+
 // ---- Multi-site (Objective 9) ---------------------------------------------
 
 /// What agents send is taken only while `collector.enabled`, and only with a token of
@@ -2712,6 +2904,22 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/flows/top", get(flows_top_handler))
         .route("/api/v1/flows/findings", get(flow_findings_handler))
         .route("/api/v1/flows/rules", get(flow_rules_handler))
+        .route(
+            "/api/v1/captures",
+            get(capture_list_handler).post(capture_start_handler),
+        )
+        .route(
+            "/api/v1/captures/:capture_id",
+            get(capture_detail_handler).delete(capture_delete_handler),
+        )
+        .route(
+            "/api/v1/captures/:capture_id/stop",
+            post(capture_stop_handler),
+        )
+        .route(
+            "/api/v1/captures/:capture_id/pcap",
+            get(capture_file_handler),
+        )
         .route(
             "/api/v1/capacity/interfaces",
             get(capacity_interfaces_handler),

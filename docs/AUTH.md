@@ -45,7 +45,7 @@ configuración resultante con `docker compose config`).
   |-----|-----------------|
   | `viewer` (por defecto) | Ver todo: resumen, topología, inventario, checks, incidentes, Grafana/Prometheus, ping y TCP |
   | `operator` | Además reconocer, resolver y cerrar incidentes, confirmar hipótesis de causa raíz, crear y cancelar silencios y enviar mensajes a Telegram |
-  | `administrator` | Lo mismo que `operator` (no hay operaciones solo de administrador) |
+  | `administrator` | Lo mismo que `operator`, y las capturas de paquetes |
 
 - Si ya existe, `create` se niega: usa `rotate web` para cambiar el valor o
   `revoke web --yes` para borrarlo.
@@ -296,6 +296,7 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Reconocer, resolver y cerrar incidentes; confirmar o rechazar la hipótesis de causa raíz (desde el 2026-12-23; el actor es el usuario del token) | ❌ 403 | ✅ | ✅ |
 | Crear y cancelar silencios | ❌ 403 | ✅ | ✅ |
 | Tráfico por host y servicio (`GET /api/v1/flows/*`, desde el 2026-12-23): quién habla con quién es un dato personal | ❌ 403 | ✅ | ✅ |
+| Capturas de paquetes (`/api/v1/captures`, desde el 2026-12-23): iniciar, ver, detener, descargar y borrar | ❌ 403 | ❌ 403 | ✅ |
 | Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
 | `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
 
@@ -309,8 +310,9 @@ Comprobado en `src/api.rs` (2026-12-23):
   demás roles tampoco pueden enviar como agentes. Un token por agente:
   `./scripts/api_token.py create agent-madrid --role agent` (ver
   `docs/OPERATIONS.md`, sección multi-sitio).
-- Hoy no hay ninguna operación exclusiva de `administrator`: en la API equivale
-  a `operator`.
+- Las capturas de paquetes son la única operación exclusiva de `administrator`;
+  en todo lo demás equivale a `operator`. Usa un token de `operator` para el día
+  a día y reserva el de `administrator`.
 - Las operaciones de la última fila solo exigen un token válido, sea cual sea
   el rol. Ten en cuenta que `ping`/`tcp` generan tráfico saliente (limitado por
   `ssrf.*`).

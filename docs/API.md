@@ -23,7 +23,7 @@ are excluded by default.
 Token-based authentication is enabled by default (Bearer token). The `/health` and `/metrics` endpoints are public and do not require authentication.
 
 **Roles:**
-- **Administrator**: everything Operator can do; no endpoint is reserved to administrators today
+- **Administrator**: everything Operator can do, and [packet captures](#packet-captures)
 - **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages)
 - **Viewer**: reads; MAC addresses are omitted from the inventory and the topology. Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
 - **Agent** (since 2026-12-23): a remote agent. It can only send to the [multi-site collector](#multi-site-agents-and-collector); everything else, reads included, answers `403`
@@ -753,6 +753,81 @@ What the rules found, newest first. Query: `rule_id`, `source` (address), `activ
 #### GET /api/v1/flows/rules
 
 The detectors in force, with their defaults filled in: `{ enabled, total, items: [ { id, type, enabled, data_source, metric, threshold, factor, memory_hours, severity, resolve_after_seconds, sources, ignore_sources, ignore_destinations, ignore_ports } ] }` (`factor` and `memory_hours` only on the types that use them). They are changed in the configuration: [flows.rules](CONFIGURATION.md#flow-records-flows-since-2026-12-23).
+
+---
+
+### Packet captures
+
+Since 2026-12-23. Captures on demand with tcpdump (`capture` in the configuration, off by default; [privileges and privacy](OPERATIONS.md#packet-captures)). **Administrator role** in every call: any other gets `403`. While captures are off, what there is can be listed; everything else answers `503`.
+
+#### POST /api/v1/captures
+
+Starts a capture and answers `202` with its row; it goes on in the background. One at a time.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `interface` | yes | One of `capture.interfaces` |
+| `duration_seconds` | yes | 1 to `capture.max_duration_seconds` |
+| `reason` | yes | 1-200 characters; it is kept with the capture |
+| `max_bytes` | no | Stop when the file reaches this size: 1024 to `capture.max_bytes`, which is the default |
+| `host` | no | Only packets from or to this IP address |
+| `port` | no | Only packets from or to this port |
+| `protocol` | no | Only `tcp`, `udp`, `icmp`, `icmp6` or `arp` |
+| `payload` | no | `true`: whole packets instead of only their headers. Needs `capture.allow_payload` |
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"interface":"eth0","duration_seconds":30,"host":"192.0.2.10","port":443,"protocol":"tcp","reason":"slow web"}' \
+  http://127.0.0.1:8080/api/v1/captures
+```
+
+```json
+{
+  "id": "8d823def-fe13-4ce5-b737-16cd7d89c23a", "state": "running",
+  "interface": "eth0", "filter": "tcp and host 192.0.2.10 and port 443", "payload": false,
+  "duration_seconds": 30, "max_bytes": 10485760,
+  "reason": "slow web", "requested_by": "root",
+  "started_at": "2026-12-23T13:56:09.995Z", "ended_at": null, "stopped_by": null,
+  "packets": 0, "bytes": 0, "error": null,
+  "expires_at": null, "deleted_at": null, "deleted_by": null
+}
+```
+
+| Status | Why |
+|--------|-----|
+| `400` | Duration, size or reason out of range, or a port with a protocol that has none |
+| `403` | Not an administrator, an interface that is not in `capture.interfaces`, or `payload` while `capture.allow_payload` is off |
+| `409` | Another capture is running, or there are already `capture.max_files` files |
+| `422` | An unknown field, or a value of another type. There is no free-text filter |
+
+#### GET /api/v1/captures
+
+What can be captured, and the captures, newest first: `{ enabled, interfaces, max_duration_seconds, max_bytes, allow_payload, retention_hours, items, total, limit, offset }`. Query: `limit` (1-500, default 50) and `offset`.
+
+#### GET /api/v1/captures/:capture_id
+
+The row of one capture.
+
+| `state` | Meaning |
+|---------|---------|
+| `running` | It has not ended |
+| `completed` | The file can be downloaded until `expires_at`. `stopped_by`: `duration`, `size`, `request` (somebody stopped it) or `shutdown` (netwatch did) |
+| `failed` | `error` says why, usually in the words of tcpdump. There is no file |
+| `deleted` | The file is gone since `deleted_at`. `deleted_by`: a user, or `retention` |
+
+#### GET /api/v1/captures/:capture_id/pcap
+
+The file (`application/vnd.tcpdump.pcap`), for Wireshark or `tcpdump -r`. `409` if the capture has none.
+
+#### POST /api/v1/captures/:capture_id/stop
+
+Ends a capture before its time and answers with its row when the file is ready. `409` if it is not running.
+
+#### DELETE /api/v1/captures/:capture_id
+
+Deletes the file and answers with the row, which stays for `scheduler.events_retention_days`.
+
+Every capture leaves a `packet_capture` event with the interface, the user, the duration and whether it keeps the payload. A `viewer` can read events, so the filter and the reason are not in it.
 
 ---
 

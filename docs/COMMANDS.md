@@ -33,6 +33,7 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch discover local` | Interfaces y rutas del host (Linux) |
 | `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
 | `netwatch incident report <ID> [--format markdown\|json]` | Informe reproducible de un incidente (ver [CLI.md](CLI.md)) |
+| `netwatch capture --interface <IF> --seconds <N> --output <FICHERO>` | Captura paquetes con `tcpdump`, solo las cabeceras (necesita root o `CAP_NET_RAW`; ver [CLI.md](CLI.md)) |
 
 Ejemplos:
 
@@ -42,6 +43,7 @@ Ejemplos:
 ./target/release/netwatch discover local
 ./target/release/netwatch capacity report --format json
 ./target/release/netwatch --config config.yaml incident report <ID_INCIDENTE>
+sudo ./target/release/netwatch capture --interface eth0 --seconds 30 --port 53 --output dns.pcap
 ```
 
 Detalle: [CLI.md](CLI.md).
@@ -98,6 +100,8 @@ B=http://127.0.0.1:8080
 | Top interfaces por tráfico (p95, volumen...) | `curl -H "$H" "$B/api/v1/traffic/top?window=24h&by=p95_bps&direction=total&limit=10"` |
 | Quién usa la red, por host, conversación o servicio (NetFlow/IPFIX, rol operator) | `curl -H "$H" "$B/api/v1/flows/top?window=1h&group=src"` · `curl -H "$H" "$B/api/v1/flows/top?group=conversation&address=192.0.2.10"` · `curl -H "$H" "$B/api/v1/flows/top?group=service&by=flows"` |
 | Escaneos y tráfico inusual detectados / reglas activas (rol operator) | `curl -H "$H" "$B/api/v1/flows/findings?active=true"` · `curl -H "$H" $B/api/v1/flows/rules` |
+| Capturar paquetes: 30 s de HTTPS de un host (rol administrator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"interface":"eth0","duration_seconds":30,"host":"192.0.2.10","port":443,"reason":"web lenta"}' $B/api/v1/captures` |
+| Ver las capturas / detener / descargar / borrar (rol administrator) | `curl -H "$H" $B/api/v1/captures` · `curl -X POST -H "$H" $B/api/v1/captures/<ID>/stop` · `curl -H "$H" -o captura.pcap $B/api/v1/captures/<ID>/pcap` · `curl -X DELETE -H "$H" $B/api/v1/captures/<ID>` |
 | Tendencia de capacidad por interfaz (días hasta el 80 %, con intervalo) | `curl -H "$H" "$B/api/v1/capacity/interfaces?window=30d&threshold=80"` |
 | Tendencia de CPU y memoria por dispositivo SNMP (80 % / 85 %) | `curl -H "$H" "$B/api/v1/capacity/devices?window=30d"` |
 | Traps e informs SNMP recibidos | `curl -H "$H" "$B/api/v1/snmp/traps?limit=20"` |

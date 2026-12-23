@@ -328,6 +328,21 @@ flows:
   #     ignore_destinations: []
   #     ignore_ports: [873]
 
+# Packet captures asked for by an administrator (POST /api/v1/captures), with tcpdump. They keep
+# only the headers of the packets unless allow_payload is true and the request asks for more.
+# netwatch needs auth.enabled and privileges for it: docs/OPERATIONS.md, section "Packet
+# Captures". `netwatch capture` does not need this section, only the privileges.
+capture:
+  enabled: false
+  interfaces: []                    # required when enabled: the ones that may be captured on
+  directory: "captures"             # created with access for the netwatch user only
+  max_duration_seconds: 60          # longest capture that can be asked for (at most 600)
+  max_bytes: 10485760               # largest file
+  retention_hours: 24               # files are deleted after this
+  max_files: 20                     # with this many, new captures are refused
+  allow_payload: false              # the content of the packets: passwords, messages...
+  tcpdump_path: "/usr/bin/tcpdump"
+
 # Kafka configuration (optional)
 # kafka:
 #   enabled: false

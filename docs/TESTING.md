@@ -217,6 +217,7 @@ Each file is a separate crate:
 tests/
 ├── anomaly_tests.rs              # Anomaly detection
 ├── capacity_tests.rs             # Capacity planning
+├── capture_tests.rs              # Packet captures: API, files, expiry, CLI and shutdown (also runs the binary)
 ├── cli_tests.rs                  # CLI command tests
 ├── config_file_test.rs           # Config parsing
 ├── core_wiring_tests.rs          # Core wiring (scheduler, writer, retention)
@@ -485,6 +486,7 @@ let db_path = dir.path().join("test.sqlite");
 
 | Folder | Content |
 |--------|---------|
+| `tests/fixtures/capture/` | `tcpdump.sh`, a stand-in for tcpdump: capturing needs privileges the tests do not have |
 | `tests/fixtures/tls/` | Test PKI for the TLS and mTLS tests ([README](../tests/fixtures/tls/README.md)) |
 | `tests/fixtures/netflow/` | Datagrams of a real exporter in NetFlow v5, v9 and IPFIX, and the values nfdump reads in them ([README](../tests/fixtures/netflow/README.md)) |
 

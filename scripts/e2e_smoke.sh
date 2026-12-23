@@ -401,6 +401,20 @@ test_cli_monitor_tcp_failure() {
     fi
 }
 
+test_cli_capture_keeps_files() {
+    # Without privileges nothing can be captured; what can be checked anywhere is that a file
+    # that exists is never overwritten
+    local file="${WORK_DIR}/evidence.pcap"
+    echo "evidence" > "${file}"
+    if "${BINARY}" capture --interface lo --seconds 1 --output "${file}" >/dev/null 2>&1; then
+        fail "CLI: capture must refuse a file that exists"
+    elif [[ "$(cat "${file}")" == "evidence" ]]; then
+        pass "CLI: capture refuses a file that exists and leaves it as it was"
+    else
+        fail "CLI: capture changed a file that existed"
+    fi
+}
+
 test_cli_discover_local() {
     local output
     output=$(run_bin discover local 2>&1)
@@ -553,6 +567,22 @@ test_http_placeholder_endpoints() {
             fail "HTTP ${ep}: unexpected answer: ${resp}"
         fi
     done
+
+    # Packet captures - IMPLEMENTED since 2026-12-23. Off by default: nothing can be started
+    ep="/api/v1/captures"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '.enabled == false and .allow_payload == false and .total == 0 and .items == []' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: turned off by default"
+    else
+        fail "HTTP ${ep}: unexpected answer: ${resp}"
+    fi
+    http_post "${BASE_URL}${ep}" '{"interface":"lo","duration_seconds":1,"reason":"e2e"}'
+    if [[ "${HTTP_STATUS}" == "503" ]]; then
+        pass "HTTP POST ${ep}: 503 while captures are off"
+    else
+        fail "HTTP POST ${ep}: expected 503, got ${HTTP_STATUS}: ${HTTP_BODY}"
+    fi
 
     # Topology endpoint - IMPLEMENTED ({ nodes, edges } from the persisted graph)
     local ep="/api/v1/topology"
@@ -741,6 +771,7 @@ main() {
     test_cli_monitor_ping
     test_cli_monitor_tcp_failure
     test_cli_discover_local
+    test_cli_capture_keeps_files
 
     log "=== HTTP Tests ==="
     test_http_health

@@ -190,6 +190,33 @@ El `<ID>` sale de `GET /api/v1/incidents`. Contenido: cabecera, **timeline** (tr
 
 ---
 
+### `netwatch capture`
+
+Captura paquetes en un fichero con `tcpdump`, solo las cabeceras salvo que se pida el contenido. No necesita el servidor ni `capture.enabled`, pero sí los privilegios de `tcpdump`: root o `CAP_NET_RAW` ([OPERATIONS.md](OPERATIONS.md#packet-captures)). Con `--config` se usa su `capture.tcpdump_path`.
+
+```bash
+sudo netwatch capture --interface eth0 --seconds 30 --output web.pcap --host 192.0.2.10 --port 443
+```
+
+| Opción | Descripción |
+|--------|-------------|
+| `--interface <IF>` | Interfaz (requerida); `any` son todas |
+| `--seconds <N>` | Duración, de 1 a 600 (requerida). Con Ctrl+C termina antes y conserva lo capturado |
+| `--output <FICHERO>` | Fichero pcap que se crea, legible solo por su dueño (requerida). Si ya existe, no se sobrescribe |
+| `--max-bytes <N>` | Termina al llegar a este tamaño: de 1024 a 1073741824 (por defecto, 10485760) |
+| `--host <IP>`, `--port <N>`, `--protocol <P>` | Solo los paquetes de o hacia esa dirección, ese puerto o ese protocolo (`tcp`, `udp`, `icmp`, `icmp6`, `arp`) |
+| `--payload` | Guarda también el contenido de los paquetes |
+
+**Salida (JSON, stdout)**: `stopped_by` es `duration`, `size` o `request` (Ctrl+C).
+
+```json
+{"bytes":2264,"output":"web.pcap","packets":24,"payload":false,"stopped_by":"duration"}
+```
+
+Si falla, sale con código distinto de 0, explica el motivo en stderr y no deja el fichero.
+
+---
+
 ## Modo Servidor (sin subcomando)
 
 ```bash

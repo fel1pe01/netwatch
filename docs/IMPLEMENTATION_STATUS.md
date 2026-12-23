@@ -61,7 +61,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | 3 | Event & Incident Engine | **Implemented** (typed events, state machine, persistence, alert rules, deduplication, cooldown, auto-resolve, correlation, Telegram/Alertmanager notifiers, root cause tracking) | — |
 | 4 | Deployable Observability Stack | **Partial** (stack validated with `scripts/compose_smoke.sh`; rules unit-tested with promtool in CI) | Device-detail/topology dashboards; Telegram verified only against a mock |
 | 5 | Inventory & SNMP Monitoring | **Implemented** (SNMP v1/v2c/v3 polling, rates, history, vendor and inventory metadata, HOST-RESOURCES/UCD-SNMP CPU and memory, Q-BRIDGE VLAN model, v1/v2c traps and v2c informs, API; updated 2026-12-23) | SNMPv3 traps/informs; device model (only the vendor is derived) |
-| 6 | Traffic Analysis & Consumption | **Partial** (SNMP interface ranking; since 2026-12-23 NetFlow v5/v9 and IPFIX collector, top talkers, services and scan/spike detectors) | No PCAP capture; no sFlow |
+| 6 | Traffic Analysis & Consumption | **Implemented** (SNMP interface ranking; since 2026-12-23 NetFlow v5/v9 and IPFIX collector, top talkers, services, scan/spike detectors and on-demand PCAP captures) | No sFlow (out of scope) |
 | 7 | Intelligent Anomaly Detection | **Implemented** (spike/drift/pattern break detection, baselines, EventBus, scheduler, incident correlation, deduplication, constant-series handling; unit tests passing) | Detector registry, false positive tracking, pattern break config exposure |
 | 8 | Professional Software Engineering | **Partial** (CI with fmt/clippy/tests/E2E/Docker/promtool/audit/deny; load test and resilience test) | Release/SBOM/signing workflow written but never run; objectives 6 and 9 have no tests (not implemented) |
 | 9 | Distributed & Multi-site Monitoring | **Implemented** (2026-12-23: agents with a local outbox, collector, site comparison) | Remote results do not open incidents at the central (each agent opens its own) |
@@ -204,24 +204,24 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 
 ### Objective 6: Traffic Analysis & Consumption
 
-**Global Status:** Partial (updated 2026-12-23): SNMP-based interface ranking, flow collector and detectors; no PCAP capture
+**Global Status:** **Implemented** (updated 2026-12-23): SNMP-based interface ranking, flow collector and detectors, on-demand PCAP captures
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
 | Top interfaces by traffic (avg / peak / p95 / volume) | ✅ | `src/traffic.rs`, `GET /api/v1/traffic/top`, `tests/traffic_tests.rs` |
 | Top talkers by host / flow | ✅ | `src/netflow.rs` (NetFlow v5/v9, IPFIX), `src/flows.rs`, `GET /api/v1/flows/top`; no sFlow |
 | Protocol/service breakdown | ✅ | `group=protocol`, `group=service` (by port, not by inspection) |
-| Optional PCAP capture (on-demand, limited) | ❌ | No PCAP code |
+| Optional PCAP capture (on-demand, limited) | ✅ | `src/capture.rs` (tcpdump), `POST /api/v1/captures` (administrator), `netwatch capture`; duration, size, number and age of the files limited |
 | Scan detection (new destinations, port scans) | ✅ | `src/flow_rules.rs`, `GET /api/v1/flows/findings` |
 | Historical baselines (latency, volume, frequency) | ✅ | Latency: `src/anomaly.rs`; flows and bytes per source: average of the last hour, rules `connection_rate` and `volume` |
 | Deviation detection (configurable, evidence) | ✅ | `flows.rules`: threshold, factor, exceptions; up to 10 conversations as evidence |
 | Correlation with incidents/changes | ✅ | A finding opens an incident and its end resolves it; `netwatch incident report` adds the topology changes |
-| No payload capture by default | ✅ | Flow records carry none; privacy in `docs/OPERATIONS.md` |
+| No payload capture by default | ✅ | Flow records carry none; captures keep only headers unless `capture.allow_payload` and the request says so; privacy in `docs/OPERATIONS.md` |
 | Deterministic detectors first | ✅ | Counts and thresholds; no ML |
 
-**Tests:** `tests/traffic_tests.rs`, `tests/flow_tests.rs` + unit tests in `src/traffic.rs`, `src/netflow.rs`, `src/flows.rs` and `src/flow_rules.rs`. Checked on 2026-12-23 with softflowd 1.0.0 exporting to the release binary: same bytes, packets and flows as nfdump 1.6.23.
+**Tests:** `tests/traffic_tests.rs`, `tests/flow_tests.rs`, `tests/capture_tests.rs` (with a stand-in for tcpdump) + unit tests in `src/traffic.rs`, `src/netflow.rs`, `src/flows.rs`, `src/flow_rules.rs` and `src/capture.rs`. Checked on 2026-12-23 with softflowd 1.0.0 exporting to the release binary (same bytes, packets and flows as nfdump 1.6.23) and with the real tcpdump, in a network namespace and in a container.
 
-**Next Verifiable Step:** on-demand PCAP capture with time and size limits.
+**Next Verifiable Step:** none pending.
 
 ---
 

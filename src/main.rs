@@ -71,6 +71,37 @@ enum NetwatchCommand {
         #[clap(subcommand)]
         kind: IncidentKind,
     },
+    /// Capture packets into a file with tcpdump, only their headers unless --payload is given.
+    /// Needs the privileges tcpdump needs (root or CAP_NET_RAW); Ctrl+C ends it early
+    #[command(name = "capture")]
+    Capture(CaptureArgs),
+}
+#[derive(clap::Args)]
+struct CaptureArgs {
+    /// Interface to capture on
+    #[arg(long)]
+    interface: String,
+    /// How long, 1-600
+    #[arg(long)]
+    seconds: u64,
+    /// pcap file to create; one that exists is not overwritten
+    #[arg(long, value_name = "PATH")]
+    output: PathBuf,
+    /// Stop when the file reaches this size
+    #[arg(long, default_value_t = netwatch::capture::DEFAULT_MAX_BYTES)]
+    max_bytes: u64,
+    /// Only packets from or to this address
+    #[arg(long)]
+    host: Option<std::net::IpAddr>,
+    /// Only packets from or to this port
+    #[arg(long)]
+    port: Option<u16>,
+    /// Only tcp, udp, icmp, icmp6 or arp
+    #[arg(long)]
+    protocol: Option<netwatch::capture::Protocol>,
+    /// Keep the content of the packets too
+    #[arg(long)]
+    payload: bool,
 }
 #[derive(Subcommand)]
 enum DiscoverKind {
@@ -239,6 +270,43 @@ async fn run_service_checks(
     }
 
     Ok(())
+}
+
+/// `netwatch capture`: prints the outcome as JSON and leaves no file when it fails.
+async fn run_capture(args: CaptureArgs, tcpdump: &std::path::Path) -> Result<()> {
+    use netwatch::capture::{capture, create_private, CaptureRequest, Filter};
+    let request = CaptureRequest {
+        interface: args.interface,
+        filter: Filter {
+            host: args.host,
+            port: args.port,
+            protocol: args.protocol,
+        },
+        seconds: args.seconds,
+        max_bytes: args.max_bytes,
+        payload: args.payload,
+    };
+    let file = create_private(&args.output)
+        .with_context(|| format!("cannot create {}", args.output.display()))?;
+    let stop = CancellationToken::new();
+    let interrupted = stop.clone();
+    tokio::spawn(async move {
+        shutdown_requested().await;
+        interrupted.cancel();
+    });
+    match capture(tcpdump, &request, file, &stop).await {
+        Ok(captured) => {
+            let mut body = serde_json::to_value(&captured)?;
+            body["output"] = args.output.display().to_string().into();
+            body["payload"] = request.payload.into();
+            println!("{}", to_string(&body)?);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&args.output);
+            Err(e.into())
+        }
+    }
 }
 
 #[tokio::main]
@@ -441,6 +509,9 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         },
+        Some(NetwatchCommand::Capture(args)) => {
+            return run_capture(args, &config.capture.tcpdump_path).await;
+        }
         None => {
             // Server mode handled below
         }
@@ -462,6 +533,10 @@ async fn main() -> Result<()> {
     config.upstream.validate().map_err(anyhow::Error::msg)?;
     config.collector.validate().map_err(anyhow::Error::msg)?;
     config.flows.validate().map_err(anyhow::Error::msg)?;
+    config.capture.validate().map_err(anyhow::Error::msg)?;
+    if config.capture.enabled && !config.auth.enabled {
+        anyhow::bail!("capture.enabled requires auth.enabled: only administrators may capture");
+    }
     if config.collector.enabled && !config.auth.enabled {
         anyhow::bail!(
             "collector.enabled requires auth.enabled: agents are identified by their token"
@@ -654,11 +729,33 @@ async fn main() -> Result<()> {
                 {
                     tracing::error!("Pruning of flow records failed: {}", e);
                 }
+                if let Err(e) =
+                    netwatch::capture::prune(&storage.pool, Utc::now(), events_retention_days).await
+                {
+                    tracing::error!("Pruning of captures failed: {}", e);
+                }
                 Ok(())
             })
         }),
     };
     scheduler.add_job(job);
+
+    // Capture files go when their time comes, also if captures have been turned off since
+    if config.capture.enabled || config.capture.directory.exists() {
+        let storage = storage.clone();
+        let capture = Arc::new(config.capture.clone());
+        scheduler.add_job(netwatch::scheduler::Job {
+            name: "capture_expiry".to_string(),
+            interval: Duration::from_secs(60),
+            task: Arc::new(move || {
+                let storage = storage.clone();
+                let capture = capture.clone();
+                Box::pin(async move {
+                    netwatch::capture::expire(&capture, &storage.pool, Utc::now()).await
+                })
+            }),
+        });
+    }
 
     // Register topology discovery job: incremental reconciliation; a snapshot and a
     // topology_changed event (event history, incident reports) only on change.
@@ -787,6 +884,25 @@ async fn main() -> Result<()> {
         );
         receiver_handles.push(tokio::spawn(collector.run(receivers_shutdown.clone())));
     }
+
+    // Packet captures (capture.enabled)
+    let captures = if config.capture.enabled {
+        let captures = netwatch::capture::Captures::open(
+            &config.capture,
+            storage.pool.clone(),
+            event_bus.clone(),
+        )
+        .await
+        .context("Failed to prepare packet captures (capture)")?;
+        let (ending, shutdown) = (captures.clone(), receivers_shutdown.clone());
+        receiver_handles.push(tokio::spawn(async move {
+            shutdown.cancelled().await;
+            ending.shutdown().await;
+        }));
+        Some(captures)
+    } else {
+        None
+    };
 
     // Register anomaly detection job
     if config.anomaly.enabled.unwrap_or(true) {
@@ -957,7 +1073,8 @@ async fn main() -> Result<()> {
         config.clone().into(),
     )
     .with_telegram(notification_manager.telegram_notifier())
-    .with_notifications(Some(notification_manager.clone()));
+    .with_notifications(Some(notification_manager.clone()))
+    .with_captures(captures);
 
     let app = api_router(app_state).merge(Router::new().route(
         "/metrics",

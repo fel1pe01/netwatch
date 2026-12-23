@@ -2,7 +2,8 @@
 
 Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL. Un solo binario
 hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
-funciona como CLI: `discover local`, `monitor ping|tcp`, `capacity report` e `incident report`.
+funciona como CLI: `discover local`, `monitor ping|tcp`, `capacity report`, `incident report` y
+`capture`.
 
 Este archivo sustituye a `AGENTS.md` para Claude Code. Si se cargan los dos y no coinciden, manda
 este: los datos de abajo se comprobaron contra el código el 2026-12-22.
@@ -91,6 +92,10 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   `/api/v1/flows/*`, solo para `operator`. `flow_rules.rs` tiene los detectores (escaneos, picos y
   volumen), cuyos hallazgos (`flow_findings`) abren y resuelven incidentes. Los eventos y los
   incidentes los lee un `viewer`: no deben llevar conversaciones.
+- **Capturas de paquetes:** `capture.rs` ejecuta el `tcpdump` del sistema para `netwatch capture` y
+  `/api/v1/captures` (`capture.enabled`, solo `administrator`). Recorta cada paquete tras sus cabeceras,
+  limita y borra los archivos, y deja una fila en `captures`. El evento `packet_capture` no lleva el
+  filtro ni el motivo, porque lo lee un `viewer`.
 - **Multi-sitio:** `upstream.rs` es el lado del agente (`upstream.enabled`): cola `upstream_outbox`,
   que se escribe en la misma transacción que el resultado o el evento, y reenvío al central.
   `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y

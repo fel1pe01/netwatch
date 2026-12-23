@@ -30,6 +30,7 @@ pub fn init_operational_metrics() {
     crate::multisite::init_metrics();
     crate::upstream::init_metrics();
     crate::flows::init_metrics();
+    crate::capture::init_metrics();
 }
 
 pub struct AppMetrics {

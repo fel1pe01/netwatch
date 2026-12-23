@@ -154,6 +154,9 @@ services:
     # network_mode: host
 ```
 
+Las capturas de paquetes (`capture`) necesitan además una imagen con `tcpdump`: ver
+[OPERATIONS.md](OPERATIONS.md#in-a-container).
+
 ### 2. Bind seguro (no 0.0.0.0 expuesto directamente)
 
 El `compose.yaml` usa `0.0.0.0:8080` interno + mapeo `${NETWATCH_PORT:-8085}:8080`.

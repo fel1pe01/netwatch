@@ -696,6 +696,28 @@ Rules count one thing per source address and minute:
 
 Unknown fields in a rule stop the start: a misspelled option would otherwise be ignored without a word. Rules that compare with the past (`new_destinations`, `connection_rate`, `volume`) wait until they have 10 minutes of it.
 
+### Packet captures (`capture`, since 2026-12-23)
+
+Optional section: captures that an administrator asks for through the API, with tcpdump. Privileges, containers and privacy: [OPERATIONS.md](OPERATIONS.md#packet-captures). The command `netwatch capture` only takes `tcpdump_path` from here.
+
+```yaml
+capture:
+  enabled: true
+  interfaces: ["eth0"]
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `false` | Allow captures. Needs `auth.enabled`: without it netwatch does not start |
+| `interfaces` | `[]` | The interfaces that may be captured on; required when enabled. `any` means all of them |
+| `directory` | `captures` | Where the files are, relative to the working directory. Netwatch creates it with mode `700` and does not start if other users have access to it. Do not share it with other tools: every `<uuid>.pcap` in it is taken for a capture of netwatch, and deleted when it is old |
+| `max_duration_seconds` | `60` | 1-600. Longest capture that can be asked for |
+| `max_bytes` | `10485760` | 1024-1073741824. Largest file; with `max_files`, the disk they can take (200 MiB by default) |
+| `retention_hours` | `24` | 1-720. A file is deleted after this, also if captures have been turned off since |
+| `max_files` | `20` | 1-1000. With this many files, new captures are refused until one is deleted or expires |
+| `allow_payload` | `false` | Let a request ask for the content of the packets (`payload: true`), not only their headers |
+| `tcpdump_path` | `/usr/bin/tcpdump` | Absolute path |
+
 ### Authentication Configuration
 
 ```yaml

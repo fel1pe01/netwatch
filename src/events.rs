@@ -57,6 +57,8 @@ pub enum EventType {
     AnomalyDetected,
     /// An SNMP trap or inform was received (evidence in `raw`)
     SnmpTrap,
+    /// An administrator started a packet capture (who and where in `raw`)
+    PacketCapture,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -222,6 +224,7 @@ impl EventType {
             EventType::MaintenanceWindowEnd => "maintenance_window_end",
             EventType::AnomalyDetected => "anomaly_detected",
             EventType::SnmpTrap => "snmp_trap",
+            EventType::PacketCapture => "packet_capture",
         }
     }
 }

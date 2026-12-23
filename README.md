@@ -85,13 +85,14 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 | Área | Estado |
 |------|--------|
-| CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
+| CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`, `capture`) | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; los HTTP/HTTPS miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección resuelta y cada redirección | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) y de CPU/memoria por dispositivo SNMP con histórico (`/api/v1/capacity/devices`, umbrales 80 % y 85 %) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
 | Tráfico por host, conversación, servicio y protocolo con un colector de NetFlow v5/v9 e IPFIX integrado (`flows`, apagado por defecto; solo rol `operator`), y detectores de escaneos de red y de puertos, picos de conexiones y volumen inusual, con regla, umbral, evidencia e incidente que se resuelve solo; probado con `softflowd`, sin sFlow | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#flow-records-netflow-and-ipfix)) |
+| Capturas de paquetes bajo demanda con `tcpdump` (`capture`, apagado por defecto; `POST /api/v1/captures`, solo rol `administrator`, o `netwatch capture`): duración y tamaño limitados, una a la vez, solo cabeceras salvo permiso expreso, archivos privados que se borran a las 24 h y registro de quién captura y por qué | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#packet-captures)) |
 | Monitorización multi-sitio: agentes que guardan en local y envían resultados, eventos y topología a un Netwatch central por HTTPS (un token por agente, mTLS opcional, sin pérdidas al reiniciar o si el central no responde) y comparación de latencia y disponibilidad por sitio (`/api/v1/sites/compare`, página «Multi-sitio») | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#multi-site-deployment)) |
 | Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager; URL de la Bot API configurable (`telegram.api_base_url`). El reenvío Alertmanager → Telegram se comprueba en el stack contra un mock de la Bot API; la API real de Telegram no está verificada | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y recurrentes: semanales, mensuales por fecha o por enésimo día de la semana, en cualquier zona horaria IANA; selección por entidad, tipo, subred o etiqueta; alertas aplazadas persistentes, aviso de silencios olvidados) | ✅ |
@@ -150,7 +151,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Implementado (traps e informs v1/v2c; los SNMPv3 no) |
-| 6 | Análisis de tráfico | Parcial (ranking de interfaces por SNMP; consumo por host y servicio y detección de escaneos con NetFlow/IPFIX; sin captura PCAP) |
+| 6 | Análisis de tráfico | Implementado (ranking de interfaces por SNMP; consumo por host y servicio y detección de escaneos con NetFlow/IPFIX; capturas PCAP bajo demanda; sin sFlow) |
 | 7 | Detección de anomalías | Implementado |
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
 | 9 | Multi-sitio | Planificado |

@@ -16,6 +16,7 @@ This guide covers operational procedures for deploying, monitoring, and maintain
 10. [Upgrading](#upgrading)
 11. [Multi-site Deployment](#multi-site-deployment)
 12. [Flow Records (NetFlow and IPFIX)](#flow-records-netflow-and-ipfix)
+13. [Packet Captures](#packet-captures)
 
 ## Deployment
 
@@ -269,7 +270,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 | `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
 | `netwatch_collector_agents` | `status` (`online`/`stale`) | Agents registered with this collector (multi-site) | `NetwatchAgentStale` |
 
-SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment). Flow records: see [Flow Records](#flow-records-netflow-and-ipfix).
+SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment). Flow records: see [Flow Records](#flow-records-netflow-and-ipfix). Captures: see [Packet Captures](#packet-captures).
 
 ### Grafana dashboards
 
@@ -868,6 +869,96 @@ jurisdictions, even without any content:
 | `netwatch_flow_skipped_total{reason}` | Data skipped: `without_template` (sets) and `not_ip` (records) |
 | `netwatch_flow_windows_total{result}` | Minutes `stored`, `failed` (database error) or `dropped` (database too slow) |
 | `netwatch_flow_findings_total{type}`, `netwatch_flow_findings_active` | Findings by rule type, and those that have not ended |
+
+## Packet Captures
+
+Since 2026-12-23. When metrics and flow records do not explain a problem, an administrator can
+capture packets for a moment and open the file with Wireshark. tcpdump does the capturing;
+Netwatch sets the limits: only the interfaces in the configuration, one capture at a time, up
+to a duration and a size, and only the headers of the packets. Off by default.
+
+### Setup
+
+1. Install tcpdump and let it capture, which takes `CAP_NET_RAW`:
+
+   | Netwatch runs | What to do |
+   |---------------|------------|
+   | as root | Nothing |
+   | as a systemd service with its own user | `AmbientCapabilities=CAP_NET_RAW` in its `[Service]` section. tcpdump inherits it, and nobody else on the host gets anything |
+   | as a normal user | `sudo setcap cap_net_raw+ep /usr/bin/tcpdump`. From then on, everybody who can run tcpdump can capture: limit it to a group first (`chown root:GROUP`, `chmod 750`; in this order, because `chown` removes the capability). Updating the package removes it too |
+   | in a container | [An image with tcpdump](#in-a-container) |
+
+2. In `config.yaml` (all options: [CONFIGURATION.md](CONFIGURATION.md#packet-captures-capture-since-2026-12-23)):
+
+   ```yaml
+   capture:
+     enabled: true
+     interfaces: ["eth0"]
+   ```
+
+3. Restart Netwatch and try it with an `administrator` token
+   ([API.md](API.md#packet-captures)):
+
+   ```bash
+   H="Authorization: Bearer $NETWATCH_ADMIN_TOKEN"; B=http://127.0.0.1:8080/api/v1/captures
+   curl -H "$H" -H "Content-Type: application/json" \
+     -d '{"interface":"eth0","duration_seconds":10,"reason":"first try"}' $B
+   curl -H "$H" $B                             # state: completed, or failed and why
+   curl -H "$H" -o capture.pcap $B/<ID>/pcap
+   ```
+
+   Without the privilege, `error` says `You don't have permission to capture on that device`.
+
+On the host itself, `netwatch capture` does the same without a server and without
+`capture.enabled`: whoever has the privilege needs no permission of Netwatch
+([CLI.md](CLI.md#netwatch-capture)).
+
+### In a container
+
+The image does not include tcpdump: whoever broke into it would find a sniffer. Build your own
+from it:
+
+```dockerfile
+FROM ghcr.io/fel1pe01/netwatch:latest
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends tcpdump libcap2-bin \
+    && setcap cap_net_raw+ep /usr/bin/tcpdump \
+    && rm -rf /var/lib/apt/lists/*
+USER netwatch
+```
+
+`compose.yaml` already grants `NET_RAW`. A container only sees its own traffic; to capture that
+of the host it has to share its network (`network_mode: host`).
+
+### Privacy
+
+The headers say who talks to whom, when and how much: personal data in most jurisdictions, like
+flow records. The content of the packets is much more, such as passwords and messages of
+everything that is not encrypted.
+
+- The content is only kept if `capture.allow_payload` is on **and** the request asks for it. Turn
+  it on for as long as you need it.
+- Only `administrator` tokens can start, list, download or delete captures. Each one takes a
+  reason, and who asked for it, when and what for stays for `scheduler.events_retention_days`
+  (90); its file is deleted after `capture.retention_hours` (24).
+- The files can only be read by the user that runs Netwatch (`600`, in a directory with `700`).
+  They are not in the database, so `./scripts/backup.sh` does not copy them.
+- Starting, stopping, downloading and deleting are logged with the user, and every capture leaves
+  a `packet_capture` event, so that whoever reads events knows about it.
+
+### Limits
+
+- What counts as a header: Ethernet with its VLAN tags, IPv4 and IPv6, TCP, UDP, ICMP and SCTP.
+  ARP and IPv6 neighbour discovery are kept whole. Of any other protocol only what comes before
+  it is kept, and an interface with another type of link needs `payload`.
+- Not promiscuous: only what the interface receives for this host. For a mirror port, set it
+  yourself (`ip link set eth1 promisc on`).
+- Packets that the kernel drops because tcpdump does not keep up are not counted. On a busy link,
+  use the filter.
+
+| Metric | Meaning |
+|--------|---------|
+| `netwatch_captures_total{result}` | Captures asked for through the API that `completed` or `failed` |
 
 ## Security Considerations
 

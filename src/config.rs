@@ -582,6 +582,9 @@ pub struct Config {
     /// NetFlow/IPFIX collector and traffic detectors (optional section).
     #[serde(default)]
     pub flows: crate::flows::FlowsConfig,
+    /// On-demand packet captures (optional section).
+    #[serde(default)]
+    pub capture: crate::capture::CaptureConfig,
     /// Multi-site agent: forward the check results to a central netwatch (optional section).
     #[serde(default)]
     pub upstream: crate::upstream::UpstreamConfig,
@@ -648,6 +651,7 @@ impl Default for Config {
             rate_limit: RateLimitConfig::default(),
             observability: crate::observability::ObservabilityConfig::default(),
             flows: crate::flows::FlowsConfig::default(),
+            capture: crate::capture::CaptureConfig::default(),
             upstream: crate::upstream::UpstreamConfig::default(),
             collector: crate::multisite::CollectorConfig::default(),
         }

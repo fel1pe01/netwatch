@@ -8,7 +8,7 @@ This document describes the **current architecture** (as implemented) and the **
 
 Checked against the code on 2026-12-22. One binary: without a subcommand it runs the
 server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
-`monitor ping|tcp`, `capacity report`, `incident report`).
+`monitor ping|tcp`, `capacity report`, `incident report`, `capture`).
 
 ### Module Map
 
@@ -22,6 +22,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
+| Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
 | Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites) |
 | Network | `discovery/` (`/sys/class/net`, `/proc/net/route`), `topology.rs`, `topology_builder.rs`, `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
@@ -36,11 +37,12 @@ main()
   → CheckResultWriter task (the single SQLite writer) and event_recorder task
   → Scheduler with the jobs below; IncidentEngine task; Telegram bot task (if enabled)
   → UDP receivers: SNMP traps (snmp.traps), flow records (flows); a port that is taken stops the start
+  → Packet captures (capture.enabled): private directory, leftovers of the previous run removed
   → Forwarder task (upstream.enabled): registers with the central, sends the outbox
   → Axum server (HTTPS with tls.enabled; a certificate that does not load stops the start)
-  → SIGINT/SIGTERM: stop the scheduler, the bot and the receivers (the flow collector
-    stores what it has of the current minute), give running jobs a moment, drain the
-    writer queue, exit 0
+  → SIGINT/SIGTERM: stop the scheduler, the bot, the receivers (the flow collector stores
+    what it has of the current minute) and the running capture (its file is kept), give
+    running jobs a moment, drain the writer queue, exit 0
 ```
 
 ### Scheduled Jobs
@@ -64,6 +66,7 @@ while a run is queued or executing its next ticks are skipped
 | `capacity_planning` | `capacity.enabled` | `capacity.interval` |
 | `state_metrics` | always | 30 s |
 | `retention_prune` | always | `scheduler.retention_prune_interval` (3600 s) |
+| `capture_expiry` (deletes old capture files) | `capture.enabled`, or its directory exists | 60 s |
 
 ### Path of a Check Result
 
@@ -134,8 +137,8 @@ graph LR
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes; 23 on 2026-12-23). A fresh database
-has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `check_results`,
+`build.rs` recompiles when the folder changes; 24 on 2026-12-23). A fresh database
+has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
 `incidents`, `interfaces`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `services`, `silences`,
@@ -170,6 +173,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_flow_records_total` / `netwatch_flow_skipped_total` | counter | `version` / `reason` |
 | `netwatch_flow_findings_total` | counter | `type` |
 | `netwatch_flow_findings_active` | gauge | — |
+| `netwatch_captures_total` | counter | `result` |
 | `netwatch_collector_agents` | gauge | `status` |
 | `netwatch_collector_items_total`, `netwatch_upstream_items_total` | counter | `kind`, `outcome` |
 | `netwatch_upstream_requests_total` | counter | `call`, `outcome` |
@@ -390,7 +394,7 @@ Requires restart: listen address, storage path, TLS certs.
 | 19 | ~~Root cause hypotheses~~ **DONE** | Objective 10 |
 | 20 | ~~Distributed agent protocol~~ **DONE** (HTTPS push with a local outbox) | Objective 9 |
 | 21 | ~~Traffic analysis (NetFlow/IPFIX)~~ **DONE** (collector in the binary, 2026-12-23) | Objective 6 |
-| 22 | On-demand PCAP capture | Objective 6 |
+| 22 | ~~On-demand PCAP capture~~ **DONE** (tcpdump, administrators only, 2026-12-23) | Objective 6 |
 
 ---
 
@@ -402,6 +406,7 @@ Requires restart: listen address, storage path, TLS certs.
 | SQLite for primary persistence | Zero-ops, embedded, ACID, WAL supports concurrent readers | Write throughput >10k ops/s |
 | `prometheus::default_registry()` | Simplicity; shared with health check metrics | Custom registry needed for multi-tenant |
 | System `ping` for ICMP | No CAP_NET_RAW needed; works in containers with `--cap-add=NET_RAW` | Raw socket implementation for portability |
+| System `tcpdump` for captures | The privilege goes to a small, well-known program instead of to netwatch; netwatch only reads the packets to cut them | Captures too fast for a pipe |
 | Linux-only discovery (`/sys`, `/proc`) | MVP scope; cross-platform later via `rtnetlink`/`getifaddrs` | Windows/macOS agent requirement |
 | Broadcast channel for events | In-process, zero-dep, sufficient for single-node | Multi-node → Kafka/NATS |
 | Static Bearer tokens with three roles (no OIDC) | Simple to operate; tokens come from the configuration (usually `${VAR}` from the environment) and are kept in memory as is (`docs/AUTH.md`) | SSO requirement |
@@ -415,7 +420,7 @@ Requires restart: listen address, storage path, TLS certs.
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
 5. **SNMP** — v1/v2c traps and v2c informs are received since 2026-12-23 (`snmp.traps`), SNMPv3 notifications are not
-6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; no PCAP capture (objective 6)
+6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; captures need tcpdump and its privileges
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — the restore of the whole Compose stack is only exercised by `scripts/compose_smoke.sh`, not in the CI
 9. **Telegram** — verified against a mock Bot API, not the real service
