@@ -38,7 +38,6 @@ netwatch/
 │   ├── topology.rs            # Topology data structures
 │   ├── topology_builder.rs    # Topology graph construction
 │   ├── topology_store.rs      # Topology persistence
-│   ├── service.rs             # Service status tracking
 │   ├── snmp.rs                # SNMP v2c/v3 collector
 │   ├── snmp_jobs.rs           # per-target polling jobs
 │   ├── snmp_store.rs          # SNMP persistence
@@ -132,7 +131,6 @@ netwatch/
 | `topology.rs` | Graph data structures for network topology |
 | `topology_builder.rs` | Builds topology from discovery and SNMP data |
 | `topology_store.rs` | Persists topology snapshots and changes |
-| `service.rs` | Service entity with independent status tracking |
 | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs` | SNMP v2c/v3 collection, polling jobs, persistence |
 | `discovery/` | Network interface and routing table discovery |
 | `monitoring/` | Health check implementations and metrics |

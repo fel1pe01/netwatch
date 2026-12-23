@@ -367,26 +367,6 @@ fn build_request(url: &Url, headers: &HeaderMap) -> Result<Request<Empty<Bytes>>
     Ok(request)
 }
 
-/// HTTP/HTTPS check without phases, for the service checks (`services` table).
-pub async fn check_http_with_ssrf(
-    policy: &SsrfPolicy,
-    url: &str,
-    timeout_ms: u64,
-    expected_status: Option<u16>,
-    expected_body: Option<String>,
-    headers: Option<Vec<(String, String)>>,
-) -> HealthCheckResult {
-    let check = HttpCheck {
-        url: url.to_string(),
-        timeout_ms,
-        expected_status,
-        expected_body,
-        headers: headers.unwrap_or_default(),
-        ca_file: None,
-    };
-    run_http_check(policy, &check).await.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -80,7 +80,6 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   TLS; HTTP/HTTPS y TLS miden además cada fase). Todo resultado, también el de SNMP, pasa por
   `check_recorder.rs`: guarda la fila y emite el evento cuando `state_tracker.rs` (histéresis: caído
   tras N fallos, recuperado tras M éxitos) dice que cambia el estado. Nadie más filtra esa decisión.
-  `service.rs` hace los checks por servicio.
 - **Eventos e incidentes:** `events.rs` (EventBus broadcast) → `event_recorder.rs` (persiste los
   eventos) → `incidents.rs`, que correlaciona con las aristas de topología (`topology::Dependencies`):
   la alerta que explica una caída de la que depende la entidad se guarda en `deferred_alerts`, como

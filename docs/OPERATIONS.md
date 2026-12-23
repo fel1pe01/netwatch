@@ -397,10 +397,13 @@ metrics; that needs a JMX exporter, which is not part of the stack.
 
 ### Log Format
 
+Plain text on the standard output, one line per message: time (UTC), level, module and text.
+Some messages end with their data as `key=value`. There is no JSON format.
+
 ```text
-2024-01-15T10:30:00.123456Z INFO netwatch: Running service checks...
-2024-01-15T10:30:00.456789Z DEBUG sqlx::query: summary="SELECT ..."
-2024-01-15T10:30:00.789012Z ERROR netwatch: Failed to persist observation: ...
+2026-12-23T17:15:20.985335Z  INFO netwatch: Running retention pruning...
+2026-12-23T17:15:21.056427Z  INFO netwatch: Topology changed: +8 -0 ~0 nodes, +7 -0 edges
+2026-12-23T17:15:42.835303Z  INFO netwatch: Shutdown signal received; shutting down gracefully...
 ```
 
 ### Log Levels
@@ -431,23 +434,6 @@ docker logs -f -t netwatch
 
 # Filter errors
 docker logs netwatch 2>&1 | grep ERROR
-```
-
-### Structured Logging
-
-Logs use `tracing` crate with structured fields:
-
-```json
-{
-  "timestamp": "2024-01-15T10:30:00.123Z",
-  "level": "INFO",
-  "target": "netwatch",
-  "message": "Running service checks...",
-  "fields": {
-    "job": "service_check",
-    "checks_due": 5
-  }
-}
 ```
 
 ## Database Management

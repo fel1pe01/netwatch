@@ -68,7 +68,6 @@ src/
   monitoring_jobs.rs   # Registers check jobs from config; discovery persist task
   check_recorder.rs    # Every check result goes through here: hysteresis, check_results, event
   state_tracker.rs     # Hysteresis: down after N failures, up after M successes
-  service.rs           # Service status tracked independently from hosts
   event_recorder.rs    # Persists every EventBus event in events_v2
   root_cause.rs        # Root-cause hypotheses for incident correlation
   alertmanager.rs      # Alertmanager webhook payloads and Telegram formatting

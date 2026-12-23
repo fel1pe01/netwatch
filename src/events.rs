@@ -321,66 +321,6 @@ impl EventBus {
         self.emit(event).await
     }
 
-    /// Legacy method - emits on every check (for backward compatibility)
-    /// Use emit_check_state_change for new code
-    pub async fn emit_check_completed(
-        &self,
-        entity_id: String,
-        entity_type: EntityType,
-        check_result: CheckEvidence,
-    ) -> Result<(), EventError> {
-        let event_type = if check_result.success {
-            EventType::CheckCompleted
-        } else {
-            EventType::CheckFailed
-        };
-        let severity = if check_result.success {
-            Severity::Info
-        } else {
-            Severity::Warning
-        };
-        let event = Event::new(
-            event_type,
-            entity_id,
-            entity_type,
-            severity,
-            "monitoring".to_string(),
-            EventEvidence {
-                check_result: Some(check_result),
-                threshold: None,
-                topology_diff: None,
-                collector_error: None,
-                anomaly: None,
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
-
-    pub async fn emit_threshold_breached(
-        &self,
-        entity_id: String,
-        entity_type: EntityType,
-        threshold_evidence: ThresholdEvidence,
-    ) -> Result<(), EventError> {
-        let event = Event::new(
-            EventType::ThresholdBreached,
-            entity_id,
-            entity_type,
-            Severity::Critical,
-            "monitoring".to_string(),
-            EventEvidence {
-                check_result: None,
-                threshold: Some(threshold_evidence),
-                topology_diff: None,
-                collector_error: None,
-                anomaly: None,
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
-
     pub async fn emit_collector_error(
         &self,
         collector_name: String,

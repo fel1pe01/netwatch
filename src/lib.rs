@@ -68,8 +68,6 @@ pub mod root_cause;
 pub mod scheduler;
 #[path = "server.rs"]
 pub mod server;
-#[path = "service.rs"]
-pub mod service;
 #[path = "silences.rs"]
 pub mod silences;
 #[path = "slo.rs"]

@@ -173,8 +173,7 @@
 8. `anomaly_detection` — Spike/drift/pattern break detection
 9. `capacity_planning` — Linear regression, time-to-saturation
 10. `alert_evaluation` — Alert rules evaluation (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation)
-11. `service_check` — Service status checks with DependsOn edges
-12. `retention_prune` — Prune old check_results, events_v2, absent inventory
+11. `retention_prune` — Prune old check_results, events_v2, absent inventory
 
 ### 1.13 Events
 
@@ -183,7 +182,7 @@
 - `emit()` and `subscribe()` methods
 - Typed event schema v1 with: id, schema_version, event_type, timestamps, entity, severity, state, source, evidence, dedup_key, correlation_id, trace_id, metadata
 - Event types: CheckCompleted, CheckFailed, ThresholdBreached, ThresholdRecovered, DeviceDiscovered, DeviceLost, InterfaceChanged, RouteChanged, TopologyChanged, IncidentOpened, IncidentAcknowledged, IncidentResolved, IncidentClosed, CollectorError, CollectorRecovered, SchedulerError, ConfigChanged, MaintenanceWindowStart, MaintenanceWindowEnd, AnomalyDetected
-- Helper methods: `emit_check_completed()`, `emit_threshold_breached()`, `emit_collector_error()`, `emit_anomaly_detected()`
+- Helper methods: `emit_collector_error()`, `emit_anomaly_detected()`
 - **EMITTING** — scheduler jobs emit check events; topology builder emits topology change events; anomaly detector emits anomaly events; alert engine emits threshold events
 
 ### 1.14 Incidents
@@ -509,11 +508,11 @@ graph TB
 - **Methods:** `new()`, `add_job()`, `run()`, `shutdown()`
 - **Concurrency:** Semaphore-limited worker pool
 - **StateTracker:** Hysteresis (down after N failures, up after M successes from confirmed down); loads last state from DB on startup
-- **Status:** **RUNNING** — instantiated in `main()` via `Scheduler::new()`, 12 jobs registered in `register_monitoring_jobs()`, background task, graceful shutdown
+- **Status:** **RUNNING** — instantiated in `main()` via `Scheduler::new()`, jobs registered in `register_monitoring_jobs()`, background task, graceful shutdown
 
 ### 3.15 `src/events.rs` — Event Bus (312 lines)
 - **Struct:** `EventBus { sender: Sender<Event> }`
-- **Methods:** `new()`, `subscribe()`, `emit()`, `emit_check_completed()`, `emit_threshold_breached()`, `emit_collector_error()`, `emit_anomaly_detected()`
+- **Methods:** `new()`, `subscribe()`, `emit()`, `emit_collector_error()`, `emit_anomaly_detected()`
 - **Event Schema:** Full typed schema v1 (see 1.13)
 - **Status:** **EMITTING** — scheduler jobs, topology builder, anomaly detector, alert engine emit events
 
@@ -648,7 +647,6 @@ main()
       - anomaly_detection (if config.anomaly.enabled)
       - capacity_planning (if config.capacity.enabled)
       - alert_evaluation (if config.alert.enabled)
-      - service_check
       - retention_prune
   → Each job:
       → runs check (ping/http/dns/tls/synthetic)

@@ -452,7 +452,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Per-phase latency of HTTP/HTTPS checks (since 2026-12-23): the probe opens the connection itself (hyper + rustls) and measures DNS resolution, TCP connect, TLS handshake and time to first byte, summed over redirects; stored in `check_results` (`dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`, `phases` in `GET /api/v1/checks`) and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (`tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`). The DNS/TCP/TLS/TTFB histograms exported until 2026-12-22 were fixed fractions of the total and were removed then. For DNS, TCP and TLS checks the total is the duration of that operation
 - [x] Redirect chain: followed up to `ssrf.max_redirects`, every hop validated by the SSRF policy (host, port and each resolved address); credentials are not sent to another origin
 - [x] CA bundle handling: system store read once, plus a per-check `ca_file` for internal CAs
-- [x] Service status decoupled from host: `Service` model with independent status tracking (up/down/degraded/unknown), last check time, latency
+- [x] Service status decoupled from host: every synthetic check is an entity of its own (type `service`) with its state, results and incidents
 - [x] Integrated with scheduler via config `synthetic_checks`
 
 ### Risks

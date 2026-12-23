@@ -16,7 +16,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 |------|---------|
 | Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
-| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `service.rs` |
+| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
@@ -61,7 +61,6 @@ while a run is queued or executing its next ticks are skipped
 | `discovery_persist` (interfaces, routes, devices) | `discovery.enabled` and `discovery.interval > 0` | `discovery.interval` |
 | `topology_discovery` (incremental reconcile; snapshot and `topology_changed` only on change) | same | `discovery.interval` |
 | `snmp_poll_<target id>` | `snmp.enabled`, one per target | `snmp.interval` |
-| `service_check` (rows of the `services` table; nothing fills it in production yet) | `synthetic_checks.enabled` | `synthetic_checks.interval` |
 | `alert_evaluation` | `alert.enabled` | `alert.interval` |
 | `anomaly_detection` | `anomaly.enabled` | `anomaly.interval` |
 | `slo_burn_rate` | `slo.enabled` with objectives | `slo.interval` |
@@ -149,10 +148,10 @@ graph LR
 has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
 `incidents`, `interfaces`, `networks`,
-`observations`, `remote_check_results`, `remote_events`, `routes`, `services`, `silences`,
+`observations`, `remote_check_results`, `remote_events`, `routes`, `silences`,
 `sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
 `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
-`upstream_outbox` and `vlans` (unused, from the initial
+`upstream_outbox`, and `services` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with
 verification (`docs/OPERATIONS.md`).
@@ -432,7 +431,6 @@ at the start and requires a restart.
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — the restore of the whole Compose stack is only exercised by `scripts/compose_smoke.sh`, not in the CI
 9. **Telegram** — verified against a mock Bot API, not the real service
-10. **`services` table** — nothing fills it in production, so the `service_check` job has nothing to check
 
 ---
 
