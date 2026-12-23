@@ -195,7 +195,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Targets come only from `snmp.targets` and must pass the SSRF policy (no scanning)
 - [x] Inventory: devices upserted into `devices`, `site`/`device_type`/`tags` metadata, vendor from the sysObjectID enterprise number (17 vendors; no model)
 - [x] CPU/memory from HOST-RESOURCES-MIB; SNMPv1; SNMPv3 authNoPriv and noAuthNoPriv (tested against the mock agent)
-- [ ] SNMP traps/informs; VLAN model; UCD-SNMP MIB
+- [x] UCD-SNMP-MIB for CPU (`ssCpuIdle`) and memory (`memTotalReal`, `memAvailReal`, `memBuffer`, `memCached`) when HOST-RESOURCES-MIB lacks them (2026-12-23, `ucd_snmp_mib_fills_in_what_host_resources_lacks`)
+- [ ] SNMP traps/informs; VLAN model
 
 ### Risks
 - SNMPv3 engine ID discovery adds complexity; start with pre-configured

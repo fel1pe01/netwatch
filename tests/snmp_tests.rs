@@ -147,6 +147,113 @@ async fn spawn_device(
     (port, token)
 }
 
+/// UCD-SNMP-MIB (net-snmp) memory (KiB) and CPU objects.
+fn ucd_mib() -> OidTable<Value> {
+    let mut t = OidTable::new();
+    for (arcs, value) in [
+        ([4, 5], 2_000_000), // memTotalReal
+        ([4, 6], 500_000),   // memAvailReal
+        ([4, 14], 100_000),  // memBuffer
+        ([4, 15], 400_000),  // memCached
+        ([11, 11], 85),      // ssCpuIdle
+    ] {
+        let oid = Oid::from(&[1, 3, 6, 1, 4, 1, 2021, arcs[0], arcs[1], 0][..]);
+        t.insert(oid, Value::Integer(value));
+    }
+    t
+}
+
+fn without_host_resources(mut t: OidTable<Value>) -> OidTable<Value> {
+    let hr = oid!(1, 3, 6, 1, 2, 1, 25);
+    let rows: Vec<Oid> = t
+        .iter()
+        .filter(|(o, _)| o.starts_with(&hr))
+        .map(|(o, _)| o.clone())
+        .collect();
+    for o in rows {
+        t.remove(&o);
+    }
+    t
+}
+
+/// Mock device serving each table under its own prefix.
+async fn spawn_agent(
+    community: &str,
+    mibs: Vec<(Oid, OidTable<Value>)>,
+) -> (u16, tokio_util::sync::CancellationToken) {
+    let mut builder = Agent::builder()
+        .bind("127.0.0.1:0")
+        .community(community.as_bytes());
+    for (prefix, table) in mibs {
+        builder = builder.handler(prefix, Arc::new(StaticMib(table)));
+    }
+    let agent = builder.allow_all_access().build().await.unwrap();
+    let port = agent.local_addr().port();
+    let token = agent.cancellation_token();
+    tokio::spawn(async move {
+        let _ = agent.run().await;
+    });
+    (port, token)
+}
+
+#[tokio::test]
+async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
+    // net-snmp style device: no HOST-RESOURCES-MIB rows, UCD-SNMP-MIB instead
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![
+            (
+                oid!(1, 3, 6, 1, 2, 1),
+                without_host_resources(device_mib(0)),
+            ),
+            (oid!(1, 3, 6, 1, 4, 1, 2021), ucd_mib()),
+        ],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.host.cpu_load_percent, Some(15.0));
+    assert_eq!(poll.host.memory_total_bytes, Some(2_000_000 * 1024));
+    // used = total - free - buffers - cache
+    assert_eq!(poll.host.memory_used_bytes, Some(1_000_000 * 1024));
+
+    // HOST-RESOURCES-MIB wins when the device has both
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![
+            (oid!(1, 3, 6, 1, 2, 1), device_mib(0)),
+            (oid!(1, 3, 6, 1, 4, 1, 2021), ucd_mib()),
+        ],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.host.cpu_load_percent, Some(30.0));
+    assert_eq!(poll.host.memory_total_bytes, Some(1_024_000));
+
+    // Neither MIB: no numbers rather than zeros
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![(
+            oid!(1, 3, 6, 1, 2, 1),
+            without_host_resources(device_mib(0)),
+        )],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.host, netwatch::snmp::HostResources::default());
+}
+
 async fn spawn_v3_device() -> (u16, tokio_util::sync::CancellationToken) {
     use async_snmp::{AuthProtocol, AuthoritativeEngine, PrivProtocol};
     let engine = AuthoritativeEngine::install(b"mock-engine".to_vec(), |_| {

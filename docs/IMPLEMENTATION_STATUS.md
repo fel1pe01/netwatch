@@ -8,6 +8,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 |-----------|--------|----------|
 | 8 Engineering | HTTPS on the API (`tls.enabled`, TLS 1.2/1.3, ALPN h2/http1.1, optional mTLS; fail-closed); rate limiter keyed on the TCP peer (`trusted_proxies` for `X-Forwarded-For`); SSRF policy blocks IPv4-mapped, unspecified and IPv6 private addresses and takes IPv6 CIDRs | `tests/api_tls_tests.rs`, `tests/cli_tests.rs::cli_serve_https_when_tls_is_enabled`, unit tests in `src/rate_limit.rs` and `src/ssrf.rs` |
 | 4 Stack | Bot API base URL configurable (`telegram.api_base_url`, `TELEGRAM_API_BASE_URL`); `compose_smoke.sh` runs a mock Bot API and checks Alertmanager → webhook → Telegram forwarding in the stack (the real Telegram API is still unverified) | `scripts/compose_smoke.sh`, `tests/notification_delivery_tests.rs::the_configured_api_base_url_is_used` |
+| 5 SNMP | CPU and memory from UCD-SNMP-MIB (net-snmp) when HOST-RESOURCES-MIB lacks them | `tests/snmp_tests.rs::ucd_snmp_mib_fills_in_what_host_resources_lacks` |
 | 13 Synthetic | HTTP/HTTPS checks measure DNS, connect, TLS and TTFB (hyper + rustls), store them in `check_results` and export `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`; every hop and every resolved address is validated by the SSRF policy; per-check `ca_file`. TLS checks: name verification left to rustls (wildcards and IP targets no longer fail), `verify_hostname: false` works, phases measured | `tests/http_probe_tests.rs`, `tests/tls_check_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
 
 ## Update 2026-12-22
@@ -176,7 +177,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 |---------------|--------|----------------|
 | SNMPv1 / v2c polling | ✅ | `src/snmp.rs`; `tests/snmp_tests.rs` (mock agent) |
 | SNMPv3 authPriv / authNoPriv / noAuthNoPriv | ✅ | `snmpv3_auth_priv_works_and_wrong_secret_fails`, `v1_and_weaker_v3_security_levels_are_supported` |
-| CPU / memory (HOST-RESOURCES-MIB) | ✅ | `polls_system_and_interfaces_from_a_device` |
+| CPU / memory (HOST-RESOURCES-MIB, UCD-SNMP-MIB for what it lacks) | ✅ | `polls_system_and_interfaces_from_a_device`, `ucd_snmp_mib_fills_in_what_host_resources_lacks` |
 | IF-MIB / ifXTable polling (status, speed, counters, errors, discards) | ✅ | walks, HC counters preferred, bounded by `snmp.max_interfaces` |
 | Rate calculation (32/64-bit wrap, reboot reset) + utilization % | ✅ | `RateCalculator`, `snmp_store` |
 | Persistence + API | ✅ | `snmp_devices`/`snmp_interfaces`, `GET /api/v1/snmp/devices|interfaces` |

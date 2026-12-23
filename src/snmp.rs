@@ -278,7 +278,8 @@ struct Session {
     pacer: Pacer,
 }
 
-/// CPU and memory from HOST-RESOURCES-MIB (devices that do not implement it yield `None`).
+/// CPU and memory from HOST-RESOURCES-MIB, or from UCD-SNMP-MIB (net-snmp) for what the device
+/// does not report there. Devices that implement neither yield `None`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HostResources {
     /// Average of hrProcessorLoad over all processors
@@ -417,8 +418,16 @@ impl SnmpCollector {
         tokio::time::timeout(POLL_DEADLINE, async {
             let client = self.build_client(target).await?;
             let system = self.read_system(&client).await?;
-            // Optional MIB: a failure here must not fail the whole poll
-            let host = self.read_host_resources(&client).await.unwrap_or_default();
+            // Optional MIBs: a failure here must not fail the whole poll
+            let mut host = self.read_host_resources(&client).await.unwrap_or_default();
+            if host.cpu_load_percent.is_none() || host.memory_total_bytes.is_none() {
+                let ucd = self.read_ucd(&client).await.unwrap_or_default();
+                host.cpu_load_percent = host.cpu_load_percent.or(ucd.cpu_load_percent);
+                if host.memory_total_bytes.is_none() {
+                    host.memory_total_bytes = ucd.memory_total_bytes;
+                    host.memory_used_bytes = ucd.memory_used_bytes;
+                }
+            }
             let (interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
             Ok(SnmpPoll {
                 system,
@@ -552,6 +561,41 @@ impl SnmpCollector {
         Ok(HostResources {
             cpu_load_percent,
             memory_total_bytes: total.filter(|t| *t > 0),
+            memory_used_bytes: used,
+        })
+    }
+
+    /// CPU and memory from UCD-SNMP-MIB (net-snmp agents without HOST-RESOURCES-MIB data).
+    ///
+    /// CPU is `100 - ssCpuIdle`. Memory is in KiB there: used is total minus free, buffers and
+    /// cache (`memTotalReal - memAvailReal - memBuffer - memCached`), as `free` reports it.
+    async fn read_ucd(&self, session: &Session) -> Result<HostResources> {
+        let ucd = |arcs: &[u32]| {
+            let mut oid = vec![1, 3, 6, 1, 4, 1, 2021];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        let number = |v: Option<Value>| v.and_then(|v| v.as_u64());
+        let idle = number(self.get_value(session, ucd(&[11, 11, 0])).await?);
+        let cpu_load_percent = idle.filter(|i| *i <= 100).map(|i| (100 - i) as f64);
+
+        let kib = |v: Option<u64>| v.map(|k| k.saturating_mul(1024));
+        let total = kib(number(self.get_value(session, ucd(&[4, 5, 0])).await?)).filter(|t| *t > 0);
+        let mut used = None;
+        if let Some(total) = total {
+            let free = kib(number(self.get_value(session, ucd(&[4, 6, 0])).await?));
+            let buffers = kib(number(self.get_value(session, ucd(&[4, 14, 0])).await?));
+            let cached = kib(number(self.get_value(session, ucd(&[4, 15, 0])).await?));
+            used = free.map(|free| {
+                total
+                    .saturating_sub(free)
+                    .saturating_sub(buffers.unwrap_or(0))
+                    .saturating_sub(cached.unwrap_or(0))
+            });
+        }
+        Ok(HostResources {
+            cpu_load_percent,
+            memory_total_bytes: total,
             memory_used_bytes: used,
         })
     }

@@ -491,7 +491,7 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 
 - **Sin implementar:**
   - Recarga en caliente de la configuración (ARCH-004).
-  - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.
+  - Objetivo 5: traps e informs SNMP y el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía). UCD-SNMP-MIB se lee desde el 2026-12-23.
   - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
   - Objetivo 9: la monitorización distribuida y multi-sitio.
   - Objetivo 14: el historial de CPU y memoria por SNMP. Solo se guarda el último valor, así que no hay tendencia.
