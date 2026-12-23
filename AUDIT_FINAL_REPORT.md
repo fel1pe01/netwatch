@@ -486,7 +486,6 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 | CODE-005 | El check TLS entraba en pánico si fallaba la carga de cualquier archivo del almacén de confianza del sistema | `0937993` |
 | CODE-006 | `unwrap()`/`expect()` fuera de los tests, entre ellos el 429 del rate limiter, que no tenía test | `01c40e5`; solo quedan los `expect` del registro estático de métricas con `Lazy` |
 | CODE-007 | `TelegramBot::with_base_url` ignoraba la URL: los tests del bot llamaban a la API real de Telegram con un token falso. Además, la parada del bot no se atendía durante `getMe` ni durante las esperas tras un error (de 2 a 64 s) | `f4f1b92`; `tests/telegram_bot_tests.rs::shutdown_interrupts_the_backoff_after_a_failed_poll` |
-| SEC-009 | El rate limiter tomaba la clave de `X-Forwarded-For`/`X-Real-IP` de cualquier cliente (cada petición con un valor inventado estrenaba cubo) y metía a todos los clientes sin esas cabeceras en un único cubo `ip:unknown`, de modo que uno solo podía dejar sin servicio al resto | 2026-12-23: la clave es el extremo TCP (`ConnectInfo`), `X-Forwarded-For` solo cuenta desde `rate_limit.trusted_proxies`, y `window_seconds: 0` (que hacía entrar en pánico la tarea de limpieza) se rechaza al arrancar. `src/rate_limit.rs`, `tests/api_tls_tests.rs::the_rate_limit_is_per_peer_and_ignores_forged_forwarded_for` |
 
 ### M.3 Pendiente
 
@@ -504,6 +503,13 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
   - La copia y la restauración de Prometheus y Grafana, que son manuales. El RPO de Prometheus no se ha medido.
   - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
 - **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
+
+### M.4 Hallazgos de la rama `feat/pending-phases` (2026-12-23)
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-009 | El rate limiter tomaba la clave de `X-Forwarded-For`/`X-Real-IP` de cualquier cliente (cada petición con un valor inventado estrenaba cubo) y metía a todos los clientes sin esas cabeceras en un único cubo `ip:unknown`, de modo que uno solo podía dejar sin servicio al resto | 2026-12-23: la clave es el extremo TCP (`ConnectInfo`), `X-Forwarded-For` solo cuenta desde `rate_limit.trusted_proxies`, y `window_seconds: 0` (que hacía entrar en pánico la tarea de limpieza) se rechaza al arrancar. `src/rate_limit.rs`, `tests/api_tls_tests.rs::the_rate_limit_is_per_peer_and_ignores_forged_forwarded_for` |
+| SEC-010 | `SsrfPolicy` dejaba pasar las formas que llegan al propio host o a redes privadas sin ser las IPv4 de siempre: `::ffff:127.0.0.1` (IPv4 mapeada en IPv6), `0.0.0.0`/`::` (en Linux conectan con el host local) y las IPv6 privadas `fc00::/7` y `fec0::/10`. `allowed_cidrs`/`blocked_cidrs` solo admitían IPv4 | La IPv4 mapeada se juzga como la IPv4 que lleva, las no especificadas cuentan como loopback y las IPv6 privadas como privadas; los CIDR admiten IPv6 y direcciones sueltas. `src/ssrf.rs::tests::mapped_unspecified_and_unique_local_addresses_are_not_a_way_around` |
 
 ---
 

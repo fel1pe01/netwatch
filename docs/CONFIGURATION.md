@@ -646,12 +646,25 @@ ssrf:
 | `allow_link_local` | bool | `false` | Allow link-local addresses (169.254.0.0/16, fe80::/10) |
 | `allow_multicast` | bool | `false` | Allow multicast addresses |
 | `allow_broadcast` | bool | `false` | Allow broadcast addresses |
-| `allowed_cidrs` | Vec<string> | `[]` | Additional allowed CIDR ranges |
+| `allowed_cidrs` | Vec<string> | `[]` | Additional allowed ranges, IPv4 or IPv6 CIDRs (a bare address is one host) |
 | `allowed_hostnames` | Vec<string> | `[]` | Additional allowed hostnames (exact match or suffix match with .) |
-| `blocked_cidrs` | Vec<string> | `[]` | Blocked CIDR ranges (takes precedence over allowed) |
-| `max_redirects` | u32 | `10` | Maximum number of redirects to follow |
+| `blocked_cidrs` | Vec<string> | `[]` | Blocked ranges, IPv4 or IPv6 (takes precedence over allowed) |
+| `max_redirects` | u32 | `10` | Maximum number of redirects an HTTP check follows (each hop is validated again) |
 | `dns_timeout_ms` | u64 | `5000` | Timeout for DNS resolution |
-| `validate_dns_rebinding` | bool | `true` | Validate DNS resolution matches the original IP (prevent DNS rebinding) |
+| `validate_dns_rebinding` | bool | `true` | No effect, kept for compatibility: probes connect to the addresses they validated and never resolve the name again, so rebinding between check and connection cannot happen |
+
+What is blocked unless allowed (since 2026-12-23 also for the IPv6 forms):
+
+- loopback `127.0.0.0/8`, `::1` and the unspecified addresses `0.0.0.0/8` and `::`,
+  which reach the local host (`allow_loopback`);
+- private `10/8`, `172.16/12`, `192.168/16` and IPv6 unique-local `fc00::/7` and
+  site-local `fec0::/10` (`allow_private_ips`);
+- link-local `169.254/16`, `fe80::/10` (`allow_link_local`), multicast and broadcast;
+- the cloud metadata address `169.254.169.254`, always (even with `allow_private_ips`).
+
+An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) is judged as the IPv4 address it
+carries. Until 2026-12-23 the mapped, unspecified and IPv6 private forms were allowed,
+and `allowed_cidrs`/`blocked_cidrs` only took IPv4.
 | `allowed_ports` | Vec<u16> | `[]` | Allowed ports (empty = all ports allowed) |
 | `blocked_ports` | Vec<u16> | `[]` | Blocked ports (takes precedence over allowed) |
 
