@@ -76,6 +76,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/devices
 | `NETWATCH_STORAGE_PATH` | Fichero SQLite |
 | `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Notificaciones/bot de Telegram |
+| `TELEGRAM_API_BASE_URL` | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`) |
 
 Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAML.
 
@@ -89,7 +90,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
-| Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
+| Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager; URL de la Bot API configurable (`telegram.api_base_url`). El reenvío Alertmanager → Telegram se comprueba en el stack contra un mock de la Bot API; la API real de Telegram no está verificada | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y recurrentes: semanales, mensuales por fecha o por enésimo día de la semana, en cualquier zona horaria IANA; selección por entidad, tipo, subred o etiqueta; alertas aplazadas persistentes, aviso de silencios olvidados) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 14 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |

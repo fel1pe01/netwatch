@@ -451,6 +451,13 @@ async fn main() -> Result<()> {
     config.slo.validate()?;
     config.snmp.validate()?;
     config.rate_limit.validate()?;
+    config.telegram.validate().map_err(anyhow::Error::msg)?;
+    if config.telegram.api_base() != netwatch::telegram_bot::TELEGRAM_API_BASE {
+        tracing::info!(
+            "Telegram Bot API base URL: {} (telegram.api_base_url)",
+            config.telegram.api_base()
+        );
+    }
 
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
@@ -506,7 +513,8 @@ async fn main() -> Result<()> {
         && !config.telegram_bot.bot_token.is_empty()
         && !config.telegram_bot.chat_id.is_empty()
     {
-        Some(TelegramBot::new(
+        Some(TelegramBot::with_base_url(
+            config.telegram.api_base(),
             storage.clone(),
             incident_store.clone(),
             app_metrics.clone(),

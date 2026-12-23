@@ -130,6 +130,25 @@ fn cli_version() {
         .stdout(predicates::str::contains("netwatch"));
 }
 
+/// `TELEGRAM_API_BASE_URL` overrides `telegram.api_base_url` and is validated at
+/// startup like the YAML value.
+#[test]
+fn cli_serve_refuses_an_invalid_telegram_api_base_url() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let config = config_with_storage(work.path(), &db);
+    let mut cmd = netwatch_bin();
+    cmd.arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("TELEGRAM_API_BASE_URL", "ftp://bots.example.com")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("telegram.api_base_url"));
+}
+
 /// `config.example.yaml` with `tls` pointing at the test PKI (`tests/fixtures/tls`).
 fn example_config_with_tls(cert: &str) -> String {
     let example =

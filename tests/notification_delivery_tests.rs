@@ -300,3 +300,58 @@ async fn api_transitions_are_notified() {
     assert!(texts[2].contains("INCIDENT CLOSED"));
     assert!(texts.iter().all(|t| t.contains(&incident.id)));
 }
+
+/// `telegram.api_base_url` (a self-hosted Bot API server, or the mock of the Compose
+/// smoke test) is where the notifier sends; until 2026-12-23 the base was fixed to
+/// the public API outside the tests.
+#[tokio::test]
+async fn the_configured_api_base_url_is_used() {
+    let (base, mock) = spawn_mock(vec![]).await;
+    let config = TelegramNotifierConfig {
+        enabled: true,
+        api_base_url: format!("{base}/"),
+        ..Default::default()
+    };
+    assert!(config.validate().is_ok());
+    let notifier = TelegramNotifier::new(
+        TelegramConfig {
+            bot_token: "123:secret".to_string(),
+            chat_id: "-100123".to_string(),
+            enabled: true,
+        },
+        config,
+    );
+    notifier
+        .send_message("via the configured base")
+        .await
+        .unwrap();
+    assert_eq!(mock.texts(), vec!["via the configured base".to_string()]);
+}
+
+#[test]
+fn invalid_api_base_urls_are_rejected() {
+    for bad in [
+        "api.telegram.org",
+        "ftp://api.telegram.org",
+        "https://user:pass@api.telegram.org",
+        "https://api.telegram.org/?x=1",
+        "https://api.telegram.org/#frag",
+    ] {
+        let config = TelegramNotifierConfig {
+            api_base_url: bad.to_string(),
+            ..Default::default()
+        };
+        assert!(config.validate().is_err(), "{bad}");
+    }
+    for good in [
+        "https://api.telegram.org",
+        "http://telegram-bot-api:8081",
+        "https://proxy.example.com/telegram/",
+    ] {
+        let config = TelegramNotifierConfig {
+            api_base_url: good.to_string(),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok(), "{good}");
+    }
+}

@@ -9,9 +9,11 @@
 # Checks: every service of --profile full running and netwatch healthy;
 # Prometheus scrapes netwatch and loads the rules; Grafana provisions the
 # dashboards and queries Prometheus; an alert posted to Alertmanager reaches
-# /api/v1/alerts/webhook; data (SQLite, Prometheus, Grafana) survives
-# stop/start; `down -v` + `up` starts from a clean slate. Always torn down
-# (down -v) on exit. Telegram is not involved: its credentials are emptied.
+# /api/v1/alerts/webhook and netwatch forwards it to Telegram, here a mock of
+# the Bot API (scripts/compose_smoke/telegram_mock.sh on alpine's busybox nc,
+# reached through telegram.api_base_url; the token is fake and nothing goes to
+# the real Telegram); data (SQLite, Prometheus, Grafana) survives stop/start;
+# `down -v` + `up` starts from a clean slate. Always torn down (down -v) on exit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -29,8 +31,10 @@ export COMPOSE_PROJECT_NAME=$PROJECT
 export NETWATCH_PORT=${SMOKE_NETWATCH_PORT:-18185} PROMETHEUS_PORT=${SMOKE_PROMETHEUS_PORT:-19190}
 export GRAFANA_PORT=${SMOKE_GRAFANA_PORT:-13100} ALERTMANAGER_PORT=${SMOKE_ALERTMANAGER_PORT:-19193}
 export KAFKA_PORT=${SMOKE_KAFKA_PORT:-19192} KAFKA_UI_PORT=${SMOKE_KAFKA_UI_PORT:-18181}
-# Never let a real bot token from .env reach the smoke stack
-export TELEGRAM_BOT_TOKEN= TELEGRAM_CHAT_ID=
+# Never let a real bot token from .env reach the smoke stack: a fake one, and the
+# Bot API is the mock service of the override
+export TELEGRAM_BOT_TOKEN=smoke:not-a-real-token TELEGRAM_CHAT_ID=4242
+export TELEGRAM_API_BASE_URL=http://telegram-mock:8081
 export NETWATCH_CONFIG_FILE=$WORK/netwatch.yaml
 
 cat >"$WORK/override.yaml" <<EOF
@@ -41,6 +45,10 @@ services:
   alertmanager: {container_name: !reset null}
   kafka: {container_name: !reset null}
   kafka-ui: {container_name: !reset null}
+  telegram-mock:
+    image: alpine:latest
+    command: ["nc", "-lk", "-p", "8081", "-e", "/mock.sh"]
+    volumes: ["$PWD/scripts/compose_smoke/telegram_mock.sh:/mock.sh:ro"]
 networks:
   default: {name: ${PROJECT}-network}
 EOF
@@ -61,6 +69,11 @@ s = pathlib.Path("config.example.yaml").read_text()
 s = s.replace("  tokens: {}\n", f'  tokens:\n    "{token}":\n      username: "smoke"\n'
               '      role: "administrator"\n      permissions: ["Read", "Write", "Configure", "Admin"]\n', 1)
 s = s.replace('    - "/metrics"\n', '    - "/metrics"\n    - "/api/v1/alerts/webhook"\n', 1)
+# Forward Alertmanager notifications to Telegram (the mock)
+old = "telegram:\n  enabled: false\n"
+assert old in s, "telegram section not found"
+s = s.replace(old, "telegram:\n  enabled: true\n", 1)
+s = s.replace("  forward_alertmanager: false\n", "  forward_alertmanager: true\n", 1)
 pathlib.Path(out).write_text(s)
 PY
 
@@ -106,7 +119,7 @@ echo "== up (project $PROJECT, netwatch on :$NETWATCH_PORT)"
 compose up -d >/dev/null 2>&1
 wait_healthy && pass "netwatch healthy" || fail "netwatch not healthy"
 running=$(compose ps --format '{{.State}}' | grep -c running || true)
-[ "$running" -eq 6 ] && pass "6/6 services running" || fail "$running/6 services running"
+[ "$running" -eq 7 ] && pass "7/7 services running (6 + Telegram mock)" || fail "$running/7 services running"
 
 wait_scraped && pass "Prometheus scrapes netwatch" || fail "netwatch target not up"
 rules=$(curl -sf "http://127.0.0.1:$PROMETHEUS_PORT/api/v1/rules" | j 'sum(len(g["rules"]) for g in d["data"]["groups"])' || echo 0)
@@ -134,6 +147,21 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 [ "$got" -ge 1 ] && pass "Alertmanager delivered to /api/v1/alerts/webhook" || fail "alert not received by netwatch"
+# netwatch must be talking to the mock: then the fake token never leaves the stack
+if docker logs "${PROJECT}-netwatch-1" 2>&1 | grep -q "Telegram Bot API base URL: http://telegram-mock:8081"; then
+  sent=0
+  for _ in $(seq 1 15); do
+    sent=$(compose exec -T telegram-mock cat /tmp/messages.jsonl 2>/dev/null | grep -c NetwatchSmoke || true)
+    [ "$sent" -ge 1 ] && break
+    sleep 2
+  done
+  [ "$sent" -ge 1 ] && pass "netwatch forwarded the alert to Telegram (mock Bot API)" \
+    || fail "alert not forwarded to the Telegram mock"
+  forwarded=$(api /api/v1/alerts/received | j 'any(n.get("forwarded") for n in d["items"])' || echo False)
+  [ "$forwarded" = True ] && pass "received alert marked as forwarded" || fail "received alert not marked forwarded"
+else
+  fail "netwatch does not use the Telegram mock (telegram.api_base_url)"
+fi
 
 sid=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"entity_type":"device","reason":"compose smoke","duration_minutes":120}' \

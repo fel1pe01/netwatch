@@ -67,12 +67,16 @@ before its `for`) and `amtool check-config`. The CI docker job and
 it) and starts `--profile full` as an isolated copy: project `nwsmoke`, its own
 network, container names, volumes and ports (18185, 19190, 13100, 19193...;
 `SMOKE_*_PORT` to change), so a stack already running from the checkout is not
-touched. It checks that all six services run and netwatch is healthy, that
+touched. It adds a seventh service, `telegram-mock` (busybox `nc` running
+`scripts/compose_smoke/telegram_mock.sh`, a fake Bot API that records every
+`sendMessage`), and points netwatch at it with `TELEGRAM_API_BASE_URL` and a
+fake token. It checks that the seven services run and netwatch is healthy, that
 Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
 dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
-to Alertmanager reaches `/api/v1/alerts/webhook`, that SQLite, Prometheus and
+to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to
+the mock Bot API (`telegram.forward_alertmanager`), that SQLite, Prometheus and
 Grafana data survive `stop`/`start`, and that `down -v` + `up` starts clean. It
-always ends with `down -v`. Telegram credentials are emptied for the run.
+always ends with `down -v`. The real Telegram API is never called.
 Not in CI (it pulls about 1 GB of images); run it after touching `compose.yaml`,
 `prometheus/`, `grafana/` or `alertmanager/`.
 

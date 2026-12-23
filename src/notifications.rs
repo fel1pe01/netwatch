@@ -213,15 +213,15 @@ impl TelegramNotifier {
 
         Self {
             central_config,
+            api_base: notifier_config.api_base(),
             notifier_config,
-            api_base: "https://api.telegram.org".to_string(),
             client,
             rate_limiter,
         }
     }
 
-    /// Same as `new`, but talking to another Bot API base URL (a local mock in
-    /// tests, or a self-hosted Bot API server). Not exposed through config.
+    /// Same as `new`, but talking to `api_base` instead of `api_base_url` of the
+    /// configuration (a local mock in tests).
     pub fn with_api_base(
         central_config: CentralTelegramConfig,
         notifier_config: TelegramNotifierConfig,

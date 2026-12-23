@@ -332,8 +332,9 @@ impl TelegramBot {
         })
     }
 
-    /// Same as `new`, but the Bot API calls go to `base_url` (a mock server).
-    /// It used to ignore `base_url`, so the tests talked to the real API.
+    /// Same as `new`, but the Bot API calls go to `base_url`: `telegram.api_base_url`
+    /// (a self-hosted Bot API server) or a mock in tests. It used to ignore
+    /// `base_url`, so the tests talked to the real API.
     pub fn with_base_url(
         base_url: String,
         storage: Arc<Storage>,
@@ -342,7 +343,6 @@ impl TelegramBot {
         config: TelegramBotConfig,
         shutdown: CancellationToken,
     ) -> Result<Self> {
-        // This constructor is ONLY for testing. Production code must use new().
         let mut bot = Self::new(storage, incident_store, app_metrics, config, shutdown)?;
         bot.api_base = base_url.trim_end_matches('/').to_string();
         Ok(bot)

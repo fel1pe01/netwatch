@@ -497,8 +497,7 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
   - Objetivo 14: el historial de CPU y memoria por SNMP. Solo se guarda el último valor, así que no hay tendencia.
   - Los dashboards de detalle de dispositivo y de topología.
 - **Sin verificar:**
-  - El envío a la API real de Telegram: solo se ha probado contra un mock.
-  - Telegram dentro del stack de Compose.
+  - El envío a la API real de Telegram: solo se ha probado contra un mock (en proceso y, desde el 2026-12-23, dentro del stack de Compose: Alertmanager → `/api/v1/alerts/webhook` → mock de la Bot API, `scripts/compose_smoke.sh`).
   - La copia y la restauración de Prometheus y Grafana, que son manuales. El RPO de Prometheus no se ha medido.
   - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
 - **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
@@ -513,6 +512,7 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 | OBS-003 | Objetivo 13: no se medía la latencia HTTP por fase (desde OBS-001 solo había total) | La sonda mide DNS, conexión TCP, handshake TLS y TTFB; se guardan en `check_results` (migración `20261223000000_check_result_phases.sql`), se sirven en `GET /api/v1/checks` (`phases`) y se exportan en `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (panel nuevo en `netwatch-operations`). `tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
 | CODE-008 | Los checks de servicio HTTP/HTTPS (tabla `services`) pedían `http://device-<id>:<puerto>`, un nombre que nunca resuelve: no podían salir bien | Usan el id del dispositivo como host, igual que los de TCP e ICMP (`src/main.rs::run_service_checks`) |
 | CODE-009 | El check TLS cargaba el almacén de confianza del sistema en cada ejecución, dentro del tramo cronometrado: la latencia incluía leer y analizar `/etc/ssl/certs` | El almacén se lee una vez por proceso (`src/monitoring/trust.rs`) |
+| OBS-004 | La URL de la Bot API estaba fija (`https://api.telegram.org`): no se podía usar un servidor propio de la Bot API ni comprobar el reenvío a Telegram dentro del stack de Compose | `telegram.api_base_url` (y `TELEGRAM_API_BASE_URL`), validada al arrancar, vale para el notificador y el bot. `compose_smoke.sh` añade un mock de la Bot API y comprueba que una alerta de Alertmanager llega a él. `tests/notification_delivery_tests.rs::the_configured_api_base_url_is_used`, `tests/cli_tests.rs::cli_serve_refuses_an_invalid_telegram_api_base_url` |
 | CODE-010 | El check TLS, además de la verificación de rustls, comparaba el nombre con los SAN DNS por igualdad exacta: un certificado comodín (`*.example.com`) o un destino IP fallaban con `hostname verification failed` aunque el handshake los hubiera verificado; `verify_hostname: false` no cambiaba nada (rustls seguía comprobando el nombre) y los errores posteriores a la validación SSRF (conexión rechazada, emisor desconocido) se informaban como `SSRF validation failed` | La verificación del nombre queda en rustls; `verify_hostname: false` usa un verificador que solo acepta el error de nombre; los errores llevan su fase y la evidencia `tls_probe`. `tests/tls_check_tests.rs`, tests unitarios de `src/monitoring/tls.rs` |
 
 ---

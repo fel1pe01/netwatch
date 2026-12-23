@@ -652,12 +652,14 @@ async fn test_argument_out_of_range_rejected() {
 }
 
 #[tokio::test]
-async fn test_base_url_not_configurable_in_production() {
+async fn the_default_api_base_is_the_public_bot_api() {
     let _guard = setup_tracing();
-    // The TelegramBot::new() constructor uses the constant TELEGRAM_API_BASE
-    // Only with_base_url() is available for testing
-    // This test verifies the constant is used in production
+    // TelegramBot::new() and the default of telegram.api_base_url use this constant
     assert_eq!(TELEGRAM_API_BASE, "https://api.telegram.org");
+    assert_eq!(
+        netwatch::config::TelegramNotifierConfig::default().api_base(),
+        TELEGRAM_API_BASE
+    );
 }
 
 #[tokio::test]

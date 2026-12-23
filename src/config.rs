@@ -155,6 +155,46 @@ pub struct TelegramNotifierConfig {
     /// Forward notifications received on `/api/v1/alerts/webhook` to Telegram.
     #[serde(default)]
     pub forward_alertmanager: bool,
+    /// Bot API base URL (notifier and command bot): the public API by default, or a
+    /// self-hosted Bot API server. Operator configuration only (also
+    /// `TELEGRAM_API_BASE_URL`), so it does not go through `SsrfPolicy`.
+    #[serde(default = "default_telegram_api_base")]
+    pub api_base_url: String,
+}
+
+fn default_telegram_api_base() -> String {
+    crate::telegram_bot::TELEGRAM_API_BASE.to_string()
+}
+
+impl TelegramNotifierConfig {
+    /// `api_base_url` must be an http(s) URL with a host and without credentials,
+    /// query or fragment (the bot token is appended to its path).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let raw = self.api_base_url.trim();
+        let err = |why: &str| format!("telegram.api_base_url {raw:?}: {why}");
+        if raw.len() > 512 {
+            return Err(err("longer than 512 characters"));
+        }
+        let url = url::Url::parse(raw).map_err(|e| err(&e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(err("must be http or https"));
+        }
+        if url.host_str().is_none() {
+            return Err(err("has no host"));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(err("must not contain credentials"));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(err("must not have a query or fragment"));
+        }
+        Ok(())
+    }
+
+    /// The base URL without the trailing slash.
+    pub fn api_base(&self) -> String {
+        self.api_base_url.trim().trim_end_matches('/').to_string()
+    }
 }
 
 fn default_parse_mode() -> String {
@@ -182,6 +222,7 @@ impl Default for TelegramNotifierConfig {
             max_retries: 3,
             retry_backoff_seconds: 5,
             forward_alertmanager: false,
+            api_base_url: default_telegram_api_base(),
         }
     }
 }
@@ -643,6 +684,11 @@ impl Config {
         }
         if let Ok(allowed) = std::env::var("TELEGRAM_ALLOWED_USER_IDS") {
             self.telegram_bot.allowed_user_ids = Some(allowed);
+        }
+        if let Ok(base) = std::env::var("TELEGRAM_API_BASE_URL") {
+            if !base.trim().is_empty() {
+                self.telegram.api_base_url = base;
+            }
         }
     }
 }

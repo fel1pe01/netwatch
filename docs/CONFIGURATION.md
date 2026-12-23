@@ -513,6 +513,7 @@ telegram:
   max_retries: 3
   retry_backoff_seconds: 5
   forward_alertmanager: false
+  api_base_url: "https://api.telegram.org"
 ```
 
 | Field | Type | Default | Description |
@@ -523,6 +524,7 @@ telegram:
 | `max_retries` | u32 | `3` | Maximum retry attempts (incident notifications only; UI/API sends make one attempt) |
 | `retry_backoff_seconds` | u64 | `5` | Base backoff for retries |
 | `forward_alertmanager` | bool | `false` | Forward every notification received on `/api/v1/alerts/webhook` to Telegram (502 on failure so Alertmanager retries) |
+| `api_base_url` | string | `"https://api.telegram.org"` | Bot API base URL for the notifier and the command bot: a [self-hosted Bot API server](https://github.com/tdlib/telegram-bot-api) or a mock. `TELEGRAM_API_BASE_URL` overrides it when not empty. Must be `http`/`https` with a host, without credentials, query or fragment (startup fails otherwise). The bot token is appended to it (`<base>/bot<token>/sendMessage`), so use `https` unless the server is on a trusted network. Operator configuration only, so it does not go through `ssrf` (since 2026-12-23) |
 
 > **Credentials are not YAML fields**: they are read only from the
 > environment variables `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. Without
@@ -753,6 +755,7 @@ The following environment variables override configuration file values:
 | `NETWATCH_GRAFANA_INTERNAL_URL` | `observability.grafana.internal_url` | Grafana URL for health probes |
 | `NETWATCH_PROMETHEUS_URL` | `observability.prometheus.url` | Prometheus URL for the browser |
 | `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
+| `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (when not empty) |
 
 These are applied after YAML parsing, so they take precedence over file values. Without `--config` they apply on top of the built-in defaults (until 2026-12-22 they were ignored in that case).
 

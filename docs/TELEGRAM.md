@@ -310,8 +310,9 @@ telegram:
 |----------|-------------|---------|
 | `TELEGRAM_BOT_TOKEN` | Token del bot (obligatorio si enabled) | `123456789:ABC...` |
 | `TELEGRAM_CHAT_ID` | Chat destino (obligatorio si enabled) | `-1001234567890` |
+| `TELEGRAM_API_BASE_URL` | Opcional: sustituye a `telegram.api_base_url` (servidor propio de la Bot API o un mock); vacía = la del YAML | `http://telegram-bot-api:8081` |
 
-> No hay más variables de entorno para Telegram. La configuración de comportamiento (parse_mode, timeouts, retries) es solo vía YAML.
+> El resto de la configuración de comportamiento (parse_mode, timeouts, retries) es solo vía YAML. `telegram.api_base_url` (por defecto `https://api.telegram.org`, desde el 2026-12-23) vale para las notificaciones y para el bot de comandos.
 
 ---
 
@@ -323,11 +324,12 @@ telegram:
 | `src/notifications.rs` | 5 tests | Rate limiter, serialización `TelegramMessage`, `from_central_config`, `TelegramNotifierConfig::default()`, chat enmascarado |
 | `src/alertmanager.rs` | 8 tests | Payload real (camelCase) y legado, escape, resueltas, límite de 4096 caracteres, truncado UTF-8, buffer acotado |
 | `tests/telegram_api_tests.rs` | 14 tests | Endpoints `/api/v1/telegram/*` y webhook contra un **mock local** de la Bot API: roles, validación, escape, errores 400/502 sin token, vista previa, reenvío |
-| `tests/notification_delivery_tests.rs` | 4 tests | Contra un mock de la Bot API: 429 con `retry_after`, 5xx reintentado y 400 no, un Telegram lento no bloquea el motor de incidentes (aperturas, con escape HTML), y ack/resolve/close desde la API se notifican en orden |
+| `tests/notification_delivery_tests.rs` | 6 tests | Contra un mock de la Bot API: 429 con `retry_after`, 5xx reintentado y 400 no, un Telegram lento no bloquea el motor de incidentes (aperturas, con escape HTML), ack/resolve/close desde la API se notifican en orden, y `telegram.api_base_url` (validación y uso) |
+| `scripts/compose_smoke.sh` | — | En el stack de Compose: Alertmanager → `/api/v1/alerts/webhook` → reenvío a Telegram a través de `telegram.api_base_url`, contra un mock de la Bot API (`scripts/compose_smoke/telegram_mock.sh`, token falso) |
 | `tests/telegram_bot_tests.rs` | 25 tests | Comandos del bot (autorización, límites, escape, truncado) y el bucle de long polling contra un **mock local** de la Bot API: la parada es inmediata, también durante la espera tras un sondeo fallido |
 | `tests/web_ui.test.cjs` | 5 tests de Telegram | Página Telegram de la interfaz (Playwright, API simulada) |
 
-No hay tests contra la API real de Telegram (requeriría token y red). Hasta el 2026-12-23 sí los había sin querer: `TelegramBot::with_base_url` ignoraba la URL, y los tests que arrancan el bucle del bot llamaban a api.telegram.org con un token falso.
+No hay tests contra la API real de Telegram (requeriría token y red): el envío real sigue sin verificar. Hasta el 2026-12-23 sí los había sin querer: `TelegramBot::with_base_url` ignoraba la URL, y los tests que arrancan el bucle del bot llamaban a api.telegram.org con un token falso.
 
 ---
 

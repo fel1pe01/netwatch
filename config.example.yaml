@@ -208,6 +208,8 @@ telegram:
   # Forward notifications received on /api/v1/alerts/webhook to Telegram.
   # Leave false if alertmanager.yml already uses telegram_configs (avoids duplicates).
   forward_alertmanager: false
+  # Bot API base URL (a self-hosted Bot API server); TELEGRAM_API_BASE_URL overrides it.
+  api_base_url: "https://api.telegram.org"
 
 # Telegram bot commands (token/chat/allowed users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALLOWED_USER_IDS)
 telegram_bot:

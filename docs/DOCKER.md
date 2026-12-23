@@ -64,6 +64,7 @@ cp .env.example .env
 | `NETWATCH_LOG_LEVEL` | info | Log level |
 | `TELEGRAM_BOT_TOKEN` | — | **Requerido si `telegram.enabled: true`** |
 | `TELEGRAM_CHAT_ID` | — | **Requerido si `telegram.enabled: true`** |
+| `TELEGRAM_API_BASE_URL` | vacía | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`); `compose_smoke.sh` la apunta a su mock |
 | `PROMETHEUS_PORT` | 9090 | Puerto Prometheus |
 | `GRAFANA_PORT` | 3000 | Puerto Grafana |
 | `GRAFANA_ADMIN_USER` | admin | User Grafana |

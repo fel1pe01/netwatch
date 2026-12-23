@@ -180,17 +180,18 @@ docker compose --profile observability up -d
 | `NETWATCH_STORAGE_PATH` | `storage.path` | SQLite database path |
 | `NETWATCH_LOG_LEVEL` | `logging.level` | Log level (trace/debug/info/warn/error) |
 | `NETWATCH_LISTEN` | `agent.listen` | HTTP bind address |
+| `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (self-hosted Bot API server), when not empty |
 
 ### Secrets Management
 
-**Never commit secrets to git.** Use environment variables:
+**Never commit secrets to git.** Telegram credentials are not YAML fields at
+all: netwatch reads them only from the environment (or `.env`). The YAML only
+switches the feature on:
 
 ```yaml
-# config.example.yaml
+# config.yaml
 telegram:
   enabled: true
-  bot_token: "${TELEGRAM_BOT_TOKEN}"
-  chat_id: "${TELEGRAM_CHAT_ID}"
 ```
 
 ```bash
