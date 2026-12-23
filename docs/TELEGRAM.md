@@ -324,10 +324,10 @@ telegram:
 | `src/alertmanager.rs` | 8 tests | Payload real (camelCase) y legado, escape, resueltas, límite de 4096 caracteres, truncado UTF-8, buffer acotado |
 | `tests/telegram_api_tests.rs` | 14 tests | Endpoints `/api/v1/telegram/*` y webhook contra un **mock local** de la Bot API: roles, validación, escape, errores 400/502 sin token, vista previa, reenvío |
 | `tests/notification_delivery_tests.rs` | 4 tests | Contra un mock de la Bot API: 429 con `retry_after`, 5xx reintentado y 400 no, un Telegram lento no bloquea el motor de incidentes (aperturas, con escape HTML), y ack/resolve/close desde la API se notifican en orden |
-| `tests/telegram_bot_tests.rs` | — | Comandos del bot |
+| `tests/telegram_bot_tests.rs` | 25 tests | Comandos del bot (autorización, límites, escape, truncado) y el bucle de long polling contra un **mock local** de la Bot API: la parada es inmediata, también durante la espera tras un sondeo fallido |
 | `tests/web_ui.test.cjs` | 5 tests de Telegram | Página Telegram de la interfaz (Playwright, API simulada) |
 
-No hay tests contra la API real de Telegram (requeriría token y red).
+No hay tests contra la API real de Telegram (requeriría token y red). Hasta el 2026-12-23 sí los había sin querer: `TelegramBot::with_base_url` ignoraba la URL, y los tests que arrancan el bucle del bot llamaban a api.telegram.org con un token falso.
 
 ---
 

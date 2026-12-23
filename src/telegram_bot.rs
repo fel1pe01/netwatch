@@ -262,12 +262,22 @@ enum CheckStateFilter {
     Down,
 }
 
+/// Sleeps for `duration` unless `shutdown` fires first; true if it fired.
+async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) -> bool {
+    tokio::select! {
+        _ = shutdown.cancelled() => true,
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
 pub struct TelegramBot {
     storage: Arc<Storage>,
     incident_store: Arc<IncidentStore>,
     app_metrics: Arc<AppMetrics>,
     config: TelegramBotConfig,
     client: Client,
+    /// `TELEGRAM_API_BASE`, except in tests (`with_base_url`).
+    api_base: String,
     shutdown: CancellationToken,
     pub rate_limiter: Arc<RateLimiter>,
     command_semaphore: Arc<Semaphore>,
@@ -311,6 +321,7 @@ impl TelegramBot {
             app_metrics,
             config,
             client,
+            api_base: TELEGRAM_API_BASE.to_string(),
             shutdown,
             rate_limiter,
             command_semaphore,
@@ -321,8 +332,10 @@ impl TelegramBot {
         })
     }
 
+    /// Same as `new`, but the Bot API calls go to `base_url` (a mock server).
+    /// It used to ignore `base_url`, so the tests talked to the real API.
     pub fn with_base_url(
-        _base_url: String,
+        base_url: String,
         storage: Arc<Storage>,
         incident_store: Arc<IncidentStore>,
         app_metrics: Arc<AppMetrics>,
@@ -330,7 +343,9 @@ impl TelegramBot {
         shutdown: CancellationToken,
     ) -> Result<Self> {
         // This constructor is ONLY for testing. Production code must use new().
-        Self::new(storage, incident_store, app_metrics, config, shutdown)
+        let mut bot = Self::new(storage, incident_store, app_metrics, config, shutdown)?;
+        bot.api_base = base_url.trim_end_matches('/').to_string();
+        Ok(bot)
     }
 
     fn parse_allowed_users(env_var: &Option<String>) -> Result<Vec<i64>> {
@@ -369,12 +384,24 @@ impl TelegramBot {
             return Ok(());
         }
 
+        // Every wait below also watches the shutdown token, so stopping never
+        // waits for a request or a backoff to finish.
+        let shutdown = self.shutdown.clone();
+
         // Fetch bot info to get username for @botname suffix handling
-        if let Err(e) = self.fetch_bot_username().await {
-            warn!(
-                "telegram: failed to fetch bot username: {}",
-                sanitize_any_error(&e)
-            );
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                info!("telegram: shutdown signal received before polling started");
+                return Ok(());
+            }
+            result = self.fetch_bot_username() => {
+                if let Err(e) = result {
+                    warn!(
+                        "telegram: failed to fetch bot username: {}",
+                        sanitize_any_error(&e)
+                    );
+                }
+            }
         }
 
         info!(
@@ -388,7 +415,7 @@ impl TelegramBot {
 
         loop {
             tokio::select! {
-                _ = self.shutdown.cancelled() => {
+                _ = shutdown.cancelled() => {
                     info!("telegram: shutdown signal received, stopping polling");
                     break;
                 }
@@ -412,11 +439,15 @@ impl TelegramBot {
                                     error!("telegram: getUpdates failed with 409 Conflict - another process may be using the same token via webhook or getUpdates. Resolve by: 1) deleting the webhook with deleteWebhook, 2) stopping the other process, or 3) using a different token. Backing off for 60s.");
                                     webhook_logged = true;
                                 }
-                                tokio::time::sleep(Duration::from_secs(60)).await;
+                                if sleep_or_shutdown(&shutdown, Duration::from_secs(60)).await {
+                                    break;
+                                }
                             } else {
                                 let backoff = Duration::from_secs(2_u64.pow(consecutive_errors.min(6)));
                                 warn!("telegram: getUpdates error (attempt {}): {}. Backing off for {:?}", consecutive_errors, error_msg, backoff);
-                                tokio::time::sleep(backoff).await;
+                                if sleep_or_shutdown(&shutdown, backoff).await {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -428,7 +459,7 @@ impl TelegramBot {
     }
 
     async fn fetch_bot_username(&mut self) -> Result<()> {
-        let url = format!("{}/bot{}/getMe", TELEGRAM_API_BASE, self.config.bot_token);
+        let url = format!("{}/bot{}/getMe", self.api_base, self.config.bot_token);
         let resp = self
             .client
             .get(&url)
@@ -444,10 +475,7 @@ impl TelegramBot {
     }
 
     async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>> {
-        let url = format!(
-            "{}/bot{}/getUpdates",
-            TELEGRAM_API_BASE, self.config.bot_token
-        );
+        let url = format!("{}/bot{}/getUpdates", self.api_base, self.config.bot_token);
         let mut params = vec![
             ("timeout", self.config.polling_timeout_seconds.to_string()),
             ("allowed_updates", r#"["message"]"#.to_string()),
@@ -677,10 +705,7 @@ impl TelegramBot {
             parse_mode: "HTML".to_string(),
             disable_web_page_preview: true,
         };
-        let url = format!(
-            "{}/bot{}/sendMessage",
-            TELEGRAM_API_BASE, self.config.bot_token
-        );
+        let url = format!("{}/bot{}/sendMessage", self.api_base, self.config.bot_token);
         let resp = self
             .client
             .post(&url)

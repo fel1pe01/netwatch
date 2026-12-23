@@ -1,5 +1,10 @@
 use axum::{
-    body::Body, extract::State, http::StatusCode, response::Response, routing::post, Router,
+    body::Body,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
 };
 use netwatch::config::TelegramBotConfig;
 use netwatch::incidents::{Incident, IncidentSeverity, IncidentStore};
@@ -7,6 +12,7 @@ use netwatch::metrics::AppMetrics;
 use netwatch::storage::Storage;
 use netwatch::telegram_bot::{html_escape, sanitize_any_error, TelegramBot, TELEGRAM_API_BASE};
 use prometheus::Registry;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -25,7 +31,9 @@ async fn spawn_mock_telegram_server() -> (
     tokio::task::JoinHandle<()>,
 ) {
     let (tx, _rx) = mpsc::unbounded_channel();
-    let app = Router::new().route("/bot{token}/{method}", post(mock_handler));
+    // axum 0.7 syntax: `/bot{token}/{method}` was a literal path that matched nothing.
+    // The first segment is `bot<token>`; the bot uses GET and POST.
+    let app = Router::new().route("/:bot_token/:method", get(mock_handler).post(mock_handler));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{}", addr);
@@ -42,7 +50,7 @@ async fn spawn_mock_telegram_server() -> (
 }
 
 async fn mock_handler(
-    axum::extract::Path((token, method)): axum::extract::Path<(String, String)>,
+    Path((bot_token, method)): Path<(String, String)>,
     State(tx): State<mpsc::UnboundedSender<MockRequest>>,
     body: axum::body::Body,
 ) -> Response<Body> {
@@ -50,7 +58,7 @@ async fn mock_handler(
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
 
     let req = MockRequest {
-        token,
+        token: bot_token.trim_start_matches("bot").to_string(),
         method: method.clone(),
         body: json,
     };
@@ -61,10 +69,14 @@ async fn mock_handler(
             .status(StatusCode::OK)
             .body(Body::from(r#"{"ok":true,"result":{"username":"testbot"}}"#))
             .unwrap(),
-        "getUpdates" => Response::builder()
-            .status(StatusCode::OK)
-            .body(Body::from(r#"{"ok":true,"result":[]}"#))
-            .unwrap(),
+        "getUpdates" => {
+            // Long polling: the real API holds the request until updates arrive.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(r#"{"ok":true,"result":[]}"#))
+                .unwrap()
+        }
         "sendMessage" => Response::builder()
             .status(StatusCode::OK)
             .body(Body::from(r#"{"ok":true,"result":{"message_id":1}}"#))
@@ -428,6 +440,67 @@ async fn test_graceful_shutdown_stops_polling_immediately() {
         elapsed < Duration::from_secs(1),
         "Shutdown took too long: {:?}",
         elapsed
+    );
+}
+
+/// A failed poll backs off for 2 s; stopping must not wait for the backoff. The poll
+/// counter also shows that the bot talks to the given base URL, not the real API.
+#[tokio::test]
+async fn shutdown_interrupts_the_backoff_after_a_failed_poll() {
+    let _guard = setup_tracing();
+    let storage = create_test_storage().await;
+    let incident_store = create_test_incident_store(storage.clone()).await;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = polls.clone();
+    let app = Router::new().route(
+        "/:bot_token/:method",
+        get(move |Path((_, method)): Path<(String, String)>| {
+            let counter = counter.clone();
+            async move {
+                if method == "getUpdates" {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                } else {
+                    r#"{"ok":true,"result":{"username":"testbot"}}"#.into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let shutdown = CancellationToken::new();
+    let mut bot = TelegramBot::with_base_url(
+        base_url.clone(),
+        storage,
+        incident_store,
+        Arc::new(AppMetrics::new()),
+        create_test_bot_config(&base_url),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let run_handle = tokio::spawn(async move { bot.run().await });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while polls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the bot never polled the mock server"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The poll failed: the bot is now in its 2 s backoff.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let start = std::time::Instant::now();
+    shutdown.cancel();
+    let stopped = timeout(Duration::from_secs(5), run_handle).await;
+    assert!(stopped.is_ok(), "run() did not stop");
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "stopping waited for the backoff: {:?}",
+        start.elapsed()
     );
 }
 
