@@ -448,7 +448,7 @@ rules:
     name: "ICMP Check Down"
     description: "Alert when ICMP check fails"
     enabled: true
-    entity_type: "device"
+    entity_type: "service"
     protocol: "icmp"
     condition:
       type: "down"
@@ -460,27 +460,31 @@ rules:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `id` | string | Yes | Unique rule identifier |
+| `id` | string | Yes | Unique rule identifier (up to 128 characters) |
 | `name` | string | Yes | Human-readable name |
 | `description` | string | No | Detailed description |
 | `enabled` | bool | Yes | Enable/disable rule |
-| `entity_type` | string | Yes | `"device"`, `"interface"`, or `"service"` |
-| `protocol` | Option<string> | No | Filter by protocol (icmp, tcp, http, etc.) |
+| `entity_type` | string | Yes | What has check results: `"service"` (synthetic checks), `"gateway"` (`discovery.monitor_gateways`) or `"device"` (SNMP targets) |
+| `protocol` | Option<string> | No | `icmp`, `tcp`, `dns`, `http`, `https`, `tls` or `snmp`; unset: any |
 | `condition` | AlertCondition | Yes | Trigger condition |
 | `severity` | AlertSeverity | Yes | `info`, `warning`, `critical` |
-| `cooldown_seconds` | u64 | Yes | Minimum time between alerts |
-| `labels` | map<string,string> | No | Additional labels |
+| `cooldown_seconds` | u64 | Yes | Minimum time between two changes of the rule for an entity, at most 86400. Within it the rule neither clears nor fires again; `0` follows every change |
+| `labels` | map<string,string> | No | Labels of the incidents it opens |
+
+A rule opens one incident per entity and protocol, and resolves it when its condition clears. Every `interval` it looks at the entities that were checked in the last hour. Without a new result it stays as it was: a check that runs every ten minutes does not "recover" in between. After a restart it goes on from its open incidents. A rule that could never fire (unknown `entity_type` or `protocol`, a failure rate of `10` instead of `0.1`, a repeated `id`...) makes the server refuse to start.
 
 #### Alert Conditions
 
-| Type | Parameters | Description |
-|------|------------|-------------|
-| `Down` | (none) | Check is failing |
-| `Up` | (none) | Check recovered |
-| `LatencyThreshold` | `threshold_ms: f64` | Latency exceeds threshold |
-| `LatencyPercentile` | `percentile: f64`, `threshold_ms: f64`, `window_seconds: i64` | Percentile latency exceeds threshold |
-| `FailureRate` | `threshold: f64`, `window_seconds: i64` | Failure rate exceeds threshold |
-| `SustainedDegradation` | `failure_count: u32`, `window_seconds: i64` | Consecutive failures |
+| `type` | Parameters | Fires when |
+|--------|------------|------------|
+| `down` | (none) | The last check failed. A failing check already opens an incident after `scheduler.consecutive_failures_threshold` failures: this one does not wait |
+| `up` | (none) | The last check passed: for what must not answer, such as a port that should stay closed |
+| `latency_threshold` | `threshold_ms: f64` | The last successful check took longer. A failed check has no latency and changes nothing |
+| `latency_percentile` | `percentile: f64` (0-100), `threshold_ms: f64`, `window_seconds: i64` | The percentile of the successful checks in the window is higher |
+| `failure_rate` | `threshold: f64` (0.1 is 10%), `window_seconds: i64` | More than this fraction of the checks in the window failed |
+| `sustained_degradation` | `failure_count: u32`, `window_seconds: i64` | The last `failure_count` checks failed, all of them within the window |
+
+`window_seconds` goes from 1 to 604800 (7 days).
 
 ### Synthetic Checks Configuration
 
@@ -1055,7 +1059,7 @@ alert:
     - id: "high_latency"
       name: "High Latency"
       enabled: true
-      entity_type: "device"
+      entity_type: "service"
       condition:
         type: "latency_threshold"
         threshold_ms: 1000

@@ -502,7 +502,88 @@ pub struct AlertRule {
     pub condition: AlertCondition,
     pub severity: AlertSeverity,
     pub cooldown_seconds: u64,
+    #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
+}
+
+/// Entity types and protocols that have check results: a rule for anything else never fires.
+const ALERT_ENTITY_TYPES: [&str; 3] = ["service", "gateway", "device"];
+const ALERT_PROTOCOLS: [&str; 7] = ["icmp", "tcp", "dns", "http", "https", "tls", "snmp"];
+
+impl AlertConfig {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.enabled.unwrap_or(true) && self.interval == Some(0) {
+            return Err("alert.interval must be greater than 0".to_string());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for rule in &self.rules {
+            rule.validate()
+                .map_err(|why| format!("alert rule {:?}: {why}", rule.id))?;
+            if !ids.insert(&rule.id) {
+                return Err(format!("alert rule {:?}: the id is repeated", rule.id));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AlertRule {
+    fn validate(&self) -> std::result::Result<(), String> {
+        if self.id.trim().is_empty() || self.id.len() > 128 {
+            return Err("the id must have 1 to 128 characters".to_string());
+        }
+        if !ALERT_ENTITY_TYPES.contains(&self.entity_type.as_str()) {
+            return Err(format!(
+                "entity_type must be one of {}",
+                ALERT_ENTITY_TYPES.join(", ")
+            ));
+        }
+        if let Some(protocol) = &self.protocol {
+            if !ALERT_PROTOCOLS.contains(&protocol.as_str()) {
+                return Err(format!(
+                    "protocol must be one of {}",
+                    ALERT_PROTOCOLS.join(", ")
+                ));
+            }
+        }
+        const DAY: u64 = 24 * 3600;
+        if self.cooldown_seconds > DAY {
+            return Err("cooldown_seconds must be at most one day (86400)".to_string());
+        }
+        if self
+            .condition
+            .window_seconds()
+            .is_some_and(|s| !(1..=7 * DAY as i64).contains(&s))
+        {
+            return Err("window_seconds must be between 1 and 604800 (7 days)".to_string());
+        }
+        let positive = |ms: f64| ms.is_finite() && ms > 0.0;
+        match &self.condition {
+            AlertCondition::LatencyThreshold { threshold_ms }
+            | AlertCondition::LatencyPercentile { threshold_ms, .. }
+                if !positive(*threshold_ms) =>
+            {
+                Err("threshold_ms must be greater than 0".to_string())
+            }
+            AlertCondition::LatencyPercentile { percentile, .. }
+                if !(0.0..=100.0).contains(percentile) =>
+            {
+                Err("percentile must be between 0 and 100".to_string())
+            }
+            AlertCondition::FailureRate { threshold, .. } if !(0.0..1.0).contains(threshold) => {
+                Err(
+                    "threshold is a fraction from 0 to 1, without reaching it (0.1 is 10%)"
+                        .to_string(),
+                )
+            }
+            AlertCondition::SustainedDegradation { failure_count, .. }
+                if !(1..=1000).contains(failure_count) =>
+            {
+                Err("failure_count must be between 1 and 1000".to_string())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -526,6 +607,18 @@ pub enum AlertCondition {
         failure_count: u32,
         window_seconds: i64,
     },
+}
+
+impl AlertCondition {
+    /// The time the condition looks back, if it looks at more than the last check.
+    pub fn window_seconds(&self) -> Option<i64> {
+        match self {
+            Self::Down | Self::Up | Self::LatencyThreshold { .. } => None,
+            Self::LatencyPercentile { window_seconds, .. }
+            | Self::FailureRate { window_seconds, .. }
+            | Self::SustainedDegradation { window_seconds, .. } => Some(*window_seconds),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -778,6 +871,7 @@ impl Config {
         self.observability.clone().validate()?; // which also tidies the URLs up
         self.auth.validate().map_err(Error::msg)?;
         self.synthetic_checks.validate().map_err(Error::msg)?;
+        self.alert.validate().map_err(Error::msg)?;
         self.slo.validate()?;
         self.snmp.validate()?;
         self.rate_limit.validate()?;

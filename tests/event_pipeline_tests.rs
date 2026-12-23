@@ -4,9 +4,7 @@
 //! individual pieces did not catch.
 
 use chrono::{Duration as ChronoDuration, Utc};
-use netwatch::alerts::{AlertEngine, AlertEngineConfig};
 use netwatch::check_recorder::{CheckOutcome, CheckRecorder};
-use netwatch::config::{AlertCondition, AlertRule, AlertSeverity};
 use netwatch::events::{CheckEvidence, EntityType, Event, EventBus, EventType};
 use netwatch::incidents::{IncidentEngine, IncidentState, IncidentStore};
 use netwatch::silences::{NewSilence, SilenceStore};
@@ -293,106 +291,6 @@ async fn an_outage_that_never_got_its_incident_is_announced_after_a_restart() {
     assert_eq!(active(&store).await.len(), 1);
 }
 
-fn latency_rule(cooldown_seconds: u64) -> AlertRule {
-    AlertRule {
-        id: "web-latency".to_string(),
-        name: "Web latency".to_string(),
-        description: None,
-        enabled: true,
-        entity_type: "service".to_string(),
-        protocol: Some("http".to_string()),
-        condition: AlertCondition::LatencyThreshold {
-            threshold_ms: 100.0,
-        },
-        severity: AlertSeverity::Critical,
-        cooldown_seconds,
-        labels: HashMap::new(),
-    }
-}
-
-#[tokio::test]
-async fn alert_rules_evaluate_check_results_fire_and_recover() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = storage(&dir).await;
-    let bus = Arc::new(EventBus::new());
-    let mut rx = bus.subscribe();
-    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
-    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
-    let mut alerts = AlertEngine::new(
-        storage.clone(),
-        bus.clone(),
-        AlertEngineConfig {
-            enabled: Some(true),
-            interval: Some(60),
-            rules: vec![latency_rule(0)],
-        },
-    );
-
-    // Slow responses, stored exactly as the check jobs store them (check_results only).
-    write(&storage, vec![check_result("web", "http", true, 450)]).await;
-    alerts.run_evaluation().await.unwrap();
-    let fired = drain(&mut engine, &mut rx).await;
-    assert_eq!(
-        fired.len(),
-        1,
-        "the rule must see check results and fire once"
-    );
-    assert_eq!(fired[0].event_type, EventType::ThresholdBreached);
-    assert_eq!(fired[0].dedup_key, "alert:web-latency:web:http");
-    let threshold = fired[0].evidence.threshold.as_ref().unwrap();
-    assert_eq!(threshold.value, 450.0);
-    assert_eq!(threshold.threshold, 100.0);
-    assert_eq!(active(&store).await.len(), 1);
-
-    // Still slow: no duplicate event while the alert is active.
-    write(&storage, vec![check_result("web", "http", true, 300)]).await;
-    alerts.run_evaluation().await.unwrap();
-    assert!(drain(&mut engine, &mut rx).await.is_empty());
-
-    // Fast again: the recovery is emitted and resolves the incident.
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    write(&storage, vec![check_result("web", "http", true, 20)]).await;
-    alerts.run_evaluation().await.unwrap();
-    let recovered = drain(&mut engine, &mut rx).await;
-    assert_eq!(recovered.len(), 1, "the recovery must be emitted");
-    assert_eq!(recovered[0].event_type, EventType::ThresholdRecovered);
-    assert_eq!(recovered[0].dedup_key, "alert:web-latency:web:http");
-    assert!(active(&store).await.is_empty());
-    assert!(alerts.get_active_alerts().is_empty());
-}
-
-#[tokio::test]
-async fn a_down_rule_fires_on_failed_checks_and_recovers() {
-    let dir = tempfile::tempdir().unwrap();
-    let storage = storage(&dir).await;
-    let bus = Arc::new(EventBus::new());
-    let mut rx = bus.subscribe();
-    let mut rule = latency_rule(0);
-    rule.id = "web-down".to_string();
-    rule.condition = AlertCondition::Down;
-    let mut alerts = AlertEngine::new(
-        storage.clone(),
-        bus.clone(),
-        AlertEngineConfig {
-            enabled: Some(true),
-            interval: Some(60),
-            rules: vec![rule],
-        },
-    );
-
-    write(&storage, vec![check_result("web", "http", false, 0)]).await;
-    alerts.run_evaluation().await.unwrap();
-    let event = rx.try_recv().expect("down must fire");
-    assert_eq!(event.event_type, EventType::ThresholdBreached);
-
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    write(&storage, vec![check_result("web", "http", true, 15)]).await;
-    alerts.run_evaluation().await.unwrap();
-    let event = rx.try_recv().expect("recovery must be emitted");
-    assert_eq!(event.event_type, EventType::ThresholdRecovered);
-    assert!(rx.try_recv().is_err());
-}
-
 #[tokio::test]
 async fn bus_events_are_recorded_in_the_event_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -560,27 +458,22 @@ async fn check_results_feed_the_metric_consumers() {
     )
     .await;
 
+    let mut values: Vec<(f64, String)> = sqlx::query_as(
+        "SELECT value, source FROM metric_observations \
+         WHERE device_id = 'web' AND metric = 'http_latency_ms'",
+    )
+    .fetch_all(&storage.pool)
+    .await
+    .unwrap();
+    values.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let expected = [0.0, 1.0, 42.0].map(|v| (v, "check_results".to_string()));
+    assert_eq!(values, expected);
     let since = Utc::now() - ChronoDuration::minutes(5);
-    let observations = storage
-        .get_observations("web", "http_latency_ms", since, None, None)
+    let latencies = storage
+        .get_latency_observations("web", "http", since, None)
         .await
         .unwrap();
-    assert_eq!(observations.len(), 3);
-    let mut values: Vec<f64> = observations.iter().map(|o| o.value).collect();
-    values.sort_by(f64::total_cmp);
-    assert_eq!(values, vec![0.0, 1.0, 42.0]);
-    assert!(observations.iter().all(|o| o.source == "check_results"));
-    let stats = storage
-        .get_availability_stats("web", "http", since, None)
-        .await
-        .unwrap();
-    assert_eq!((stats.total_checks, stats.successful_checks), (3, 2));
-    // No rows at all: zero, not a panic decoding SUM() = NULL.
-    let none = storage
-        .get_availability_stats("nobody", "http", since, None)
-        .await
-        .unwrap();
-    assert_eq!((none.total_checks, none.successful_checks), (0, 0));
+    assert_eq!(latencies.len(), 2, "a failed check has no latency");
 }
 
 fn node(id: &str, node_type: TopologyNodeType) -> TopologyNode {

@@ -110,44 +110,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Get observations for a device/metric within a time window
-    pub async fn get_observations(
-        &self,
-        device_id: &str,
-        metric: &str,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-        limit: Option<i64>,
-    ) -> Result<Vec<Observation>> {
-        let mut query = String::from(
-            "SELECT * FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?",
-        );
-        let mut args: Vec<String> = vec![
-            device_id.to_string(),
-            metric.to_string(),
-            since.to_rfc3339(),
-        ];
-
-        if let Some(until) = until {
-            query.push_str(" AND observed_at <= ?");
-            args.push(until.to_rfc3339());
-        }
-        query.push_str(" ORDER BY observed_at DESC");
-        if let Some(limit) = limit {
-            query.push_str(" LIMIT ?");
-            args.push(limit.to_string());
-        }
-
-        // SQL fragments are literals; filter values are bound separately.
-        let mut q = sqlx::query_as::<_, ObservationRow>(AssertSqlSafe(query.as_str()));
-        for arg in args {
-            q = q.bind(arg);
-        }
-        let rows = q.fetch_all(&self.pool).await?;
-        rows.into_iter().map(|r| r.into_observation()).collect()
-    }
-
-    /// Get latency observations for percentile computation
+    /// Latencies of the successful checks of an entity, newest first
     pub async fn get_latency_observations(
         &self,
         device_id: &str,
@@ -217,96 +180,6 @@ impl Storage {
             })
             .collect()
     }
-
-    /// Compute percentile from observations (uses SQLite's percentile approximation via ORDER BY + LIMIT)
-    pub async fn compute_percentile(
-        &self,
-        device_id: &str,
-        metric: &str,
-        percentile: f64,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<Option<f64>> {
-        let values = self
-            .get_latency_observations(device_id, metric, since, until)
-            .await?;
-        if values.is_empty() {
-            return Ok(None);
-        }
-        let mut sorted = values;
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((percentile / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-        Ok(Some(sorted[idx.min(sorted.len() - 1)]))
-    }
-
-    /// Get availability stats for a device/protocol in a time window
-    pub async fn get_availability_stats(
-        &self,
-        device_id: &str,
-        protocol: &str,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<AvailabilityStats> {
-        let metric = format!("{}_latency_ms", protocol);
-        let mut query = String::from(
-            "SELECT COUNT(*) as total, SUM(CASE WHEN value > 0 THEN 1 ELSE 0 END) as successful FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
-        );
-        let mut args: Vec<String> = vec![device_id.to_string(), metric, since.to_rfc3339()];
-
-        if let Some(until) = until {
-            query.push_str(" AND observed_at <= ?");
-            args.push(until.to_rfc3339());
-        }
-
-        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
-        for arg in args {
-            q = q.bind(arg);
-        }
-        let row = q.fetch_one(&self.pool).await?;
-        let total: i64 = row.try_get("total")?;
-        // SUM() over no rows is NULL
-        let successful: i64 = row.try_get::<Option<i64>, _>("successful")?.unwrap_or(0);
-
-        Ok(AvailabilityStats {
-            total_checks: total as u64,
-            successful_checks: successful as u64,
-            availability_pct: if total > 0 {
-                (successful as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            },
-        })
-    }
-
-    /// Get observation count for a device/metric
-    pub async fn get_observation_count(
-        &self,
-        device_id: &str,
-        metric: &str,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<u64> {
-        let mut query = String::from(
-            "SELECT COUNT(*) as count FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
-        );
-        let mut args: Vec<String> = vec![
-            device_id.to_string(),
-            metric.to_string(),
-            since.to_rfc3339(),
-        ];
-
-        if let Some(until) = until {
-            query.push_str(" AND observed_at <= ?");
-            args.push(until.to_rfc3339());
-        }
-
-        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
-        for arg in args {
-            q = q.bind(arg);
-        }
-        let row = q.fetch_one(&self.pool).await?;
-        Ok(row.get::<i64, _>("count") as u64)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,22 +222,6 @@ impl ObservationRow {
             updated_at: self.updated_at.parse()?,
         })
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AvailabilityStats {
-    pub total_checks: u64,
-    pub successful_checks: u64,
-    pub availability_pct: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PercentileResult {
-    pub percentile: f64,
-    pub value: f64,
-    pub sample_count: usize,
-    pub window_start: DateTime<Utc>,
-    pub window_end: DateTime<Utc>,
 }
 
 /// Check result for persistence (single-writer actor pattern)
@@ -814,6 +671,19 @@ pub async fn outage_announced(
     .fetch_one(pool)
     .await?;
     Ok(announced)
+}
+
+/// Whether an alert is already known: its incident is active, or it waits for the end of a
+/// silence or of an outage. After a restart this tells what was firing before it.
+pub async fn alert_announced(pool: &SqlitePool, dedup_key: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM incidents \
+                        WHERE dedup_key = ?1 AND state IN ('open', 'acknowledged')) \
+             OR EXISTS (SELECT 1 FROM deferred_alerts WHERE dedup_key = ?1)",
+    )
+    .bind(dedup_key)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Whether an entity has passed a check at least once (within the retention period).

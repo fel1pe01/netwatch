@@ -11,8 +11,8 @@
 //! downtime does not count against the budget.
 
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
-use crate::incidents::{IncidentState, IncidentStore};
 use crate::silences::SilenceStore;
+use crate::storage::alert_announced;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -368,13 +368,13 @@ impl SloMonitor {
             let key = obj.key();
             let previous = match self.last.get(&key) {
                 Some(p) => *p,
-                // After a restart, recover only if an incident from before it is still open.
-                None if status == BurnStatus::Ok => {
-                    if self.has_open_incident(&key).await? {
-                        BurnStatus::SlowBurn
-                    } else {
-                        BurnStatus::Ok
-                    }
+                // After a restart, recover only what had been announced before it.
+                None if status == BurnStatus::Ok
+                    && alert_announced(&self.pool, &key)
+                        .await
+                        .map_err(|e| SloError::Invalid(e.to_string()))? =>
+                {
+                    BurnStatus::SlowBurn
                 }
                 None => BurnStatus::Ok,
             };
@@ -391,15 +391,6 @@ impl SloMonitor {
             tally.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         crate::state_metrics::set_slo_statuses(&counts);
         Ok(())
-    }
-
-    async fn has_open_incident(&self, dedup_key: &str) -> Result<bool, SloError> {
-        let found = IncidentStore::new(self.pool.clone())
-            .find_by_dedup_key(dedup_key)
-            .await
-            .map_err(|e| SloError::Invalid(e.to_string()))?;
-        Ok(found
-            .is_some_and(|i| matches!(i.state, IncidentState::Open | IncidentState::Acknowledged)))
     }
 
     fn build_event(&self, obj: &SloObjective, status: BurnStatus, short: f64, long: f64) -> Event {
@@ -439,7 +430,18 @@ impl SloMonitor {
             },
         );
         event.dedup_key = obj.key();
-        event
+        // The alert clears when the short window does
+        event = event.with_metadata("window_seconds".to_string(), serde_json::json!(3600));
+        event.with_metadata(
+            "message".to_string(),
+            serde_json::json!(format!(
+                "{} ({}): error budget of the {}% objective consumed {short:.1} times as fast as \
+                 allowed in 1 h and {long:.1} times in 6 h",
+                obj.entity_id,
+                obj.protocol.as_deref().unwrap_or("any protocol"),
+                obj.target
+            )),
+        )
     }
 }
 

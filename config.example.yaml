@@ -119,7 +119,7 @@ alert:
     #   name: "ICMP Check Down"
     #   description: "Alert when ICMP check fails"
     #   enabled: true
-    #   entity_type: "device"
+    #   entity_type: "service"    # or "gateway", "device" (SNMP targets)
     #   protocol: "icmp"
     #   condition:
     #     type: "down"

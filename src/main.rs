@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{routing::get, Router};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use netwatch::alerts::{AlertEngine, AlertEngineConfig};
+use netwatch::alerts::AlertEngine;
 use netwatch::anomaly::{AnomalyConfig as AnomalyDetectorConfig, AnomalyDetector};
 use netwatch::api::{router as api_router, AppState};
 use netwatch::auth::AuthState;
@@ -627,11 +627,10 @@ async fn main() -> Result<()> {
     let service_store = Arc::new(ServiceStore::new(storage.pool.clone()));
 
     // Initialize alert engine
-    let alert_config: AlertEngineConfig = config.alert.clone().into();
     let alert_engine = Arc::new(tokio::sync::Mutex::new(AlertEngine::new(
-        storage.clone(),
+        storage.pool.clone(),
         event_bus.clone(),
-        alert_config,
+        config.alert.rules.clone(),
     )));
 
     // Initialize scheduler
@@ -995,14 +994,7 @@ async fn main() -> Result<()> {
             interval,
             task: Arc::new(move || {
                 let alert_engine = alert_engine.clone();
-                Box::pin(async move {
-                    tracing::info!("Running alert evaluation...");
-                    let mut engine = alert_engine.lock().await;
-                    if let Err(e) = engine.run_evaluation().await {
-                        tracing::error!("Alert evaluation failed: {}", e);
-                    }
-                    Ok(())
-                })
+                Box::pin(async move { alert_engine.lock().await.run_evaluation().await })
             }),
         };
         scheduler.add_job(job);

@@ -503,12 +503,12 @@ List incidents (newest first). Requires authentication (Viewer role minimum).
 
 **Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and the root-cause fields.
 
-The `description` of a check incident says what failed and who needs it: `icmp 10.9.0.1: no reply to 10 echo requests (100% packet loss). Needed by device-eth0, db, web` (five names at most).
+The `description` of a check incident says what failed and who needs it: `icmp 10.9.0.1: no reply to 10 echo requests (100% packet loss). Needed by device-eth0, db, web` (five names at most). That of an alert rule or SLO has the measured value: `p95 latency of web (http) in 300 s: 812 ms > 500 ms`; the `labels` of the rule go to `labels`.
 
 **One outage, one incident.** An alert opens no incident while something its entity depends on is down: the topology edges `depends_on` and `gateway_of` count, also through others. The alert is kept with those of the silences and looked at again every 5 seconds:
 
 - If the entity recovers with the outage, the alert is dropped.
-- A failed check that outlives the outage opens its incident after `scheduler.consecutive_failures_threshold` more failures. Alert rules, SLOs and anomalies have 10 minutes to clear.
+- A failed check that outlives the outage opens its incident after `scheduler.consecutive_failures_threshold` more failures. Alert rules, SLOs and anomalies have 10 minutes to clear, or as long as their condition looks back if that is more (1 hour for an SLO).
 - If what the entity depends on is failing but has not reached the threshold yet, the alert waits 3 minutes at most.
 - An entity whose dependents passed checks while it was already failing (a router that ignores pings) is not blamed for anything, and neither is one that has not been checked for an hour.
 

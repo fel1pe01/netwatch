@@ -833,7 +833,8 @@ pub const SUBSCRIBER: &str = "incident_engine";
 /// that entity already fails, but not `consecutive_failures_threshold` times in a row.
 const UNCONFIRMED_WAIT: chrono::Duration = chrono::Duration::minutes(3);
 /// What an outage held back that is not a failed check (alert rules, SLO, anomalies) has this
-/// long to clear on its own once the outage ends.
+/// long to clear on its own once the outage ends, or the time its condition looks back
+/// (`window_seconds` in the metadata of the event) if it is longer.
 const SETTLE: chrono::Duration = chrono::Duration::minutes(10);
 /// Checks run at different moments: what is this close together may be the same outage.
 const SIMULTANEOUS: chrono::Duration = chrono::Duration::minutes(2);
@@ -998,6 +999,7 @@ impl IncidentEngine {
                     &incident.entity_id,
                     is_check,
                     incident.created_at,
+                    SETTLE,
                     &situation,
                 )
                 .await?;
@@ -1100,10 +1102,14 @@ impl IncidentEngine {
                 silence.id, silence.expires_at
             )));
         }
+        let window = event.metadata.get("window_seconds");
+        let window = window.and_then(|v| v.as_i64()).unwrap_or(0);
+        let window = chrono::Duration::seconds(window.clamp(0, ABANDONED.num_seconds()));
         self.held_by_outage(
             &event.entity_id,
             event.event_type == EventType::CheckFailed,
             event.observed_ts,
+            window.max(SETTLE),
             situation,
         )
         .await
@@ -1111,12 +1117,13 @@ impl IncidentEngine {
 
     /// The outage that explains an alert of `entity_id` raised at `raised_at`: something it
     /// depends on is down, is about to be confirmed as down, or has recovered so recently that
-    /// its symptoms may not have cleared yet.
+    /// its symptoms may not have cleared yet (`settle`).
     async fn held_by_outage(
         &self,
         entity_id: &str,
         is_check: bool,
         raised_at: DateTime<Utc>,
+        settle: chrono::Duration,
         situation: &Situation,
     ) -> Result<Option<String>> {
         let now = situation.now;
@@ -1132,7 +1139,7 @@ impl IncidentEngine {
                 }
                 _ => {}
             }
-            ended = ended.max(upstream.recovered_at.filter(|at| *at > raised_at - SETTLE));
+            ended = ended.max(upstream.recovered_at.filter(|at| *at > raised_at - settle));
         }
         // An alert from before the restart: the entity may have recovered meanwhile
         if raised_at < self.started_at {
@@ -1145,7 +1152,7 @@ impl IncidentEngine {
             let (_, failed) = self.store.checks_since(entity_id, ended).await?;
             failed >= i64::from(self.failures_threshold)
         } else {
-            now >= ended + SETTLE
+            now >= ended + settle
         };
         Ok((!persists).then(|| format!("not confirmed since {ended}")))
     }
@@ -1209,11 +1216,21 @@ impl IncidentEngine {
 
         // Notifications show the description: what was measured or what failed
         let dependents = situation.dependencies.downstream(&event.entity_id);
-        let description = match (&event.evidence.anomaly, &event.evidence.check_result) {
-            (Some(anomaly), _) if !anomaly.description.is_empty() => anomaly.description.clone(),
-            (_, Some(check)) => describe_failure(check, &dependents),
+        let message = event.metadata.get("message").and_then(|m| m.as_str());
+        let description = match (
+            &event.evidence.anomaly,
+            &event.evidence.check_result,
+            message,
+        ) {
+            (Some(anomaly), ..) if !anomaly.description.is_empty() => anomaly.description.clone(),
+            (_, Some(check), _) => describe_failure(check, &dependents),
+            (.., Some(message)) => message.to_string(),
             _ => format!("{:?}", event.event_type),
         };
+        let labels = event.metadata.get("labels").cloned();
+        let labels = labels
+            .and_then(|labels| serde_json::from_value(labels).ok())
+            .unwrap_or_default();
 
         let mut incident = Incident::new(
             event.dedup_key.clone(),
@@ -1223,7 +1240,7 @@ impl IncidentEngine {
             title,
             Some(description),
             vec![serde_json::to_value(&event.evidence)?],
-            HashMap::new(),
+            labels,
             event.correlation_id.clone(),
         );
         incident.set_cooldown(self.cooldown_seconds);
@@ -1458,8 +1475,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_alert_that_outlives_the_outage_opens_ten_minutes_after_it() {
-        for (ended, opened) in [(5, 0), (11, 1)] {
+    async fn an_alert_that_outlives_the_outage_has_time_to_clear() {
+        // Ten minutes, or the time that the condition looks back
+        for (ended, window, opened) in [(5, 0, 0), (11, 0, 1), (11, 3600, 0), (61, 3600, 1)] {
             let dir = tempfile::tempdir().unwrap();
             let mut engine = engine(&dir).await;
             for failures in 1..=3 {
@@ -1467,10 +1485,9 @@ mod tests {
             }
             check(&engine, "gw", ago(ended), 0).await;
             check(&engine, "gw", ago(0), 0).await;
-            engine
-                .process_event(alert(EventType::ThresholdBreached, ago(ended + 1)))
-                .await
-                .unwrap();
+            let alert = alert(EventType::ThresholdBreached, ago(ended + 1))
+                .with_metadata("window_seconds".to_string(), window.into());
+            engine.process_event(alert).await.unwrap();
             assert_eq!(active(&engine).await, opened, "ended {ended} min ago");
             let held = engine.silences.deferred().await.unwrap().len();
             assert_eq!(held, 1 - opened);
