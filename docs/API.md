@@ -627,7 +627,7 @@ Viewer role. Optional filters: `site`, `tag` (exact match). `{ "items": [ { targ
 
 #### GET /api/v1/snmp/interfaces
 
-Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset`. Returns `{ items, total, limit, offset }`; each item has `if_index`, `if_name`, `if_descr`, `if_type`, `if_mtu`, `speed_bps`, `admin_status`/`oper_status` (1 up, 2 down...), `in_octets`/`out_octets` (+ `counter_bits` 32 or 64), error/discard counters, `in_bps`/`out_bps` (from the previous poll; `null` on the first one) and `in_utilization_pct`/`out_utilization_pct` (`rate / speed * 100`).
+Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset`. Returns `{ items, total, limit, offset }`; each item has `if_index`, `if_name`, `if_descr`, `if_type`, `if_mtu`, `speed_bps`, `admin_status`/`oper_status` (1 up, 2 down...), `in_octets`/`out_octets` (+ `counter_bits` 32 or 64), error/discard counters, `in_bps`/`out_bps` (from the previous poll; `null` on the first one), `in_utilization_pct`/`out_utilization_pct` (`rate / speed * 100`) and `pvid` (port VLAN id from Q-BRIDGE-MIB `dot1qPvid`; `null` when the device is not an 802.1Q bridge).
 
 #### GET /api/v1/snmp/interfaces/history
 
@@ -739,15 +739,34 @@ Viewer role. Subnets of the local interfaces: `{ "total": 1, "items": [ { "id": 
 
 Viewer role. Next hops of the routing table: `{ "total": 1, "items": [ { "id": "gateway-192.168.1.1", "ip": "192.168.1.1", "interface": "eth0", "default": true, "state": "online", "serves": ["device-eth0"], "dependents": ["web"], "observed_at": "...", "last_check": { "success": true, "latency_ms": 1, "packet_loss_pct": 0.0, "observed_at": "..." } } ] }`. `last_check` comes from the gateway check (`discovery.monitor_gateways`), `null` until it has run.
 
----
+#### GET /api/v1/vlans
 
-### Placeholder Endpoints
+Viewer role (since 2026-12-23; before, a placeholder that returned `[]`). 802.1Q VLANs grouped by VLAN id, from two sources: the SNMP targets that implement Q-BRIDGE-MIB (`dot1qVlanStaticTable`, collected on every poll; the device is the source of truth, so a VLAN it stops reporting disappears) and the VLAN interfaces of the host netwatch runs on (`/proc/net/vlan/config`, read on each request; absent when the `8021q` module is not loaded).
 
-Not implemented (returns an empty JSON array `[]`):
+```json
+{
+  "total": 1,
+  "items": [
+    {
+      "vlan_id": 10,
+      "names": ["users"],
+      "devices": [
+        {
+          "target_id": "core-sw-1",
+          "name": "users",
+          "egress_if_indexes": [2, 7],
+          "untagged_if_indexes": [2],
+          "pvid_if_indexes": [2],
+          "observed_at": "2026-12-23T10:00:00.000Z"
+        }
+      ],
+      "local_interfaces": [{ "interface": "eth0.10", "parent": "eth0" }]
+    }
+  ]
+}
+```
 
-| Endpoint | Description | Status |
-|----------|-------------|--------|
-| `GET /api/v1/vlans` | VLAN inventory | Placeholder (no VLAN model: SNMP Q-BRIDGE-MIB is not collected) |
+Ports are ifIndex values (as in `/api/v1/snmp/interfaces`): Q-BRIDGE-MIB numbers bridge ports, translated with BRIDGE-MIB `dot1dBasePortIfIndex`; ports without that mapping are left out. `egress_if_indexes` carry the VLAN tagged or untagged, `untagged_if_indexes` untagged, and `pvid_if_indexes` are the interfaces whose port VLAN id is this VLAN. Not collected: dynamic VLANs that only appear in `dot1qVlanCurrentTable` (GVRP/MVRP).
 
 ---
 

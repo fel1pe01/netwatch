@@ -184,8 +184,8 @@ La interfaz no configura trabajos, reglas, destinos, Telegram ni el agente:
 estas opciones siguen estando en YAML/variables de entorno o en el CLI. No
 hay una API de consulta específica para drift, anomalías o reglas de alertas:
 pueden observarse sus eventos/incidentes y métricas cuando corresponda. Las
-VLAN, subredes y gateways de inventario son endpoints de marcador de posición,
-no inventario implementado.
+VLAN (`/api/v1/vlans`), subredes y gateways tienen API pero no página propia en
+la interfaz.
 
 ## Grafana y Prometheus integrados
 

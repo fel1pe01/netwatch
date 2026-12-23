@@ -87,9 +87,10 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   a Mermaid, DOT o JSON), `drift.rs` y `ssrf.rs`.
 - **Métricas:** `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs` (gauges calculados a partir
   de la BD) y `observability.rs` (enlaces de Grafana y Prometheus para la UI).
-- **Endpoint de relleno:** `/api/v1/vlans` devuelve una lista vacía (no hay modelo de VLAN). El E2E lo
-  marca como NOT IMPLEMENTED; no lo documentes como funcionalidad. `/subnets` y `/gateways` sirven
-  datos reales desde el 2026-12-22.
+- **VLANs:** desde el 2026-12-23, `/api/v1/vlans` agrupa por id las VLAN de los dispositivos SNMP
+  (Q-BRIDGE-MIB, tabla `snmp_vlans`) y las interfaces VLAN del host (`/proc/net/vlan/config`). La
+  tabla `vlans` de la migración inicial es un resto sin uso. `/subnets` y `/gateways` sirven datos
+  reales desde el 2026-12-22.
 
 Los tests de integración están en `tests/*.rs`, la UI se prueba con `tests/web_ui.test.cjs` y los
 scripts con `tests/*_test.py`. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador

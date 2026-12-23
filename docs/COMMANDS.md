@@ -105,7 +105,7 @@ B=http://127.0.0.1:8080
 Paginación en `checks`/`events`: `limit` (1–500), `offset`, `since`/`until` (RFC 3339). Referencia completa: [API.md](API.md).
 
 Notas:
-- `/api/v1/vlans`, `/subnets`, `/gateways` son placeholders y devuelven `[]`.
+- `/api/v1/vlans` (VLAN de los dispositivos SNMP con Q-BRIDGE-MIB y del propio host), `/subnets` y `/gateways` (topología descubierta) devuelven `{ items, total }`.
 - Las comprobaciones a `127.0.0.1` o IPs privadas las bloquea SSRF por defecto (`ssrf.allow_loopback` / `allowed_cidrs`).
 - Las peticiones `POST` exigen `Content-Type: application/json` (si no, `415`).
 

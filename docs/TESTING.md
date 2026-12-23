@@ -241,7 +241,7 @@ Bash script that:
 3. Cleans up on exit (`E2E_KEEP_LOGS=1` keeps the logs)
 
 Result on 2026-12-22: **57 checks: 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED** (`/api/v1/vlans`,
-which still returns `[]`). `/api/v1/events` is not required to be empty: the first
+which then returned `[]`; it is a real check since 2026-12-23). `/api/v1/events` is not required to be empty: the first
 discovery records a `topology_changed` event.
 
 ---

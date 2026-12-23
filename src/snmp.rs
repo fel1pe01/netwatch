@@ -19,6 +19,10 @@ use tokio::sync::Semaphore;
 pub const POLL_DEADLINE: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_INTERFACES: usize = 256;
 const MAX_TEXT_LEN: usize = 512;
+/// 802.1Q VLAN ids are 1-4094: no device can report more VLANs than this.
+const MAX_VLANS: usize = 4094;
+/// A Q-BRIDGE `PortList` longer than this (4096 ports) is cut.
+const MAX_PORT_LIST_BYTES: usize = 512;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SnmpCredentials {
@@ -188,6 +192,9 @@ pub struct InterfaceMetrics {
     pub if_in_discards: u64,
     pub if_out_discards: u64,
     pub if_high_speed: Option<u64>,
+    /// Port VLAN id (Q-BRIDGE-MIB `dot1qPvid`): the VLAN untagged frames received on the port
+    /// belong to. `None` when the device is not an 802.1Q bridge or the port is not bridged.
+    pub pvid: Option<u16>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -209,6 +216,34 @@ pub struct SnmpPoll {
     pub interfaces: Vec<InterfaceMetrics>,
     /// The device has more interfaces than `max_interfaces`.
     pub interfaces_truncated: bool,
+    /// 802.1Q VLANs configured on the device (empty if it does not implement Q-BRIDGE-MIB)
+    pub vlans: Vec<VlanInfo>,
+}
+
+/// An 802.1Q VLAN configured on a device (Q-BRIDGE-MIB `dot1qVlanStaticTable`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VlanInfo {
+    pub vlan_id: u16,
+    pub name: String,
+    /// ifIndex of every port the VLAN leaves through, tagged or untagged
+    pub egress_if_indexes: Vec<u32>,
+    /// ifIndex of the ports where the VLAN leaves untagged (access ports)
+    pub untagged_if_indexes: Vec<u32>,
+}
+
+/// Bridge ports set in a Q-BRIDGE `PortList`: the first octet holds ports 1-8, most significant
+/// bit first. Input beyond [`MAX_PORT_LIST_BYTES`] is ignored.
+pub fn port_list(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .iter()
+        .take(MAX_PORT_LIST_BYTES)
+        .enumerate()
+        .flat_map(|(octet, bits)| {
+            (0..8u32)
+                .filter(move |bit| bits & (0x80 >> bit) != 0)
+                .map(move |bit| octet as u32 * 8 + bit + 1)
+        })
+        .collect()
 }
 
 /// IANA enterprise numbers of common network vendors (sysObjectID 1.3.6.1.4.1.<n>...).
@@ -428,12 +463,17 @@ impl SnmpCollector {
                     host.memory_used_bytes = ucd.memory_used_bytes;
                 }
             }
-            let (interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
+            let (mut interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
+            let (vlans, pvids) = self.read_vlans(&client).await.unwrap_or_default();
+            for interface in &mut interfaces {
+                interface.pvid = pvids.get(&interface.if_index).copied();
+            }
             Ok(SnmpPoll {
                 system,
                 host,
                 interfaces,
                 interfaces_truncated,
+                vlans,
             })
         })
         .await
@@ -600,6 +640,82 @@ impl SnmpCollector {
         })
     }
 
+    /// 802.1Q VLANs (Q-BRIDGE-MIB `dot1qVlanStaticTable`) and the PVID of each interface
+    /// (`dot1qPvid`). Q-BRIDGE numbers bridge ports, which BRIDGE-MIB `dot1dBasePortIfIndex`
+    /// translates to ifIndex; ports without that mapping are left out. A device without static
+    /// VLANs costs one walk.
+    async fn read_vlans(&self, session: &Session) -> Result<(Vec<VlanInfo>, BTreeMap<u32, u16>)> {
+        let q_bridge = |arcs: &[u32]| {
+            let mut oid = vec![1, 3, 6, 1, 2, 1, 17, 7, 1, 4];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        let vlan_id = |id: u64| u16::try_from(id).ok().filter(|id| (1..=4094).contains(id));
+        let (names, _) = self
+            .walk_column(session, q_bridge(&[3, 1, 1]), MAX_VLANS)
+            .await?;
+        let configured: Vec<(u16, String)> = names
+            .iter()
+            .filter_map(|(id, name)| vlan_id(u64::from(*id)).map(|id| (id, value_text(name))))
+            .collect();
+        if configured.is_empty() {
+            return Ok(Default::default());
+        }
+
+        let (base_ports, _) = self
+            .walk_column(
+                session,
+                oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2),
+                self.max_interfaces,
+            )
+            .await?;
+        let if_index_of: BTreeMap<u32, u32> = base_ports
+            .iter()
+            .filter_map(|(port, v)| {
+                let if_index = u32::try_from(v.as_u64()?).ok().filter(|i| *i > 0)?;
+                Some((*port, if_index))
+            })
+            .collect();
+        let (egress, _) = self
+            .walk_column(session, q_bridge(&[3, 1, 2]), MAX_VLANS)
+            .await?;
+        let (untagged, _) = self
+            .walk_column(session, q_bridge(&[3, 1, 4]), MAX_VLANS)
+            .await?;
+        let (pvid_rows, _) = self
+            .walk_column(session, q_bridge(&[5, 1, 1]), self.max_interfaces)
+            .await?;
+
+        let members = |column: &BTreeMap<u32, Value>, id: u16| -> Vec<u32> {
+            let ports = column
+                .get(&u32::from(id))
+                .and_then(|v| v.as_bytes())
+                .map(port_list)
+                .unwrap_or_default();
+            let mut if_indexes: Vec<u32> = ports
+                .iter()
+                .filter_map(|port| if_index_of.get(port).copied())
+                .collect();
+            if_indexes.sort_unstable();
+            if_indexes.dedup();
+            if_indexes
+        };
+        let vlans = configured
+            .into_iter()
+            .map(|(id, name)| VlanInfo {
+                vlan_id: id,
+                name,
+                egress_if_indexes: members(&egress, id),
+                untagged_if_indexes: members(&untagged, id),
+            })
+            .collect();
+        let pvids = pvid_rows
+            .iter()
+            .filter_map(|(port, v)| Some((*if_index_of.get(port)?, vlan_id(v.as_u64()?)?)))
+            .collect();
+        Ok((vlans, pvids))
+    }
+
     /// Walks one table column; returns `ifIndex -> value` (at most `limit` rows) and whether the
     /// walk was cut short.
     async fn walk_column(
@@ -714,6 +830,7 @@ impl SnmpCollector {
                         .get("high_speed")
                         .and_then(|c| c.get(&idx))
                         .and_then(|v| v.as_u64()),
+                    pvid: None,
                 }
             })
             .collect();
@@ -863,6 +980,18 @@ mod tests {
         assert_eq!(vendor_from_object_id("1.3.6.1.2.1.1"), None);
         assert_eq!(vendor_from_object_id("not-an-oid"), None);
         assert_eq!(vendor_from_object_id("1.3.6.1.4.1."), None);
+    }
+
+    #[test]
+    fn port_lists_are_read_most_significant_bit_first() {
+        // 0x80 = port 1, 0x01 = port 8, second octet 0x40 = port 10
+        assert_eq!(port_list(&[0x81, 0x40]), vec![1, 8, 10]);
+        assert!(port_list(&[]).is_empty());
+        assert!(port_list(&[0, 0]).is_empty());
+        // Oversized lists are cut at 4096 ports
+        let all = port_list(&[0xff; 600]);
+        assert_eq!(all.len(), 4096);
+        assert_eq!(all.last(), Some(&4096));
     }
 
     #[test]

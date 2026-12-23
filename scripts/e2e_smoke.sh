@@ -509,11 +509,18 @@ test_http_monitor_tcp_failure() {
 }
 
 test_http_placeholder_endpoints() {
-    # Placeholder endpoint - NOT IMPLEMENTED (returns an empty array)
-    not_implemented "HTTP GET /api/v1/vlans: placeholder endpoint (returns empty array)"
+    # VLANs - IMPLEMENTED since 2026-12-23 (SNMP Q-BRIDGE-MIB + /proc/net/vlan/config);
+    # without SNMP targets only this host's VLAN interfaces can appear
+    local ep="/api/v1/vlans"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.items | type == "array") and (.total == (.items | length)) and all(.items[]; (.vlan_id | type == "number") and (.devices | type == "array") and (.local_interfaces | type == "array"))' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: { items, total } grouped by VLAN id"
+    else
+        fail "HTTP ${ep}: expected { items, total }, got: ${resp}"
+    fi
 
     # Subnets and gateways - IMPLEMENTED (from the discovered topology)
-    local ep
     for ep in "/api/v1/subnets" "/api/v1/gateways"; do
         assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
         resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)

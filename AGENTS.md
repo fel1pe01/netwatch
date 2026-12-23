@@ -151,7 +151,7 @@ Key sections:
 ## Testing
 
 - **Unit/integration**: `cargo test` — 399 tests (measured 2026-12-23) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier, telegram API + Alertmanager webhook, Grafana/Prometheus observability API, embedded migrations)
-- **E2E smoke**: `./scripts/e2e_smoke.sh` — 57 checks against release binary; 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED (placeholder: vlans) (measured 2026-12-22)
+- **E2E smoke**: `./scripts/e2e_smoke.sh` against the release binary; `/api/v1/vlans` is a real check since 2026-12-23 (it was the only NOT IMPLEMENTED one). Measure the totals, do not copy them
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
 - **Test DB isolation**: each test uses `tempfile::tempdir()` for SQLite

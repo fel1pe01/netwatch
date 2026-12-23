@@ -339,7 +339,7 @@ async fn http_placeholder_endpoints() {
     let (base_url, _handle) = spawn_test_server().await;
     let client = Client::new();
 
-    // Still a placeholder: empty array
+    // VLANs from SNMP (none in an empty database) plus this host's VLAN interfaces, if any
     let resp = client
         .get(format!("{}/api/v1/vlans", base_url))
         .send()
@@ -347,7 +347,9 @@ async fn http_placeholder_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body, serde_json::json!([]));
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(body["total"], items.len());
+    assert!(items.iter().all(|i| i["devices"] == serde_json::json!([])));
 
     // Served from the topology: { items, total }, empty before any discovery run
     for endpoint in ["/api/v1/subnets", "/api/v1/gateways"] {

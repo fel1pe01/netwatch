@@ -99,8 +99,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Prueba de carga (`scripts/load_test.sh`: 1000 checks y 16 clientes de la API; p99 17.5 ms y RSS máximo 39.3 MB el 2026-12-22) | ✅ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, pasarelas de la ruta por defecto vigiladas con ping, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ |
-| `/api/v1/vlans` | ⚠️ placeholder (devuelve `[]`) |
-| SNMP v1/v2c/v3: sistema, CPU/memoria, interfaces, tasas, utilización, histórico de tráfico, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); sin traps | ⚠️ |
+| `/api/v1/vlans`: VLAN 802.1Q de los dispositivos SNMP (Q-BRIDGE-MIB: nombre, puertos, PVID) y del host (`/proc/net/vlan/config`) | ✅ |
+| SNMP v1/v2c/v3: sistema, CPU/memoria (HOST-RESOURCES-MIB o UCD-SNMP-MIB), interfaces, tasas, utilización, histórico de tráfico, VLAN, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); sin traps | ⚠️ |
 | TLS en la API | ✅ HTTPS con rustls en el mismo puerto (`tls.enabled`), TLS 1.2/1.3, mTLS opcional; si el certificado no carga, no arranca (sin vuelta a HTTP) |
 | Recarga de config en caliente | ❌ |
 | Stack Docker/Compose (límites de CPU/memoria, persistencia tras parar/arrancar, `down -v` limpio; validado con `./scripts/compose_smoke.sh` sobre una copia aislada el 2026-12-22) | ✅ |
@@ -146,7 +146,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 2 | Mapa de topología | Implementado con descubrimiento local (incremental, pasarelas, dependencias de servicios, exports Mermaid/DOT/JSON); sin vecinos LLDP/ARP |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
-| 5 | Inventario y SNMP | Implementado salvo traps y modelo de VLAN |
+| 5 | Inventario y SNMP | Implementado salvo traps |
 | 6 | Análisis de tráfico | Parcial (ranking de interfaces por SNMP: medio/pico/p95/volumen; sin NetFlow, PCAP ni detectores de escaneo) |
 | 7 | Detección de anomalías | Implementado |
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |

@@ -45,7 +45,7 @@
 | **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **RESOLVED** (`${VAR}` y `${VAR:-default}` en todo el YAML, `src/config.rs`; secretos por entorno o `.env`) |
 | **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **RESOLVED** (checks sintéticos desde la configuración; el ping a 127.0.0.1 solo se programa sin checks y con loopback permitido) |
 | **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **RESOLVED** (sondeo SNMP v1/v2c/v3 por objetivo, con historial e inventario; `tests/snmp_tests.rs` contra un agente en proceso). Sin traps ni modelo de VLAN |
-| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED salvo `/vlans`** (`/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
+| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED** (2026-12-23: `/vlans` sirve las VLAN de Q-BRIDGE-MIB y del host; `/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
 | **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **OPEN** |
 | **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **RESOLVED** (`netwatch_scheduler_{jobs,errors,skipped}_total{job}`) |
 | **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **RESOLVED** (reconciliación incremental; snapshot solo si hay cambios, `tests/topology_reconcile_tests.rs`) |
@@ -491,7 +491,7 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 
 - **Sin implementar:**
   - Recarga en caliente de la configuración (ARCH-004).
-  - Objetivo 5: traps e informs SNMP y el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía). UCD-SNMP-MIB se lee desde el 2026-12-23.
+  - Objetivo 5: traps e informs SNMP. UCD-SNMP-MIB y el modelo de VLAN (`/api/v1/vlans`) existen desde el 2026-12-23.
   - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
   - Objetivo 9: la monitorización distribuida y multi-sitio.
   - Objetivo 14: el historial de CPU y memoria por SNMP. Solo se guarda el último valor, así que no hay tendencia.

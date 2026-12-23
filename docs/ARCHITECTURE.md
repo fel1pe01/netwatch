@@ -88,12 +88,14 @@ graph LR
 
 ### Persistence
 
-`migrations/` holds 17 append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes). A fresh database has these tables:
-`check_results`, `deferred_alerts`, `devices`, `events`, `events_v2`, `incidents`,
-`interfaces`, `networks`, `observations`, `routes`, `services`, `silences`, `sites`,
-`snmp_devices`, `snmp_interface_history`, `snmp_interfaces`, `topology_edges`,
-`topology_nodes`, `topology_snapshots`, `vlans` (plus `_sqlx_migrations`).
+`migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
+`build.rs` recompiles when the folder changes; 19 on 2026-12-23). A fresh database
+has these tables (listed on 2026-12-23): `check_results`, `deferred_alerts`,
+`devices`, `events`, `events_v2`, `incidents`, `interfaces`, `networks`,
+`observations`, `routes`, `services`, `silences`, `sites`, `snmp_devices`,
+`snmp_interface_history`, `snmp_interfaces`, `snmp_vlans`, `topology_edges`,
+`topology_nodes`, `topology_snapshots` and `vlans` (unused, from the initial
+schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with
 verification (`docs/OPERATIONS.md`).
 
@@ -350,11 +352,11 @@ Requires restart: listen address, storage path, TLS certs.
 
 ## Limitations (Current)
 
-1. **No TLS on the API** — the server refuses to start with TLS configured; terminate TLS in a reverse proxy
+1. **TLS on the API** — served by netwatch itself since 2026-12-23 (`tls.enabled`, rustls, optional mTLS); a certificate that does not load stops the start
 2. **No config hot-reload** — restart required for any change
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
-5. **SNMP** — no traps/informs, no VLAN model (`/api/v1/vlans` returns `[]`), no UCD-SNMP MIB; CPU/memory keep only the latest value
+5. **SNMP** — no traps/informs; CPU/memory keep only the latest value (UCD-SNMP-MIB and the Q-BRIDGE-MIB VLAN model exist since 2026-12-23)
 6. **Single node** — no distributed agents (objective 9); no NetFlow/sFlow, PCAP or scan detectors (objective 6)
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — scripted for SQLite only; Prometheus snapshots are manual

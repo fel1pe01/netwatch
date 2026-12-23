@@ -1,4 +1,5 @@
-//! Persistence and queries for SNMP poll results (`snmp_devices`, `snmp_interfaces`).
+//! Persistence and queries for SNMP poll results (`snmp_devices`, `snmp_interfaces`,
+//! `snmp_vlans`).
 
 use crate::snmp::{vendor_from_object_id, InterfaceMetrics, SnmpPoll, SnmpTarget};
 use anyhow::Result;
@@ -65,6 +66,8 @@ pub struct SnmpInterfaceRow {
     pub in_bps: Option<f64>,
     pub out_bps: Option<f64>,
     pub observed_at: String,
+    /// Port VLAN id (Q-BRIDGE-MIB `dot1qPvid`), when the device reports one
+    pub pvid: Option<i64>,
     /// `rate / speed * 100`; `None` without a rate or a known speed. Not stored.
     #[sqlx(skip)]
     pub in_utilization_pct: Option<f64>,
@@ -171,8 +174,8 @@ pub async fn record_success(
         sqlx::query(
             "INSERT INTO snmp_interfaces (target_id, if_index, if_name, if_descr, if_type, if_mtu, \
              speed_bps, admin_status, oper_status, in_octets, out_octets, counter_bits, in_errors, \
-             out_errors, in_discards, out_discards, in_bps, out_bps, observed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             out_errors, in_discards, out_discards, in_bps, out_bps, observed_at, pvid) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(target_id)
         .bind(i64::from(m.if_index))
@@ -197,11 +200,82 @@ pub async fn record_success(
         .bind(s.in_bps)
         .bind(s.out_bps)
         .bind(ts(now))
+        .bind(m.pvid.map(i64::from))
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query("DELETE FROM snmp_vlans WHERE target_id = ?")
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    for vlan in &poll.vlans {
+        sqlx::query(
+            "INSERT INTO snmp_vlans (target_id, vlan_id, name, egress_if_indexes, \
+             untagged_if_indexes, observed_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(target_id)
+        .bind(i64::from(vlan.vlan_id))
+        .bind(&vlan.name)
+        .bind(serde_json::to_string(&vlan.egress_if_indexes)?)
+        .bind(serde_json::to_string(&vlan.untagged_if_indexes)?)
+        .bind(ts(now))
         .execute(&mut *tx)
         .await?;
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// A VLAN as one device reports it, with the interfaces whose PVID is that VLAN.
+#[derive(Debug, Clone, Serialize)]
+pub struct SnmpVlanRow {
+    pub target_id: String,
+    pub vlan_id: u16,
+    pub name: String,
+    pub egress_if_indexes: Vec<u32>,
+    pub untagged_if_indexes: Vec<u32>,
+    pub pvid_if_indexes: Vec<u32>,
+    pub observed_at: String,
+}
+
+/// Every VLAN of every device, ordered by VLAN id then target.
+pub async fn list_vlans(pool: &SqlitePool) -> Result<Vec<SnmpVlanRow>> {
+    let rows: Vec<(String, i64, String, String, String, String)> = sqlx::query_as(
+        "SELECT target_id, vlan_id, name, egress_if_indexes, untagged_if_indexes, observed_at \
+         FROM snmp_vlans ORDER BY vlan_id, target_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let pvids: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT target_id, pvid, if_index FROM snmp_interfaces WHERE pvid IS NOT NULL \
+         ORDER BY target_id, pvid, if_index",
+    )
+    .fetch_all(pool)
+    .await?;
+    let ports = |json: &str| serde_json::from_str::<Vec<u32>>(json).unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .filter_map(
+            |(target_id, vlan_id, name, egress, untagged, observed_at)| {
+                let vlan_id = u16::try_from(vlan_id).ok()?;
+                let pvid_if_indexes = pvids
+                    .iter()
+                    .filter(|(t, pvid, _)| *t == target_id && *pvid == i64::from(vlan_id))
+                    .filter_map(|(_, _, if_index)| u32::try_from(*if_index).ok())
+                    .collect();
+                Some(SnmpVlanRow {
+                    egress_if_indexes: ports(&egress),
+                    untagged_if_indexes: ports(&untagged),
+                    pvid_if_indexes,
+                    target_id,
+                    vlan_id,
+                    name,
+                    observed_at,
+                })
+            },
+        )
+        .collect())
 }
 
 /// Records a failed poll; the last known system info and interfaces are kept.
@@ -290,6 +364,10 @@ pub async fn prune_unknown_targets(pool: &SqlitePool, configured: &[String]) -> 
             .execute(pool)
             .await?;
         sqlx::query("DELETE FROM snmp_interface_history WHERE target_id = ?")
+            .bind(&id)
+            .execute(pool)
+            .await?;
+        sqlx::query("DELETE FROM snmp_vlans WHERE target_id = ?")
             .bind(&id)
             .execute(pool)
             .await?;

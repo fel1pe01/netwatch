@@ -279,9 +279,59 @@ pub async fn devices_handler(
     Ok(Json(filtered))
 }
 
-/// Empty handler for placeholder endpoints
-async fn empty_handler() -> Json<Value> {
-    Json(json!([]))
+/// GET /api/v1/vlans - 802.1Q VLANs reported by SNMP devices (Q-BRIDGE-MIB) and the VLAN
+/// interfaces of this host (`/proc/net/vlan/config`), grouped by VLAN id (Viewer)
+pub async fn vlans_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let devices = crate::snmp_store::list_vlans(&state.storage.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to list VLANs: {}", e);
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+        })?;
+    let local = crate::discovery::vlans::discover_local_vlans()
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("Failed to read the local VLAN interfaces: {}", e);
+            Vec::new()
+        });
+    let mut by_id: std::collections::BTreeMap<u16, (Vec<Value>, Vec<Value>)> =
+        std::collections::BTreeMap::new();
+    let mut names: std::collections::BTreeMap<u16, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for vlan in devices {
+        if !vlan.name.is_empty() {
+            names
+                .entry(vlan.vlan_id)
+                .or_default()
+                .insert(vlan.name.clone());
+        }
+        by_id.entry(vlan.vlan_id).or_default().0.push(json!({
+            "target_id": vlan.target_id,
+            "name": vlan.name,
+            "egress_if_indexes": vlan.egress_if_indexes,
+            "untagged_if_indexes": vlan.untagged_if_indexes,
+            "pvid_if_indexes": vlan.pvid_if_indexes,
+            "observed_at": vlan.observed_at,
+        }));
+    }
+    for vlan in local {
+        by_id.entry(vlan.vlan_id).or_default().1.push(json!({
+            "interface": vlan.interface,
+            "parent": vlan.parent,
+        }));
+    }
+    let items: Vec<Value> = by_id
+        .into_iter()
+        .map(|(vlan_id, (devices, local_interfaces))| {
+            json!({
+                "vlan_id": vlan_id,
+                "names": names.remove(&vlan_id).unwrap_or_default(),
+                "devices": devices,
+                "local_interfaces": local_interfaces,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "total": items.len(), "items": items })))
 }
 
 /// Topology nodes of one type with the edges that touch them (subnets, gateways).
@@ -1851,7 +1901,7 @@ pub fn router(app_state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/api/v1/devices", get(devices_handler))
         .route("/api/v1/hosts", get(hosts_handler))
-        .route("/api/v1/vlans", get(empty_handler))
+        .route("/api/v1/vlans", get(vlans_handler))
         .route("/api/v1/subnets", get(subnets_handler))
         .route("/api/v1/gateways", get(gateways_handler))
         .route("/api/v1/events", get(events_handler))

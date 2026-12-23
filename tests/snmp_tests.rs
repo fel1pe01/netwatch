@@ -3,7 +3,9 @@ use async_snmp::handler::{
     BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, OidTable, RequestContext,
 };
 use async_snmp::{oid, Oid, Value, VarBind};
-use netwatch::snmp::{SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion};
+use netwatch::snmp::{
+    SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion, VlanInfo,
+};
 use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
@@ -145,6 +147,67 @@ async fn spawn_device(
         let _ = agent.run().await;
     });
     (port, token)
+}
+
+/// An 802.1Q bridge: bridge ports 1 and 2 are ifIndex 2 and 7; VLAN 10 "users" leaves untagged
+/// on port 1 and tagged on port 2, VLAN 20 "voice" only tagged on port 2. Port 1 has PVID 10,
+/// port 2 PVID 20. Rows with VLAN ids outside 1-4094 must be ignored.
+fn with_q_bridge(mut t: OidTable<Value>) -> OidTable<Value> {
+    let bytes = |b: &[u8]| Value::OctetString(b.to_vec().into());
+    let q = |arcs: &[u32]| {
+        let mut oid = vec![1, 3, 6, 1, 2, 1, 17, 7, 1, 4];
+        oid.extend_from_slice(arcs);
+        Oid::from(oid.as_slice())
+    };
+    // dot1dBasePortIfIndex
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2, 1), Value::Integer(2));
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2, 2), Value::Integer(7));
+    // dot1qVlanStaticName / EgressPorts / UntaggedPorts
+    t.insert(q(&[3, 1, 1, 10]), text("users"));
+    t.insert(q(&[3, 1, 1, 20]), text("voice"));
+    t.insert(q(&[3, 1, 1, 4095]), text("reserved"));
+    t.insert(q(&[3, 1, 2, 10]), bytes(&[0xc0]));
+    t.insert(q(&[3, 1, 2, 20]), bytes(&[0x40]));
+    t.insert(q(&[3, 1, 4, 10]), bytes(&[0x80]));
+    t.insert(q(&[3, 1, 4, 20]), bytes(&[0x00]));
+    // dot1qPvid per bridge port; port 3 has no ifIndex mapping
+    t.insert(q(&[5, 1, 1, 1]), Value::Gauge32(10));
+    t.insert(q(&[5, 1, 1, 2]), Value::Gauge32(20));
+    t.insert(q(&[5, 1, 1, 3]), Value::Gauge32(30));
+    t
+}
+
+#[tokio::test]
+async fn vlans_and_port_vlan_ids_come_from_q_bridge_mib() {
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    let vlan = |id: u16, name: &str, egress: Vec<u32>, untagged: Vec<u32>| VlanInfo {
+        vlan_id: id,
+        name: name.to_string(),
+        egress_if_indexes: egress,
+        untagged_if_indexes: untagged,
+    };
+    assert_eq!(
+        poll.vlans,
+        vec![
+            vlan(10, "users", vec![2, 7], vec![2]),
+            vlan(20, "voice", vec![7], vec![]),
+        ]
+    );
+    let pvids: Vec<(u32, Option<u16>)> = poll
+        .interfaces
+        .iter()
+        .map(|i| (i.if_index, i.pvid))
+        .collect();
+    assert_eq!(pvids, vec![(2, Some(10)), (7, Some(20))]);
 }
 
 /// UCD-SNMP-MIB (net-snmp) memory (KiB) and CPU objects.
@@ -425,6 +488,10 @@ async fn polls_system_and_interfaces_from_a_device() {
     assert_eq!((a.if_in_octets, a.counter_bits), (1_000, 32));
     assert_eq!(a.if_out_octets, 500);
     assert_eq!(a.if_in_errors, 3);
+
+    // Not an 802.1Q bridge
+    assert!(poll.vlans.is_empty());
+    assert_eq!(a.pvid, None);
 
     let b = &poll.interfaces[1];
     assert_eq!(b.if_oper_status, 2);
@@ -755,6 +822,97 @@ mod pipeline {
             .await
             .unwrap()
             .0
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn vlans_are_stored_replaced_and_served_by_the_api() {
+        let (port, stop) = spawn_agent(
+            "public",
+            vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
+        )
+        .await;
+        let h = harness(true).await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+
+        let rows = snmp_store::list_vlans(&h.storage.pool).await.unwrap();
+        let ids: Vec<u16> = rows.iter().map(|r| r.vlan_id).collect();
+        assert_eq!(ids, vec![10, 20]);
+        assert_eq!(rows[0].untagged_if_indexes, vec![2]);
+        assert_eq!(rows[0].pvid_if_indexes, vec![2]);
+        assert_eq!(rows[1].pvid_if_indexes, vec![7]);
+        let (ifs, _) = snmp_store::list_interfaces(&h.storage.pool, Some("mock"), 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(ifs[0].pvid, Some(10));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState::new(
+            h.storage.clone(),
+            Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+            Arc::new(AuthState::new(AuthConfig {
+                enabled: false,
+                ..AuthConfig::default()
+            })),
+            Arc::new(RateLimiter::new(RateLimitConfig::default())),
+            Arc::new(Config::default()),
+        );
+        let app = router(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        let v: Value = reqwest::get(format!("{base}/api/v1/vlans"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // Local VLAN interfaces of the test host may add entries: look up ours by id
+        let users = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["vlan_id"] == 10)
+            .unwrap();
+        assert_eq!(users["names"], serde_json::json!(["users"]));
+        assert_eq!(users["devices"][0]["target_id"], "mock");
+        assert_eq!(
+            users["devices"][0]["egress_if_indexes"],
+            serde_json::json!([2, 7])
+        );
+        assert_eq!(
+            users["devices"][0]["pvid_if_indexes"],
+            serde_json::json!([2])
+        );
+        assert_eq!(v["total"], v["items"].as_array().unwrap().len());
+
+        // The device is the source of truth: VLANs it stops reporting disappear
+        let (port, stop) = spawn_device("public", 0).await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        assert!(snmp_store::list_vlans(&h.storage.pool)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // And they go with the target when it is removed from the configuration
+        let (port, stop) = spawn_agent(
+            "public",
+            vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
+        )
+        .await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        snmp_store::prune_unknown_targets(&h.storage.pool, &[])
+            .await
+            .unwrap();
+        assert!(snmp_store::list_vlans(&h.storage.pool)
+            .await
+            .unwrap()
             .is_empty());
     }
 
