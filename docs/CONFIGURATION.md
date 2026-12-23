@@ -211,7 +211,7 @@ logging:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `level` | string | `"info"` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
+| `level` | string | `"info"` | Log level: `trace`, `debug`, `info`, `warn`, `error`, in upper or lower case. Any other value counts as `info`, with a warning |
 
 **Environment override**: `NETWATCH_LOG_LEVEL`
 

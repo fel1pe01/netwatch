@@ -349,6 +349,10 @@ metrics; that needs a JMX exporter, which is not part of the stack.
 | `warn` | Retries, degraded performance |
 | `error` | Failed checks, persistence errors |
 
+What the SNMP library says about the notifications it refuses (`async_snmp` lines) is limited to
+20 lines per minute, because anybody who reaches the port can send them. With `debug` or `trace`
+its details are not limited.
+
 ### Viewing Logs
 
 ```bash

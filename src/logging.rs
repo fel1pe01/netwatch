@@ -1,15 +1,155 @@
-use tracing::Level;
-use tracing_subscriber::FmtSubscriber;
+//! The log of the process.
+
+use std::fmt::Debug;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tracing::field::{Field, Visit};
+use tracing::level_filters::LevelFilter;
+use tracing::{Event, Level, Metadata};
+use tracing_subscriber::layer::{Context, Filter};
+use tracing_subscriber::prelude::*;
 
 /// Installs the global tracing subscriber. Fails if one is already installed.
-pub fn init_logging(level: &str) -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
-    let level = match level {
-        "debug" => Level::DEBUG,
-        "info" => Level::INFO,
-        "warn" => Level::WARN,
-        "error" => Level::ERROR,
-        _ => Level::INFO,
-    };
-    let subscriber = FmtSubscriber::builder().with_max_level(level).finish();
-    tracing::subscriber::set_global_default(subscriber)
+pub fn init_logging(level: &str) -> Result<(), tracing_subscriber::util::TryInitError> {
+    let known = parse_level(level);
+    let filter = known.unwrap_or(LevelFilter::INFO);
+    let output = tracing_subscriber::fmt::layer().with_filter(SnmpLines::default());
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(output)
+        .try_init()?;
+    if known.is_none() {
+        tracing::warn!(
+            "logging.level: {level:?} is not trace, debug, info, warn or error: using info"
+        );
+    }
+    Ok(())
+}
+
+fn parse_level(level: &str) -> Option<LevelFilter> {
+    Some(match level.to_lowercase().as_str() {
+        "trace" => LevelFilter::TRACE,
+        "debug" => LevelFilter::DEBUG,
+        "info" => LevelFilter::INFO,
+        "warn" => LevelFilter::WARN,
+        "error" => LevelFilter::ERROR,
+        _ => return None,
+    })
+}
+
+/// The SNMP library warns about every datagram it refuses, and anybody who reaches the port of
+/// `snmp.traps` can send them: only so many lines per minute, or the log would fill up. The
+/// metrics count all of them.
+struct SnmpLines {
+    /// When this minute began, and the lines there have been in it
+    minute: Mutex<(Instant, u32)>,
+}
+
+const SNMP_LINES_PER_MINUTE: u32 = 20;
+
+impl Default for SnmpLines {
+    fn default() -> Self {
+        Self {
+            minute: Mutex::new((Instant::now(), 0)),
+        }
+    }
+}
+
+impl SnmpLines {
+    fn has_room(&self) -> bool {
+        let mut minute = self.minute.lock().unwrap_or_else(PoisonError::into_inner);
+        if minute.0.elapsed() >= Duration::from_secs(60) {
+            *minute = (Instant::now(), 0);
+        }
+        minute.1 += 1;
+        minute.1 <= SNMP_LINES_PER_MINUTE
+    }
+}
+
+impl<S> Filter<S> for SnmpLines {
+    fn enabled(&self, _: &Metadata<'_>, _: &Context<'_, S>) -> bool {
+        true
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, _: &Context<'_, S>) -> bool {
+        let metadata = event.metadata();
+        // With debug, all of it is wanted
+        if !metadata.target().starts_with("async_snmp") || *metadata.level() > Level::INFO {
+            return true;
+        }
+        let mut discovery = Discovery(false);
+        event.record(&mut discovery);
+        !discovery.0 && self.has_room()
+    }
+}
+
+/// Whether an event is about a sender of informs that asks for the engine id. That is how every
+/// SNMPv3 inform begins, but the library calls it a failure.
+struct Discovery(bool);
+
+impl Visit for Discovery {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        self.0 |= field.name() == "snmp.failure" && format!("{value:?}") == "UnknownEngineIds";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn levels_are_the_documented_ones() {
+        assert_eq!(parse_level("trace"), Some(LevelFilter::TRACE));
+        assert_eq!(parse_level("WARN"), Some(LevelFilter::WARN));
+        assert_eq!(parse_level("verbose"), None);
+        assert_eq!(parse_level(""), None);
+    }
+
+    #[test]
+    fn datagrams_of_others_do_not_fill_the_log() {
+        #[derive(Debug)]
+        enum Failure {
+            WrongDigests,
+            UnknownEngineIds,
+        }
+        let output = Output::default();
+        let writer = output.clone();
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .with_filter(SnmpLines::default());
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..100 {
+                let failure = Failure::UnknownEngineIds;
+                tracing::warn!(target: "async_snmp::notification", { snmp.failure = ?failure }, "refused");
+            }
+            for _ in 0..100 {
+                let failure = Failure::WrongDigests;
+                tracing::warn!(target: "async_snmp::notification", { snmp.failure = ?failure }, "refused");
+                tracing::debug!(target: "async_snmp::v3", "details");
+                tracing::warn!("ours");
+            }
+        });
+        let bytes = output.0.lock().unwrap().clone();
+        let log = String::from_utf8(bytes).unwrap();
+        let lines = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+        assert_eq!(lines("UnknownEngineIds"), 0);
+        assert_eq!(lines("WrongDigests"), SNMP_LINES_PER_MINUTE as usize);
+        assert_eq!((lines("details"), lines("ours")), (100, 100));
+    }
 }
