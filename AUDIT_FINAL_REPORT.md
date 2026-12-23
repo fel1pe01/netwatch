@@ -450,16 +450,17 @@ cargo build --workspace --release
 
 ---
 
-## M. Estado verificado a 2026-12-22
+## M. Estado verificado a 2026-12-23
 
 Rama `feat/roadmap-completion` (WSL2, `rustc` 1.100.1, el mismo que fija la CI). Las cifras
-salen de ejecuciones de ese día; lo que no se pudo ejecutar está en M.3.
+salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB y
+`compose_smoke.sh`, que son del 2026-12-22. Lo que no se pudo ejecutar está en M.3.
 
 ### M.1 Comprobaciones
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --locked --all-targets --all-features --no-fail-fast` | 398 pasan, 0 fallan, 0 ignorados (105 unitarios y 293 de integración en 30 archivos de `tests/`) |
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 399 pasan, 0 fallan, 0 ignorados (105 unitarios y 294 de integración en 30 archivos de `tests/`) |
 | `cargo test --locked --doc --all-features` | 0 doc tests |
 | `cargo fmt --all -- --check` y `cargo clippy ... -D warnings` | limpios |
 | `cargo build --locked --release` | correcto |
@@ -484,6 +485,7 @@ salen de ejecuciones de ese día; lo que no se pudo ejecutar está en M.3.
 | CODE-004 | `find_shortest_path` (causa raíz) reconstruía el camino comparando `f64` con `==` y podía quedarse en un bucle infinito. Con las confianzas que asigna hoy la topología no se alcanza | `405cb34`; el test unitario nuevo se colgaba con el código anterior |
 | CODE-005 | El check TLS entraba en pánico si fallaba la carga de cualquier archivo del almacén de confianza del sistema | `0937993` |
 | CODE-006 | `unwrap()`/`expect()` fuera de los tests, entre ellos el 429 del rate limiter, que no tenía test | `01c40e5`; solo quedan los `expect` del registro estático de métricas con `Lazy` |
+| CODE-007 | `TelegramBot::with_base_url` ignoraba la URL: los tests del bot llamaban a la API real de Telegram con un token falso. Además, la parada del bot no se atendía durante `getMe` ni durante las esperas tras un error (de 2 a 64 s) | `f4f1b92`; `tests/telegram_bot_tests.rs::shutdown_interrupts_the_backoff_after_a_failed_poll` |
 
 ### M.3 Pendiente
 

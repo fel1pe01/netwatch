@@ -106,7 +106,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-22:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 398 tests pasan, 0 fallan, 0 ignorados; `npm run test:web` → 18 pasan; tests de scripts Python → 9 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 56 passed, 0 failed, 1 not implemented (`/vlans`); `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` OK; `cargo audit` sin vulnerabilidades (2 avisos permitidos: `chrono` y `rustls-pemfile` sin mantenimiento) y `cargo deny` ok; `./scripts/compose_smoke.sh` OK. Los tests con `sleep` fijo (p. ej. `discovery_persist_*`, `inventory_empty_db_*`) pueden fallar con la máquina cargada: repítelos aislados.
+**Verificado el 2026-12-23:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 399 tests pasan, 0 fallan, 0 ignorados; `npm run test:web` → 18 pasan; tests de scripts Python → 9 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 56 passed, 0 failed, 1 not implemented (`/vlans`); `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` OK; `cargo audit` sin vulnerabilidades (2 avisos permitidos: `chrono` y `rustls-pemfile` sin mantenimiento) y `cargo deny` ok; `./scripts/compose_smoke.sh` OK (2026-12-22). Los tests con `sleep` fijo (p. ej. `discovery_persist_*`, `inventory_empty_db_*`) pueden fallar con la máquina cargada: repítelos aislados.
 
 ## Documentación
 
