@@ -579,6 +579,9 @@ pub struct Config {
     /// Grafana / Prometheus links for the web UI (optional section).
     #[serde(default)]
     pub observability: crate::observability::ObservabilityConfig,
+    /// NetFlow/IPFIX collector and traffic detectors (optional section).
+    #[serde(default)]
+    pub flows: crate::flows::FlowsConfig,
     /// Multi-site agent: forward the check results to a central netwatch (optional section).
     #[serde(default)]
     pub upstream: crate::upstream::UpstreamConfig,
@@ -644,6 +647,7 @@ impl Default for Config {
             ssrf: SsrfConfig::default(),
             rate_limit: RateLimitConfig::default(),
             observability: crate::observability::ObservabilityConfig::default(),
+            flows: crate::flows::FlowsConfig::default(),
             upstream: crate::upstream::UpstreamConfig::default(),
             collector: crate::multisite::CollectorConfig::default(),
         }

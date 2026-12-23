@@ -15,6 +15,7 @@ This guide covers operational procedures for deploying, monitoring, and maintain
 9. [Backup and Recovery](#backup-and-recovery)
 10. [Upgrading](#upgrading)
 11. [Multi-site Deployment](#multi-site-deployment)
+12. [Flow Records (NetFlow and IPFIX)](#flow-records-netflow-and-ipfix)
 
 ## Deployment
 
@@ -268,7 +269,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 | `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
 | `netwatch_collector_agents` | `status` (`online`/`stale`) | Agents registered with this collector (multi-site) | `NetwatchAgentStale` |
 
-SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment).
+SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment). Flow records: see [Flow Records](#flow-records-netflow-and-ipfix).
 
 ### Grafana dashboards
 
@@ -769,6 +770,105 @@ To retire an agent, revoke its token (`./scripts/api_token.py revoke agent-madri
 the central. It stays listed as `stale` until its row is deleted from `agents`:
 `sqlite3 netwatch.sqlite "DELETE FROM agents WHERE agent_id = 'agent-madrid'"`.
 
+## Flow Records (NetFlow and IPFIX)
+
+Since 2026-12-23. Routers, switches and firewalls can export a summary of every connection
+they forward. Netwatch collects those records (NetFlow v5, v9 and IPFIX over UDP; not sFlow),
+tells who uses the network (`GET /api/v1/flows/top`) and opens an incident when a host scans
+others or sends much more than it usually does.
+
+### Setup
+
+1. In `config.yaml` (all options: [CONFIGURATION.md](CONFIGURATION.md#flow-records-flows-since-2026-12-23)):
+
+   ```yaml
+   flows:
+     enabled: true
+     listen: "192.0.2.5:2055"              # an address the exporters can reach
+     allowed_exporters: ["192.0.2.1"]      # the routers, nobody else
+   ```
+
+2. Restart Netwatch. The log says `Receiving NetFlow and IPFIX on udp://192.0.2.5:2055`.
+3. Point the exporters to that address and set, in each of them:
+   - the **active timeout to 1 minute**. Traffic counts in the minute its record arrives, and
+     many devices report a long connection only every 30 minutes;
+   - the **template refresh to 1 minute** or so (v9 and IPFIX). Until a template arrives, after
+     a restart of Netwatch for example, the records that need it are skipped;
+   - no sampling, if you want scans to be found: most of their connections are one packet long.
+
+   A Linux host can export with `softflowd`, the exporter this collector was checked with
+   (1.0.0, in the three formats):
+
+   ```bash
+   softflowd -i eth0 -n 192.0.2.5:2055 -v 9 -t maxlife=60 -t expint=60
+   ```
+
+4. After a minute, `GET /api/v1/flows/top` (operator token) shows the traffic. If it does not:
+
+   | `/metrics` | Meaning |
+   |------------|---------|
+   | `netwatch_flow_datagrams_total` stays at 0 | Nothing arrives: address, port or a firewall in between |
+   | `{result="source_not_allowed"}` grows | The datagrams come from an address that is not in `allowed_exporters` (NAT, or another interface of the router) |
+   | `{result="unsupported_version"}` grows | sFlow, or NetFlow other than v5, v9 and v10 (IPFIX) |
+   | `netwatch_flow_skipped_total{reason="without_template"}` grows for minutes | The exporter rarely sends its templates |
+
+If an exporter is also in `snmp.targets`, with the same address, its interfaces are shown with
+their SNMP names.
+
+### What it finds
+
+`GET /api/v1/flows/rules` lists the rules in force: host scans, port scans, connection spikes
+and unusual volume. A finding (`GET /api/v1/flows/findings`) says which rule, what was
+measured, the threshold, the usual rate of the source and up to 10 of the conversations behind
+it. It opens an incident, with the usual notifications and silences, and resolves it when the
+traffic has been quiet for `resolve_after_seconds`.
+
+- **False positives**: backup servers, vulnerability scanners and monitoring (Netwatch itself)
+  look like scans or spikes. List them in `ignore_sources`, `ignore_destinations` or
+  `ignore_ports` of the rule instead of raising its threshold for everybody. `enabled: false`
+  turns one rule off, `rules: []` all of them.
+- **What goes unnoticed**: anything slower than the threshold per minute, and traffic that does
+  not cross an exporter.
+
+### Privacy
+
+Flow records say who talks to whom, when and how much. That is personal data in most
+jurisdictions, even without any content:
+
+- there is no payload in them, so none is received or stored;
+- only `operator` and `administrator` tokens can read them, and nothing about them is a
+  Prometheus label. Incidents and events, which a `viewer` can read, name the source of a
+  finding (and the target of a port scan) but not its conversations;
+- traffic is deleted after `flows.retention_days` (7), findings after
+  `scheduler.events_retention_days` (90). On a multi-site agent, the events of the findings go
+  to the central; traffic and findings stay in the agent;
+- `./scripts/backup.sh` copies them with the rest of the database.
+
+### Limits
+
+- **No authentication.** NetFlow and IPFIX over UDP can be forged by whoever can send datagrams
+  with the address of an exporter: invented traffic, invented scans. Keep the export in a
+  management network and let only the exporters reach the port.
+- **Losses.** A datagram lost in the network is not noticed (exporters number them in
+  different ways). What the collector itself loses is counted and alerted
+  (`NetwatchFlowsLost`): datagrams beyond `max_datagrams_per_second` and minutes that could not
+  be stored.
+- **Size.** 1000 conversations in every 5-minute bucket for 7 days are 2 016 000 rows and 160 MB.
+  With them, `window=1h` was answered in 0.02 s, 24 hours in 0.6 s and 7 days in 2.3-4.5 s
+  (release build, 12 cores, 2026-12-23). At most `max_conversations` are stored per minute, so a
+  network with more variety needs up to five times that; the rest is added up, and the totals
+  stay right.
+- Bidirectional IPFIX records (RFC 5103, `softflowd -b`) count in one direction only: export
+  unidirectional ones.
+
+| Metric | Meaning |
+|--------|---------|
+| `netwatch_flow_datagrams_total{result}` | Datagrams `accepted`, `source_not_allowed`, `rate_limited`, `too_many_exporters` (256 per minute), `unsupported_version` or `malformed` |
+| `netwatch_flow_records_total{version}` | Records read: `v5`, `v9`, `ipfix` |
+| `netwatch_flow_skipped_total{reason}` | Data skipped: `without_template` (sets) and `not_ip` (records) |
+| `netwatch_flow_windows_total{result}` | Minutes `stored`, `failed` (database error) or `dropped` (database too slow) |
+| `netwatch_flow_findings_total{type}`, `netwatch_flow_findings_active` | Findings by rule type, and those that have not ended |
+
 ## Security Considerations
 
 ### Network
@@ -777,6 +877,8 @@ the central. It stays listed as `stale` until its row is deleted from `agents`:
 - Enable `tls.enabled` (optionally with mTLS) or use a reverse proxy (nginx, Traefik) for TLS
   termination; behind a proxy, list it in `rate_limit.trusted_proxies`
 - Restrict Prometheus/Grafana/Alertmanager to internal networks
+- `snmp.traps` and `flows` listen on UDP and cannot authenticate the sender: let only the
+  devices reach those ports
 
 ### API
 

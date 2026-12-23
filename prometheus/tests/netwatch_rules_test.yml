@@ -164,3 +164,42 @@ tests:
             exp_annotations:
               summary: "Results lost before reaching the central"
               description: "The outbox of this agent is full (upstream.max_buffered): is the central reachable?"
+
+  - interval: 1m
+    input_series:
+      # An exporter sends more than the limit for a while
+      - series: 'netwatch_flow_datagrams_total{result="accepted", job="netwatch", instance="i"}'
+        values: '0+1000x30'
+      - series: 'netwatch_flow_datagrams_total{result="source_not_allowed", job="netwatch", instance="i"}'
+        values: '0+5x30'
+      - series: 'netwatch_flow_datagrams_total{result="rate_limited", job="netwatch", instance="i"}'
+        values: '0 0 0 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40 40'
+      - series: 'netwatch_flow_windows_total{result="failed", job="netwatch", instance="i"}'
+        values: '0x30'
+      # In another instance it is the database
+      - series: 'netwatch_flow_datagrams_total{result="rate_limited", job="netwatch", instance="j"}'
+        values: '0x30'
+      - series: 'netwatch_flow_windows_total{result="failed", job="netwatch", instance="j"}'
+        values: '0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NetwatchFlowsLost
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: NetwatchFlowsLost
+        exp_alerts:
+          - exp_labels: {severity: warning, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "Flow records lost"
+              description: "Datagrams beyond flows.max_datagrams_per_second, or minutes the database could not store, in the last 15 minutes"
+      - eval_time: 8m
+        alertname: NetwatchFlowsLost
+        exp_alerts:
+          - exp_labels: {severity: warning, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "Flow records lost"
+              description: "Datagrams beyond flows.max_datagrams_per_second, or minutes the database could not store, in the last 15 minutes"
+          - exp_labels: {severity: warning, job: netwatch, instance: j}
+            exp_annotations:
+              summary: "Flow records lost"
+              description: "Datagrams beyond flows.max_datagrams_per_second, or minutes the database could not store, in the last 15 minutes"

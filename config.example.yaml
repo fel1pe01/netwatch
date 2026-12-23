@@ -294,6 +294,40 @@ upstream:
   max_buffered: 1000000             # queue limit; beyond it the oldest items are dropped
   timeout_seconds: 10
 
+# NetFlow v5/v9 and IPFIX collector: who uses the network, by host and service, and rules that
+# find scans and unusual traffic (docs/OPERATIONS.md). Flow export has no authentication: only
+# the addresses in allowed_exporters are read, and the port must be reachable by them alone.
+flows:
+  enabled: false
+  listen: "127.0.0.1:2055"          # e.g. 192.0.2.5:2055, the interface that faces the exporters
+  allowed_exporters: []             # required when enabled: IPs/CIDRs of the routers
+  max_datagrams_per_second: 1000    # all exporters together; the rest is dropped
+  retention_days: 7                 # who talks to whom is personal data: keep it briefly
+  max_conversations: 1000           # stored per minute, the largest; the rest is added up
+  # Omit rules to use these four (GET /api/v1/flows/rules shows them); rules: [] turns them off.
+  # rules:
+  #   - id: "flow-host-scan"
+  #     type: "new_destinations"    # destinations not contacted in memory_hours, per minute
+  #     threshold: 100
+  #     memory_hours: 24
+  #   - id: "flow-port-scan"
+  #     type: "port_scan"           # ports of one destination per minute
+  #     threshold: 50
+  #   - id: "flow-connection-rate"
+  #     type: "connection_rate"     # flows per minute, and factor times the usual rate
+  #     threshold: 600
+  #     factor: 5
+  #   - id: "flow-volume"
+  #     type: "volume"              # bytes per minute, and factor times the usual rate
+  #     threshold: 500000000
+  #     factor: 5
+  #     severity: "warning"         # info | warning (default) | critical
+  #     resolve_after_seconds: 600  # the incident is resolved after this long without repeating
+  #     sources: []                 # only these IPs/CIDRs; empty = every source
+  #     ignore_sources: ["192.0.2.50"]       # known noise: a backup server, a vulnerability scanner
+  #     ignore_destinations: []
+  #     ignore_ports: [873]
+
 # Kafka configuration (optional)
 # kafka:
 #   enabled: false

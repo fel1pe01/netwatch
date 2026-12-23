@@ -224,6 +224,7 @@ tests/
 ├── discovery_persist_tests.rs    # Discovery persistence (writer actor, absence, pruning)
 ├── discovery_tests.rs            # Network discovery
 ├── drift_tests.rs                # Drift detection
+├── flow_tests.rs                 # NetFlow/IPFIX: collector, API, findings and incidents (also runs the binary)
 ├── http_integration_tests.rs     # HTTP API tests
 ├── incident_tests.rs             # Incident management
 ├── integration_test.rs           # Core workflow tests
@@ -482,23 +483,10 @@ let db_path = dir.path().join("test.sqlite");
 
 ### Fixtures
 
-```rust
-// tests/fixtures.rs
-pub fn create_test_device(pool: &SqlitePool) -> String {
-    let id = "test-device";
-    sqlx::query(
-        r#"INSERT INTO devices (id, hostname, ip, ...) VALUES (?, ?, ?, ...)"#
-    )
-    .bind(id)
-    .bind("test-host")
-    .bind("192.168.1.1")
-    // ...
-    .execute(pool)
-    .await
-    .unwrap();
-    id.to_string()
-}
-```
+| Folder | Content |
+|--------|---------|
+| `tests/fixtures/tls/` | Test PKI for the TLS and mTLS tests ([README](../tests/fixtures/tls/README.md)) |
+| `tests/fixtures/netflow/` | Datagrams of a real exporter in NetFlow v5, v9 and IPFIX, and the values nfdump reads in them ([README](../tests/fixtures/netflow/README.md)) |
 
 ### Mock Time
 

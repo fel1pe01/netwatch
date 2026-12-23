@@ -27,6 +27,10 @@ pub mod drift;
 pub mod event_recorder;
 #[path = "events.rs"]
 pub mod events;
+#[path = "flow_rules.rs"]
+pub mod flow_rules;
+#[path = "flows.rs"]
+pub mod flows;
 #[path = "incident_report.rs"]
 pub mod incident_report;
 #[path = "incidents.rs"]
@@ -44,6 +48,8 @@ pub mod monitoring;
 pub mod monitoring_jobs;
 #[path = "multisite.rs"]
 pub mod multisite;
+#[path = "netflow.rs"]
+pub mod netflow;
 #[path = "notifications.rs"]
 pub mod notifications;
 #[path = "observability.rs"]

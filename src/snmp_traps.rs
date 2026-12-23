@@ -157,7 +157,7 @@ impl SnmpTrapsConfig {
 }
 
 /// An IPv4 address received as `::ffff:a.b.c.d` is the IPv4 address.
-fn canonical(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
@@ -185,14 +185,14 @@ impl Sources {
 }
 
 /// Token bucket shared by every source; capacity = one second of notifications.
-struct Bucket {
+pub(crate) struct Bucket {
     per_second: f64,
     tokens: f64,
     last: Instant,
 }
 
 impl Bucket {
-    fn new(per_second: u32) -> Self {
+    pub(crate) fn new(per_second: u32) -> Self {
         let per_second = f64::from(per_second.max(1));
         Self {
             per_second,
@@ -201,7 +201,7 @@ impl Bucket {
         }
     }
 
-    fn take(&mut self) -> bool {
+    pub(crate) fn take(&mut self) -> bool {
         let now = Instant::now();
         let refill = now.duration_since(self.last).as_secs_f64() * self.per_second;
         self.tokens = (self.tokens + refill).min(self.per_second);

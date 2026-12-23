@@ -680,6 +680,82 @@ Each item: `target_id`, `device_name`, `if_index`, `if_name`, `if_descr`, `speed
 
 ---
 
+### Flow records: who uses the network
+
+Since 2026-12-23. What the NetFlow v5/v9 and IPFIX collector stored (`flows` in the configuration, off by default; [setup](OPERATIONS.md#flow-records-netflow-and-ipfix)). **Operator role**: who talks to whom is personal data; a `viewer` gets `403`. No payload is ever received or stored.
+
+#### GET /api/v1/flows/top
+
+Hosts, conversations, services, protocols, exporters or interfaces with the most traffic, the largest first.
+
+| Query | Default | Values |
+|-------|---------|--------|
+| `window` | `1h` | `15m`, `1h`, `6h`, `24h`, `7d` (as far back as `flows.retention_days`), in whole 5-minute buckets |
+| `group` | `src` | `src`, `dst`, `conversation` (addresses, protocol and service port), `service` (protocol and port), `protocol`, `exporter`, `input_interface`, `output_interface` |
+| `by` | `bytes` | `bytes`, `packets`, `flows` |
+| `exporter` | all | address of one exporter |
+| `address` | all | one address, as source or destination |
+| `protocol` | all | name (`tcp`, `udp`, `icmp`...) or number |
+| `port` | all | service port |
+| `limit` | `20` | 1-100 |
+
+`GET /api/v1/flows/top?group=conversation&limit=1`:
+
+```json
+{
+  "enabled": true, "window": "1h", "group": "conversation", "by": "bytes",
+  "total": { "bytes": 48322.0, "packets": 99.0, "flows": 52.0 },
+  "other": { "bytes": 0.0, "packets": 0.0, "flows": 0.0 },
+  "items": [
+    {
+      "src": "198.51.100.20", "dst": "192.0.2.10",
+      "protocol": "tcp", "port": 443, "service": "https",
+      "bytes": 43440.0, "packets": 36.0, "flows": 3.0,
+      "share_pct": 89.9, "avg_bps": 97.0,
+      "last_seen_at": "2026-12-23T13:35:00Z"
+    }
+  ]
+}
+```
+
+- Each item has the fields of its `group`. Exporters and interfaces also have `target_id` and `if_name` when the exporter's address is that of an `snmp.targets` entry. `last_seen_at` is the start of the last bucket with traffic.
+- `total` is everything that matches the filters. `other` is the part of it stored without addresses and ports because it did not fit in `flows.max_conversations`; it only appears in the groups `protocol` and `exporter`.
+- `port` is the port of the service, whichever side it is on: TCP flags tell when a connection did not go through; otherwise the lower port is taken as the service. `service` is the usual name of that port, not an inspection of the traffic.
+- Two exporters on the path of the same traffic both report it: filter by `exporter` to count it once. Counters of sampled exports are multiplied by the sampling rate the exporter announces, so they are estimates.
+- `enabled` tells whether the collector runs with the current configuration; stored traffic is served either way.
+
+#### GET /api/v1/flows/findings
+
+What the rules found, newest first. Query: `rule_id`, `source` (address), `active` (`true`: only what has not ended), `since` (RFC 3339), `limit` (1-500, default 50), `offset`.
+
+```json
+{
+  "items": [
+    {
+      "id": "1512ad0c-6ca7-41f9-a7d6-6a0657de3460",
+      "rule_id": "flow-port-scan", "type": "port_scan", "severity": "warning",
+      "source": "192.0.2.66", "target": "192.0.2.80",
+      "metric": "ports_per_minute", "value": 5.0, "threshold": 5.0, "usual": null,
+      "started_at": "2026-12-23T13:34:35.790Z",
+      "last_seen_at": "2026-12-23T13:35:35.787Z", "ended_at": null,
+      "evidence": [
+        { "exporter": "127.0.0.1", "src": "192.0.2.66", "dst": "192.0.2.80",
+          "protocol": "tcp", "port": 21, "flows": 3, "packets": 3, "bytes": 120 }
+      ]
+    }
+  ],
+  "total": 1, "limit": 50, "offset": 0
+}
+```
+
+`value` is the highest of any minute, `usual` the usual rate of the source when it started (only `connection_rate` and `volume`), and `evidence` up to 10 of the conversations behind it. Each finding opens an incident (`anomaly_detected` event with `finding_id` in its metadata) that is resolved when it ends. Events and incidents, which a `viewer` can read, say what was found but do not carry the conversations.
+
+#### GET /api/v1/flows/rules
+
+The detectors in force, with their defaults filled in: `{ enabled, total, items: [ { id, type, enabled, data_source, metric, threshold, factor, memory_hours, severity, resolve_after_seconds, sources, ignore_sources, ignore_destinations, ignore_ports } ] }` (`factor` and `memory_hours` only on the types that use them). They are changed in the configuration: [flows.rules](CONFIGURATION.md#flow-records-flows-since-2026-12-23).
+
+---
+
 ### Interface capacity trend
 
 #### GET /api/v1/capacity/interfaces

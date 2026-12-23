@@ -175,6 +175,20 @@ groups:
           summary: "Results lost before reaching the central"
           description: "The outbox of this agent is full (upstream.max_buffered): is the central reachable?"
 
+      # Flow records (only with flows.enabled): what is lost here is missing from the rankings
+      # and from what the scan detectors see
+      - alert: NetwatchFlowsLost
+        expr: |
+          sum without (result) (increase(netwatch_flow_datagrams_total{result=~"rate_limited|too_many_exporters"}[15m]))
+          + sum without (result) (increase(netwatch_flow_windows_total{result=~"failed|dropped"}[15m]))
+          > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Flow records lost"
+          description: "Datagrams beyond flows.max_datagrams_per_second, or minutes the database could not store, in the last 15 minutes"
+
       # Discovery changes - NOT IMPLEMENTED YET
       # - alert: NetwatchTopologyChanges
       #   expr: rate(netwatch_topology_changes_total[1h]) > 5

@@ -542,6 +542,18 @@ test_http_placeholder_endpoints() {
         fi
     done
 
+    # Flow records - IMPLEMENTED since 2026-12-23. Off by default: the answers say so and the
+    # rules that would run are listed
+    for ep in "/api/v1/flows/top" "/api/v1/flows/findings" "/api/v1/flows/rules"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e --arg ep "${ep}" '(.items | type == "array") and (if $ep == "/api/v1/flows/rules" then .enabled == false and .total == 4 elif $ep == "/api/v1/flows/top" then .enabled == false and .total.bytes == 0 else .total == 0 end)' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: nothing collected, default rules"
+        else
+            fail "HTTP ${ep}: unexpected answer: ${resp}"
+        fi
+    done
+
     # Topology endpoint - IMPLEMENTED ({ nodes, edges } from the persisted graph)
     local ep="/api/v1/topology"
     assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"

@@ -461,6 +461,7 @@ async fn main() -> Result<()> {
 
     config.upstream.validate().map_err(anyhow::Error::msg)?;
     config.collector.validate().map_err(anyhow::Error::msg)?;
+    config.flows.validate().map_err(anyhow::Error::msg)?;
     if config.collector.enabled && !config.auth.enabled {
         anyhow::bail!(
             "collector.enabled requires auth.enabled: agents are identified by their token"
@@ -612,6 +613,7 @@ async fn main() -> Result<()> {
         Duration::from_secs(config.scheduler.retention_prune_interval.unwrap_or(3600));
     let prune_storage = storage.clone();
     let collector = config.collector.clone();
+    let flows_retention_days = config.flows.retention_days;
     let job = netwatch::scheduler::Job {
         name: "retention_prune".to_string(),
         interval: prune_interval,
@@ -641,6 +643,16 @@ async fn main() -> Result<()> {
                 // Results and events of remote agents (collector.retention_days)
                 if let Err(e) = netwatch::multisite::prune(&storage.pool, keep_remote_since).await {
                     tracing::error!("Pruning of remote results failed: {}", e);
+                }
+                if let Err(e) = netwatch::flows::prune(
+                    &storage.pool,
+                    Utc::now(),
+                    flows_retention_days,
+                    events_retention_days,
+                )
+                .await
+                {
+                    tracing::error!("Pruning of flow records failed: {}", e);
                 }
                 Ok(())
             })
@@ -733,8 +745,8 @@ async fn main() -> Result<()> {
 
     // SNMP traps and informs (snmp.traps.enabled). Like a TLS certificate that does not load,
     // a listener that cannot bind stops the startup instead of running without it.
-    let traps_shutdown = CancellationToken::new();
-    let mut trap_handles = Vec::new();
+    let receivers_shutdown = CancellationToken::new();
+    let mut receiver_handles = Vec::new();
     if config.snmp.traps.enabled {
         let (link_tx, link_rx) = tokio::sync::mpsc::channel(64);
         let receiver = netwatch::snmp_traps::TrapReceiver::bind(
@@ -749,15 +761,31 @@ async fn main() -> Result<()> {
             "Receiving SNMP traps and informs on udp://{}",
             receiver.local_addr()
         );
-        trap_handles.push(tokio::spawn(receiver.run(traps_shutdown.clone())));
+        receiver_handles.push(tokio::spawn(receiver.run(receivers_shutdown.clone())));
         if let Some(poller) = snmp_poller {
-            trap_handles.push(netwatch::snmp_jobs::spawn_trap_directed_polls(
+            receiver_handles.push(netwatch::snmp_jobs::spawn_trap_directed_polls(
                 poller,
                 config.snmp.targets.clone(),
                 link_rx,
-                traps_shutdown.clone(),
+                receivers_shutdown.clone(),
             ));
         }
+    }
+
+    // NetFlow and IPFIX (flows.enabled)
+    if config.flows.enabled {
+        let collector = netwatch::flows::FlowCollector::bind(
+            &config.flows,
+            storage.pool.clone(),
+            event_bus.clone(),
+        )
+        .await
+        .context("Failed to start the flow collector (flows)")?;
+        tracing::info!(
+            "Receiving NetFlow and IPFIX on udp://{}",
+            collector.local_addr()?
+        );
+        receiver_handles.push(tokio::spawn(collector.run(receivers_shutdown.clone())));
     }
 
     // Register anomaly detection job
@@ -966,11 +994,18 @@ async fn main() -> Result<()> {
     // Stop producing new work first, then let the writer drain what is queued.
     scheduler_handle.abort();
     bot_shutdown.cancel();
-    traps_shutdown.cancel();
+    // The flow collector stores what it has of the current minute before it ends
+    receivers_shutdown.cancel();
     // What the central does not have yet stays in the outbox for the next start
     upstream_shutdown.cancel();
-    for handle in trap_handles.into_iter().chain(upstream_handle) {
-        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    let receivers = futures::future::join_all(receiver_handles.into_iter().chain(upstream_handle));
+    if tokio::time::timeout(RECEIVERS_STOP_TIMEOUT, receivers)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "Receivers did not stop in time; flow records of the last minute may be lost"
+        );
     }
     // Jobs already running get a moment to hand their results to the writer.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -998,6 +1033,9 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
+
+/// Upper bound, together, for the receivers (traps, flows) and the forwarder to a central.
+const RECEIVERS_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Upper bound for flushing queued writes at shutdown (Docker's default stop grace
 /// period is 10 s before SIGKILL).

@@ -21,6 +21,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `anomaly.rs` |
+| Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites) |
 | Network | `discovery/` (`/sys/class/net`, `/proc/net/route`), `topology.rs`, `topology_builder.rs`, `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
@@ -34,10 +35,12 @@ main()
   → Storage::connect → embedded migrations (migrations/, append-only)
   → CheckResultWriter task (the single SQLite writer) and event_recorder task
   → Scheduler with the jobs below; IncidentEngine task; Telegram bot task (if enabled)
+  → UDP receivers: SNMP traps (snmp.traps), flow records (flows); a port that is taken stops the start
   → Forwarder task (upstream.enabled): registers with the central, sends the outbox
   → Axum server (HTTPS with tls.enabled; a certificate that does not load stops the start)
-  → SIGINT/SIGTERM: stop the scheduler and the bot, give running jobs a moment,
-    drain the writer queue, exit 0
+  → SIGINT/SIGTERM: stop the scheduler, the bot and the receivers (the flow collector
+    stores what it has of the current minute), give running jobs a moment, drain the
+    writer queue, exit 0
 ```
 
 ### Scheduled Jobs
@@ -103,6 +106,21 @@ sequenceDiagram
     end
 ```
 
+Flow records do not go through the scheduler. The collector adds them up in memory and every
+minute hands the conversations to a second task, so that a slow database never keeps the
+socket waiting:
+
+```mermaid
+graph LR
+    EXP["routers, switches<br/>(NetFlow, IPFIX)"] -->|UDP| COL["FlowCollector<br/>allowlist, rate limit,<br/>decoder, sums by conversation"]
+    COL -->|"every minute"| DET["Detectors<br/>(flows.rules)"]
+    DET -->|"finding starts / ends"| BUS["EventBus"] --> ENGINE["IncidentEngine"]
+    DET --> FIND[("flow_findings")]
+    COL -->|"largest conversations + rest"| STATS[("flow_stats<br/>5-minute buckets")]
+    STATS --> API["GET /api/v1/flows/*<br/>(operator)"]
+    FIND --> API
+```
+
 - When the writer queue is full, producers wait (backpressure). The writer retries
   transient errors such as a locked database (`netwatch_storage_write_retries_total`);
   a write that fails for good (constraint violation, malformed row) is dropped and
@@ -116,9 +134,10 @@ sequenceDiagram
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes; 22 on 2026-12-23). A fresh database
+`build.rs` recompiles when the folder changes; 23 on 2026-12-23). A fresh database
 has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `check_results`,
-`deferred_alerts`, `devices`, `events`, `events_v2`, `incidents`, `interfaces`, `networks`,
+`deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
+`incidents`, `interfaces`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `services`, `silences`,
 `sites`, `snmp_device_history`, `snmp_devices`, `snmp_interface_history`, `snmp_interfaces`,
 `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
@@ -147,6 +166,10 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_slo_objectives` | gauge | `status` |
 | `netwatch_snmp_targets` / `netwatch_snmp_interfaces` | gauge | `state` / `oper_status` |
 | `netwatch_snmp_traps_total` | counter | `result` |
+| `netwatch_flow_datagrams_total`, `netwatch_flow_windows_total` | counter | `result` |
+| `netwatch_flow_records_total` / `netwatch_flow_skipped_total` | counter | `version` / `reason` |
+| `netwatch_flow_findings_total` | counter | `type` |
+| `netwatch_flow_findings_active` | gauge | — |
 | `netwatch_collector_agents` | gauge | `status` |
 | `netwatch_collector_items_total`, `netwatch_upstream_items_total` | counter | `kind`, `outcome` |
 | `netwatch_upstream_requests_total` | counter | `call`, `outcome` |
@@ -366,7 +389,8 @@ Requires restart: listen address, storage path, TLS certs.
 | 18 | ~~Anomaly detectors + baselines~~ **DONE** | Objective 7 |
 | 19 | ~~Root cause hypotheses~~ **DONE** | Objective 10 |
 | 20 | ~~Distributed agent protocol~~ **DONE** (HTTPS push with a local outbox) | Objective 9 |
-| 21 | Traffic analysis (NetFlow/sFlow) | Objective 6 |
+| 21 | ~~Traffic analysis (NetFlow/IPFIX)~~ **DONE** (collector in the binary, 2026-12-23) | Objective 6 |
+| 22 | On-demand PCAP capture | Objective 6 |
 
 ---
 
@@ -391,7 +415,7 @@ Requires restart: listen address, storage path, TLS certs.
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
 5. **SNMP** — v1/v2c traps and v2c informs are received since 2026-12-23 (`snmp.traps`), SNMPv3 notifications are not
-6. **Traffic** — no NetFlow/sFlow, PCAP or scan detectors (objective 6)
+6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; no PCAP capture (objective 6)
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — the restore of the whole Compose stack is only exercised by `scripts/compose_smoke.sh`, not in the CI
 9. **Telegram** — verified against a mock Bot API, not the real service

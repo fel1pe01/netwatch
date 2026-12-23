@@ -295,6 +295,7 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Lecturas (`GET /api/v1/*`): inventario, checks, eventos, incidentes, topología, SNMP, SLO, Telegram status, alertas recibidas | ✅ (sin MAC) | ✅ | ✅ |
 | Reconocer, resolver y cerrar incidentes; confirmar o rechazar la hipótesis de causa raíz (desde el 2026-12-23; el actor es el usuario del token) | ❌ 403 | ✅ | ✅ |
 | Crear y cancelar silencios | ❌ 403 | ✅ | ✅ |
+| Tráfico por host y servicio (`GET /api/v1/flows/*`, desde el 2026-12-23): quién habla con quién es un dato personal | ❌ 403 | ✅ | ✅ |
 | Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
 | `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
 

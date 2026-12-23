@@ -96,6 +96,8 @@ B=http://127.0.0.1:8080
 | Ver silencios activos / cancelar uno | `curl -H "$H" "$B/api/v1/silences?active=true"` · `curl -X DELETE -H "$H" $B/api/v1/silences/<ID>` |
 | Dispositivos SNMP / interfaces con tasas | `curl -H "$H" $B/api/v1/snmp/devices` · `curl -H "$H" "$B/api/v1/snmp/interfaces?target_id=core-sw-1"` · historial: `curl -H "$H" "$B/api/v1/snmp/interfaces/history?target_id=core-sw-1&if_index=2&limit=100"` |
 | Top interfaces por tráfico (p95, volumen...) | `curl -H "$H" "$B/api/v1/traffic/top?window=24h&by=p95_bps&direction=total&limit=10"` |
+| Quién usa la red, por host, conversación o servicio (NetFlow/IPFIX, rol operator) | `curl -H "$H" "$B/api/v1/flows/top?window=1h&group=src"` · `curl -H "$H" "$B/api/v1/flows/top?group=conversation&address=192.0.2.10"` · `curl -H "$H" "$B/api/v1/flows/top?group=service&by=flows"` |
+| Escaneos y tráfico inusual detectados / reglas activas (rol operator) | `curl -H "$H" "$B/api/v1/flows/findings?active=true"` · `curl -H "$H" $B/api/v1/flows/rules` |
 | Tendencia de capacidad por interfaz (días hasta el 80 %, con intervalo) | `curl -H "$H" "$B/api/v1/capacity/interfaces?window=30d&threshold=80"` |
 | Tendencia de CPU y memoria por dispositivo SNMP (80 % / 85 %) | `curl -H "$H" "$B/api/v1/capacity/devices?window=30d"` |
 | Traps e informs SNMP recibidos | `curl -H "$H" "$B/api/v1/snmp/traps?limit=20"` |

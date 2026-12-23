@@ -86,6 +86,11 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
   informs v1/v2c), `traffic.rs`,
   `capacity_interfaces.rs`, `capacity_planning.rs` y `anomaly.rs`.
+- **Tráfico (NetFlow/IPFIX):** `netflow.rs` decodifica v5, v9 e IPFIX. `flows.rs` es el colector UDP
+  (`flows.enabled`): suma por conversación, guarda cubos de 5 minutos en `flow_stats` y sirve
+  `/api/v1/flows/*`, solo para `operator`. `flow_rules.rs` tiene los detectores (escaneos, picos y
+  volumen), cuyos hallazgos (`flow_findings`) abren y resuelven incidentes. Los eventos y los
+  incidentes los lee un `viewer`: no deben llevar conversaciones.
 - **Multi-sitio:** `upstream.rs` es el lado del agente (`upstream.enabled`): cola `upstream_outbox`,
   que se escribe en la misma transacción que el resultado o el evento, y reenvío al central.
   `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y

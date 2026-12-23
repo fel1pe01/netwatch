@@ -11,7 +11,7 @@ This document maps the 16 strategic objectives to implementation phases, depende
 | P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology ✅; SNMP polling and inventory ✅; SNMP traps/informs v1/v2c, VLAN model and UCD-SNMP MIB since 2026-12-23; missing: SNMPv3 traps |
 | P3 | Operational Reliability | 11, 12, 15, 16 | ⚠️ **Almost complete** | Drift detection ✅; Silences/maintenance ✅ (subnet/tag selectors, weekly/monthly calendars in any time zone); Incident reports ✅; Disaster recovery ✅ SQLite verified end to end in CI, whole stack (Prometheus, Grafana, Alertmanager) with `backup_stack.sh`/`restore_stack.sh` and the `compose_smoke.sh` drill (2026-12-23) |
 | P4 | Intelligence & Capacity | 7, 10, 14 | ✅ **Complete** | Anomaly detection ✅, root cause ✅, capacity planning ✅ |
-| P5 | Scale & Advanced Analysis | 9, 6 | 🔄 In Progress | Multi-site agents and collector ✅ (2026-12-23); traffic analysis pending (only the SNMP-based ranking exists) |
+| P5 | Scale & Advanced Analysis | 9, 6 | 🔄 In Progress | Multi-site agents and collector ✅ (2026-12-23); traffic analysis: SNMP ranking, NetFlow/IPFIX collector and scan detectors ✅ (2026-12-23), PCAP capture pending |
 
 **Objective 8 (Engineering Quality) is transversal** — CI/CD, testing, security, documentation apply to every phase.
 
@@ -19,11 +19,11 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
-- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks (total duration by protocol) ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 16 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Per-phase HTTP latency (DNS/connect/TLS/TTFB) measured since 2026-12-23. Missing: device-detail and topology dashboards
+- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks (total duration by protocol) ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 17 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Per-phase HTTP latency (DNS/connect/TLS/TTFB) measured since 2026-12-23. Missing: device-detail and topology dashboards
 - **P2**: 🔄 In Progress — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅; traps/informs v1/v2c, VLAN model and UCD-SNMP MIB ✅ (2026-12-23). Pending: SNMPv3 traps/informs
 - **P3**: ⚠️ **Almost complete** — Drift detection ✅; Maintenance silences ✅ (API + engine + SLO exclusion; entity/type/subnet/tag selectors; weekly, monthly and n-th weekday calendars in IANA time zones); Incident reports ✅ (`netwatch incident report`, with the topology change timeline); Disaster recovery ✅ (SQLite backup/restore verified against the API in CI; since 2026-12-23 stack backup/restore scripts — Prometheus snapshot, Grafana, Alertmanager silences — with a documented drill, RPO/RTO measured)
 - **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
-- **P5**: 🔄 In Progress — Multi-site monitoring (objective 9) ✅ since 2026-12-23: agents with a local outbox, collector with per-agent tokens, comparison of sites. NetFlow/PCAP/scan detection (objective 6) not started
+- **P5**: 🔄 In Progress — Multi-site monitoring (objective 9) ✅ since 2026-12-23: agents with a local outbox, collector with per-agent tokens, comparison of sites. Traffic analysis (objective 6): NetFlow v5/v9 and IPFIX collector, top talkers by host and service, and deterministic scan/spike detectors since 2026-12-23. Pending: PCAP capture
 
 ---
 
@@ -209,9 +209,9 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 **Priority:** Medium-High
 **Phase:** P5
-**Dependencies:** Objective 5 (SNMP interface counters), optional NetFlow/sFlow collector
+**Dependencies:** Objective 5 (SNMP interface counters); routers or hosts that export NetFlow/IPFIX
 
-> **Status 2026-12-18:** only the SNMP-based ranking exists. NetFlow/sFlow/IPFIX ingestion, protocol breakdown, scan detectors and PCAP capture are **not implemented** and need an external collector or privileges that were out of scope.
+> **Status 2026-12-23:** SNMP-based ranking, NetFlow v5/v9 and IPFIX collector, breakdown by host, service, protocol and interface, and deterministic detectors are implemented. PCAP capture is not. sFlow is out of scope: it samples packets instead of counting flows, so scans go unnoticed.
 
 ### Required Features
 - Top talkers by interface/device (bytes, packets, flows)
@@ -226,14 +226,15 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] SNMP-based interface ranking works without external collectors (`GET /api/v1/traffic/top`: avg / peak / p95 / volume per interface; `tests/traffic_tests.rs`)
-- [ ] NetFlow ingestion (if enabled) populates protocol/service stats
+- [x] NetFlow ingestion (if enabled) populates protocol/service stats (`flows`, `GET /api/v1/flows/top`; `src/netflow.rs` against datagrams of a real exporter, `tests/flow_tests.rs::what_an_exporter_sends_is_ranked_by_the_api`)
 - [ ] PCAP capture requires explicit CLI/API call with TTL/size limits
-- [ ] Scan detector: evidence = flow records, threshold = new destinations/min
-- [ ] All detectors have: rule ID, data source, threshold, false-positive tunable
-- [ ] Detector can be disabled without code change
+- [x] Scan detector: evidence = flow records, threshold = new destinations/min (rule type `new_destinations`; also `port_scan`, `connection_rate` and `volume`; a finding opens an incident and its end resolves it: `a_scan_opens_an_incident_that_ends_with_it`)
+- [x] All detectors have: rule ID, data source, threshold, false-positive tunable (`GET /api/v1/flows/rules`; `ignore_sources`, `ignore_destinations`, `ignore_ports`, `factor`)
+- [x] Detector can be disabled without code change (`enabled: false` in the rule, `rules: []` for all)
 
 ### Risks
-- NetFlow/sFlow requires separate collector (nfdump, goflow2); integrate via API not reimplement
+- [x] The original plan was an external collector (nfdump, goflow2) read through its API. Decided on 2026-12-23: a small decoder in the binary instead. It needs no other service to deploy, back up and secure, the formats are public standards, and what it reads was compared with nfdump
+- Flow export has no authentication and records are personal data: allowlist of exporters, operator-only API, short retention (`docs/OPERATIONS.md`)
 - PCAP needs CAP_NET_ADMIN; document privilege requirements
 
 ---

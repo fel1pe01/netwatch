@@ -2143,6 +2143,155 @@ pub async fn snmp_device_history_handler(
     }
 }
 
+// ---- Flow records (Objective 6) --------------------------------------------
+
+#[derive(Deserialize)]
+pub struct FlowTopParams {
+    window: Option<String>,
+    group: Option<String>,
+    by: Option<String>,
+    exporter: Option<String>,
+    address: Option<String>,
+    protocol: Option<String>,
+    port: Option<u16>,
+    limit: Option<i64>,
+}
+
+/// An optional IP address parameter.
+fn ip_param(name: &str, value: Option<&str>) -> Result<Option<std::net::IpAddr>, ApiError> {
+    value
+        .map(|v| {
+            v.parse().map_err(|_| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{name} must be an IP address"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// GET /api/v1/flows/top - who and what the traffic belongs to (Operator: who talks to
+/// whom is personal data)
+pub async fn flows_top_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<FlowTopParams>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::flows::{GroupBy, TrafficFilter, Unit};
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let bad = |message: &str| api_error(StatusCode::BAD_REQUEST, message);
+    let window_name = params.window.as_deref().unwrap_or("1h");
+    let window = match window_name {
+        "15m" => Some(chrono::Duration::minutes(15)),
+        "1h" | "6h" | "24h" | "7d" => parse_window(window_name),
+        _ => None,
+    }
+    .ok_or_else(|| bad("window must be one of: 15m, 1h, 6h, 24h, 7d"))?;
+    let group_name = params.group.as_deref().unwrap_or("src");
+    let group = GroupBy::parse(group_name)
+        .ok_or_else(|| bad(&format!("group must be one of: {}", GroupBy::NAMES)))?;
+    let by = params.by.as_deref().unwrap_or("bytes");
+    let unit = Unit::parse(by).ok_or_else(|| bad("by must be one of: bytes, packets, flows"))?;
+    let protocol = params
+        .protocol
+        .as_deref()
+        .map(|p| {
+            crate::flows::parse_protocol(p)
+                .ok_or_else(|| bad("protocol must be a name (tcp, udp, icmp...) or a number"))
+        })
+        .transpose()?;
+    let limit = params.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(bad("limit must be between 1 and 100"));
+    }
+    let filter = TrafficFilter {
+        exporter: ip_param("exporter", params.exporter.as_deref())?,
+        address: ip_param("address", params.address.as_deref())?,
+        protocol,
+        port: params.port,
+    };
+    let top = crate::flows::top(
+        &state.storage.pool,
+        Utc::now(),
+        window,
+        group,
+        unit,
+        &filter,
+        &crate::flows::snmp_names(&state.config.snmp),
+        limit,
+    )
+    .await
+    .map_err(|e| storage_failure("Failed to rank the traffic", e))?;
+    Ok(Json(json!({
+        "enabled": state.config.flows.enabled,
+        "window": window_name,
+        "group": group_name,
+        "by": by,
+        "total": top.total,
+        "other": top.other,
+        "items": top.items,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FlowFindingParams {
+    rule_id: Option<String>,
+    source: Option<String>,
+    active: Option<bool>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// GET /api/v1/flows/findings - what the traffic rules found (Operator)
+pub async fn flow_findings_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<FlowFindingParams>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let limit = params.limit.unwrap_or(50);
+    let offset = params.offset.unwrap_or(0);
+    if !(1..=500).contains(&limit) || offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500 and offset must not be negative",
+        ));
+    }
+    let filter = crate::flows::FindingFilter {
+        rule_id: params.rule_id,
+        // Stored in canonical form (IPv6 has several spellings)
+        source: ip_param("source", params.source.as_deref())?.map(|ip| ip.to_string()),
+        active: params.active,
+        since: params.since,
+    };
+    let (items, total) = crate::flows::list_findings(&state.storage.pool, &filter, limit, offset)
+        .await
+        .map_err(|e| storage_failure("Failed to list the traffic findings", e))?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+/// GET /api/v1/flows/rules - the detectors with their data source, threshold and tuning
+/// (Operator)
+pub async fn flow_rules_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let items = crate::flows::describe_rules(&state.config.flows);
+    Ok(Json(json!({
+        "enabled": state.config.flows.enabled,
+        "total": items.len(),
+        "items": items,
+    })))
+}
+
 // ---- Multi-site (Objective 9) ---------------------------------------------
 
 /// What agents send is taken only while `collector.enabled`, and only with a token of
@@ -2560,6 +2709,9 @@ pub fn router(app_state: AppState) -> Router {
         )
         .route("/api/v1/slo", get(slo_handler))
         .route("/api/v1/traffic/top", get(traffic_top_handler))
+        .route("/api/v1/flows/top", get(flows_top_handler))
+        .route("/api/v1/flows/findings", get(flow_findings_handler))
+        .route("/api/v1/flows/rules", get(flow_rules_handler))
         .route(
             "/api/v1/capacity/interfaces",
             get(capacity_interfaces_handler),

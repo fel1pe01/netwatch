@@ -649,6 +649,53 @@ upstream:                     # on each agent
 
 The agent's token comes only from the environment or `.env`: `NETWATCH_UPSTREAM_TOKEN`. An agent without it, or with a certificate that does not load, does not start.
 
+### Flow records (`flows`, since 2026-12-23)
+
+Optional section: NetFlow v5/v9 and IPFIX over UDP. Setup, limits and privacy: [OPERATIONS.md](OPERATIONS.md#flow-records-netflow-and-ipfix).
+
+```yaml
+flows:
+  enabled: false
+  listen: "127.0.0.1:2055"
+  allowed_exporters: []       # required when enabled, e.g. ["192.0.2.1", "198.51.100.0/28"]
+  max_datagrams_per_second: 1000
+  retention_days: 7
+  max_conversations: 1000
+  # rules: omitted = the four rules below
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `false` | Start the collector. If `listen` cannot be bound, netwatch does not start |
+| `listen` | `127.0.0.1:2055` | `ip:port` (UDP). Exporters need a reachable address; in Docker publish it as `2055:2055/udp` |
+| `allowed_exporters` | `[]` | IPs or CIDRs (IPv4/IPv6) listened to; required when enabled. The address is that of the UDP datagram, so an exporter behind NAT counts with the address of the NAT |
+| `max_datagrams_per_second` | `1000` | 1-100000, all exporters together (token bucket, burst of one second); the excess is dropped and counted |
+| `retention_days` | `7` | 1-90. Traffic older than this is deleted by the `retention_prune` job. Findings are kept `scheduler.events_retention_days`, like the events they cause |
+| `max_conversations` | `1000` | 10-20000. Conversations stored per minute, the largest ones; the rest is added up by exporter and protocol |
+| `rules` | the four below | At most 32. `rules: []` turns detection off; `enabled: false` turns off one rule |
+
+Rules count one thing per source address and minute:
+
+| `type` | Finds | Counts | Default rule |
+|--------|-------|--------|--------------|
+| `new_destinations` | host scans | destinations the source had not contacted in `memory_hours` | `flow-host-scan`, `threshold: 100`, `memory_hours: 24` |
+| `port_scan` | port scans | ports of one destination | `flow-port-scan`, `threshold: 50` |
+| `connection_rate` | connection spikes | flows, compared with `threshold` **and** with `factor` times the usual rate | `flow-connection-rate`, `threshold: 600`, `factor: 5` |
+| `volume` | unusual uploads | bytes sent, compared in the same way | `flow-volume`, `threshold: 500000000`, `factor: 5` |
+
+| Rule field | Default | Description |
+|------------|---------|-------------|
+| `id`, `type`, `threshold` | - | Required. `id`: 1-64 characters out of `A-Z a-z 0-9 . _ -`, unique. `threshold`: at least 1, per minute |
+| `enabled` | `true` | |
+| `factor` | `5` | 1-1000. The usual rate of a source is its average over the last hour |
+| `memory_hours` | `24` | 1-720. How long a destination stays known; what was contacted before a restart is read from the stored traffic |
+| `severity` | `warning` | `info`, `warning` or `critical`: that of the event and of the incident |
+| `resolve_after_seconds` | `600` | 1-86400. The finding ends, and its incident is resolved, after this long without repeating |
+| `sources` | `[]` | IPs or CIDRs to watch; empty: every source |
+| `ignore_sources`, `ignore_destinations`, `ignore_ports` | `[]` | False positives you know: backup servers, vulnerability scanners, monitoring |
+
+Unknown fields in a rule stop the start: a misspelled option would otherwise be ignored without a word. Rules that compare with the past (`new_destinations`, `connection_rate`, `volume`) wait until they have 10 minutes of it.
+
 ### Authentication Configuration
 
 ```yaml

@@ -29,6 +29,7 @@ pub fn init_operational_metrics() {
     crate::notifications::NOTIFICATION_RETRIES_TOTAL.with_label_values(&["telegram"]);
     crate::multisite::init_metrics();
     crate::upstream::init_metrics();
+    crate::flows::init_metrics();
 }
 
 pub struct AppMetrics {
