@@ -224,7 +224,7 @@ Services:
 | Telegram notifications | ✅ Implemented | Rate limited, retries, HTML |
 | Alertmanager webhook | ✅ Implemented | Receives Alertmanager payloads |
 | API authentication | ❌ Not implemented | No auth/TLS on API |
-| Config hot-reload | ❌ Not implemented | Requires restart |
+| Config reload | ✅ Implemented | `SIGHUP`: log level, tokens, rate limit, TLS certificate |
 | Kafka integration | ⚠️ Placeholder | Config only, no producer/consumer |
 
 ## Testing

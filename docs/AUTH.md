@@ -7,8 +7,9 @@ ningún token, todas esas rutas responden `401`.
 > **Netwatch no tiene ningún endpoint que emita tokens.** Un token es un
 > secreto aleatorio que se guarda en el `.env` y se registra en `auth.tokens`
 > de la configuración. Netwatch solo lo compara con la cabecera de cada
-> petición. Los tokens se leen al arrancar: cualquier alta, baja o cambio
-> requiere reiniciar el servidor (no hay hot-reload).
+> petición. Los tokens se leen al arrancar y con `SIGHUP`: un alta, una baja o
+> un cambio vale desde entonces, sin reiniciar (en Docker hay que recrear el
+> contenedor).
 
 Para entrar en la interfaz web con un token propio, sigue
 [Crear un token y usarlo en la web](#crear-un-token-y-usarlo-en-la-web). Para
@@ -33,7 +34,7 @@ configuración resultante con `docker compose config`).
   .env:   /ruta/netwatch/.env
   config: /ruta/netwatch/config.yaml (auth.tokens → "${NETWATCH_WEB_TOKEN}")
   Valor:  nw_…
-  Reinicia Netwatch para que lo acepte; después: verify web
+  Vale desde que Netwatch lo lea (pkill -HUP -x netwatch, o reinícialo); después: verify web
 ```
 
 - El nombre `web` da la variable `NETWATCH_WEB_TOKEN`, la misma que usa
@@ -50,10 +51,15 @@ configuración resultante con `docker compose config`).
 - Si ya existe, `create` se niega: usa `rotate web` para cambiar el valor o
   `revoke web --yes` para borrarlo.
 
-### 2. Arrancar (o reiniciar) Netwatch
+### 2. Arrancar Netwatch, o hacer que lea el token
 
-Netwatch lee los tokens **al arrancar**: si ya estaba en marcha, páralo y
-vuelve a arrancarlo. Elige una forma:
+Si ya estaba en marcha con ese `config.yaml`, basta con que lo lea otra vez:
+
+```bash
+pkill -HUP -x netwatch
+```
+
+Si no, elige una forma de arrancarlo:
 
 | Forma | Comando | Abre |
 |-------|---------|------|
@@ -96,8 +102,8 @@ docker compose --profile core up -d netwatch   # recrea el contenedor si cambió
 ✓ NETWATCH_WEB_TOKEN: aceptado por http://127.0.0.1:8080. Rol: operator o administrator (lectura y escritura)
 ```
 
-Si responde `401`, Netwatch no se ha reiniciado desde que creaste el token (o,
-en Docker, falta alguno de los dos pasos de arriba).
+Si responde `401`, Netwatch no ha leído la configuración desde que creaste el
+token (o, en Docker, falta alguno de los dos pasos de arriba).
 
 ### 4. Copiar el valor
 
@@ -131,12 +137,13 @@ Con el mismo valor puedes llamar a la API:
 ### Cambiarlo o quitarlo
 
 ```bash
-./scripts/api_token.py rotate web        # nuevo valor; el anterior vale hasta reiniciar
+./scripts/api_token.py rotate web        # nuevo valor
 ./scripts/api_token.py revoke web --yes  # lo borra de .env y config.yaml
+pkill -HUP -x netwatch                   # hasta aquí vale lo anterior
 ```
 
-Después reinicia Netwatch (en Docker, `docker compose --profile core up -d
-netwatch`) y, tras rotar, vuelve a pegar el valor nuevo en la web.
+En Docker, en lugar del último comando, `docker compose --profile core up -d
+netwatch`. Tras rotar, vuelve a pegar el valor nuevo en la web.
 
 ## Forma rápida: `scripts/api_token.py`
 
@@ -146,7 +153,7 @@ de la raíz del repositorio (`--config` y `--env-file` para otros):
 
 ```bash
 ./scripts/api_token.py create admin --role administrator   # genera, guarda en .env y registra
-./target/release/netwatch --config config.yaml              # (re)inicia desde la raíz
+./target/release/netwatch --config config.yaml              # arranca desde la raíz
 ./scripts/api_token.py verify admin                         # ¿lo acepta? ¿qué rol tiene?
 ```
 
@@ -166,8 +173,9 @@ Detalles:
 - Lee el `.env` como datos (nunca lo ejecuta) y conserva el resto de líneas.
 - Rechaza nombres, usuarios o roles no válidos y no sobrescribe un token
   existente (para eso están `rotate` y `revoke`).
-- Después de `create`, `rotate` o `revoke` hay que reiniciar Netwatch. Hasta
-  entonces sigue valiendo lo anterior, y `verify` lo indica.
+- `create`, `rotate` y `revoke` valen desde que Netwatch los lee: `pkill -HUP -x
+  netwatch`, o un reinicio. Hasta entonces sigue valiendo lo anterior, y
+  `verify` lo indica.
 
 ## Paso a paso (manual)
 
@@ -201,7 +209,10 @@ en sus directorios superiores. Arrancando desde la raíz del repositorio no
 hay que hacer nada más. Las variables que ya existen en el entorno del proceso
 tienen prioridad sobre las del archivo. En systemd o Docker, donde no suele
 haber `.env` en el directorio de trabajo, usa `EnvironmentFile=` o
-`environment:` en Compose (ver abajo).
+`environment:` en Compose (ver abajo). Esas variables no cambian mientras
+Netwatch está en marcha, así que rotar su valor exige reiniciar; para rotar con
+`SIGHUP` en systemd, deja un `.env` en `WorkingDirectory=`
+([ejemplo](OPERATIONS.md#changing-the-configuration-without-a-restart)).
 
 ### 3. Registrarlo en `auth.tokens`
 
@@ -239,11 +250,15 @@ Reglas (si no se cumplen, el servidor no arranca):
 - `username` es el nombre que aparece como actor en los logs y en las
   transiciones de incidentes y silencios.
 
-### 4. Reiniciar Netwatch
+### 4. Hacer que Netwatch lo lea
 
 ```bash
-./target/release/netwatch --config config.yaml   # desde la raíz del repo
+pkill -HUP -x netwatch                           # si ya está en marcha
+./target/release/netwatch --config config.yaml   # si no, desde la raíz del repo
 ```
+
+El log lo confirma (`Configuration read again, in force: auth`). Si algo del
+fichero no es válido, no cambia nada y el log dice por qué.
 
 ### 5. Comprobarlo
 
@@ -320,10 +335,10 @@ Comprobado en `src/api.rs` (2026-12-23):
 ## Rotar y revocar
 
 1. Genera un token nuevo, añádelo como otra entrada de `auth.tokens` (otra
-   variable) y reinicia.
+   variable) y envía `SIGHUP`: `pkill -HUP -x netwatch`.
 2. Cambia los clientes al token nuevo.
-3. Elimina la entrada antigua y su variable, y reinicia. Desde ese momento el
-   token antiguo recibe `401`.
+3. Elimina la entrada antigua y su variable, y envía `SIGHUP` otra vez. Desde
+   ese momento el token antiguo recibe `401`.
 
 Usa un token por cliente o persona para poder revocar uno sin afectar a los
 demás.
@@ -337,7 +352,7 @@ demás.
 | No arranca: `Required environment variable '…' not set` | La variable no está ni en el entorno ni en el `.env` que encuentra Netwatch (el del directorio de trabajo o uno superior). `./scripts/api_token.py list` lo marca como `FALTA` |
 | No arranca: `auth.tokens contains an empty token` | Un `"${VAR}"` de `auth.tokens` tiene la variable definida pero vacía (por ejemplo `NETWATCH_WEB_TOKEN=` en `.env`, o Compose pasando `${X:-}`). Un token vacío nunca autentica; dale valor (`./scripts/api_token.py rotate NOMBRE`) o quita la entrada |
 | No arranca al leer `auth` | Falta `permissions` o `role` no está en minúsculas |
-| El token cambió en `.env` pero sigue valiendo el viejo | Hay que reiniciar Netwatch. Si lo sigue rechazando, una variable del entorno del shell con el mismo nombre tiene prioridad sobre el `.env` |
+| El token cambió en `.env` pero sigue valiendo el viejo | Netwatch no lo ha leído: `pkill -HUP -x netwatch`. Si después lo sigue rechazando, mira en el log si la configuración tiene un error, y si en el entorno con el que arrancó hay una variable con el mismo nombre: tiene prioridad sobre el `.env` |
 | No arranca por una variable que solo aparece en un comentario | `${VAR}` se expande en todo el texto del YAML, **comentarios incluidos**: borra el comentario o usa `${VAR:-}` en él |
 
 ## Seguridad

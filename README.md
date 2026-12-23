@@ -21,8 +21,8 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 ## Interfaz web
 
 Abre `http://127.0.0.1:8080/` e introduce el token de la API. Para crearlo:
-`./scripts/api_token.py create web --role operator`, reinicia Netwatch y pega el
-valor (`grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`); paso a paso, también
+`./scripts/api_token.py create web --role operator`, arranca Netwatch (si ya estaba
+en marcha, `pkill -HUP -x netwatch`) y pega el valor (`grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`); paso a paso, también
 con Docker, en [docs/AUTH.md](docs/AUTH.md#crear-un-token-y-usarlo-en-la-web). El panel muestra
 topología, inventario, checks, incidentes, tráfico, flujos y capacidad; permite ejecutar
 las operaciones disponibles, capturar paquetes y descargarlos, enviar mensajes personalizados y alertas de
@@ -106,7 +106,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | `/api/v1/vlans`: VLAN 802.1Q de los dispositivos SNMP (Q-BRIDGE-MIB: nombre, puertos, PVID) y del host (por netlink, sin privilegios) | ✅ |
 | SNMP v1/v2c/v3: sistema, CPU/memoria (HOST-RESOURCES-MIB o UCD-SNMP-MIB), interfaces, tasas, utilización, histórico de tráfico, VLAN, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); traps v1/v2c/v3 e informs v2c/v3 (`snmp.traps`, `/api/v1/snmp/traps`, sondeo inmediato tras linkDown/linkUp; los v3, autenticados y cifrados, probados con `snmptrap` y `snmpinform` de net-snmp) | ✅ |
 | TLS en la API | ✅ HTTPS con rustls en el mismo puerto (`tls.enabled`), TLS 1.2/1.3, mTLS opcional; si el certificado no carga, no arranca (sin vuelta a HTTP) |
-| Recarga de config en caliente | ❌ |
+| Cambios de configuración sin reiniciar (`SIGHUP`): tokens, nivel de log, límite de peticiones y certificado TLS; lo demás necesita un reinicio, y el log dice qué falta. Con un error en el fichero no cambia nada ([docs/OPERATIONS.md](docs/OPERATIONS.md#changing-the-configuration-without-a-restart)) | ✅ |
 | Stack Docker/Compose (límites de CPU/memoria, persistencia tras parar/arrancar, `down -v` limpio; validado con `./scripts/compose_smoke.sh` sobre una copia aislada el 2026-12-22) | ✅ |
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.

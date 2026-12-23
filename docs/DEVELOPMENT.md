@@ -132,7 +132,7 @@ cargo audit
 cargo deny check advisories bans licenses sources
 ```
 
-Both commands pass. One advisory (RUSTSEC-2023-0071) is documented as an exception — see [CHANGES_MADE.md](docs/CHANGES_MADE.md) for justification.
+Both commands pass. One advisory (RUSTSEC-2023-0071) is documented as an exception — see [CHANGES_MADE.md](CHANGES_MADE.md) for justification.
 
 ## E2E Smoke Test
 

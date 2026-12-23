@@ -3,7 +3,7 @@
 
 Cada token es un secreto aleatorio guardado en el .env (VAR=valor) y
 registrado en auth.tokens de la configuración como "${VAR}", de modo que el
-valor nunca se escribe en el YAML. Netwatch carga el .env al arrancar.
+valor nunca se escribe en el YAML. Netwatch lee el .env al arrancar y con SIGHUP.
 
 Subcomandos:
   create NOMBRE [--role R]  Genera el token, lo guarda en .env y lo registra
@@ -15,7 +15,8 @@ Subcomandos:
 
 NOMBRE es un identificador corto (p. ej. "grafana"); la variable será
 NETWATCH_GRAFANA_TOKEN. También se acepta directamente el nombre de la variable.
-Cualquier cambio necesita reiniciar Netwatch. Solo usa la biblioteca estándar.
+Un cambio vale desde que Netwatch lo lee: pkill -HUP -x netwatch, o un reinicio.
+Solo usa la biblioteca estándar.
 """
 
 from __future__ import annotations
@@ -47,6 +48,8 @@ USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 AGENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ENTRY_RE = re.compile(r'^    "(?P<key>[^"]*)":\s*$')
 TOP_LEVEL_RE = re.compile(r"^\S")
+# Cómo hacer que un Netwatch en marcha lea los cambios
+APPLY = "pkill -HUP -x netwatch, o reinícialo"
 
 
 class Fail(Exception):
@@ -305,7 +308,7 @@ def cmd_create(args) -> int:
         print(f"  Valor:  {mask(token)} (consúltalo en {args.env_file})")
     else:
         print(f"  Valor:  {token}")
-    print("  Reinicia Netwatch para que lo acepte; después: verify", args.name)
+    print(f"  Vale desde que Netwatch lo lea ({APPLY}); después: verify", args.name)
     if args.role == "agent":
         print(f'  En el agente: upstream.agent_id: "{username}" y ese valor en'
               " NETWATCH_UPSTREAM_TOKEN (su .env)")
@@ -345,7 +348,7 @@ def cmd_rotate(args) -> int:
         print(f"• {note}")
     print(f"✓ Nuevo valor para {var} en {args.env_file}")
     print(f"  Valor:  {mask(token) if args.quiet else token}")
-    print("  El valor anterior sigue siendo válido hasta que reinicies Netwatch.")
+    print(f"  El anterior sigue valiendo hasta que Netwatch lea el nuevo ({APPLY}).")
     return 0
 
 
@@ -370,7 +373,7 @@ def cmd_revoke(args) -> int:
         env.save()
     print(f"✓ {var} revocado (config: {'sí' if removed_config else 'no estaba'}, "
           f".env: {'sí' if removed_env else 'no estaba'}).")
-    print("  Sigue siendo válido hasta que reinicies Netwatch.")
+    print(f"  Sigue valiendo hasta que Netwatch lea el cambio ({APPLY}).")
     return 0
 
 
@@ -397,7 +400,7 @@ def cmd_verify(args) -> int:
     except urllib.error.URLError as error:
         raise Fail(f"no se pudo conectar con {base}: {error.reason}") from None
     if read == 401:
-        print(f"✗ {var}: 401. Netwatch no conoce este token: ¿reiniciaste tras crearlo o rotarlo?")
+        print(f"✗ {var}: 401. Netwatch no conoce este token: ¿lo ha leído? ({APPLY})")
         return 1
     if read == 403:
         # Solo el rol agent tiene prohibido leer. Sin efectos: el id no es el del token.

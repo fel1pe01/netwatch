@@ -58,6 +58,8 @@ pub mod notifications;
 pub mod observability;
 #[path = "rate_limit.rs"]
 pub mod rate_limit;
+#[path = "reload.rs"]
+pub mod reload;
 #[path = "root_cause.rs"]
 pub mod root_cause;
 #[path = "scheduler.rs"]

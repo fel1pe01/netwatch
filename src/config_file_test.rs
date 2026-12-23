@@ -1,4 +1,4 @@
-use crate::config::{expand_env_vars, Config};
+use crate::config::{expand_env_vars, Config, Variables};
 use std::fs;
 use tempfile::tempdir;
 
@@ -160,7 +160,7 @@ agent:
 fn test_expand_env_vars_simple() {
     std::env::set_var("TEST_VAR", "test_value");
     let input = "value: ${TEST_VAR}";
-    let result = expand_env_vars(input).unwrap();
+    let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "value: test_value");
     std::env::remove_var("TEST_VAR");
 }
@@ -168,14 +168,14 @@ fn test_expand_env_vars_simple() {
 #[test]
 fn test_expand_env_vars_with_default() {
     let input = "value: ${MISSING_VAR:-default_value}";
-    let result = expand_env_vars(input).unwrap();
+    let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "value: default_value");
 }
 
 #[test]
 fn test_expand_env_vars_missing_required() {
     let input = "value: ${MISSING_REQUIRED_VAR}";
-    let result = expand_env_vars(input);
+    let result = expand_env_vars(input, &Variables::now());
     assert!(result.is_err());
     assert!(result
         .unwrap_err()
@@ -188,7 +188,7 @@ fn test_expand_env_vars_multiple() {
     std::env::set_var("VAR1", "value1");
     std::env::set_var("VAR2", "value2");
     let input = "v1: ${VAR1}, v2: ${VAR2}";
-    let result = expand_env_vars(input).unwrap();
+    let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "v1: value1, v2: value2");
     std::env::remove_var("VAR1");
     std::env::remove_var("VAR2");
@@ -197,14 +197,14 @@ fn test_expand_env_vars_multiple() {
 #[test]
 fn test_expand_env_vars_no_vars() {
     let input = "plain text without variables";
-    let result = expand_env_vars(input).unwrap();
+    let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "plain text without variables");
 }
 
 #[test]
 fn test_expand_env_vars_empty_default() {
     let input = "value: ${MISSING_VAR:-}";
-    let result = expand_env_vars(input).unwrap();
+    let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "value: ");
 }
 
@@ -213,6 +213,6 @@ fn test_expand_env_vars_default_does_not_swallow_following_text() {
     std::env::remove_var("NETWATCH_TEST_UNSET_VAR");
     let input =
         "a: ${NETWATCH_TEST_UNSET_VAR:-}\nb: {inline}\nc: ${NETWATCH_TEST_UNSET_VAR:-dflt} end}\n";
-    let result = expand_env_vars(input).unwrap();
+    let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "a: \nb: {inline}\nc: dflt end}\n");
 }

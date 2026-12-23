@@ -613,7 +613,7 @@ fn the_template_shows_the_default_rules() {
     assert_eq!(volume["ignore_sources"], json!(["192.0.2.50"]));
     volume.insert("ignore_sources".into(), json!([]));
     volume.insert("ignore_ports".into(), json!([]));
-    let default = Config::from_path(&example.into()).unwrap();
+    let default = Config::from_path(example.as_ref()).unwrap();
     assert_eq!(rules, serde_json::to_value(&default.flows.rules).unwrap());
     assert!(!default.flows.enabled);
 }

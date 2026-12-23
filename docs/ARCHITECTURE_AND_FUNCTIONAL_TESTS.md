@@ -1070,7 +1070,7 @@ EventBus receives CheckFailed/ThresholdBreached
 |------|------------|---------------------|
 | Authentication | Token-based auth implemented (enabled by default) | `src/auth.rs` |
 | TLS | Implemented since 2026-12-23 (HTTPS + optional mTLS, fail-closed if the certificate cannot be loaded) | `src/tls.rs`, `src/server.rs` |
-| Config hot-reload | Not supported | `src/config.rs` |
+| Config reload | `SIGHUP` applies log level, tokens, rate limit and TLS certificate; the rest needs a restart | `src/reload.rs` |
 | Cross-platform | Discovery uses `/sys/class/net` and `/proc/net/route` (Linux-only) | `src/discovery/*.rs` |
 | ICMP implementation | Requires `ping` binary; no raw socket fallback | `src/monitoring/icmp.rs:12` |
 | Placeholder endpoints | 4 endpoints return empty paginated responses | `src/api.rs` lines 788-791, 797 |

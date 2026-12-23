@@ -165,6 +165,7 @@ Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.ex
 | Prueba de carga (1000 checks + API; p99 < 100 ms, RSS < 500 MB; manual) | `./scripts/load_test.sh` |
 | Parar el servidor | `Ctrl+C` (apagado ordenado con SIGINT/SIGTERM) |
 | Más logs | `NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml` |
+| Aplicar sin reiniciar los tokens, el nivel de log, el límite de peticiones o un certificado renovado | `pkill -HUP -x netwatch` ([detalles](OPERATIONS.md#changing-the-configuration-without-a-restart)) |
 
 Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versionan. Más en [OPERATIONS.md](OPERATIONS.md).
 

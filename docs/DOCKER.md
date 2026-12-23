@@ -211,7 +211,7 @@ docker compose config -q
 | `netwatch.sqlite: database is locked` | Múltiples instancias mismo vol | Usar un solo replica; WAL mode ayuda pero no elimina |
 | `Connection refused` a prometheus/grafana | Servicio no levantado | `docker compose ps` ver salud; `depends_on` no garantiza readiness |
 | Grafana en blanco dentro de la interfaz (`no incrustable`) | Contenedor creado antes de `GF_SECURITY_ALLOW_EMBEDDING=true` | `docker compose --profile observability up -d grafana` |
-| Config no recargada | No hot-reload | Reiniciar contenedor: `docker compose restart netwatch` |
+| Un cambio en la configuración no se aplica | Se lee al arrancar | `docker compose restart netwatch`. Para `auth`, `rate_limit` y el certificado TLS basta `docker compose --profile core kill -s HUP netwatch` ([límites en Compose](OPERATIONS.md#changing-the-configuration-without-a-restart)). Si cambia una variable, `docker compose --profile core up -d netwatch` |
 | Telegram no envía | Vars no inyectadas | Verificar `.env` y `compose.yaml` lines 24-25 |
 
 ---

@@ -144,6 +144,11 @@ impl AuthState {
         }
     }
 
+    /// Takes a new configuration: from now on only its tokens are valid.
+    pub async fn replace(&self, config: AuthConfig) {
+        *self.config.write().await = config;
+    }
+
     /// Validate a token and return the associated user
     pub async fn validate_token(&self, token: &str) -> Option<AuthUser> {
         if token.trim().is_empty() {

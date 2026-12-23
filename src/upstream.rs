@@ -19,6 +19,7 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -506,7 +507,10 @@ pub struct Forwarder {
     base: String,
     token: String,
     pool: SqlitePool,
+    /// What does not change; [`Forwarder::info`] adds the rest
     info: AgentInfo,
+    /// Hash of the configuration in force, which a reload changes
+    config_hash: watch::Receiver<String>,
     batch_size: usize,
     /// `batch_size`, or the central's `collector.max_batch` if it is smaller.
     batch_limit: AtomicUsize,
@@ -520,7 +524,7 @@ impl Forwarder {
         config: &UpstreamConfig,
         token: String,
         pool: SqlitePool,
-        config_hash: String,
+        config_hash: watch::Receiver<String>,
     ) -> Result<Self, UpstreamError> {
         config.validate().map_err(UpstreamError::Config)?;
         let token = token.trim().to_string();
@@ -566,10 +570,11 @@ impl Forwarder {
                 agent_id: config.agent_id.clone(),
                 site_id: config.site_id.clone(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                config_hash: Some(config_hash),
+                config_hash: None,
                 hostname: hostname(),
                 buffered: None,
             },
+            config_hash,
             batch_size: config.batch_size,
             batch_limit: AtomicUsize::new(config.batch_size),
             max_buffered: config.max_buffered,
@@ -629,6 +634,7 @@ impl Forwarder {
 
     async fn info(&self) -> AgentInfo {
         let mut info = self.info.clone();
+        info.config_hash = Some(self.config_hash.borrow().clone());
         info.buffered = pending(&self.pool)
             .await
             .ok()

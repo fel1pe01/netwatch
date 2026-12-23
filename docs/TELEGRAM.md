@@ -339,7 +339,7 @@ No hay tests contra la API real de Telegram (requeriría token y red): el envío
 
 2. **Comandos de bot** — existen (`src/telegram_bot.rs`), pero solo por long-polling y para usuarios de la lista blanca.
 
-3. **No hay hot-reload** de credenciales — requiere reinicio.
+3. **Las credenciales se leen al arrancar** — cambiarlas requiere un reinicio; `SIGHUP` no las recarga.
 
 4. **Rate limiter hardcoded a 20 msg/s** — no configurable via YAML.
 

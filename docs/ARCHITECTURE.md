@@ -14,7 +14,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 
 | Area | Modules |
 |------|---------|
-| Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `lib.rs` |
+| Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `service.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
@@ -40,6 +40,8 @@ main()
   → Packet captures (capture.enabled): private directory, leftovers of the previous run removed
   → Forwarder task (upstream.enabled): registers with the central, sends the outbox
   → Axum server (HTTPS with tls.enabled; a certificate that does not load stops the start)
+  → SIGHUP: read the configuration again; take the log level, the tokens, the rate limit and
+    the TLS certificate from it, or nothing if it is not valid
   → SIGINT/SIGTERM: stop the scheduler, the bot, the receivers (the flow collector stores
     what it has of the current minute) and the running capture (its file is kept), give
     running jobs a moment, drain the writer queue, exit 0
@@ -346,12 +348,11 @@ DiscoveryScheduler (interval)
 ### Configuration Precedence
 
 1. Compile-time defaults (`Config::default()`)
-2. Config file (`--config` or `$HOME/.config/netwatch/netwatch.yaml`)
-3. Environment variables (`NETWATCH_*` prefix)
-4. CLI flags (for server: `--listen`, `--log-level`)
+2. Config file (`--config`; no file is looked up without it)
+3. Environment variables (`NETWATCH_*` and `TELEGRAM_*`)
 
-Hot-reloadable: log level, scheduler intervals, check timeouts, collector config.
-Requires restart: listen address, storage path, TLS certs.
+Applied on `SIGHUP`: log level, tokens, rate limit and TLS certificate. Everything else is wired
+at the start and requires a restart.
 
 ### Error Handling Strategy
 
@@ -416,7 +417,7 @@ Requires restart: listen address, storage path, TLS certs.
 ## Limitations (Current)
 
 1. **TLS on the API** — served by netwatch itself since 2026-12-23 (`tls.enabled`, rustls, optional mTLS); a certificate that does not load stops the start
-2. **No config hot-reload** — restart required for any change
+2. **Configuration reload** — `SIGHUP` applies the log level, the tokens, the rate limit and the TLS certificate; any other change requires a restart
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
 5. **SNMP** — read-only: no SET. v1/v2c traps do not authenticate the sender, only SNMPv3 ones do

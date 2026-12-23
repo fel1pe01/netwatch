@@ -32,6 +32,7 @@ pub fn init_operational_metrics() {
     crate::flows::init_metrics();
     crate::snmp_traps::init_metrics();
     crate::capture::init_metrics();
+    crate::reload::init_metrics();
 }
 
 pub struct AppMetrics {

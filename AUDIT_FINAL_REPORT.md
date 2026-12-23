@@ -46,7 +46,7 @@
 | **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **RESOLVED** (checks sintéticos desde la configuración; el ping a 127.0.0.1 solo se programa sin checks y con loopback permitido) |
 | **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **RESOLVED** (sondeo SNMP v1/v2c/v3 por objetivo, con historial e inventario; `tests/snmp_tests.rs` contra un agente en proceso). Sin traps ni modelo de VLAN |
 | **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED** (2026-12-23: `/vlans` sirve las VLAN de Q-BRIDGE-MIB y del host; `/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
-| **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **OPEN** |
+| **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **RESOLVED** (2026-12-23: `SIGHUP` aplica nivel de log, tokens, límite de peticiones y certificado TLS, o nada si el fichero no es válido. `src/reload.rs`, `tests/reload_tests.rs`). El resto de secciones sigue necesitando un reinicio, y el log las nombra |
 | **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **RESOLVED** (`netwatch_scheduler_{jobs,errors,skipped}_total{job}`) |
 | **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **RESOLVED** (reconciliación incremental; snapshot solo si hay cambios, `tests/topology_reconcile_tests.rs`) |
 | **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **RESOLVED** (`src/rate_limit.rs`, sección `rate_limit`) |
@@ -490,7 +490,6 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 ### M.3 Pendiente
 
 - **Sin implementar:**
-  - Recarga en caliente de la configuración (ARCH-004).
   - Los dashboards de detalle de dispositivo y de topología.
 - **Sin verificar:**
   - El envío a la API real de Telegram: solo se ha probado contra un mock (en proceso y, desde el 2026-12-23, dentro del stack de Compose: Alertmanager → `/api/v1/alerts/webhook` → mock de la Bot API, `scripts/compose_smoke.sh`).

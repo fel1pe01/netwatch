@@ -21,6 +21,7 @@ use netwatch::monitoring::{check_tcp, ping, HealthCheckResult};
 use netwatch::monitoring_jobs::register_monitoring_jobs;
 use netwatch::notifications::NotificationManager;
 use netwatch::rate_limit::RateLimiter;
+use netwatch::reload::{Hangups, Reloader, Running};
 use netwatch::scheduler::Scheduler;
 use netwatch::service::ServiceStore;
 use netwatch::ssrf::SsrfState;
@@ -318,16 +319,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Load configuration
-    let mut config = if let Some(config_path) = cli.config {
-        Config::from_path(&config_path)?
+    let (mut config, config_file) = if let Some(config_path) = &cli.config {
+        Config::read(config_path)?
     } else {
         // No YAML is read without --config; the NETWATCH_* overrides still apply.
-        Config::from_env_defaults()
+        (Config::from_env_defaults(), yaml_serde::Value::Null)
     };
-    // NETWATCH_{GRAFANA,PROMETHEUS}_{URL,INTERNAL_URL}; invalid URLs fail startup.
-    config
-        .observability
-        .apply_env_overrides(|key| std::env::var(key).ok());
     config.observability.validate()?;
     config.auth.validate().map_err(anyhow::Error::msg)?;
     config
@@ -518,28 +515,14 @@ async fn main() -> Result<()> {
     }
 
     // Initialize logging from config
-    init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
-    config.slo.validate()?;
-    config.snmp.validate()?;
-    config.rate_limit.validate()?;
-    config.telegram.validate().map_err(anyhow::Error::msg)?;
+    let log =
+        init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
+    config.validate()?;
+    let hangups = Hangups::listen().context("failed to listen for SIGHUP")?;
     if config.telegram.api_base() != netwatch::telegram_bot::TELEGRAM_API_BASE {
         tracing::info!(
             "Telegram Bot API base URL: {} (telegram.api_base_url)",
             config.telegram.api_base()
-        );
-    }
-
-    config.upstream.validate().map_err(anyhow::Error::msg)?;
-    config.collector.validate().map_err(anyhow::Error::msg)?;
-    config.flows.validate().map_err(anyhow::Error::msg)?;
-    config.capture.validate().map_err(anyhow::Error::msg)?;
-    if config.capture.enabled && !config.auth.enabled {
-        anyhow::bail!("capture.enabled requires auth.enabled: only administrators may capture");
-    }
-    if config.collector.enabled && !config.auth.enabled {
-        anyhow::bail!(
-            "collector.enabled requires auth.enabled: agents are identified by their token"
         );
     }
 
@@ -550,13 +533,15 @@ async fn main() -> Result<()> {
 
     // Multi-site agent (upstream.enabled). A missing token or a certificate that does not
     // load stops the startup: an agent that cannot report must not look healthy.
+    let (config_hash, hash_in_force) =
+        tokio::sync::watch::channel(netwatch::upstream::config_hash(&config));
     let forwarder = if config.upstream.enabled {
         let token = std::env::var(netwatch::upstream::TOKEN_ENV).unwrap_or_default();
         let forwarder = netwatch::upstream::Forwarder::new(
             &config.upstream,
             token,
             storage.pool.clone(),
-            netwatch::upstream::config_hash(&config),
+            hash_in_force,
         )
         .context("Failed to set up the multi-site agent (upstream)")?;
         Some(forwarder)
@@ -1089,6 +1074,18 @@ async fn main() -> Result<()> {
         .context("Failed to load TLS configuration")?
         .map(netwatch::server::TlsReloader::new);
 
+    // SIGHUP reads the configuration again and changes these
+    let running = Running {
+        log,
+        auth: auth_state.clone(),
+        rate_limiter: rate_limiter.clone(),
+        tls: tls.clone(),
+        config_hash,
+    };
+    let reloader = cli
+        .config
+        .map(|path| Reloader::new(path, config_file, config.clone(), running));
+
     let listener = TcpListener::bind(addr).await?;
     println!(
         "Running netwatch on {}://{}",
@@ -1104,6 +1101,10 @@ async fn main() -> Result<()> {
         }
         _ = shutdown_requested() => {
             tracing::info!("Shutdown signal received; shutting down gracefully...");
+            server_shutdown.cancel();
+        }
+        _ = hangups.reload(reloader) => {
+            tracing::info!("The terminal has closed; shutting down gracefully...");
             server_shutdown.cancel();
         }
     }

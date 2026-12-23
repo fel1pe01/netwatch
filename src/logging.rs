@@ -8,22 +8,40 @@ use tracing::level_filters::LevelFilter;
 use tracing::{Event, Level, Metadata};
 use tracing_subscriber::layer::{Context, Filter};
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::{reload, Registry};
+
+/// The level of the log, which can change while netwatch runs.
+pub struct LogLevel(reload::Handle<LevelFilter, Registry>);
 
 /// Installs the global tracing subscriber. Fails if one is already installed.
-pub fn init_logging(level: &str) -> Result<(), tracing_subscriber::util::TryInitError> {
-    let known = parse_level(level);
-    let filter = known.unwrap_or(LevelFilter::INFO);
+pub fn init_logging(level: &str) -> Result<LogLevel, tracing_subscriber::util::TryInitError> {
+    let (filter, handle) = reload::Layer::new(parse_level(level).unwrap_or(LevelFilter::INFO));
     let output = tracing_subscriber::fmt::layer().with_filter(SnmpLines::default());
     tracing_subscriber::registry()
         .with(filter)
         .with(output)
         .try_init()?;
-    if known.is_none() {
+    warn_if_unknown(level);
+    Ok(LogLevel(handle))
+}
+
+impl LogLevel {
+    /// As at the start, a level that does not exist is `info`.
+    pub fn set(&self, level: &str) {
+        let known = parse_level(level).unwrap_or(LevelFilter::INFO);
+        if let Err(e) = self.0.reload(known) {
+            tracing::error!("The level of the log stays as it was: {e}");
+        }
+        warn_if_unknown(level);
+    }
+}
+
+fn warn_if_unknown(level: &str) {
+    if parse_level(level).is_none() {
         tracing::warn!(
             "logging.level: {level:?} is not trace, debug, info, warn or error: using info"
         );
     }
-    Ok(())
 }
 
 fn parse_level(level: &str) -> Option<LevelFilter> {
@@ -110,6 +128,33 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_level_changes_while_running() {
+        let output = Output::default();
+        let writer = output.clone();
+        let (filter, handle) = reload::Layer::new(LevelFilter::WARN);
+        let subscriber = tracing_subscriber::registry().with(filter).with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_filter(SnmpLines::default()),
+        );
+        let level = LogLevel(handle);
+        tracing::subscriber::with_default(subscriber, || {
+            let write = |line| tracing::info!("{line}");
+            write("before");
+            level.set("info");
+            write("after");
+            level.set("error");
+            write("quiet");
+            level.set("loud"); // does not exist: info, and it says so
+            write("again");
+        });
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("before") && !log.contains("quiet"), "{log}");
+        assert!(log.contains("after") && log.contains("again"), "{log}");
+        assert!(log.contains("\"loud\" is not trace"), "{log}");
     }
 
     #[test]

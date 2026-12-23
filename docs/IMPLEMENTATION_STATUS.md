@@ -514,9 +514,8 @@ The following P0 criteria have been verified:
 |-----|--------|
 | Per-device/service check scheduling | Requires inventory population (Objective 2/5) |
 | SLO calculations (error budget, burn rate) | Requires SLO config and alerting engine (Objective 1 P1) |
-| Config hot-reload | Not required for P0; restart works |
 | Multi-protocol checks (DNS, HTTP, SNMP) | DNS/HTTP/TLS implemented but scheduler jobs hardcode targets |
-| Config hot-reload | Not required for P0; restart works |
+| ~~Config hot-reload~~ | ✅ Since 2026-12-23: `SIGHUP` applies log level, tokens, rate limit and TLS certificate (`src/reload.rs`, `tests/reload_tests.rs`); the rest needs a restart by design |
 
 ---
 
@@ -545,7 +544,7 @@ cargo build --release
 
 | Limitation | Source |
 |------------|--------|
-| No config hot-reload | `src/config.rs` no hot-reload mechanism |
+| Only log level, tokens, rate limit and TLS certificate change without a restart | `src/reload.rs` |
 | Linux-only discovery | `src/discovery/interfaces.rs:36`, `routing.rs` |
 | ICMP requires `ping` binary | `src/monitoring/icmp.rs:12` |
 | Placeholder endpoints | `src/api.rs` lines 788-791, 797 (vlans, subnets, gateways, topology) |

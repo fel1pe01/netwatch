@@ -6,7 +6,9 @@ NETWATCH_BIN) y se omite si no existe.
 """
 
 import os
+import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -199,11 +202,34 @@ class ApiTokenEndToEnd(unittest.TestCase):
         self.assertEqual(agent.returncode, 0, agent.stdout + agent.stderr)
         self.assertIn("Rol: agent", agent.stdout)
 
-        # Tras rotar, el valor nuevo no vale hasta reiniciar.
-        subprocess.run(base + ["rotate", "ops"], check=True, capture_output=True, env=clean_env())
+        def status_of(token):
+            request = urllib.request.Request(url + "/api/v1/devices",
+                                             headers={"Authorization": f"Bearer {token}"})
+            try:
+                with urllib.request.urlopen(request, timeout=5) as answer:
+                    return answer.status
+            except urllib.error.HTTPError as error:
+                error.close()
+                return error.code
+
+        # Tras rotar o revocar vale lo anterior, hasta que Netwatch lee el cambio
+        env_text = (work / ".env").read_text()
+        revoked = re.search(r"^NETWATCH_VIEWER_TOKEN=(.+)$", env_text, re.M).group(1)
+        for args in (["rotate", "ops"], ["revoke", "viewer", "--yes"]):
+            subprocess.run(base + args, check=True, capture_output=True, env=clean_env())
         stale = verify("ops")
         self.assertEqual(stale.returncode, 1)
-        self.assertIn("reiniciaste", stale.stdout)
+        self.assertIn("pkill -HUP -x netwatch", stale.stdout)
+        self.assertEqual(status_of(revoked), 200)
+
+        server.send_signal(signal.SIGHUP)
+        for _ in range(60):
+            rotated = verify("ops")
+            if rotated.returncode == 0:
+                break
+            time.sleep(0.5)
+        self.assertIn("operator o administrator", rotated.stdout)
+        self.assertEqual(status_of(revoked), 401)
 
 
 if __name__ == "__main__":

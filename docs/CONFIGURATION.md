@@ -817,6 +817,8 @@ Behaviour (`src/tls.rs`, `src/server.rs`, since 2026-12-23):
 - **Fail-closed.** If `enabled` and the certificate or key cannot be read, do not parse,
   do not match each other, or `min_version` is invalid, the server does not start
   (`Failed to load TLS configuration`). There is no fallback to plain HTTP.
+- `SIGHUP` reads the files again, to put a renewed certificate in place without a restart. If they
+  do not load, the certificate in use stays.
 - ALPN offers `h2` and `http/1.1`; with mTLS too. 0-RTT (early data) is disabled.
 - A client has 10 s to complete the handshake and 30 s to send the headers of an
   HTTP/1.1 request; the accept loop is never blocked by a slow client.
@@ -948,6 +950,11 @@ The application loads configuration in this order:
 3. Otherwise use `Config::default()` (no YAML is looked up)
 4. Apply environment variable overrides (in both cases)
 5. Validate and use
+
+On `SIGHUP` it does the same again, and takes `logging`, `auth`, `rate_limit` and the certificate
+of `tls` from the result. The other sections need a restart. If anything in the file is wrong,
+nothing changes. Details, and what to expect in systemd and Docker:
+[OPERATIONS.md](OPERATIONS.md#changing-the-configuration-without-a-restart).
 
 ## Creating a Custom Configuration
 

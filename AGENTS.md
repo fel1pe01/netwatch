@@ -187,7 +187,7 @@ Key sections:
 | Capacity planning | ✅ | Linear regression, time-to-saturation, markdown/JSON reports; confidence intervals pending |
 | Auth on API | ✅ | Token-based (Bearer), roles (Admin/Operator/Viewer), public paths `/health`, `/metrics` |
 | TLS on API | ✅ | HTTPS with rustls on the same port (`tls.enabled`), TLS 1.2/1.3, optional mTLS; fail-closed if the certificate cannot be loaded |
-| Config hot-reload | ❌ | Not implemented |
+| Config reload | ✅ | `SIGHUP` applies log level, tokens, rate limit and TLS certificate (`src/reload.rs`); the rest needs a restart |
 
 ---
 

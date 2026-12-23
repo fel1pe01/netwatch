@@ -212,6 +212,69 @@ The application validates config at startup:
 - Valid enum values
 - Accessible file paths
 
+### Changing the Configuration Without a Restart
+
+Since 2026-12-23 (the signal ends an older Netwatch). On `SIGHUP`, Netwatch reads the file of
+`--config` and the `.env` again:
+
+```bash
+pkill -HUP -x netwatch                               # run by hand
+systemctl reload netwatch                            # a service with the unit below
+docker compose --profile core kill -s HUP netwatch   # Compose, with the limits below
+```
+
+| Section | What happens |
+|---------|--------------|
+| `logging` | The level changes at once |
+| `auth` | Only the tokens of the file are valid from the next request on: a rotated or revoked one gets `401` |
+| `rate_limit` | The new limits apply, and count what each client already has in its window |
+| `tls` | The certificate, its key and the CA are read again, even if their names are the same. Connections that are open keep the old one. `tls.enabled` itself needs a restart |
+| all others | They need a restart, because checks, receivers and stores are set up at the start |
+
+The log says what is in force and what waits for a restart:
+
+```text
+WARN netwatch::reload: Configuration read again, in force: logging, auth
+WARN netwatch::reload: Changed in the configuration, but netwatch has to restart to take it: scheduler
+```
+
+It is all or nothing. The whole file is checked first, as at the start; if there is anything wrong
+in it, or the certificate does not load, nothing changes and the log says why:
+
+```text
+ERROR netwatch::reload: The configuration stays as it was: rate_limit.max_requests must be greater than 0
+```
+
+`netwatch_config_reloads_total{result}` counts both cases, `ok` and `error`.
+
+**Variables.** A value of `.env` is read again; one that Netwatch got in its environment cannot
+change while it runs, and wins over `.env`. That is the case of `EnvironmentFile=` in systemd and
+of `environment:` in Compose. To rotate tokens with a reload under systemd, keep them in a `.env`
+in the working directory, next to `config.yaml`:
+
+```ini
+[Service]
+WorkingDirectory=/var/lib/netwatch
+ExecStart=/usr/local/bin/netwatch --config config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+Variables that are not in the file (`NETWATCH_LISTEN`, `NETWATCH_STORAGE_PATH`, the ones of
+Telegram, Grafana and Prometheus, and `NETWATCH_UPSTREAM_TOKEN`) need a restart, and the log does
+not name them. So does a value of `.env` that is written with another one of the same file
+(`A=${B}`): after a reload it still has the old `B`.
+
+**In Compose** the tokens are variables of the container, so rotating one means
+`docker compose --profile core up -d netwatch`. `NETWATCH_LOG_LEVEL` is always set there and wins
+over `logging.level`. And the configuration is mounted as a single file: if your editor replaces
+the file instead of writing in it, the container keeps seeing the old one until it is recreated.
+
+**Renewed certificates** need the signal too. With certbot, for example:
+`--deploy-hook "systemctl reload netwatch"`.
+
+**Closing the terminal** also sends `SIGHUP`, and still ends the Netwatch that was started in it,
+in order as with `Ctrl+C`. Start it with `nohup` or as a service if it has to go on.
+
 ## Monitoring Netwatch
 
 ### Health Checks
@@ -242,6 +305,7 @@ curl -s http://localhost:8080/metrics | grep -E \
 |--------|------|-------------|-----------------|
 | `up{job="netwatch"}` | gauge | Service up (1) or down (0) | `== 0` for 1m |
 | `netwatch_uptime_seconds` | gauge | Uptime in seconds | N/A |
+| `netwatch_config_reloads_total` | counter | Times the configuration was read again on `SIGHUP`, by `result` (`ok`, `error`) | `error` > 0 |
 | `netwatch_health_checks_total` | counter | Total checks by protocol | N/A |
 | `netwatch_health_check_failures_total` | counter | Failed checks by protocol | Rate > 0.1 |
 | `netwatch_health_check_latency_seconds` | histogram | Check latency | p95 > 1s |
@@ -523,6 +587,9 @@ NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml
 docker run -e NETWATCH_LOG_LEVEL=debug netwatch
 ```
 
+In a Netwatch that is running, change `logging.level` and
+[send it `SIGHUP`](#changing-the-configuration-without-a-restart).
+
 ## Backup and Recovery
 
 ### Scripted backup and restore (SQLite) — recommended
@@ -720,7 +787,8 @@ when the central is unreachable.
    ./scripts/api_token.py create agent-madrid --role agent   # prints the token once
    ```
 
-3. Restart Netwatch and check the token: `./scripts/api_token.py verify agent-madrid`.
+3. Restart Netwatch and check the token: `./scripts/api_token.py verify agent-madrid`. The agents
+   you add later only need [`SIGHUP`](#changing-the-configuration-without-a-restart).
 
 ### Agent
 
@@ -771,8 +839,9 @@ version, configuration hash and pending items; `stale` means nothing arrived for
 | `netwatch_upstream_dropped_total` | agent | Items lost because the queue was full (alert `NetwatchUpstreamDropping`) |
 | `netwatch_upstream_requests_total{call,outcome}` | agent | Requests to the central: `register`, `heartbeat`, `ingest`, `topology` |
 
-To retire an agent, revoke its token (`./scripts/api_token.py revoke agent-madrid`) and restart
-the central. It stays listed as `stale` until its row is deleted from `agents`:
+To retire an agent, revoke its token (`./scripts/api_token.py revoke agent-madrid`) and send
+[`SIGHUP`](#changing-the-configuration-without-a-restart) to the central. It stays listed as
+`stale` until its row is deleted from `agents`:
 `sqlite3 netwatch.sqlite "DELETE FROM agents WHERE agent_id = 'agent-madrid'"`.
 
 ## Flow Records (NetFlow and IPFIX)

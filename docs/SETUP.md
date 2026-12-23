@@ -121,8 +121,8 @@ A mano:
 
 1. Genera un token: `python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"`.
    No hay comando ni endpoint de Netwatch que los emita.
-2. Guárdalo en el entorno (por ejemplo, `NETWATCH_ADMIN_TOKEN` en `.env`; Netwatch no
-   lo carga al arrancar desde el directorio de trabajo).
+2. Guárdalo en el entorno (por ejemplo, `NETWATCH_ADMIN_TOKEN` en `.env`; Netwatch
+   lo carga desde el directorio de trabajo).
 3. Regístralo en `config.yaml` sin escribir el valor:
 
 ```yaml
@@ -135,7 +135,8 @@ auth:
       permissions: ["Read", "Write", "Configure", "Admin"]   # obligatorio
 ```
 
-4. Reinicia y envía `Authorization: Bearer <token>`:
+4. Arranca Netwatch o, si ya estaba en marcha, `pkill -HUP -x netwatch`. Envía
+   `Authorization: Bearer <token>`:
 
 ```bash
 curl -H "Authorization: Bearer $NETWATCH_ADMIN_TOKEN" http://127.0.0.1:8080/api/v1/interfaces
@@ -144,8 +145,8 @@ curl -H "Authorization: Bearer $NETWATCH_ADMIN_TOKEN" http://127.0.0.1:8080/api/
 La auth está **activada por defecto**: sin tokens, todo `/api/v1/*` devuelve
 `401`. `/health` y `/metrics` son públicas (`auth.public_paths`). `viewer`
 solo puede leer (sin MAC). `operator` y `administrator` además gestionan
-incidentes, silencios y envíos a Telegram. Hoy no hay operaciones exclusivas de
-administrador. La matriz exacta está en [AUTH.md](AUTH.md#roles).
+incidentes, silencios y envíos a Telegram. Solo `administrator` captura
+paquetes. La matriz exacta está en [AUTH.md](AUTH.md#roles).
 
 ---
 
@@ -185,15 +186,17 @@ curl http://127.0.0.1:8080/health
 1. Revoca el token viejo en @BotFather (`/revoke`)
 2. Crea uno nuevo (`/newbot` o `/mybots` → API Token)
 3. Actualiza `TELEGRAM_BOT_TOKEN` en `.env`
-4. Reinicia netwatch (el config se recarga al inicio; **no hay hot-reload**)
+4. Reinicia netwatch: las credenciales de Telegram solo se leen al arrancar
 
 ### Tokens de API (auth)
 
-Añade el token nuevo como otra entrada de `auth.tokens`, reinicia, cambia los
-clientes, elimina la entrada vieja y vuelve a reiniciar. Detalle en
-[AUTH.md](AUTH.md#rotar-y-revocar).
+Añade el token nuevo como otra entrada de `auth.tokens`, haz que Netwatch lo lea
+(`pkill -HUP -x netwatch`), cambia los clientes, elimina la entrada vieja y envía
+la señal otra vez. Detalle en [AUTH.md](AUTH.md#rotar-y-revocar).
 
-> **Limitación**: No hay hot-reload de config ni API de administración de tokens en runtime. Requiere reinicio.
+`SIGHUP` aplica sin reiniciar los tokens, el nivel de log, el límite de peticiones
+y el certificado TLS; lo demás necesita un reinicio
+([OPERATIONS.md](OPERATIONS.md#changing-the-configuration-without-a-restart)).
 
 ---
 

@@ -1,5 +1,8 @@
 # Netwatch Configuration Example
 # Copy this file to config.yaml and adjust as needed
+#
+# In a netwatch that is running, `pkill -HUP -x netwatch` applies what changed in logging, auth,
+# rate_limit and the certificate of tls. The other sections need a restart.
 
 agent:
   name: "netwatch"

@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
 use yaml_serde;
 
 use crate::auth::AuthConfig;
@@ -8,11 +10,61 @@ use crate::rate_limit::RateLimitConfig;
 use crate::ssrf::SsrfConfig;
 use crate::tls::TlsConfig;
 
-/// Load environment variables from .env file if it exists
-/// This should be called early in application startup
+/// The variables that came from the `.env` file when it was loaded. They are in the environment
+/// since then, where they look like those netwatch was started with.
+static FROM_ENV_FILE: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Loads the `.env` file of this directory, or of the closest one above that has it. What the
+/// environment already has wins. Only the first call does it: changing the environment is not
+/// safe once there are more threads.
 pub fn load_env_file() {
-    // Try to load .env from current directory or parent directories
-    dotenvy::dotenv().ok();
+    FROM_ENV_FILE.get_or_init(|| {
+        let mut names: HashSet<String> = read_env_file().into_keys().collect();
+        names.retain(|name| std::env::var(name).is_err());
+        dotenvy::dotenv().ok();
+        names
+    });
+}
+
+/// What the `.env` file holds now, read as dotenvy loads it: up to the first malformed line, and
+/// the first value of a repeated name.
+fn read_env_file() -> HashMap<String, String> {
+    let mut variables = HashMap::new();
+    let text = std::env::current_dir().ok().and_then(|dir| {
+        let path = dir
+            .ancestors()
+            .map(|d| d.join(".env"))
+            .find(|p| p.is_file());
+        std::fs::read_to_string(path?).ok()
+    });
+    let text = text.unwrap_or_default();
+    let lines = text.trim_start_matches('\u{feff}').as_bytes();
+    for (name, value) in dotenvy::from_read_iter(lines).map_while(|line| line.ok()) {
+        variables.entry(name).or_insert(value);
+    }
+    variables
+}
+
+/// Where the configuration takes `${VAR}` and the overrides from: the environment netwatch was
+/// started with and, for what is not in it, the `.env` file as it is now.
+pub struct Variables {
+    file: HashMap<String, String>,
+}
+
+impl Variables {
+    pub fn now() -> Self {
+        Self {
+            file: read_env_file(),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<String> {
+        let from_file = FROM_ENV_FILE.get().is_some_and(|f| f.contains(name));
+        match std::env::var(name) {
+            Ok(value) if !from_file => Some(value),
+            _ => self.file.get(name).cloned(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -659,20 +711,26 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn from_path(path: &PathBuf) -> Result<Self> {
-        // Load .env file to make environment variables available for expansion
+    pub fn from_path(path: &Path) -> Result<Self> {
+        Ok(Self::read(path)?.0)
+    }
+
+    /// The configuration in a file, and the file itself with its variables expanded.
+    pub fn read(path: &Path) -> Result<(Self, yaml_serde::Value)> {
         load_env_file();
+        let variables = Variables::now();
 
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read config at {}", path.display()))?;
 
         // Expand environment variables in the format ${VAR} or ${VAR:-default}
-        let expanded_content = expand_env_vars(&content)?;
+        let expanded_content = expand_env_vars(&content, &variables)?;
 
-        let mut cfg: Config = yaml_serde::from_str(&expanded_content)
-            .with_context(|| format!("Failed to parse YAML at {}", path.display()))?;
-        cfg.apply_env_overrides();
-        Ok(cfg)
+        let failed = || format!("Failed to parse YAML at {}", path.display());
+        let mut cfg: Config = yaml_serde::from_str(&expanded_content).with_context(failed)?;
+        let file = yaml_serde::from_str(&expanded_content).with_context(failed)?;
+        cfg.apply_env_overrides(&variables);
+        Ok((cfg, file))
     }
 
     /// Built-in defaults plus the environment overrides: what runs without `--config`.
@@ -680,41 +738,68 @@ impl Config {
     pub fn from_env_defaults() -> Self {
         load_env_file();
         let mut cfg = Config::default();
-        cfg.apply_env_overrides();
+        cfg.apply_env_overrides(&Variables::now());
         cfg
     }
 
-    /// `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` and the
-    /// Telegram bot credentials (never read from YAML).
-    pub fn apply_env_overrides(&mut self) {
-        if let Ok(path) = std::env::var("NETWATCH_STORAGE_PATH") {
+    /// `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN`, the Telegram bot
+    /// credentials (never read from YAML) and `NETWATCH_{GRAFANA,PROMETHEUS}_{URL,INTERNAL_URL}`.
+    pub fn apply_env_overrides(&mut self, variables: &Variables) {
+        if let Some(path) = variables.get("NETWATCH_STORAGE_PATH") {
             self.storage.path = path;
         }
-        if let Ok(level) = std::env::var("NETWATCH_LOG_LEVEL") {
+        if let Some(level) = variables.get("NETWATCH_LOG_LEVEL") {
             self.logging.level = level;
         }
-        if let Ok(listen) = std::env::var("NETWATCH_LISTEN") {
+        if let Some(listen) = variables.get("NETWATCH_LISTEN") {
             self.agent.listen = listen;
         }
-        if let Ok(token) = std::env::var("TELEGRAM_BOT_TOKEN") {
+        if let Some(token) = variables.get("TELEGRAM_BOT_TOKEN") {
             self.telegram_bot.bot_token = token;
         }
-        if let Ok(chat_id) = std::env::var("TELEGRAM_CHAT_ID") {
+        if let Some(chat_id) = variables.get("TELEGRAM_CHAT_ID") {
             self.telegram_bot.chat_id = chat_id;
         }
-        if let Ok(allowed) = std::env::var("TELEGRAM_ALLOWED_USER_IDS") {
+        if let Some(allowed) = variables.get("TELEGRAM_ALLOWED_USER_IDS") {
             self.telegram_bot.allowed_user_ids = Some(allowed);
         }
-        if let Ok(base) = std::env::var("TELEGRAM_API_BASE_URL") {
+        if let Some(base) = variables.get("TELEGRAM_API_BASE_URL") {
             if !base.trim().is_empty() {
                 self.telegram.api_base_url = base;
             }
         }
+        self.observability
+            .apply_env_overrides(|name| variables.get(name));
+    }
+
+    /// Everything the server checks before it starts, and before it takes a new configuration.
+    pub fn validate(&self) -> Result<()> {
+        use anyhow::Error;
+        self.observability.clone().validate()?; // which also tidies the URLs up
+        self.auth.validate().map_err(Error::msg)?;
+        self.synthetic_checks.validate().map_err(Error::msg)?;
+        self.slo.validate()?;
+        self.snmp.validate()?;
+        self.rate_limit.validate()?;
+        self.telegram.validate().map_err(Error::msg)?;
+        self.upstream.validate().map_err(Error::msg)?;
+        self.collector.validate().map_err(Error::msg)?;
+        self.flows.validate().map_err(Error::msg)?;
+        self.capture.validate().map_err(Error::msg)?;
+        if self.capture.enabled && !self.auth.enabled {
+            anyhow::bail!("capture.enabled requires auth.enabled: only administrators may capture");
+        }
+        if self.collector.enabled && !self.auth.enabled {
+            anyhow::bail!(
+                "collector.enabled requires auth.enabled: agents are identified by their token"
+            );
+        }
+        Ok(())
     }
 }
 
 /// Expand environment variables in the format ${VAR} or ${VAR:-default}
-pub(crate) fn expand_env_vars(content: &str) -> Result<String> {
+pub(crate) fn expand_env_vars(content: &str, variables: &Variables) -> Result<String> {
     let mut result = String::with_capacity(content.len());
     let mut chars = content.chars().peekable();
 
@@ -760,9 +845,9 @@ pub(crate) fn expand_env_vars(content: &str) -> Result<String> {
             }
 
             // Look up the environment variable
-            match std::env::var(&var_name) {
-                Ok(value) => result.push_str(&value),
-                Err(_) => {
+            match variables.get(&var_name) {
+                Some(value) => result.push_str(&value),
+                None => {
                     if let Some(default) = default_value {
                         result.push_str(&default);
                     } else {

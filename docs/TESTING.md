@@ -234,6 +234,7 @@ tests/
 ├── monitoring_tests.rs           # Health checks
 ├── multisite_tests.rs            # Agents, collector and site comparison (also runs both binaries)
 ├── persistence_tests.rs          # Persistence (migrations, restart survival, pruning)
+├── reload_tests.rs               # SIGHUP: tokens, log level, limits and certificate without a restart (runs the binary)
 └── root_cause_tests.rs           # Root cause analysis
 ```
 

@@ -197,7 +197,7 @@ impl Agent {
             &self.config,
             self.token.clone(),
             self.storage.pool.clone(),
-            "c0ffee".to_string(),
+            tokio::sync::watch::channel("c0ffee".to_string()).1,
         )
         .unwrap()
     }

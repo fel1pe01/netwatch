@@ -69,7 +69,8 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 ## Mapa del código (`src/`)
 
 - **Entrada:** `main.rs` contiene la CLI (clap), el cableado del servidor, el registro de jobs y el
-  drenado al recibir SIGTERM. `config.rs` define la configuración y `lib.rs` hace los re-exports.
+  drenado al recibir SIGTERM. `config.rs` define la configuración, `logging.rs` el log, `reload.rs` lo
+  que cambia con SIGHUP y `lib.rs` hace los re-exports.
 - **API:** `api.rs` tiene el router Axum, todos los `/api/v1/*` y sirve `web/` en `/` y `/ui/*`.
   Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer` y `agent`, que solo puede
   enviar al colector multi-sitio), `rate_limit.rs` y `tls.rs`.
@@ -143,6 +144,9 @@ externo.
   solo se aplicaban con `--config`.
 - `.env` se carga siempre al arrancar (`config::load_env_file`, con dotenvy, buscándolo desde el
   directorio de trabajo hacia arriba). Si una variable ya está en el entorno del proceso, gana esa.
+- SIGHUP vuelve a leer el YAML y el `.env`, y aplica `logging`, `auth`, `rate_limit` y el certificado de
+  `tls` (`src/reload.rs`). Lo demás necesita reiniciar. Toda validación de arranque va en
+  `Config::validate`, que también usa la recarga: si algo falla, no cambia nada.
 - `${VAR}` y `${VAR:-default}` se expanden en todo el texto del YAML, comentarios incluidos: un
   `"${X}"` comentado y sin valor por defecto hace fallar el arranque si `X` no existe.
 - El bind por defecto es `127.0.0.1:8080`. Dentro del contenedor, `compose.yaml` lo cambia a

@@ -6,8 +6,8 @@
    `http://127.0.0.1:8080/` o el origen donde esté publicado; en Compose el
    puerto publicado por defecto es `8085`.
 2. Introduce el token en **Token de API** y pulsa **Conectar**. Para crear
-   uno: `./scripts/api_token.py create web --role operator`, reinicia Netwatch
-   y copia el valor con `grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`
+   uno: `./scripts/api_token.py create web --role operator`, arranca Netwatch
+   (si ya estaba en marcha, `pkill -HUP -x netwatch`) y copia el valor con `grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`
    (guía paso a paso, también para Docker Compose:
    [AUTH.md](AUTH.md#crear-un-token-y-usarlo-en-la-web)). La cabecera por
    defecto es `Authorization`; si has configurado `auth.token_header`, indica

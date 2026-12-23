@@ -272,7 +272,7 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 ## Notas y limitaciones conocidas
 
 1. **No hay subcomando `netwatch config validate`** — validación solo al cargar.
-2. **No hay subcomando para gestionar tokens de auth** — solo vía config YAML + reinicio.
+2. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
 3. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
 4. **No hay output format flag** (JSON only) — salvo `capacity report --format`.
 5. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
