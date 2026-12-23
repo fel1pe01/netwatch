@@ -1,7 +1,7 @@
 //! Persistence and queries for SNMP poll results (`snmp_devices`, `snmp_interfaces`,
 //! `snmp_vlans`).
 
-use crate::snmp::{vendor_from_object_id, InterfaceMetrics, SnmpPoll, SnmpTarget};
+use crate::snmp::{vendor_from_object_id, HostResources, InterfaceMetrics, SnmpPoll, SnmpTarget};
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -371,6 +371,10 @@ pub async fn prune_unknown_targets(pool: &SqlitePool, configured: &[String]) -> 
             .bind(&id)
             .execute(pool)
             .await?;
+        sqlx::query("DELETE FROM snmp_device_history WHERE target_id = ?")
+            .bind(&id)
+            .execute(pool)
+            .await?;
         sqlx::query("DELETE FROM snmp_devices WHERE target_id = ?")
             .bind(&id)
             .execute(pool)
@@ -466,7 +470,89 @@ pub async fn list_history(
     Ok((rows, total))
 }
 
-/// Deletes history older than `retention_days`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct DeviceHistoryRow {
+    pub observed_at: String,
+    pub cpu_load_percent: Option<f64>,
+    pub memory_used_bytes: Option<i64>,
+    pub memory_total_bytes: Option<i64>,
+}
+
+/// Appends a CPU/memory point of a device; nothing when it reports neither.
+pub async fn record_device_history(
+    pool: &SqlitePool,
+    target_id: &str,
+    host: &HostResources,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if host.cpu_load_percent.is_none() && host.memory_total_bytes.is_none() {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT OR REPLACE INTO snmp_device_history (target_id, observed_at, cpu_load_percent, \
+         memory_used_bytes, memory_total_bytes) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(target_id)
+    .bind(ts(now))
+    .bind(host.cpu_load_percent)
+    .bind(host.memory_used_bytes.map(int))
+    .bind(host.memory_total_bytes.map(int))
+    .execute(pool)
+    .await?;
+    Ok(true)
+}
+
+/// CPU/memory points of one device, newest first; returns (rows, total matching).
+pub async fn list_device_history(
+    pool: &SqlitePool,
+    target_id: &str,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: i64,
+) -> Result<(Vec<DeviceHistoryRow>, i64)> {
+    let since = since.map(ts);
+    let until = until.map(ts);
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM snmp_device_history WHERE target_id = ?1 \
+         AND (?2 IS NULL OR observed_at >= ?2) AND (?3 IS NULL OR observed_at <= ?3)",
+    )
+    .bind(target_id)
+    .bind(&since)
+    .bind(&until)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as::<_, DeviceHistoryRow>(
+        "SELECT observed_at, cpu_load_percent, memory_used_bytes, memory_total_bytes \
+         FROM snmp_device_history WHERE target_id = ?1 \
+         AND (?2 IS NULL OR observed_at >= ?2) AND (?3 IS NULL OR observed_at <= ?3) \
+         ORDER BY observed_at DESC LIMIT ?4",
+    )
+    .bind(target_id)
+    .bind(&since)
+    .bind(&until)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+/// Deletes device CPU/memory history older than `retention_days`.
+pub async fn prune_device_history(
+    pool: &SqlitePool,
+    retention_days: u32,
+    now: DateTime<Utc>,
+) -> Result<u64> {
+    let cutoff = now - chrono::Duration::days(i64::from(retention_days));
+    Ok(
+        sqlx::query("DELETE FROM snmp_device_history WHERE observed_at < ?")
+            .bind(ts(cutoff))
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
+/// Deletes interface history older than `retention_days`.
 pub async fn prune_history(
     pool: &SqlitePool,
     retention_days: u32,

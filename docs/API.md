@@ -695,6 +695,25 @@ Viewer role. Fits a straight line to the hourly average utilization (busier dire
 
 Each item: `target_id`, `device_name`, `if_index`, `if_name`, `speed_bps`, `status` (`growing`, `ok`, `saturated`, `insufficient_data` when fewer than 24 hourly buckets), `current_utilization_pct` (fitted value now), `headroom_pct`, `fit` (`n`, `slope_per_day`, `intercept`, `r2`, `slope_se_per_day`) and `time_to_threshold` (`days`, `days_low`, `days_high`). The interval is the 95 % range from the slope's standard error (normal approximation): `days_high` is `null` when the slowest plausible slope is not positive, i.e. the threshold may never be reached. Items are ordered most constrained first. Interfaces with unknown speed are skipped. The model assumes linear growth; step changes and seasonality are not handled.
 
+### Device CPU and memory trend
+
+#### GET /api/v1/capacity/devices
+
+Viewer role (since 2026-12-23). The same model applied to the CPU load and the memory used (percent of total) of every SNMP device, from `snmp_device_history` (one point per `snmp.history_interval_seconds`, kept `snmp.history_retention_days`; CPU and memory come from HOST-RESOURCES-MIB or UCD-SNMP-MIB).
+
+| Query | Default | Values |
+|-------|---------|--------|
+| `window` | `7d` | `24h`, `7d`, `30d` |
+| `cpu_threshold` | `80` | 1-100 (percent) |
+| `memory_threshold` | `85` | 1-100 (percent) |
+| `target_id` | all | one SNMP target |
+
+Returns `{ window, cpu_threshold_pct, memory_threshold_pct, model, items }`; each item is `{ target_id, device_name, resources: [ { resource: "cpu" | "memory", threshold_pct, status, buckets, current_pct, headroom_pct, fit, time_to_threshold } ] }` with the fields and statuses of the interface trend. A resource the device never reported is absent. Devices are ordered most constrained first (their most urgent resource).
+
+#### GET /api/v1/snmp/devices/history
+
+Viewer role (since 2026-12-23). CPU/memory points of one device, newest first. Query: `target_id` (required), `since` / `until` (RFC 3339), `limit` (1-1000, default 200). Returns `{ items: [ { observed_at, cpu_load_percent, memory_used_bytes, memory_total_bytes } ], total, limit }`.
+
 ---
 
 ### Root Cause Analysis

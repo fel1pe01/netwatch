@@ -73,12 +73,13 @@ impl SnmpPoller {
         }
     }
 
-    /// Writes a history point if `history.interval` elapsed since the last one for this target,
-    /// and prunes old history about once an hour.
+    /// Writes a history point (interfaces, and CPU/memory of the device) if `history.interval`
+    /// elapsed since the last one for this target, and prunes old history about once an hour.
     async fn maybe_record_history(
         &self,
         target_id: &str,
         samples: &[InterfaceSample],
+        host: &crate::snmp::HostResources,
         now: chrono::DateTime<Utc>,
     ) {
         if self.history.interval.is_zero() {
@@ -95,13 +96,22 @@ impl SnmpPoller {
         if let Err(e) = snmp_store::record_history(&self.pool, target_id, samples, now).await {
             tracing::error!("Failed to store SNMP history for {}: {}", target_id, e);
         }
+        if let Err(e) = snmp_store::record_device_history(&self.pool, target_id, host, now).await {
+            tracing::error!(
+                "Failed to store SNMP device history for {}: {}",
+                target_id,
+                e
+            );
+        }
         let mut last_prune = self.last_prune.lock().await;
         if last_prune.is_none_or(|t| now - t >= PRUNE_EVERY) {
             *last_prune = Some(now);
-            if let Err(e) =
-                snmp_store::prune_history(&self.pool, self.history.retention_days, now).await
-            {
+            let retention = self.history.retention_days;
+            if let Err(e) = snmp_store::prune_history(&self.pool, retention, now).await {
                 tracing::error!("Failed to prune SNMP history: {}", e);
+            }
+            if let Err(e) = snmp_store::prune_device_history(&self.pool, retention, now).await {
+                tracing::error!("Failed to prune SNMP device history: {}", e);
             }
         }
     }
@@ -155,7 +165,7 @@ impl SnmpPoller {
                 .await
                 {
                     Ok(()) => {
-                        self.maybe_record_history(&target.id, &samples, observed_at)
+                        self.maybe_record_history(&target.id, &samples, &poll.host, observed_at)
                             .await;
                         None
                     }

@@ -1965,6 +1965,119 @@ pub async fn capacity_interfaces_handler(
     }
 }
 
+#[derive(Deserialize)]
+pub struct CapacityDeviceParams {
+    window: Option<String>,
+    cpu_threshold: Option<f64>,
+    memory_threshold: Option<f64>,
+    target_id: Option<String>,
+}
+
+/// GET /api/v1/capacity/devices - CPU and memory trend and time to threshold per SNMP device
+/// (Viewer)
+pub async fn capacity_devices_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<CapacityDeviceParams>,
+) -> Result<Json<Value>, ApiError> {
+    let window_name = params.window.as_deref().unwrap_or("7d");
+    let window = match window_name {
+        "24h" | "7d" | "30d" => parse_window(window_name),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "window must be one of: 24h, 7d, 30d",
+        )
+    })?;
+    let defaults = crate::capacity_devices::Thresholds::default();
+    let thresholds = crate::capacity_devices::Thresholds {
+        cpu_pct: params.cpu_threshold.unwrap_or(defaults.cpu_pct),
+        memory_pct: params.memory_threshold.unwrap_or(defaults.memory_pct),
+    };
+    if ![thresholds.cpu_pct, thresholds.memory_pct]
+        .iter()
+        .all(|t| (1.0..=100.0).contains(t))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "cpu_threshold and memory_threshold must be between 1 and 100 (percent)",
+        ));
+    }
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::capacity_devices::device_capacity(
+        &state.storage.pool,
+        Utc::now(),
+        window,
+        thresholds,
+        params.target_id.as_deref(),
+    )
+    .await
+    {
+        Ok(items) => Ok(Json(json!({
+            "window": window_name,
+            "cpu_threshold_pct": thresholds.cpu_pct,
+            "memory_threshold_pct": thresholds.memory_pct,
+            "model": "linear least squares on hourly averages of CPU load and memory used (percent of total); 95% interval from the slope's standard error (normal approximation)",
+            "items": items,
+        }))),
+        Err(e) => {
+            tracing::error!("Device capacity failed: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SnmpDeviceHistoryParams {
+    target_id: String,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/snmp/devices/history - CPU and memory points of one device, newest first (Viewer)
+pub async fn snmp_device_history_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SnmpDeviceHistoryParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 1000",
+        ));
+    }
+    if params.target_id.is_empty() || params.target_id.len() > 64 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::snmp_store::list_device_history(
+        &state.storage.pool,
+        &params.target_id,
+        params.since,
+        params.until,
+        limit,
+    )
+    .await
+    {
+        Ok((items, total)) => Ok(Json(
+            json!({"items": items, "total": total, "limit": limit}),
+        )),
+        Err(e) => {
+            tracing::error!("Failed to list SNMP device history: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
 pub fn router(app_state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -2020,10 +2133,15 @@ pub fn router(app_state: AppState) -> Router {
             "/api/v1/capacity/interfaces",
             get(capacity_interfaces_handler),
         )
+        .route("/api/v1/capacity/devices", get(capacity_devices_handler))
         .route("/api/v1/snmp/devices", get(snmp_devices_handler))
         .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
         .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))
         .route("/api/v1/snmp/traps", get(snmp_traps_handler))
+        .route(
+            "/api/v1/snmp/devices/history",
+            get(snmp_device_history_handler),
+        )
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .route("/api/v1/alerts/received", get(received_alerts_handler))

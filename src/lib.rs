@@ -8,6 +8,8 @@ pub mod anomaly;
 pub mod api;
 #[path = "auth.rs"]
 pub mod auth;
+#[path = "capacity_devices.rs"]
+pub mod capacity_devices;
 #[path = "capacity_interfaces.rs"]
 pub mod capacity_interfaces;
 #[path = "capacity_planning.rs"]

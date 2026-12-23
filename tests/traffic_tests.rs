@@ -206,6 +206,173 @@ fn hourly(days: i64, pct_at: impl Fn(f64) -> f64) -> Vec<(i64, f64, f64)> {
         .collect()
 }
 
+async fn add_device_points(st: &Storage, target: &str, points: &[(i64, Option<f64>, Option<f64>)]) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO snmp_devices (target_id, address, sys_name, last_polled_at) VALUES (?, 'a', ?, ?)",
+    )
+    .bind(target)
+    .bind(format!("{target}-name"))
+    .bind(ts(0))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    // (minutes ago, cpu %, memory used %) on an 8 GiB device
+    for (mins_ago, cpu, mem_pct) in points {
+        let total: i64 = 8 << 30;
+        sqlx::query(
+            "INSERT INTO snmp_device_history (target_id, observed_at, cpu_load_percent, \
+             memory_used_bytes, memory_total_bytes) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(target)
+        .bind(ts(*mins_ago))
+        .bind(cpu)
+        .bind(mem_pct.map(|p| (total as f64 * p / 100.0) as i64))
+        .bind(mem_pct.map(|_| total))
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn device_cpu_and_memory_trends_report_time_to_threshold() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("t.sqlite");
+    let st = Arc::new(Storage::connect(db.to_str().unwrap()).await.unwrap());
+    let hourly = |days: i64, cpu: fn(f64) -> f64, mem: Option<fn(f64) -> f64>| -> Vec<_> {
+        (0..days * 24)
+            .map(|h| {
+                let d = -(h as f64) / 24.0;
+                (h * 60, Some(cpu(d)), mem.map(|m| m(d)))
+            })
+            .collect()
+    };
+    // sw1: CPU grows 1 point a day from 20 % now, memory flat at 50 %
+    add_device_points(&st, "sw1", &hourly(14, |d| 20.0 + d, Some(|_| 50.0))).await;
+    // sw2: CPU already above the threshold, no memory data (device without RAM objects)
+    add_device_points(&st, "sw2", &hourly(14, |d| 95.0 + d * 0.1, None)).await;
+    // sw3: ten hours only
+    add_device_points(&st, "sw3", &hourly(1, |_| 10.0, Some(|_| 10.0))[..10]).await;
+
+    // Defaults: CPU 80 %, memory 85 %
+    let items = netwatch::capacity_devices::device_capacity(
+        &st.pool,
+        Utc::now(),
+        Duration::days(30),
+        netwatch::capacity_devices::Thresholds::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let order: Vec<&str> = items.iter().map(|d| d.target_id.as_str()).collect();
+    assert_eq!(order, vec!["sw2", "sw1", "sw3"]);
+    let resource = |target: &str, name: &str| {
+        items
+            .iter()
+            .find(|d| d.target_id == target)
+            .unwrap()
+            .resources
+            .iter()
+            .find(|r| r.resource == name)
+            .cloned()
+    };
+    let cpu = resource("sw1", "cpu").unwrap().assessment;
+    assert_eq!(cpu.status, "growing");
+    let days = cpu.time_to_threshold.as_ref().unwrap().days.unwrap();
+    assert!((days - 60.0).abs() < 6.0, "days to 80% = {days}");
+    let mem = resource("sw1", "memory").unwrap();
+    assert_eq!(mem.threshold_pct, 85.0);
+    assert_eq!(mem.assessment.status, "ok");
+    assert!((mem.assessment.current_pct.unwrap() - 50.0).abs() < 0.5);
+    assert!((mem.assessment.headroom_pct.unwrap() - 35.0).abs() < 0.5);
+    assert_eq!(
+        resource("sw2", "cpu").unwrap().assessment.status,
+        "saturated"
+    );
+    assert!(resource("sw2", "memory").is_none());
+    assert_eq!(
+        resource("sw3", "cpu").unwrap().assessment.status,
+        "insufficient_data"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let state = AppState::new(
+        st,
+        Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+        Arc::new(AuthState::new(AuthConfig {
+            enabled: false,
+            ..AuthConfig::default()
+        })),
+        Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        Arc::new(Config::default()),
+    );
+    let app = router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let v: Value = client
+        .get(format!(
+            "{base}/api/v1/capacity/devices?window=30d&target_id=sw1"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["device_name"], "sw1-name");
+    assert_eq!(v["items"][0]["resources"][0]["resource"], "cpu");
+    assert_eq!(v["items"][0]["resources"][0]["status"], "growing");
+    assert!(v["items"][0]["resources"][0]["time_to_threshold"]["days_high"].is_number());
+    let v: Value = client
+        .get(format!(
+            "{base}/api/v1/snmp/devices/history?target_id=sw1&limit=5"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 5);
+    assert_eq!(v["total"], 14 * 24);
+    // A stricter CPU threshold brings the date closer: 30 points of headroom at 1 point a day
+    let v: Value = client
+        .get(format!(
+            "{base}/api/v1/capacity/devices?window=30d&target_id=sw1&cpu_threshold=50"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let days = v["items"][0]["resources"][0]["time_to_threshold"]["days"]
+        .as_f64()
+        .unwrap();
+    assert!((days - 30.0).abs() < 3.0, "days to 50% = {days}");
+    assert_eq!(v["cpu_threshold_pct"], 50.0);
+    for bad in [
+        "capacity/devices?window=1h",
+        "capacity/devices?cpu_threshold=0",
+        "capacity/devices?memory_threshold=101",
+        "snmp/devices/history?target_id=",
+        "snmp/devices/history?target_id=sw1&limit=5000",
+    ] {
+        let r = client
+            .get(format!("{base}/api/v1/{bad}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn capacity_trend_reports_time_to_threshold_with_interval() {
     let dir = tempdir().unwrap();

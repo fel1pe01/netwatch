@@ -274,7 +274,7 @@ snmp:
 | `enabled` | `true` (struct default; the example file sets `false`) | Run polling jobs (only if `targets` is not empty) |
 | `interval` | `60` | Seconds between polls of each target (must be > 0 with targets) |
 | `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
-| `history_interval_seconds` | `300` | Interval between traffic history points per target; `0` disables history. Only interfaces that are operationally up and have a computed rate are recorded |
+| `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point; source of `GET /api/v1/capacity/devices`) |
 | `history_retention_days` | `14` | Days of history kept (1-365; pruned about once an hour) |
 | `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id` |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |

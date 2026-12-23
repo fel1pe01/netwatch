@@ -468,7 +468,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Report: available headroom, projected exhaustion date
 
 ### Acceptance Criteria
-- [x] Trend computed from last 30d of utilization samples — Using latency data; SNMP utilization pending Objective 5
+- [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23)
 - [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs:60-92`
 - [x] Report generated via CLI **and API** (`/api/v1/capacity/report`), includes uncertainty disclaimer — markdown/JSON
 - [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs` (11 tests passing)
@@ -484,7 +484,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Gaps Remaining
 - [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error; the older latency-based planner still has no intervals and its `confidence_level` config is unused)
 - [x] Exponential fit alternative to linear regression — `fit_exponential` in `capacity_planning.rs`; chosen (`model: exponential`) only when it at least halves the squared error of the line; `tests/capacity_tests.rs::exponential_growth_uses_the_exponential_model` (projection within 10 %)
-- [~] SNMP utilization data: interface utilization trends done; CPU/memory are only stored as latest values (no history), so no CPU/memory trend
+- [x] SNMP utilization data: interface utilization trends, and since 2026-12-23 CPU/memory history per device (`snmp_device_history`) with its trend and time to the roadmap thresholds (CPU 80 %, memory 85 %) in `GET /api/v1/capacity/devices` (`tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`)
 
 ### Risks
 - Non-linear growth (step changes): detect and segment

@@ -763,6 +763,21 @@ mod pipeline {
                 .await
                 .unwrap();
         assert_eq!(removed, 1);
+
+        // CPU/memory of the device follow the same interval: the first poll and the one after
+        // the interval (no rates are needed for them)
+        let (points, total) =
+            snmp_store::list_device_history(&h.storage.pool, "mock", None, None, 10)
+                .await
+                .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(points[0].cpu_load_percent, Some(30.0));
+        assert_eq!(points[0].memory_total_bytes, Some(1_024_000));
+        let removed =
+            snmp_store::prune_device_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
+                .await
+                .unwrap();
+        assert_eq!(removed, 2);
     }
 
     #[tokio::test]
@@ -775,6 +790,10 @@ mod pipeline {
         h.poller.poll_target(&t).await.unwrap();
         stop.cancel();
         let (_, total) = snmp_store::list_history(&h.storage.pool, "mock", 2, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 0);
+        let (_, total) = snmp_store::list_device_history(&h.storage.pool, "mock", None, None, 10)
             .await
             .unwrap();
         assert_eq!(total, 0);

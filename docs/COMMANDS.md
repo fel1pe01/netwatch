@@ -96,6 +96,8 @@ B=http://127.0.0.1:8080
 | Dispositivos SNMP / interfaces con tasas | `curl -H "$H" $B/api/v1/snmp/devices` · `curl -H "$H" "$B/api/v1/snmp/interfaces?target_id=core-sw-1"` · historial: `curl -H "$H" "$B/api/v1/snmp/interfaces/history?target_id=core-sw-1&if_index=2&limit=100"` |
 | Top interfaces por tráfico (p95, volumen...) | `curl -H "$H" "$B/api/v1/traffic/top?window=24h&by=p95_bps&direction=total&limit=10"` |
 | Tendencia de capacidad por interfaz (días hasta el 80 %, con intervalo) | `curl -H "$H" "$B/api/v1/capacity/interfaces?window=30d&threshold=80"` |
+| Tendencia de CPU y memoria por dispositivo SNMP (80 % / 85 %) | `curl -H "$H" "$B/api/v1/capacity/devices?window=30d"` |
+| Traps e informs SNMP recibidos | `curl -H "$H" "$B/api/v1/snmp/traps?limit=20"` |
 | SLO de una entidad (disponibilidad, presupuesto de error, burn rate) | `curl -H "$H" "$B/api/v1/slo?entity_id=device-1&target=99.9&window=7d"` |
 | Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |

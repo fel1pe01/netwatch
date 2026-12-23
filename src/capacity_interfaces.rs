@@ -88,6 +88,71 @@ pub fn time_to_threshold(fit: &Fit, now_day: f64, threshold: f64) -> TimeToThres
     }
 }
 
+/// Trend of one utilization series (`(days before now, percent)` hourly points) against a
+/// threshold. Shared by interfaces and SNMP device CPU/memory.
+#[derive(Debug, Clone, Serialize)]
+pub struct Assessment {
+    /// `ok`, `growing`, `saturated` or `insufficient_data` (fewer than [`MIN_BUCKETS`] points)
+    pub status: &'static str,
+    pub buckets: usize,
+    /// Fitted value right now (percent)
+    pub current_pct: Option<f64>,
+    pub fit: Option<Fit>,
+    pub time_to_threshold: Option<TimeToThreshold>,
+    pub headroom_pct: Option<f64>,
+}
+
+impl Assessment {
+    /// Sort key, most urgent first: saturated, then the fewest days to the threshold.
+    pub fn urgency(&self) -> f64 {
+        match self.status {
+            "saturated" => -1.0,
+            _ => self
+                .time_to_threshold
+                .as_ref()
+                .and_then(|t| t.days)
+                .unwrap_or(f64::MAX),
+        }
+    }
+}
+
+/// Fits the points (x = 0 is now) and judges them against `threshold_pct`.
+pub fn assess(points: &[(f64, f64)], threshold_pct: f64) -> Assessment {
+    let buckets = points.len();
+    let fit = if buckets >= MIN_BUCKETS {
+        linear_fit(points)
+    } else {
+        None
+    };
+    let Some(f) = fit else {
+        return Assessment {
+            status: "insufficient_data",
+            buckets,
+            current_pct: None,
+            fit: None,
+            time_to_threshold: None,
+            headroom_pct: None,
+        };
+    };
+    let current = f.intercept;
+    let ttt = time_to_threshold(&f, 0.0, threshold_pct);
+    let status = if current >= threshold_pct {
+        "saturated"
+    } else if f.slope_per_day > 0.0 && ttt.days.is_some() {
+        "growing"
+    } else {
+        "ok"
+    };
+    Assessment {
+        status,
+        buckets,
+        current_pct: Some(current),
+        fit: Some(f),
+        time_to_threshold: Some(ttt),
+        headroom_pct: Some(threshold_pct - current),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InterfaceCapacity {
     pub target_id: String,
@@ -157,62 +222,30 @@ pub async fn interface_capacity(
             .push((day, pct));
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<(f64, InterfaceCapacity)> = Vec::new();
     for ((target_id, if_index), (points, if_name, speed, device_name)) in groups {
-        let buckets = points.len();
-        let fit = if buckets >= MIN_BUCKETS {
-            linear_fit(&points)
-        } else {
-            None
-        };
-        let (status, current, ttt, headroom) = match &fit {
-            None => ("insufficient_data", None, None, None),
-            Some(f) => {
-                let current = f.intercept; // x = 0 is "now"
-                let ttt = time_to_threshold(f, 0.0, threshold_pct);
-                let status = if current >= threshold_pct {
-                    "saturated"
-                } else if f.slope_per_day > 0.0 && ttt.days.is_some() {
-                    "growing"
-                } else {
-                    "ok"
-                };
-                (
-                    status,
-                    Some(current),
-                    Some(ttt),
-                    Some(threshold_pct - current),
-                )
-            }
-        };
-        out.push(InterfaceCapacity {
-            target_id,
-            device_name,
-            if_index,
-            if_name,
-            speed_bps: speed,
-            status,
-            buckets,
-            current_utilization_pct: current,
-            fit,
-            threshold_pct,
-            time_to_threshold: ttt,
-            headroom_pct: headroom,
-        });
+        let a = assess(&points, threshold_pct);
+        out.push((
+            a.urgency(),
+            InterfaceCapacity {
+                target_id,
+                device_name,
+                if_index,
+                if_name,
+                speed_bps: speed,
+                status: a.status,
+                buckets: a.buckets,
+                current_utilization_pct: a.current_pct,
+                fit: a.fit,
+                threshold_pct,
+                time_to_threshold: a.time_to_threshold,
+                headroom_pct: a.headroom_pct,
+            },
+        ));
     }
     // Most constrained first: saturated, then soonest to the threshold, then insufficient/ok
-    out.sort_by(|a, b| {
-        let key = |c: &InterfaceCapacity| match c.status {
-            "saturated" => -1.0,
-            _ => c
-                .time_to_threshold
-                .as_ref()
-                .and_then(|t| t.days)
-                .unwrap_or(f64::MAX),
-        };
-        key(a).total_cmp(&key(b))
-    });
-    Ok(out)
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out.into_iter().map(|(_, c)| c).collect())
 }
 
 #[cfg(test)]
