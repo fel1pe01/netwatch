@@ -78,6 +78,30 @@ pub enum SnmpSecurityLevel {
     AuthPriv,
 }
 
+/// The names of `auth_protocol` in the configuration.
+pub(crate) fn auth_protocol(name: &str) -> Result<AuthProtocol> {
+    Ok(match name.to_uppercase().as_str() {
+        "SHA" | "SHA1" => AuthProtocol::Sha1,
+        "SHA256" => AuthProtocol::Sha256,
+        "SHA384" => AuthProtocol::Sha384,
+        "SHA512" => AuthProtocol::Sha512,
+        "MD5" => AuthProtocol::Md5,
+        _ => return Err(anyhow!("Unsupported auth protocol: {}", name)),
+    })
+}
+
+/// The names of `priv_protocol` in the configuration.
+pub(crate) fn priv_protocol(name: &str) -> Result<PrivProtocol> {
+    Ok(match name.to_uppercase().as_str() {
+        "AES" | "AES128" => PrivProtocol::Aes128,
+        "AES192" => PrivProtocol::Aes192Blumenthal,
+        "AES256" => PrivProtocol::Aes256Blumenthal,
+        "DES" => PrivProtocol::Des,
+        "3DES" | "DES3" => PrivProtocol::Des3,
+        _ => return Err(anyhow!("Unsupported priv protocol: {}", name)),
+    })
+}
+
 fn default_port() -> u16 {
     161
 }
@@ -392,15 +416,8 @@ impl SnmpCollector {
                     .as_deref()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("Auth password required for SNMPv3"))?;
-                let auth_name = creds.auth_protocol.as_deref().unwrap_or("SHA256");
-                let auth_protocol = match auth_name.to_uppercase().as_str() {
-                    "SHA" | "SHA1" => AuthProtocol::Sha1,
-                    "SHA256" => AuthProtocol::Sha256,
-                    "SHA384" => AuthProtocol::Sha384,
-                    "SHA512" => AuthProtocol::Sha512,
-                    "MD5" => AuthProtocol::Md5,
-                    _ => return Err(anyhow!("Unsupported auth protocol: {}", auth_name)),
-                };
+                let auth_protocol =
+                    auth_protocol(creds.auth_protocol.as_deref().unwrap_or("SHA256"))?;
                 let usm = UsmConfig::new(username.to_string());
                 if creds.security_level == SnmpSecurityLevel::AuthNoPriv {
                     let usm = usm
@@ -413,15 +430,8 @@ impl SnmpCollector {
                     .as_deref()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("Priv password required for SNMPv3 authPriv"))?;
-                let priv_name = creds.priv_protocol.as_deref().unwrap_or("AES128");
-                let priv_protocol = match priv_name.to_uppercase().as_str() {
-                    "AES" | "AES128" => PrivProtocol::Aes128,
-                    "AES192" => PrivProtocol::Aes192Blumenthal,
-                    "AES256" => PrivProtocol::Aes256Blumenthal,
-                    "DES" => PrivProtocol::Des,
-                    "3DES" | "DES3" => PrivProtocol::Des3,
-                    _ => return Err(anyhow!("Unsupported priv protocol: {}", priv_name)),
-                };
+                let priv_protocol =
+                    priv_protocol(creds.priv_protocol.as_deref().unwrap_or("AES128"))?;
                 let usm = usm
                     .auth_priv(auth_protocol, auth_password, priv_protocol, priv_password)
                     .map_err(|e| anyhow!("Failed to create USM config: {}", e))?;

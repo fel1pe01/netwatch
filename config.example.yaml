@@ -41,13 +41,21 @@ snmp:
   max_interfaces: 256               # interfaces read per device
   history_interval_seconds: 300     # interface traffic history point per target (0 = off)
   history_retention_days: 14
-  # Traps and informs (v1/v2c; SNMPv3 notifications are refused). Accepted only with one of the
-  # communities, from allowed_sources and within max_per_second; kept retention_days in SQLite
-  # (GET /api/v1/snmp/traps). linkDown/linkUp from a target triggers an immediate poll of it.
+  # Traps and informs. Accepted only with one of the communities (v1/v2c) or the credentials of
+  # one of the users (SNMPv3), from allowed_sources and within max_per_second; kept
+  # retention_days in SQLite (GET /api/v1/snmp/traps). linkDown/linkUp from a target triggers an
+  # immediate poll of it. When enabled, it needs communities or users.
   traps:
     enabled: false
     listen: "127.0.0.1:1162"        # 0.0.0.0:162 needs CAP_NET_BIND_SERVICE
-    communities: []                 # required when enabled, e.g. ["${SNMP_TRAP_COMMUNITY:-}"]
+    communities: []                 # v1/v2c, in clear text: ["${SNMP_TRAP_COMMUNITY:-}"]
+    users: []                       # SNMPv3, authenticated and encrypted
+    # users:
+    #   - username: "traps"
+    #     auth_protocol: "SHA256"   # default; SHA1, SHA384, SHA512, MD5
+    #     auth_password: "${SNMP_TRAP_AUTH_PASSWORD:-}"
+    #     priv_protocol: "AES128"   # default; AES192, AES256
+    #     priv_password: "${SNMP_TRAP_PRIV_PASSWORD:-}"
     allowed_sources: []             # IPs/CIDRs; empty = only the addresses of the targets
     max_per_second: 50              # all sources together; the rest is dropped
     retention_days: 7

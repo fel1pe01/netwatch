@@ -62,8 +62,8 @@ cp .env.example .env
 | `TELEGRAM_BOT_TOKEN` | Token del bot de Telegram (formato `123456789:ABCdefGhI...`) | Solo si `telegram.enabled: true` | — |
 | `TELEGRAM_CHAT_ID` | Chat ID destino (formato `-100xxxxxxxxxx` para grupos/canales) | Solo si `telegram.enabled: true` | — |
 | `API_TOKEN` | Token de ejemplo para synthetic checks (headers) | No | — |
-| `SNMP_AUTH_PASSWORD` | Contraseña SNMPv3 auth (placeholder, no implementado) | No | — |
-| `SNMP_PRIV_PASSWORD` | Contraseña SNMPv3 priv (placeholder, no implementado) | No | — |
+| `SNMP_COMMUNITY`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD` | Credenciales SNMP de los dispositivos, si `snmp.targets` las referencia con `${VAR}` | No | — |
+| `SNMP_TRAP_COMMUNITY`, `SNMP_TRAP_AUTH_PASSWORD`, `SNMP_TRAP_PRIV_PASSWORD` | Credenciales de los traps e informs, si `snmp.traps` las referencia | No | — |
 | `NETWATCH_STORAGE_PATH` | Ruta al archivo SQLite | No | `netwatch.sqlite` (cwd) |
 | `NETWATCH_LOG_LEVEL` | Nivel de log (`trace`, `debug`, `info`, `warn`, `error`) | No | `info` |
 | `NETWATCH_LISTEN` | Bind address HTTP (`IP:PORT`) | No | `127.0.0.1:8080` |

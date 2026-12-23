@@ -35,7 +35,8 @@ Only the latest commit on `main` receives fixes. There are no long-term support 
 ## Known limitations
 
 - SNMPv1/v2c communities travel in clear text; SNMPv3 `no_auth_no_priv` and `auth_no_priv` offer
-  no (or no payload) protection. Prefer `auth_priv` and an isolated management network.
+  no (or no payload) protection. Prefer `auth_priv` and an isolated management network. The same
+  goes for the traps: only those of SNMPv3 (`snmp.traps.users`) authenticate the sender.
 - `cargo audit` reports allowed warnings; the only ignored advisory is documented in
   `.cargo/audit.toml` and `.cargo/deny.toml`.
 - Telegram bot commands are limited to a whitelist and authenticated by allowed user ids; review

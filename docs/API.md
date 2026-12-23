@@ -654,7 +654,7 @@ Viewer role (since 2026-12-23). SNMP traps and informs accepted by the receiver 
 }
 ```
 
-`target_id` is the `snmp.targets` entry whose address sent it (`null` for other allowed sources); `trap_name` is set for the generic traps (coldStart, warmStart, linkDown, linkUp, authenticationFailure, egpNeighborLoss); `kind` is `trap` or `inform`. Communities are never returned.
+`target_id` is the `snmp.targets` entry whose address sent it (`null` for other allowed sources); `trap_name` is set for the generic traps (coldStart, warmStart, linkDown, linkUp, authenticationFailure, egpNeighborLoss); `kind` is `trap` or `inform`; `version` is `v1`, `v2c` or `v3`, and only `v3` authenticates the sender. Communities and users are never returned.
 
 #### GET /api/v1/snmp/interfaces/history
 

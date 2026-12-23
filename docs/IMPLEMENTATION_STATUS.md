@@ -8,7 +8,7 @@ This document provides a verifiable, code-referenced status for each of the 16 s
 |-----------|--------|----------|
 | 8 Engineering | HTTPS on the API (`tls.enabled`, TLS 1.2/1.3, ALPN h2/http1.1, optional mTLS; fail-closed); rate limiter keyed on the TCP peer (`trusted_proxies` for `X-Forwarded-For`); SSRF policy blocks IPv4-mapped, unspecified and IPv6 private addresses and takes IPv6 CIDRs | `tests/api_tls_tests.rs`, `tests/cli_tests.rs::cli_serve_https_when_tls_is_enabled`, unit tests in `src/rate_limit.rs` and `src/ssrf.rs` |
 | 4 Stack | Bot API base URL configurable (`telegram.api_base_url`, `TELEGRAM_API_BASE_URL`); `compose_smoke.sh` runs a mock Bot API and checks Alertmanager → webhook → Telegram forwarding in the stack (the real Telegram API is still unverified) | `scripts/compose_smoke.sh`, `tests/notification_delivery_tests.rs::the_configured_api_base_url_is_used` |
-| 5 SNMP | CPU and memory from UCD-SNMP-MIB (net-snmp) when HOST-RESOURCES-MIB lacks them; VLAN model: Q-BRIDGE-MIB VLANs and PVIDs per device (`snmp_vlans`, `pvid` in `snmp_interfaces`) and the host's VLAN interfaces, on `GET /api/v1/vlans` (no longer a placeholder); trap/inform receiver (`snmp.traps`: v1/v2c traps, v2c informs, community allowlist, allowed sources, rate limit, bounded storage, `snmp_trap` events, `GET /api/v1/snmp/traps`, immediate poll on linkDown/linkUp) | `tests/snmp_tests.rs::ucd_snmp_mib_fills_in_what_host_resources_lacks`, `vlans_and_port_vlan_ids_come_from_q_bridge_mib`, `vlans_are_stored_replaced_and_served_by_the_api`, `link_traps_trigger_an_immediate_debounced_poll`, `tests/snmp_trap_tests.rs`, unit tests in `src/discovery/vlans.rs` and `src/snmp_traps.rs` |
+| 5 SNMP | CPU and memory from UCD-SNMP-MIB (net-snmp) when HOST-RESOURCES-MIB lacks them; VLAN model: Q-BRIDGE-MIB VLANs and PVIDs per device (`snmp_vlans`, `pvid` in `snmp_interfaces`) and the host's VLAN interfaces, on `GET /api/v1/vlans` (no longer a placeholder); trap/inform receiver (`snmp.traps`: traps v1/v2c/v3, informs v2c/v3, communities and SNMPv3 users, allowed sources, rate limit, bounded storage, `snmp_trap` events, `GET /api/v1/snmp/traps`, immediate poll on linkDown/linkUp) | `tests/snmp_tests.rs::ucd_snmp_mib_fills_in_what_host_resources_lacks`, `vlans_and_port_vlan_ids_come_from_q_bridge_mib`, `vlans_are_stored_replaced_and_served_by_the_api`, `link_traps_trigger_an_immediate_debounced_poll`, `tests/snmp_trap_tests.rs`, unit tests in `src/discovery/vlans.rs` and `src/snmp_traps.rs` |
 | 16 DR | Stack backup and restore: `scripts/backup_stack.sh` (SQLite copied with netwatch paused, Prometheus snapshot through the admin API, Grafana data, Alertmanager silences, sha256 manifest, `--keep N`) and `scripts/restore_stack.sh` (verifies everything first, restores each volume keeping its owner, recreates silences). Drill in `compose_smoke.sh`: backup → `down -v` → `up` → restore, data of the four components back; RTO 9.2-11.8 s (three runs), Prometheus RPO one scrape after `kill -9` (WAL) and backup interval + 21-23 s after losing the volume. Not in CI | `scripts/compose_smoke.sh`, `docs/OPERATIONS.md` |
 | 9 Multi-site | Agents (`upstream.enabled`) queue every result and event in SQLite and forward them, with their topology, to a central (`collector.enabled`): one token per agent (role `agent`), optional mTLS, deduplication, heartbeats, `GET /api/v1/agents`, `/agents/results`, `/agents/events`, `/agents/topology`, `/api/v1/sites/compare`; "Multi-sitio" page in the web UI; two alert rules | `tests/multisite_tests.rs` (including both binaries end to end), unit tests in `src/multisite.rs` and `src/upstream.rs`, `tests/web_ui.test.cjs`, `prometheus/tests/netwatch_rules_test.yml` |
 | 14 Capacity | CPU/memory history per SNMP device (`snmp_device_history`, same interval and retention as the interface history) and its trend: `GET /api/v1/capacity/devices` (CPU 80 %, memory 85 % by default, time to threshold with 95 % interval), `GET /api/v1/snmp/devices/history` | `tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`, `tests/snmp_tests.rs::pipeline::history_is_sampled_for_up_interfaces_only_and_pruned` |
@@ -60,7 +60,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | 2 | Live Topology Map | **Implemented** (incremental reconcile, Mermaid/DOT/JSON exports, derived states, gateway checks, `/topology`, `/subnets`, `/gateways`) | — |
 | 3 | Event & Incident Engine | **Implemented** (typed events, state machine, persistence, alert rules, deduplication, cooldown, auto-resolve, correlation, Telegram/Alertmanager notifiers, root cause tracking) | — |
 | 4 | Deployable Observability Stack | **Partial** (stack validated with `scripts/compose_smoke.sh`; rules unit-tested with promtool in CI) | Device-detail/topology dashboards; Telegram verified only against a mock |
-| 5 | Inventory & SNMP Monitoring | **Implemented** (SNMP v1/v2c/v3 polling, rates, history, vendor and inventory metadata, HOST-RESOURCES/UCD-SNMP CPU and memory, Q-BRIDGE VLAN model, v1/v2c traps and v2c informs, API; updated 2026-12-23) | SNMPv3 traps/informs; device model (only the vendor is derived) |
+| 5 | Inventory & SNMP Monitoring | **Implemented** (SNMP v1/v2c/v3 polling, rates, history, vendor and inventory metadata, HOST-RESOURCES/UCD-SNMP CPU and memory, Q-BRIDGE VLAN model, traps and informs of every version, API; updated 2026-12-23) | Device model (only the vendor is derived) |
 | 6 | Traffic Analysis & Consumption | **Implemented** (SNMP interface ranking; since 2026-12-23 NetFlow v5/v9 and IPFIX collector, top talkers, services, scan/spike detectors and on-demand PCAP captures) | No sFlow (out of scope) |
 | 7 | Intelligent Anomaly Detection | **Implemented** (spike/drift/pattern break detection, baselines, EventBus, scheduler, incident correlation, deduplication, constant-series handling; unit tests passing) | Detector registry, false positive tracking, pattern break config exposure |
 | 8 | Professional Software Engineering | **Partial** (CI with fmt/clippy/tests/E2E/Docker/promtool/audit/deny; load test and resilience test) | Release/SBOM/signing workflow written but never run; objectives 6 and 9 have no tests (not implemented) |
@@ -174,7 +174,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 
 ### Objective 5: Inventory & SNMP Monitoring
 
-**Global Status:** Implemented (updated 2026-12-23): UCD-SNMP-MIB, the VLAN model and v1/v2c traps/informs were added; SNMPv3 notifications are not received
+**Global Status:** Implemented (updated 2026-12-23): UCD-SNMP-MIB, the VLAN model and the traps and informs of every version were added
 
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
@@ -193,12 +193,11 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | Vendor from sysObjectID | ✅/⚠️ | enterprise-number table (17 vendors); no model |
 | Device inventory (type, site, tags) | ✅ | upsert into `devices`; `site`/`tag` filters |
 | VLAN model (Q-BRIDGE-MIB + host VLAN interfaces) | ✅ | `snmp_vlans`, `GET /api/v1/vlans`; `vlans_are_stored_replaced_and_served_by_the_api` |
-| Traps / informs (v1/v2c) | ✅ | `src/snmp_traps.rs`, `GET /api/v1/snmp/traps`; `tests/snmp_trap_tests.rs`. SNMPv3 notifications ❌ |
-| Traps/informs, UCD-SNMP MIB | ❌ | not implemented |
+| Traps / informs (v1/v2c/v3) | ✅ | `src/snmp_traps.rs`, `GET /api/v1/snmp/traps`; `tests/snmp_trap_tests.rs`. SNMPv3 with authentication and encryption, checked on 2026-12-23 with `snmptrap` and `snmpinform` of net-snmp 5.9.1 |
 
-**Tests:** `tests/snmp_tests.rs` (15) + unit tests in `src/snmp.rs`.
+**Tests:** `tests/snmp_tests.rs`, `tests/snmp_trap_tests.rs` + unit tests in `src/snmp.rs` and `src/snmp_traps.rs`.
 
-**Next Verifiable Step:** SNMPv3 traps/informs (needs a persisted local engine and receiving USM users).
+**Next Verifiable Step:** none pending.
 
 ---
 

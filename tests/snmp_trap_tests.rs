@@ -1,12 +1,18 @@
 //! SNMP trap/inform receiver (`snmp.traps`) against real notifications sent with async-snmp.
 
 use async_snmp::notification::oids;
-use async_snmp::{oid, Auth, Client, Oid, Retry, Value, VarBind};
+use async_snmp::{
+    oid, Auth, AuthProtocol, AuthoritativeEngine, Client, Oid, PrivProtocol, Retry, UsmConfig,
+    Value, VarBind,
+};
 use netwatch::config::SnmpConfig;
 use netwatch::events::{EventBus, EventType, Severity};
 use netwatch::snmp::{SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion};
-use netwatch::snmp_traps::{self, SnmpTrapsConfig, TrapFilter, TrapReceiver, SNMP_TRAPS_TOTAL};
+use netwatch::snmp_traps::{
+    self, SnmpTrapsConfig, TrapFilter, TrapReceiver, TrapUser, SNMP_TRAPS_TOTAL,
+};
 use netwatch::storage::Storage;
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +58,7 @@ fn traps(max_per_second: u32, allowed_sources: Vec<&str>) -> SnmpTrapsConfig {
         enabled: true,
         listen: "127.0.0.1:0".to_string(),
         communities: vec![COMMUNITY.to_string()],
+        users: Vec::new(),
         allowed_sources: allowed_sources.into_iter().map(String::from).collect(),
         max_per_second,
         retention_days: 7,
@@ -270,6 +277,196 @@ async fn wrong_communities_and_unknown_sources_are_dropped() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].target_id, None);
     r.stop.cancel();
+}
+
+/// The credentials in `users()`, for a device that sends with them.
+fn credentials(user: &str) -> UsmConfig {
+    UsmConfig::new(user.to_string())
+        .auth_priv(
+            AuthProtocol::Sha256,
+            "auth-password",
+            PrivProtocol::Aes128,
+            "priv-password",
+        )
+        .unwrap()
+}
+
+/// `traps` has to encrypt; `no-encryption`, only to authenticate.
+fn users() -> Vec<TrapUser> {
+    // As in the configuration file: what is left out has a default
+    yaml_serde::from_str(
+        r#"
+        - username: traps
+          auth_password: auth-password
+          priv_password: priv-password
+        - username: no-encryption
+          security_level: auth_no_priv
+          auth_password: auth-password
+        "#,
+    )
+    .unwrap()
+}
+
+/// A device. For traps, unlike informs, the one that sends is the authoritative engine.
+async fn device(addr: SocketAddr, auth: impl Into<Auth>) -> Client {
+    let engine =
+        AuthoritativeEngine::install(b"device-engine".to_vec(), |_| Ok::<(), Infallible>(()));
+    Client::builder(addr.to_string(), auth)
+        .local_authoritative_engine(engine.unwrap())
+        .request_timeout(Duration::from_millis(500))
+        .retry(Retry::fixed(1, Duration::from_millis(50)).unwrap())
+        .connect()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn v3_notifications_need_the_credentials_of_a_user() {
+    let config = SnmpTrapsConfig {
+        communities: Vec::new(),
+        users: users(),
+        ..traps(100, vec![])
+    };
+    let mut r = start(snmp_config(config, vec![target("sw1")])).await;
+    let mut events = r.bus.subscribe();
+    let sent = |why: &str| SNMP_TRAPS_TOTAL.with_label_values(&[why]).get();
+    let before = [
+        "unknown_user",
+        "wrong_password",
+        "security_level",
+        "version_not_accepted",
+    ]
+    .map(|why| (why, sent(why)));
+
+    // Nobody else is heard: neither a trap nor an inform, which is not acknowledged
+    let authenticated = |user: &str, password: &str| {
+        UsmConfig::new(user.to_string())
+            .auth(AuthProtocol::Sha256, password)
+            .unwrap()
+    };
+    let wrong_privacy = UsmConfig::new("traps").auth_priv(
+        AuthProtocol::Sha256,
+        "auth-password",
+        PrivProtocol::Aes128,
+        "not-the-password",
+    );
+    let refused: Vec<(&str, Auth)> = vec![
+        ("unknown user", credentials("somebody").into()),
+        (
+            "wrong password",
+            authenticated("traps", "not-the-password").into(),
+        ),
+        ("wrong privacy password", wrong_privacy.unwrap().into()),
+        (
+            "not encrypted",
+            authenticated("traps", "auth-password").into(),
+        ),
+        ("not authenticated", Auth::usm("traps")),
+        ("not authenticated", Auth::usm("no-encryption")),
+        ("a community", Auth::v2c(COMMUNITY)),
+        ("no community", Auth::v1("")),
+    ];
+    let addr = r.addr;
+    futures::future::join_all(refused.into_iter().map(|(what, auth)| async move {
+        let device = device(addr, auth).await;
+        device.send_trap(&oids::link_up(), 1, vec![]).await.unwrap();
+        // SNMPv1 has no informs: that one fails before it is sent
+        let inform = device.send_inform(&oids::link_up(), 1, vec![]).await;
+        assert!(inform.is_err(), "{what}");
+    }))
+    .await;
+    assert!(stored(&r, 0).await.is_empty());
+
+    let index = vec![VarBind::new(if_index(3), Value::Integer(3))];
+    let good = device(r.addr, credentials("traps")).await;
+    good.send_trap(&oids::link_down(), 7, index).await.unwrap();
+    assert_eq!(stored(&r, 1).await.len(), 1);
+    good.send_inform(&oids::cold_start(), 8, vec![])
+        .await
+        .unwrap();
+    device(r.addr, authenticated("no-encryption", "auth-password"))
+        .await
+        .send_trap(&oids::warm_start(), 9, vec![])
+        .await
+        .unwrap();
+    let mut items = stored(&r, 3).await;
+    items.sort_by_key(|i| i.uptime_ticks);
+    let seen: Vec<_> = items
+        .iter()
+        .map(|i| {
+            let name = i.trap_name.as_deref().unwrap();
+            (i.version.as_str(), i.kind.as_str(), name)
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("v3", "trap", "linkDown"),
+            ("v3", "inform", "coldStart"),
+            ("v3", "trap", "warmStart")
+        ]
+    );
+    // From there on they are like the others
+    assert_eq!(items[0].if_index, Some(3));
+    assert_eq!(items[0].target_id.as_deref(), Some("sw1"));
+    assert_eq!(r.links.recv().await.as_deref(), Some("sw1"));
+    assert_eq!(events.recv().await.unwrap().entity_id, "sw1");
+
+    // What was refused is counted, the latest when the receiver stops
+    r.stop.cancel();
+    for (why, before) in before {
+        let mut counted = false;
+        for _ in 0..40 {
+            counted = sent(why) > before;
+            if counted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(counted, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn informs_arrive_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.sqlite");
+    let storage = Storage::connect(db.to_str().unwrap()).await.unwrap();
+    let mut config = snmp_config(
+        SnmpTrapsConfig {
+            users: users(),
+            ..traps(100, vec![])
+        },
+        vec![target("sw1")],
+    );
+    let mut device_client = None;
+    for starts in 1..=3 {
+        let bus = Arc::new(EventBus::new());
+        let receiver = TrapReceiver::bind(&config, storage.pool.clone(), bus, None)
+            .await
+            .unwrap();
+        // The same address from the second start on
+        let addr = receiver.local_addr();
+        config.traps.listen = addr.to_string();
+        let stop = CancellationToken::new();
+        let running = tokio::spawn(receiver.run(stop.clone()));
+        // The device remembers the engine of the receiver and does not ask for it again
+        let device = match device_client.take() {
+            Some(device) => device,
+            None => device(addr, credentials("traps")).await,
+        };
+        device
+            .send_inform(&oids::link_up(), starts, vec![])
+            .await
+            .unwrap();
+        device_client = Some(device);
+        stop.cancel();
+        running.await.unwrap();
+        let (_, total) = snmp_traps::list(&storage.pool, &TrapFilter::default(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(total, i64::from(starts));
+    }
 }
 
 #[tokio::test]

@@ -137,12 +137,12 @@ graph LR
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes; 24 on 2026-12-23). A fresh database
+`build.rs` recompiles when the folder changes; 25 on 2026-12-23). A fresh database
 has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
 `incidents`, `interfaces`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `services`, `silences`,
-`sites`, `snmp_device_history`, `snmp_devices`, `snmp_interface_history`, `snmp_interfaces`,
+`sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
 `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
 `upstream_outbox` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
@@ -382,7 +382,7 @@ Requires restart: listen address, storage path, TLS certs.
 | 7 | ~~Add Telegram notifier + Alertmanager integration~~ **DONE** | Notifications |
 | 8 | ~~Dockerfile + compose profiles~~ **DONE** (`scripts/compose_smoke.sh`) | Deployable stack |
 | 9 | ~~Prometheus rules + Grafana dashboards~~ **DONE** (rules unit-tested with promtool) | Observability |
-| 10 | ~~SNMP collector + inventory enrichment~~ **DONE** (SNMPv3 traps not received) | Infrastructure visibility |
+| 10 | ~~SNMP collector + inventory enrichment~~ **DONE** (traps and informs v1/v2c/v3 since 2026-12-23) | Infrastructure visibility |
 | 11 | ~~Topology graph builder + exports~~ **DONE** | Live map |
 | 12 | ~~SLA/SLO calculator + error budget alerts~~ **DONE** | Objective 1 |
 | 13 | ~~Maintenance/silence engine~~ **DONE** | Objective 12 |
@@ -419,7 +419,7 @@ Requires restart: listen address, storage path, TLS certs.
 2. **No config hot-reload** — restart required for any change
 3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
 4. **ICMP requires the `ping` binary** — no raw socket fallback
-5. **SNMP** — v1/v2c traps and v2c informs are received since 2026-12-23 (`snmp.traps`), SNMPv3 notifications are not
+5. **SNMP** — read-only: no SET. v1/v2c traps do not authenticate the sender, only SNMPv3 ones do
 6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; captures need tcpdump and its privileges
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — the restore of the whole Compose stack is only exercised by `scripts/compose_smoke.sh`, not in the CI

@@ -85,7 +85,7 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
   `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`
   (webhook).
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
-  informs v1/v2c), `traffic.rs`,
+  informs v1, v2c y v3), `traffic.rs`,
   `capacity_interfaces.rs`, `capacity_planning.rs` y `anomaly.rs`.
 - **Tráfico (NetFlow/IPFIX):** `netflow.rs` decodifica v5, v9 e IPFIX. `flows.rs` es el colector UDP
   (`flows.enabled`): suma por conversación, guarda cubos de 5 minutos en `flow_stats` y sirve

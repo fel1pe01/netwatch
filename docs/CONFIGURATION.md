@@ -294,7 +294,7 @@ How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
 - Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences.
 - **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
 - **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
-- Concurrency is limited by `scheduler.concurrency`. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes`. What HOST-RESOURCES-MIB does not provide is taken from UCD-SNMP-MIB (net-snmp agents; since 2026-12-23): CPU = `100 - ssCpuIdle`, memory = `memTotalReal` and, as used, `memTotalReal - memAvailReal - memBuffer - memCached`. With neither MIB the fields are absent (the poll does not fail). Devices that implement Q-BRIDGE-MIB also report their 802.1Q VLANs (name, egress and untagged ports) and the PVID of each port, served on `GET /api/v1/vlans` (since 2026-12-23). Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: SNMPv3 traps/informs, SET.
+- Concurrency is limited by `scheduler.concurrency`. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes`. What HOST-RESOURCES-MIB does not provide is taken from UCD-SNMP-MIB (net-snmp agents; since 2026-12-23): CPU = `100 - ssCpuIdle`, memory = `memTotalReal` and, as used, `memTotalReal - memAvailReal - memBuffer - memCached`. With neither MIB the fields are absent (the poll does not fail). Devices that implement Q-BRIDGE-MIB also report their 802.1Q VLANs (name, egress and untagged ports) and the PVID of each port, served on `GET /api/v1/vlans` (since 2026-12-23). Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: SET.
 
 #### SNMP traps and informs (`snmp.traps`, since 2026-12-23)
 
@@ -303,7 +303,11 @@ snmp:
   traps:
     enabled: false
     listen: "127.0.0.1:1162"
-    communities: ["${SNMP_TRAP_COMMUNITY}"]
+    communities: ["${SNMP_TRAP_COMMUNITY}"]        # v1/v2c
+    users:                                         # SNMPv3
+      - username: "traps"
+        auth_password: "${SNMP_TRAP_AUTH_PASSWORD}"
+        priv_password: "${SNMP_TRAP_PRIV_PASSWORD}"
     allowed_sources: []
     max_per_second: 50
     retention_days: 7
@@ -313,12 +317,46 @@ snmp:
 |-------|---------|-------------|
 | `enabled` | `false` | Start the UDP receiver. If `listen` cannot be bound, netwatch does not start |
 | `listen` | `127.0.0.1:1162` | `ip:port`. Devices need a reachable address (`0.0.0.0:1162`, or `:162`, the standard port, which needs `CAP_NET_BIND_SERVICE`; in Docker publish it as `162:1162/udp`) |
-| `communities` | `[]` | v1/v2c communities accepted; required (non-empty) when enabled. They are secrets: use `${VAR}`, they are never serialised or logged |
+| `communities` | `[]` | v1/v2c communities accepted. Empty: v1/v2c is refused. They are secrets: use `${VAR}`, they are never serialised or logged |
+| `users` | `[]` | SNMPv3 users accepted, see below. With `enabled` there must be communities or users |
 | `allowed_sources` | `[]` | IPs or CIDRs (IPv4/IPv6) allowed to send. Empty: only the `address` of the `snmp.targets` |
 | `max_per_second` | `50` | 1-10000, all sources together (token bucket, burst of one second); the excess is dropped |
 | `retention_days` | `7` | 1-365. Stored notifications older than this are deleted (about once an hour), and at most 100 000 are kept |
 
-Behaviour: v1 traps, v2c traps and v2c informs are accepted when the community matches, the source is allowed and the rate limit has room; anything else is dropped without an answer (a refused inform is not acknowledged, so the sender retries it). SNMPv3 notifications are refused: no USM users are configured for receiving. Every accepted notification is stored in `snmp_traps` (source, matching target, version, trap OID and its standard name, `ifIndex` of linkDown/linkUp, sysUpTime, at most 32 varbinds with values cut to 256 characters; binary values as hex) and listed by `GET /api/v1/snmp/traps`; it is also an `snmp_trap` event of the device (warning for linkDown and authenticationFailure, info otherwise). A linkDown/linkUp from a target polls that target at once instead of waiting for its interval, at most once every 10 s per target. `netwatch_snmp_traps_total{result}` counts `accepted`, `source_not_allowed`, `rate_limited` and `store_failed` (a wrong community is dropped by the SNMP library before netwatch sees it and is not counted). Sources and communities are not authenticated by SNMP v1/v2c (UDP can be spoofed): treat traps as hints, not proof.
+| `users[]` field | Default | Description |
+|-----------------|---------|-------------|
+| `username` | required | 1-32 bytes, unique |
+| `security_level` | `auth_priv` | The least a notification needs: `auth_priv` (authenticated and encrypted) or `auth_no_priv` (only authenticated). Anything below it is refused, also with the right name |
+| `auth_protocol`, `auth_password` | `SHA256`, required | `SHA1`, `SHA256`, `SHA384`, `SHA512` or `MD5`; at least 8 bytes |
+| `priv_protocol`, `priv_password` | `AES128`, required with `auth_priv` | `AES128`, `AES192` or `AES256`; at least 8 bytes. DES is not accepted |
+
+An unknown field in a user stops the start: a misspelled option would otherwise weaken it without a word.
+
+**Behaviour.** Traps (v1, v2c, v3) and informs (v2c, v3) are accepted when the community or the user is right, the source is allowed and the rate limit has room. Anything else is dropped; a refused inform is not acknowledged, so the sender retries it. Every accepted notification is stored in `snmp_traps` (source, matching target, version, trap OID and its standard name, `ifIndex` of linkDown/linkUp, sysUpTime, at most 32 varbinds with values cut to 256 characters; binary values as hex) and listed by `GET /api/v1/snmp/traps`; it is also an `snmp_trap` event of the device (warning for linkDown and authenticationFailure, info otherwise). A linkDown/linkUp from a target polls that target at once instead of waiting for its interval, at most once every 10 s per target.
+
+**Trust.** SNMP v1/v2c authenticates neither the source nor the community (UDP can be spoofed): treat those notifications as hints, not proof. SNMPv3 ones do come from somebody who knows the passwords.
+
+**SNMPv3 informs.** The devices find out the engine ID of netwatch by themselves. If yours wants it in its configuration, the log has it at every start (`SNMPv3 engine ID for informs: 0x...`). It is kept in the database (`snmp_engine`), and so in the backups: it does not change from one start to the next.
+
+To try it from a Linux host (net-snmp, with which this was checked: 5.9.1, the five `auth_protocol` and the three `priv_protocol`):
+
+```bash
+snmpinform -v3 -l authPriv -u traps -a SHA-256 -A "$AUTH" -x AES -X "$PRIV" \
+  192.0.2.5:1162 '' 1.3.6.1.6.3.1.1.5.4 1.3.6.1.2.1.2.2.1.1.3 i 3      # linkUp of ifIndex 3
+```
+
+**If they do not arrive**, `netwatch_snmp_traps_total{result}` says why, and the log tells from which address:
+
+| `result` | Meaning |
+|----------|---------|
+| `accepted`, `store_failed` | Arrived; `store_failed` counts those that could not be written to the database |
+| `source_not_allowed` | The address is not in `allowed_sources` or, without them, not a target |
+| `rate_limited` | More than `max_per_second` |
+| `version_not_accepted` | v1/v2c, and there are no `communities` |
+| `security_level` | SNMPv3 with less protection than the user needs, or encrypted for a user without `priv_password` |
+| `unknown_user`, `wrong_password`, `decryption_failed` | The credentials are not those of the device |
+| `not_in_time` | The device remembered the previous start of netwatch; it corrects itself and sends the inform again |
+| all of them at 0 | Nothing arrives (address, port, firewall), or the community is wrong: the SNMP library drops those without counting them |
 
 ### Scheduler Configuration
 

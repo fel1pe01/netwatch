@@ -270,7 +270,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 | `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
 | `netwatch_collector_agents` | `status` (`online`/`stale`) | Agents registered with this collector (multi-site) | `NetwatchAgentStale` |
 
-SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}` (`accepted`, `source_not_allowed`, `rate_limited`, `store_failed`). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment). Flow records: see [Flow Records](#flow-records-netflow-and-ipfix). Captures: see [Packet Captures](#packet-captures).
+SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}`: `accepted`, or why they were refused ([list](CONFIGURATION.md#snmp-traps-and-informs-snmptraps-since-2026-12-23)). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment). Flow records: see [Flow Records](#flow-records-netflow-and-ipfix). Captures: see [Packet Captures](#packet-captures).
 
 ### Grafana dashboards
 
@@ -972,8 +972,8 @@ everything that is not encrypted.
 - Enable `tls.enabled` (optionally with mTLS) or use a reverse proxy (nginx, Traefik) for TLS
   termination; behind a proxy, list it in `rate_limit.trusted_proxies`
 - Restrict Prometheus/Grafana/Alertmanager to internal networks
-- `snmp.traps` and `flows` listen on UDP and cannot authenticate the sender: let only the
-  devices reach those ports
+- `snmp.traps` and `flows` listen on UDP and, except SNMPv3 notifications, cannot authenticate the
+  sender: let only the devices reach those ports
 
 ### API
 

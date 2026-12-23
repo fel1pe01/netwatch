@@ -1,18 +1,21 @@
-//! SNMP notification receiver: v1/v2c traps and v2c informs (Objective 5).
+//! SNMP notification receiver: v1, v2c and v3 traps, v2c and v3 informs (Objective 5).
 //!
 //! Everything received is untrusted: communities travel in clear text and UDP sources can be
-//! forged. A notification is accepted only with a configured community, from an allowed source
-//! and within the rate limit (an inform that is not accepted is not acknowledged, so the sender
-//! retries it later). What is stored is bounded: varbinds per notification, characters per
-//! value, rows in `snmp_traps` and days of retention. SNMPv3 notifications are refused: no USM
-//! users are configured.
+//! forged. A notification is accepted only with a configured community or, in SNMPv3, with the
+//! authentication (and encryption) of a configured user, from an allowed source and within the
+//! rate limit (an inform that is not accepted is not acknowledged, so the sender retries it
+//! later). What is stored is bounded: varbinds per notification, characters per value, rows in
+//! `snmp_traps` and days of retention.
 
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
-use anyhow::{anyhow, Result};
+use crate::snmp::{auth_protocol, priv_protocol, SnmpSecurityLevel};
+use anyhow::{anyhow, bail, Context, Result};
 use async_snmp::notification::{
     oids, Notification, NotificationAcceptance, NotificationReceiver, ReceivedNotification,
 };
-use async_snmp::{Oid, Value};
+use async_snmp::{
+    AuthoritativeEngine, Oid, PersistedAuthoritativeEngine, SecurityLevel, UsmUser, Value,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 use ipnet::IpNet;
 use once_cell::sync::Lazy;
@@ -33,6 +36,10 @@ pub const MAX_VALUE_CHARS: usize = 256;
 /// Rows kept in `snmp_traps`, whatever the retention.
 pub const MAX_STORED: i64 = 100_000;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+/// How often what the SNMP library refused goes into the metrics.
+const COUNT_EVERY: Duration = Duration::from_secs(10);
+/// Shortest SNMPv3 password (RFC 3414, 11.2).
+const MIN_PASSWORD: usize = 8;
 /// IF-MIB `ifIndex` column: the varbind that names the interface in linkDown/linkUp.
 const IF_INDEX_COLUMN: [u32; 10] = [1, 3, 6, 1, 2, 1, 2, 2, 1, 1];
 
@@ -40,11 +47,29 @@ const IF_INDEX_COLUMN: [u32; 10] = [1, 3, 6, 1, 2, 1, 2, 2, 1, 1];
 pub static SNMP_TRAPS_TOTAL: Lazy<prometheus::IntCounterVec> = Lazy::new(|| {
     prometheus::register_int_counter_vec!(
         "netwatch_snmp_traps_total",
-        "SNMP notifications received, by result (accepted, source_not_allowed, rate_limited, store_failed)",
+        "SNMP notifications received, by result (accepted, store_failed, or why they were refused)",
         &["result"]
     )
     .expect("failed to create counter")
 });
+
+/// Exports every series from the start.
+pub fn init_metrics() {
+    for result in [
+        "accepted",
+        "store_failed",
+        "source_not_allowed",
+        "rate_limited",
+        "version_not_accepted",
+        "security_level",
+        "unknown_user",
+        "wrong_password",
+        "not_in_time",
+        "decryption_failed",
+    ] {
+        SNMP_TRAPS_TOTAL.with_label_values(&[result]);
+    }
+}
 
 fn default_listen() -> String {
     "127.0.0.1:1162".to_string()
@@ -58,6 +83,82 @@ fn default_retention_days() -> u32 {
     7
 }
 
+fn default_auth_protocol() -> String {
+    "SHA256".to_string()
+}
+
+fn default_priv_protocol() -> String {
+    "AES128".to_string()
+}
+
+/// An SNMPv3 user whose notifications are accepted (`snmp.traps.users[]`), with the names that
+/// `snmp.targets` uses. A misspelled field would weaken it without a word: it is an error.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrapUser {
+    pub username: String,
+    /// The least a notification needs: `auth_priv` or `auth_no_priv`
+    #[serde(default)]
+    pub security_level: SnmpSecurityLevel,
+    #[serde(default = "default_auth_protocol")]
+    pub auth_protocol: String,
+    #[serde(default, skip_serializing)]
+    pub auth_password: String,
+    #[serde(default = "default_priv_protocol")]
+    pub priv_protocol: String,
+    #[serde(default, skip_serializing)]
+    pub priv_password: String,
+}
+
+// Secrets never reach logs: Debug leaves the passwords out.
+impl fmt::Debug for TrapUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrapUser")
+            .field("username", &self.username)
+            .field("security_level", &self.security_level)
+            .field("auth_protocol", &self.auth_protocol)
+            .field("priv_protocol", &self.priv_protocol)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrapUser {
+    /// The level a notification of this user needs, and the user as the library checks it.
+    fn usm(&self) -> Result<(SecurityLevel, UsmUser)> {
+        if !(1..=32).contains(&self.username.len()) {
+            bail!("username must have 1 to 32 bytes");
+        }
+        let password = |name: &str, password: &str| match password.len() < MIN_PASSWORD {
+            true => Err(anyhow!("{name} must have at least {MIN_PASSWORD} bytes")),
+            false => Ok(()),
+        };
+        let user = UsmUser::new(self.username.clone());
+        let auth = auth_protocol(&self.auth_protocol)?;
+        password("auth_password", &self.auth_password)?;
+        let (level, user) = match self.security_level {
+            SnmpSecurityLevel::NoAuthNoPriv => {
+                bail!("security_level no_auth_no_priv would accept notifications of anybody")
+            }
+            SnmpSecurityLevel::AuthNoPriv => (
+                SecurityLevel::AuthNoPriv,
+                user.auth(auth, &self.auth_password),
+            ),
+            SnmpSecurityLevel::AuthPriv => {
+                let privacy = priv_protocol(&self.priv_protocol)?;
+                if privacy.is_des_family() {
+                    bail!("priv_protocol must be AES128, AES192 or AES256: DES is not accepted");
+                }
+                password("priv_password", &self.priv_password)?;
+                (
+                    SecurityLevel::AuthPriv,
+                    user.auth_priv(auth, &self.auth_password, privacy, &self.priv_password),
+                )
+            }
+        };
+        Ok((level, user.map_err(|e| anyhow!("{e}"))?))
+    }
+}
+
 /// `snmp.traps` in the configuration file.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SnmpTrapsConfig {
@@ -67,8 +168,12 @@ pub struct SnmpTrapsConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
     /// Accepted v1/v2c communities; read them from the environment (`["${SNMP_TRAP_COMMUNITY}"]`).
+    /// Empty: only SNMPv3 is accepted
     #[serde(default, skip_serializing)]
     pub communities: Vec<String>,
+    /// Accepted SNMPv3 users
+    #[serde(default)]
+    pub users: Vec<TrapUser>,
     /// IPs or CIDRs allowed to send. Empty: only the addresses of `snmp.targets`.
     #[serde(default)]
     pub allowed_sources: Vec<String>,
@@ -86,6 +191,7 @@ impl Default for SnmpTrapsConfig {
             enabled: false,
             listen: default_listen(),
             communities: Vec::new(),
+            users: Vec::new(),
             allowed_sources: Vec::new(),
             max_per_second: default_max_per_second(),
             retention_days: default_retention_days(),
@@ -103,6 +209,7 @@ impl fmt::Debug for SnmpTrapsConfig {
                 "communities",
                 &format_args!("[{} redacted]", self.communities.len()),
             )
+            .field("users", &self.users)
             .field("allowed_sources", &self.allowed_sources)
             .field("max_per_second", &self.max_per_second)
             .field("retention_days", &self.retention_days)
@@ -118,13 +225,18 @@ impl SnmpTrapsConfig {
                 self.listen
             )
         })?;
-        // An empty community would come from an unset variable: only an error when enabled
-        if self.enabled
-            && (self.communities.is_empty() || self.communities.iter().any(String::is_empty))
-        {
-            return Err(anyhow!(
-                "snmp.traps.communities must list non-empty communities when snmp.traps.enabled is true (read them from the environment: [\"${{SNMP_TRAP_COMMUNITY}}\"])"
-            ));
+        // An empty community or password would come from an unset variable: only an error when
+        // enabled
+        if self.enabled {
+            if self.communities.is_empty() && self.users.is_empty() {
+                bail!("snmp.traps needs communities (v1/v2c) or users (SNMPv3) when it is enabled");
+            }
+            if self.communities.iter().any(String::is_empty) {
+                bail!(
+                    "snmp.traps.communities must not have empty communities (read them from the environment: [\"${{SNMP_TRAP_COMMUNITY}}\"])"
+                );
+            }
+            self.usm_users()?;
         }
         if self.communities.iter().any(|c| c.len() > 255) {
             return Err(anyhow!(
@@ -143,6 +255,21 @@ impl SnmpTrapsConfig {
             ));
         }
         Ok(())
+    }
+
+    /// The SNMPv3 users by name.
+    fn usm_users(&self) -> Result<HashMap<String, (SecurityLevel, UsmUser)>> {
+        let mut users = HashMap::new();
+        for user in &self.users {
+            let name = &user.username;
+            let usm = user
+                .usm()
+                .with_context(|| format!("snmp.traps.users: user {name:?}"))?;
+            if users.insert(name.clone(), usm).is_some() {
+                bail!("snmp.traps.users: user {name:?} is repeated");
+            }
+        }
+        Ok(users)
     }
 
     fn networks(&self) -> Result<Vec<IpNet>> {
@@ -182,6 +309,61 @@ impl Sources {
             self.networks.iter().any(|n| n.contains(&ip))
         }
     }
+}
+
+/// The least protection that is accepted.
+struct Protection {
+    /// Communities are configured. The library checks them, but only if there are any
+    communities: bool,
+    /// SNMPv3 users and the level each one needs
+    users: HashMap<Vec<u8>, SecurityLevel>,
+}
+
+impl Protection {
+    /// Why a notification is refused, if it is. The keys of a user also open messages with less
+    /// protection than the configuration asks for.
+    fn refuses(&self, user: Option<&[u8]>, level: Option<SecurityLevel>) -> Option<&'static str> {
+        let Some(level) = level else {
+            return (!self.communities).then_some("version_not_accepted");
+        };
+        let needed = user.and_then(|u| self.users.get(u));
+        (!needed.is_some_and(|needed| level >= *needed)).then_some("security_level")
+    }
+}
+
+/// The identity of this receiver in SNMPv3. The senders of informs derive their keys from the
+/// engine id, so it is kept for good; the number of boots has to grow at every start, and the
+/// minutes since 2026 make it grow also after restoring an older database.
+async fn local_engine(pool: &SqlitePool, now: DateTime<Utc>) -> Result<AuthoritativeEngine> {
+    const YEAR_2026: i64 = 1_767_225_600;
+    let stored: Option<(Vec<u8>, i64)> =
+        sqlx::query_as("SELECT engine_id, engine_boots FROM snmp_engine WHERE id = 1")
+            .fetch_optional(pool)
+            .await?;
+    let (engine_id, last) = match stored {
+        Some(stored) => stored,
+        None => (async_snmp::generate_engine_id()?.to_vec(), 0),
+    };
+    let minutes = (now.timestamp() - YEAR_2026) / 60;
+    let boots = (last + 1).max(minutes).clamp(2, i64::from(i32::MAX));
+    sqlx::query(
+        "INSERT INTO snmp_engine (id, engine_id, engine_boots) VALUES (1, ?, ?) \
+         ON CONFLICT (id) DO UPDATE SET engine_boots = excluded.engine_boots",
+    )
+    .bind(&engine_id)
+    .bind(boots)
+    .execute(pool)
+    .await?;
+    let boots = u32::try_from(boots)?;
+    let previous = PersistedAuthoritativeEngine::new(engine_id, boots - 1)?;
+    let engine = AuthoritativeEngine::restart(previous, move |state| {
+        match state.engine_boots() == boots {
+            // Stored above, where waiting for the database is possible
+            true => Ok(()),
+            false => Err("the SNMP engine time ends after 68 years: restart netwatch"),
+        }
+    })?;
+    Ok(engine)
 }
 
 /// Token bucket shared by every source; capacity = one second of notifications.
@@ -230,7 +412,7 @@ pub struct TrapRecord {
     pub source: String,
     /// The `snmp.targets` entry with that address, if any
     pub target_id: Option<String>,
-    /// `v1` or `v2c`
+    /// `v1`, `v2c` or `v3`. Only in `v3` is the sender authenticated
     pub version: String,
     /// `trap` or `inform`
     pub kind: String,
@@ -466,6 +648,8 @@ pub struct TrapReceiver {
     targets: Arc<HashMap<IpAddr, String>>,
     retention_days: u32,
     link_changes: Option<mpsc::Sender<String>>,
+    /// What [`TrapReceiver::count_refused`] has already counted
+    counted: [u32; 5],
 }
 
 impl TrapReceiver {
@@ -490,36 +674,66 @@ impl TrapReceiver {
             networks: traps.networks()?,
             targets: targets.clone(),
         };
+        let users = traps.usm_users()?;
+        let protection = Protection {
+            communities: !traps.communities.is_empty(),
+            users: users
+                .iter()
+                .map(|(name, (level, _))| (name.clone().into_bytes(), *level))
+                .collect(),
+        };
         let bucket = Mutex::new(Bucket::new(traps.max_per_second));
-        let receiver = NotificationReceiver::builder()
+        let mut builder = NotificationReceiver::builder()
             .bind(traps.listen.clone())
             .communities(traps.communities.clone())
             .acceptance_policy(move |n| {
-                if !sources.allows(n.source.ip()) {
-                    SNMP_TRAPS_TOTAL
-                        .with_label_values(&["source_not_allowed"])
-                        .inc();
-                    return NotificationAcceptance::Reject;
+                let take = || {
+                    let bucket = bucket.lock();
+                    bucket
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                };
+                let refused = if !sources.allows(n.source.ip()) {
+                    Some("source_not_allowed")
+                } else if let Some(why) = protection.refuses(n.username, n.security_level) {
+                    Some(why)
+                } else if !take() {
+                    Some("rate_limited")
+                } else {
+                    None
+                };
+                match refused {
+                    Some(why) => {
+                        SNMP_TRAPS_TOTAL.with_label_values(&[why]).inc();
+                        NotificationAcceptance::Reject
+                    }
+                    None => NotificationAcceptance::Accept,
                 }
-                let allowed = bucket
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if !allowed {
-                    SNMP_TRAPS_TOTAL.with_label_values(&["rate_limited"]).inc();
-                    return NotificationAcceptance::Reject;
-                }
-                NotificationAcceptance::Accept
-            })
-            .build()
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "failed to listen for SNMP notifications on {}: {}",
-                    traps.listen,
-                    e
-                )
-            })?;
+            });
+        if !users.is_empty() {
+            let engine = local_engine(&pool, Utc::now())
+                .await
+                .context("failed to prepare the SNMPv3 engine")?;
+            let id: String = engine
+                .engine_id()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            tracing::info!("SNMPv3 engine ID for informs: 0x{id}");
+            builder = builder.authoritative_engine(engine);
+        }
+        for (name, (_, user)) in users {
+            builder = builder
+                .usm_user(name, |_| Ok(user))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        let receiver = builder.build().await.map_err(|e| {
+            anyhow!(
+                "failed to listen for SNMP notifications on {}: {}",
+                traps.listen,
+                e
+            )
+        })?;
         Ok(Self {
             receiver,
             pool,
@@ -527,6 +741,7 @@ impl TrapReceiver {
             targets,
             retention_days: traps.retention_days,
             link_changes,
+            counted: [0; 5],
         })
     }
 
@@ -534,13 +749,40 @@ impl TrapReceiver {
         self.receiver.local_addr()
     }
 
+    /// Adds to the metrics what the library refused since the last time. It says nothing about
+    /// wrong communities. `not_in_time` is part of how a sender of informs finds out that
+    /// netwatch has restarted.
+    fn count_refused(&mut self) {
+        let library = &self.receiver;
+        let counts = [
+            ("unknown_user", library.usm_unknown_usernames()),
+            ("wrong_password", library.usm_wrong_digests()),
+            ("not_in_time", library.usm_not_in_time_windows()),
+            ("security_level", library.usm_unsupported_sec_levels()),
+            ("decryption_failed", library.usm_decryption_errors()),
+        ];
+        for ((why, count), counted) in counts.into_iter().zip(&mut self.counted) {
+            let new = u64::from(count.wrapping_sub(*counted));
+            SNMP_TRAPS_TOTAL.with_label_values(&[why]).inc_by(new);
+            *counted = count;
+        }
+    }
+
     /// Receives until `shutdown` is cancelled.
-    pub async fn run(self, shutdown: CancellationToken) {
+    pub async fn run(mut self, shutdown: CancellationToken) {
         let mut last_prune: Option<Instant> = None;
+        let mut count = tokio::time::interval(COUNT_EVERY);
+        let library = self.receiver.clone();
         loop {
-            let received = tokio::select! {
-                _ = shutdown.cancelled() => break,
-                received = self.receiver.recv() => received,
+            // Dropping it halfway could lose a notification that has already been acknowledged
+            let receiving = library.recv();
+            tokio::pin!(receiving);
+            let received = loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return self.count_refused(),
+                    _ = count.tick() => self.count_refused(),
+                    received = &mut receiving => break received,
+                }
             };
             match received {
                 Ok(notification) => self.handle(notification).await,
@@ -695,5 +937,93 @@ mod tests {
         c.enabled = false;
         c.communities = vec![String::new()];
         c.validate().unwrap();
+    }
+
+    fn user(change: impl FnOnce(&mut TrapUser)) -> TrapUser {
+        let mut user = TrapUser {
+            username: "traps".to_string(),
+            security_level: SnmpSecurityLevel::AuthPriv,
+            auth_protocol: default_auth_protocol(),
+            auth_password: "auth-s3cret".to_string(),
+            priv_protocol: default_priv_protocol(),
+            priv_password: "priv-s3cret".to_string(),
+        };
+        change(&mut user);
+        user
+    }
+
+    #[test]
+    fn users_are_validated_and_their_passwords_hidden() {
+        let with = |users: Vec<TrapUser>| SnmpTrapsConfig {
+            enabled: true,
+            users,
+            ..SnmpTrapsConfig::default()
+        };
+        let good = with(vec![
+            user(|_| {}),
+            user(|u| {
+                u.username = "no-encryption".to_string();
+                u.security_level = SnmpSecurityLevel::AuthNoPriv;
+                u.priv_password.clear();
+            }),
+        ]);
+        good.validate().unwrap();
+        assert!(!format!("{good:?}").contains("s3cret"));
+        let yaml = yaml_serde::to_string(&good).unwrap();
+        assert!(yaml.contains("no-encryption") && !yaml.contains("s3cret"));
+
+        for (users, message) in [
+            (vec![user(|_| {}), user(|_| {})], "repeated"),
+            (vec![user(|u| u.username.clear())], "1 to 32"),
+            (vec![user(|u| u.username = "x".repeat(33))], "1 to 32"),
+            (vec![user(|u| u.auth_password = "short".into())], "8 bytes"),
+            (vec![user(|u| u.priv_password.clear())], "priv_password"),
+            (vec![user(|u| u.auth_protocol = "SHA3".into())], "SHA3"),
+            (vec![user(|u| u.priv_protocol = "DES".into())], "AES"),
+            (
+                vec![user(|u| u.security_level = SnmpSecurityLevel::NoAuthNoPriv)],
+                "anybody",
+            ),
+        ] {
+            let error = format!("{:#}", with(users).validate().unwrap_err());
+            assert!(error.contains(message), "{error}");
+        }
+        let misspelled = "username: traps\npriv_pasword: x\n";
+        assert!(yaml_serde::from_str::<TrapUser>(misspelled).is_err());
+        // Disabled, an unset variable is not an error
+        let mut off = with(vec![user(|u| u.auth_password.clear())]);
+        off.enabled = false;
+        off.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_engine_keeps_its_id_and_its_boots_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = crate::storage::Storage::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let pool = &storage.pool;
+        let now = DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let first = local_engine(pool, now).await.unwrap();
+        let second = local_engine(pool, now).await.unwrap();
+        assert_eq!(first.engine_id(), second.engine_id());
+        assert_eq!(second.engine_boots(), first.engine_boots() + 1);
+
+        // A database restored from a backup of long ago does not take it back
+        sqlx::query("UPDATE snmp_engine SET engine_boots = 3")
+            .execute(pool)
+            .await
+            .unwrap();
+        let later = now + chrono::Duration::minutes(5);
+        let restored = local_engine(pool, later).await.unwrap();
+        assert_eq!(first.engine_id(), restored.engine_id());
+        assert!(restored.engine_boots() > second.engine_boots());
+        // Nor does a clock that is wrong
+        let wrong = DateTime::<Utc>::UNIX_EPOCH;
+        let after = local_engine(pool, wrong).await.unwrap();
+        assert_eq!(after.engine_boots(), restored.engine_boots() + 1);
     }
 }
