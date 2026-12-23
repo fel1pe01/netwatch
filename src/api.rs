@@ -1443,13 +1443,34 @@ pub async fn incident_close_handler(
     .await
 }
 
+/// The nodes of a topology as `user` may see them: without the `mac` property for
+/// viewers, like the inventory.
+fn visible_nodes(
+    user: Option<axum::Extension<AuthUser>>,
+    mut nodes: Vec<crate::topology::TopologyNode>,
+) -> Vec<crate::topology::TopologyNode> {
+    let role = user.map_or(Role::Viewer, |u| u.role);
+    if !matches!(role, Role::Administrator | Role::Operator) {
+        for node in &mut nodes {
+            node.properties.remove("mac");
+        }
+    }
+    nodes
+}
+
 /// GET /api/v1/topology - persisted topology graph as { nodes, edges }
-pub async fn topology_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+pub async fn topology_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+) -> Result<Json<Value>, ApiError> {
     let store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
     let nodes = store.list_nodes().await;
     let edges = store.list_edges().await;
     match (nodes, edges) {
-        (Ok(nodes), Ok(edges)) => Ok(Json(json!({"nodes": nodes, "edges": edges}))),
+        (Ok(nodes), Ok(edges)) => Ok(Json(json!({
+            "nodes": visible_nodes(user, nodes),
+            "edges": edges,
+        }))),
         (Err(e), _) | (_, Err(e)) => {
             tracing::error!("Failed to load topology: {}", e);
             Err(api_error(

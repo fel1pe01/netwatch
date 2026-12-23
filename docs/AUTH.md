@@ -298,7 +298,8 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
 | `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
 
-- `viewer` no recibe direcciones MAC en las respuestas de inventario.
+- `viewer` no recibe direcciones MAC en las respuestas de inventario ni, desde el
+  2026-12-23, en las de topología.
 - Hoy no hay ninguna operación exclusiva de `administrator`: en la API equivale
   a `operator`.
 - Las operaciones de la última fila solo exigen un token válido, sea cual sea
