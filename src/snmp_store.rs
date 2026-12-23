@@ -25,6 +25,10 @@ pub struct SnmpDeviceRow {
     pub sys_object_id: Option<String>,
     /// Derived from the enterprise number in sysObjectID; `None` for unknown vendors
     pub vendor: Option<String>,
+    /// From ENTITY-MIB, like the serial number and the software version
+    pub model: Option<String>,
+    pub serial_number: Option<String>,
+    pub software_version: Option<String>,
     pub sys_location: Option<String>,
     pub sys_contact: Option<String>,
     pub sys_up_time_ticks: Option<i64>,
@@ -103,8 +107,8 @@ pub async fn record_success(
         "INSERT INTO snmp_devices (target_id, address, sys_name, sys_descr, sys_object_id, vendor, \
          sys_location, sys_contact, sys_up_time_ticks, cpu_load_percent, memory_total_bytes, \
          memory_used_bytes, site, device_type, tags, interface_count, interfaces_truncated, \
-         last_polled_at, last_success_at, last_error) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
+         last_polled_at, last_success_at, model, serial_number, software_version, last_error) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
          ON CONFLICT(target_id) DO UPDATE SET address = excluded.address, \
          sys_name = excluded.sys_name, sys_descr = excluded.sys_descr, \
          sys_object_id = excluded.sys_object_id, vendor = excluded.vendor, \
@@ -117,7 +121,8 @@ pub async fn record_success(
          interface_count = excluded.interface_count, \
          interfaces_truncated = excluded.interfaces_truncated, \
          last_polled_at = excluded.last_polled_at, last_success_at = excluded.last_success_at, \
-         last_error = NULL",
+         model = excluded.model, serial_number = excluded.serial_number, \
+         software_version = excluded.software_version, last_error = NULL",
     )
     .bind(target_id)
     .bind(address)
@@ -138,6 +143,9 @@ pub async fn record_success(
     .bind(poll.interfaces_truncated)
     .bind(ts(now))
     .bind(ts(now))
+    .bind(&poll.hardware.model)
+    .bind(&poll.hardware.serial_number)
+    .bind(&poll.hardware.software_version)
     .execute(&mut *tx)
     .await?;
 

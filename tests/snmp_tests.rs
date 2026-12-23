@@ -4,7 +4,7 @@ use async_snmp::handler::{
 };
 use async_snmp::{oid, Oid, Value, VarBind};
 use netwatch::snmp::{
-    SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion, VlanInfo,
+    Hardware, SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion, VlanInfo,
 };
 use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
 use netwatch::snmp_store;
@@ -259,6 +259,41 @@ async fn spawn_agent(
     (port, token)
 }
 
+/// A stack: a unit without data of its own, a module and the first chassis (ENTITY-MIB).
+fn with_entity_mib(mut t: OidTable<Value>) -> OidTable<Value> {
+    const ENTITY: [u32; 11] = [1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1];
+    let rows = [
+        (1, 11, "", "", ""),
+        (1000, 9, "PWR-C1", "ART123", ""),
+        (1001, 3, "C9300-48P ", "FOC123", "17.9.4"),
+        (2001, 3, "C9300-24T", "FOC456", "17.9.4"),
+    ];
+    for (index, class, model, serial, software) in rows {
+        t.insert(column_oid(&ENTITY, 5, index), Value::Integer(class));
+        t.insert(column_oid(&ENTITY, 10, index), text(software));
+        t.insert(column_oid(&ENTITY, 11, index), text(serial));
+        t.insert(column_oid(&ENTITY, 13, index), text(model));
+    }
+    t
+}
+
+#[tokio::test]
+async fn the_model_comes_from_the_first_chassis_of_entity_mib() {
+    let mib = with_entity_mib(device_mib(0));
+    let (port, stop) = spawn_agent("public", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
+    let collector = SnmpCollector::new(1, 100);
+    let poll = collector.poll(&target(port, "public")).await.unwrap();
+    let again = collector.poll(&target(port, "public")).await.unwrap();
+    stop.cancel();
+    let expected = Hardware {
+        model: Some("C9300-48P".to_string()),
+        serial_number: Some("FOC123".to_string()),
+        software_version: Some("17.9.4".to_string()),
+    };
+    assert_eq!(poll.hardware, expected);
+    assert_eq!(again.hardware, expected);
+}
+
 #[tokio::test]
 async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
     // net-snmp style device: no HOST-RESOURCES-MIB rows, UCD-SNMP-MIB instead
@@ -489,7 +524,8 @@ async fn polls_system_and_interfaces_from_a_device() {
     assert_eq!(a.if_out_octets, 500);
     assert_eq!(a.if_in_errors, 3);
 
-    // Not an 802.1Q bridge
+    // No ENTITY-MIB, and not an 802.1Q bridge
+    assert_eq!(poll.hardware, Hardware::default());
     assert!(poll.vlans.is_empty());
     assert_eq!(a.pvid, None);
 
@@ -974,7 +1010,8 @@ mod pipeline {
 
     #[tokio::test]
     async fn api_lists_devices_and_interfaces_without_secrets() {
-        let (port, stop) = spawn_device("topsecret", 0).await;
+        let mib = with_entity_mib(device_mib(0));
+        let (port, stop) = spawn_agent("topsecret", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
         let h = harness(true).await;
         h.poller
             .poll_target(&target(port, "topsecret"))
@@ -1013,6 +1050,9 @@ mod pipeline {
         assert!(!body.contains("topsecret"));
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["items"][0]["sys_name"], "core-sw-1");
+        assert_eq!(v["items"][0]["model"], "C9300-48P");
+        assert_eq!(v["items"][0]["serial_number"], "FOC123");
+        assert_eq!(v["items"][0]["software_version"], "17.9.4");
 
         let v: Value = client
             .get(format!(

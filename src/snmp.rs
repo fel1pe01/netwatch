@@ -12,13 +12,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 /// Upper bound for one complete poll of one device.
 pub const POLL_DEADLINE: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_INTERFACES: usize = 256;
 const MAX_TEXT_LEN: usize = 512;
+/// Rows of `entPhysicalTable` looked at to find the chassis, which comes first.
+const MAX_PHYSICAL_ENTITIES: usize = 512;
+/// How long the hardware of a device is taken as known.
+const HARDWARE_TTL: Duration = Duration::from_secs(3600);
 /// 802.1Q VLAN ids are 1-4094: no device can report more VLANs than this.
 const MAX_VLANS: usize = 4094;
 /// A Q-BRIDGE `PortList` longer than this (4096 ports) is cut.
@@ -236,6 +240,7 @@ pub struct DeviceSystemInfo {
 #[derive(Debug, Clone)]
 pub struct SnmpPoll {
     pub system: DeviceSystemInfo,
+    pub hardware: Hardware,
     pub host: HostResources,
     pub interfaces: Vec<InterfaceMetrics>,
     /// The device has more interfaces than `max_interfaces`.
@@ -291,8 +296,8 @@ const ENTERPRISES: &[(u32, &str)] = &[
     (41112, "Ubiquiti"),
 ];
 
-/// Vendor name for a sysObjectID such as `1.3.6.1.4.1.9.1.2504`. Only the vendor is derived;
-/// the model is not (sysDescr is the best source and is stored as-is).
+/// Vendor name for a sysObjectID such as `1.3.6.1.4.1.9.1.2504`. The model comes from
+/// ENTITY-MIB ([`Hardware`]).
 pub fn vendor_from_object_id(sys_object_id: &str) -> Option<&'static str> {
     let enterprise: u32 = sys_object_id
         .trim_start_matches('.')
@@ -347,10 +352,21 @@ pub struct HostResources {
     pub memory_used_bytes: Option<u64>,
 }
 
+/// What the device says it is (ENTITY-MIB): the data of its chassis, or of the first unit of a
+/// stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hardware {
+    pub model: Option<String>,
+    pub serial_number: Option<String>,
+    pub software_version: Option<String>,
+}
+
 /// SNMP collector with a concurrency limit shared by all targets.
 pub struct SnmpCollector {
     semaphore: Arc<Semaphore>,
     max_interfaces: usize,
+    /// Hardware by target, and when it was read.
+    hardware: tokio::sync::Mutex<HashMap<String, (Instant, Hardware)>>,
 }
 
 fn clean_text(s: &str) -> String {
@@ -382,6 +398,7 @@ impl SnmpCollector {
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             max_interfaces: DEFAULT_MAX_INTERFACES,
+            hardware: Default::default(),
         }
     }
 
@@ -473,6 +490,7 @@ impl SnmpCollector {
                     host.memory_used_bytes = ucd.memory_used_bytes;
                 }
             }
+            let hardware = self.hardware_of(&client, &target.id).await;
             let (mut interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
             let (vlans, pvids) = self.read_vlans(&client).await.unwrap_or_default();
             for interface in &mut interfaces {
@@ -480,6 +498,7 @@ impl SnmpCollector {
             }
             Ok(SnmpPoll {
                 system,
+                hardware,
                 host,
                 interfaces,
                 interfaces_truncated,
@@ -488,20 +507,6 @@ impl SnmpCollector {
         })
         .await
         .map_err(|_| anyhow!("SNMP poll exceeded {}s", POLL_DEADLINE.as_secs()))?
-    }
-
-    pub async fn poll_device(&self, target: &SnmpTarget) -> Result<DeviceSystemInfo> {
-        let _permit = self.semaphore.acquire().await.map_err(|e| anyhow!(e))?;
-        tokio::time::timeout(POLL_DEADLINE, async {
-            let client = self.build_client(target).await?;
-            self.read_system(&client).await
-        })
-        .await
-        .map_err(|_| anyhow!("SNMP poll exceeded {}s", POLL_DEADLINE.as_secs()))?
-    }
-
-    pub async fn poll_interfaces(&self, target: &SnmpTarget) -> Result<Vec<InterfaceMetrics>> {
-        Ok(self.poll(target).await?.interfaces)
     }
 
     async fn get_value(&self, session: &Session, oid: Oid) -> Result<Option<Value>> {
@@ -571,6 +576,57 @@ impl SnmpCollector {
             sys_name,
             sys_location,
             sys_services,
+        })
+    }
+
+    /// The hardware does not change from one poll to the next, and its table can be long: it is
+    /// read again after [`HARDWARE_TTL`].
+    async fn hardware_of(&self, session: &Session, target_id: &str) -> Hardware {
+        let known = self.hardware.lock().await.get(target_id).cloned();
+        if let Some((_, hardware)) = known.as_ref().filter(|(at, _)| at.elapsed() < HARDWARE_TTL) {
+            return hardware.clone();
+        }
+        match self.read_hardware(session).await {
+            Ok(hardware) => {
+                let entry = (Instant::now(), hardware.clone());
+                let mut cache = self.hardware.lock().await;
+                cache.insert(target_id.to_string(), entry);
+                hardware
+            }
+            Err(e) => {
+                tracing::debug!("{target_id}: ENTITY-MIB not read: {e}");
+                known.map(|(_, hardware)| hardware).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Model, serial number and software of the chassis (ENTITY-MIB `entPhysicalTable`).
+    async fn read_hardware(&self, session: &Session) -> Result<Hardware> {
+        const CHASSIS: u64 = 3; // entPhysicalClass
+        let column = |arcs: &[u32]| {
+            let mut oid = vec![1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        let (classes, _) = self
+            .walk_column(session, column(&[5]), MAX_PHYSICAL_ENTITIES)
+            .await?;
+        let Some(chassis) = classes
+            .iter()
+            .find(|(_, class)| class.as_u64() == Some(CHASSIS))
+            .map(|(index, _)| *index)
+        else {
+            return Ok(Hardware::default());
+        };
+        let value = |col: u32| self.get_value(session, column(&[col, chassis]));
+        let text = |v: Option<Value>| {
+            v.map(|v| value_text(&v).trim().to_string())
+                .filter(|text| !text.is_empty())
+        };
+        Ok(Hardware {
+            model: text(value(13).await?),
+            serial_number: text(value(11).await?),
+            software_version: text(value(10).await?),
         })
     }
 
@@ -865,16 +921,6 @@ impl RateCalculator {
         self.previous_values.retain(|k, _| !k.starts_with(prefix));
     }
 
-    /// Per-second rate of a 64-bit counter.
-    pub fn calculate_rate(
-        &mut self,
-        key: String,
-        current_value: u64,
-        timestamp: DateTime<Utc>,
-    ) -> Option<f64> {
-        self.calculate_rate_bits(key, current_value, timestamp, 64)
-    }
-
     /// Per-second rate of a counter that wraps at 2^`bits` (32 or 64). `None` for the first
     /// sample of a key or when no time elapsed.
     pub fn calculate_rate_bits(
@@ -916,9 +962,9 @@ mod tests {
     fn rate_first_sample_is_none_then_delta_over_time() {
         let mut r = RateCalculator::new();
         let t0 = Utc::now();
-        assert_eq!(r.calculate_rate("k".into(), 1000, t0), None);
+        assert_eq!(r.calculate_rate_bits("k".into(), 1000, t0, 64), None);
         let rate = r
-            .calculate_rate("k".into(), 3000, t0 + Duration::seconds(10))
+            .calculate_rate_bits("k".into(), 3000, t0 + Duration::seconds(10), 64)
             .unwrap();
         assert!((rate - 200.0).abs() < 1e-9);
     }

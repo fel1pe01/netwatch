@@ -191,7 +191,7 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | Concurrency limit / per-request timeout | ✅ | `scheduler.concurrency`, `timeout_ms`, 60 s poll deadline |
 | Per-target pacing | ✅ | `max_requests_per_second` (operations, not packets); `pacing_slows_a_poll_down` |
 | Counter history (time series) | ✅ | `snmp_interface_history`, `GET /api/v1/snmp/interfaces/history`; sampled, up interfaces only |
-| Vendor from sysObjectID | ✅/⚠️ | enterprise-number table (17 vendors); no model |
+| Vendor and model | ✅ | Vendor from the sysObjectID enterprise number (17 vendors); model, serial number and software version of the chassis from ENTITY-MIB, `the_model_comes_from_the_first_chassis_of_entity_mib` |
 | Device inventory (type, site, tags) | ✅ | upsert into `devices`; `site`/`tag` filters |
 | VLAN model (Q-BRIDGE-MIB + host VLAN interfaces) | ✅ | `snmp_vlans`, `GET /api/v1/vlans`; `vlans_are_stored_replaced_and_served_by_the_api` |
 | Traps / informs (v1/v2c/v3) | ✅ | `src/snmp_traps.rs`, `GET /api/v1/snmp/traps`; `tests/snmp_trap_tests.rs`. SNMPv3 with authentication and encryption, checked on 2026-12-23 with `snmptrap` and `snmpinform` of net-snmp 5.9.1 |

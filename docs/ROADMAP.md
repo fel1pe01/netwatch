@@ -194,7 +194,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Integration test with a mock agent (no `snmpsim` needed)
 - [x] No community strings in logs or API output (Debug masks secrets; config/API tests)
 - [x] Targets come only from `snmp.targets` and must pass the SSRF policy (no scanning)
-- [x] Inventory: devices upserted into `devices`, `site`/`device_type`/`tags` metadata, vendor from the sysObjectID enterprise number (17 vendors; no model)
+- [x] Inventory: devices upserted into `devices`, `site`/`device_type`/`tags` metadata, vendor from the sysObjectID enterprise number (17 vendors), and model, serial number and software version from ENTITY-MIB (2026-12-23, `the_model_comes_from_the_first_chassis_of_entity_mib`)
 - [x] CPU/memory from HOST-RESOURCES-MIB; SNMPv1; SNMPv3 authNoPriv and noAuthNoPriv (tested against the mock agent)
 - [x] UCD-SNMP-MIB for CPU (`ssCpuIdle`) and memory (`memTotalReal`, `memAvailReal`, `memBuffer`, `memCached`) when HOST-RESOURCES-MIB lacks them (2026-12-23, `ucd_snmp_mib_fills_in_what_host_resources_lacks`)
 - [x] VLAN model: 802.1Q VLANs per device from Q-BRIDGE-MIB (`dot1qVlanStaticTable` names, egress and untagged ports translated to ifIndex, `dot1qPvid` per interface) in `snmp_vlans`, plus the host's VLAN interfaces (netlink), served on `GET /api/v1/vlans` (2026-12-23, `vlans_and_port_vlan_ids_come_from_q_bridge_mib`, `vlans_are_stored_replaced_and_served_by_the_api`)
