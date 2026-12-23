@@ -294,7 +294,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 }
 ```
 
-`count` is optional (2-20; `400` otherwise). With it, a burst of echo requests (0.2 s apart) is sent after the single check and the response gains a `quality` object: `{ "sent": 10, "received": 9, "packet_loss_percent": 10.0, "rtt_min_ms", "rtt_avg_ms", "rtt_max_ms", "jitter_ms" }` (`jitter_ms` is the round-trip standard deviation, `mdev` of iputils ping). If the burst fails, `quality_error` is returned instead. `latency_ms` is in whole milliseconds, so sub-millisecond replies show `0`; use `quality` for precise values. Loss/jitter are ad-hoc: they are not persisted by scheduled checks yet.
+`count` is optional (2-20; `400` otherwise). With it the check is a burst of that many echo requests, 0.2 s apart, and the response gains a `quality` object: `{ "sent": 10, "received": 9, "packet_loss_percent": 10.0, "rtt_min_ms", "rtt_avg_ms", "rtt_max_ms", "jitter_ms" }` (`jitter_ms` is the round-trip standard deviation, `mdev` of iputils ping). The check succeeds while at least one reply arrives, and `latency_ms` is the average round trip in whole milliseconds, so sub-millisecond replies show `0`; use `quality` for precise values. `timeout_ms` (default 2000) goes from 1 to 60000; `400` otherwise.
 
 **Response:**
 ```json
@@ -345,6 +345,8 @@ Perform a TCP connection check. Requires a valid token (any role, Viewer include
   "timeout_ms": 2000
 }
 ```
+
+`host` is an address or a name. `timeout_ms` (default 2000) goes from 1 to 60000; `400` otherwise.
 
 **Response:**
 ```json
@@ -441,10 +443,10 @@ List check results with pagination. Requires authentication (Viewer role minimum
 - `until` — Filter by observed_at (RFC3339)
 
 `packet_loss_pct` and `jitter_ms` are only set by `icmp` synthetic checks (`null` otherwise).
-`phases` is only set by `http`/`https` synthetic checks: measured DNS resolution,
-TCP connect, TLS handshake and time to first byte in milliseconds, each summed over
-the redirects; a phase that did not happen is `null` (`dns_ms` for an IP literal,
-`tls_ms` for `http`), as is a phase the check did not reach. `latency_ms` (the total,
+`phases` has what the `http`, `https`, `tcp`, `tls` and `dns` synthetic checks measured: DNS
+resolution, TCP connect, TLS handshake and time to first byte (for `tcp`, until the greeting) in
+milliseconds, each summed over the redirects; a phase that did not happen is `null` (`dns_ms` for
+an IP literal, `tls_ms` for `http`), as is a phase the check did not reach. `latency_ms` (the total,
 body included) is only set when the check succeeded. Rows written before 2026-12-23
 have `phases: null`.
 

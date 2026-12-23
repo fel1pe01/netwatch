@@ -1809,7 +1809,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "Measured phases of http, https and tls synthetic checks (http summed over redirects). A phase that did not happen (no DNS for an IP literal, no TLS for http, no TTFB for tls) has no series.",
+      "description": "Measured phases of http, https, tcp, tls and dns synthetic checks (http summed over redirects). A phase that did not happen (no DNS for an IP literal, no TLS for http, no TTFB for tls) has no series.",
       "id": 33,
       "title": "Check phases p95 (DNS / connect / TLS / TTFB)",
       "type": "timeseries",

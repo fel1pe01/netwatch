@@ -1,7 +1,10 @@
-//! Opening a checked connection, shared by the HTTP and TLS checks: SSRF policy on the
-//! host name and port, resolution with its own timeout, policy on every resolved
-//! address, TCP connect to a checked address (never a second resolution) and the TLS
-//! handshake, each phase timed into [`CheckPhases`].
+//! Opening a checked connection, shared by the checks: SSRF policy on the host name and
+//! port, resolution with its own timeout, policy on every resolved address, TCP connect to
+//! a checked address (never a second resolution) and the TLS handshake, each phase timed
+//! into [`CheckPhases`].
+//!
+//! The policy is optional: the commands of the CLI have none, because the operator types
+//! the target.
 
 use crate::monitoring::CheckPhases;
 use crate::ssrf::SsrfPolicy;
@@ -24,6 +27,8 @@ pub(crate) enum Failure {
     Phase(&'static str, String),
     /// The check timeout expired during this phase.
     Timeout(&'static str),
+    /// The target answered, but not what the check wants.
+    Unexpected(String),
 }
 
 impl Failure {
@@ -39,12 +44,22 @@ impl Failure {
             Failure::Timeout(phase) => {
                 (format!("timeout after {timeout_ms} ms ({phase})"), evidence)
             }
+            Failure::Unexpected(e) => (e.clone(), evidence),
         }
     }
 }
 
 pub(crate) fn add(slot: &mut Option<f64>, elapsed: Duration) {
     *slot = Some(slot.unwrap_or(0.0) + elapsed.as_secs_f64() * 1000.0);
+}
+
+/// What a server sent, for an error message: one line, at most 80 characters.
+pub(crate) fn quoted(text: &str) -> String {
+    let mut line: String = text.trim().chars().take(80).collect();
+    if line.len() < text.trim().len() {
+        line.push('…');
+    }
+    format!("{line:?}")
 }
 
 /// The host of a check target: an IPv4 or IPv6 address (with or without brackets) or a
@@ -69,25 +84,29 @@ fn host_name(host: &Host<String>) -> String {
     }
 }
 
-/// Policy, resolution and TCP connect.
-pub(crate) async fn open(
-    policy: &SsrfPolicy,
+/// The addresses of a host that the policy allows, in the order of the resolver. Without a
+/// port (ICMP) the ports of the policy do not apply.
+pub(crate) async fn addresses(
+    policy: Option<&SsrfPolicy>,
     host: &Host<String>,
-    port: u16,
+    port: Option<u16>,
     deadline: tokio::time::Instant,
     phases: &mut CheckPhases,
-) -> Result<TcpStream, Failure> {
+) -> Result<Vec<SocketAddr>, Failure> {
     let name = host_name(host);
-    if !policy.is_hostname_allowed(&name) {
-        return Err(Failure::Ssrf(format!(
-            "hostname '{name}' not allowed by SSRF policy"
-        )));
+    if let Some(policy) = policy {
+        if !policy.is_hostname_allowed(&name) {
+            return Err(Failure::Ssrf(format!(
+                "hostname '{name}' not allowed by SSRF policy"
+            )));
+        }
+        if let Some(port) = port.filter(|port| !policy.is_port_allowed(*port)) {
+            return Err(Failure::Ssrf(format!(
+                "port {port} not allowed by SSRF policy"
+            )));
+        }
     }
-    if !policy.is_port_allowed(port) {
-        return Err(Failure::Ssrf(format!(
-            "port {port} not allowed by SSRF policy"
-        )));
-    }
+    let port = port.unwrap_or_default();
     let resolved: Vec<SocketAddr> = match host {
         Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
         Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
@@ -96,7 +115,7 @@ pub(crate) async fn open(
     let allowed: Vec<SocketAddr> = resolved
         .iter()
         .copied()
-        .filter(|a| policy.is_ip_allowed(a.ip()) && policy.is_port_allowed(a.port()))
+        .filter(|a| policy.is_none_or(|p| p.is_ip_allowed(a.ip())))
         .collect();
     if allowed.is_empty() {
         let list = resolved
@@ -108,7 +127,18 @@ pub(crate) async fn open(
             "no address of '{name}' is allowed by SSRF policy (resolved: {list})"
         )));
     }
+    Ok(allowed)
+}
 
+/// Policy, resolution and TCP connect.
+pub(crate) async fn open(
+    policy: Option<&SsrfPolicy>,
+    host: &Host<String>,
+    port: u16,
+    deadline: tokio::time::Instant,
+    phases: &mut CheckPhases,
+) -> Result<TcpStream, Failure> {
+    let allowed = addresses(policy, host, Some(port), deadline, phases).await?;
     let started = Instant::now();
     let mut last_error = String::new();
     for addr in &allowed {
@@ -130,14 +160,18 @@ pub(crate) async fn open(
 }
 
 async fn resolve(
-    policy: &SsrfPolicy,
+    policy: Option<&SsrfPolicy>,
     name: &str,
     port: u16,
     deadline: tokio::time::Instant,
     phases: &mut CheckPhases,
 ) -> Result<Vec<SocketAddr>, Failure> {
-    let dns_timeout = Duration::from_millis(policy.config().dns_timeout_ms.max(1));
-    let dns_deadline = deadline.min(tokio::time::Instant::now() + dns_timeout);
+    let dns_timeout = policy.map_or(Duration::MAX, |p| {
+        Duration::from_millis(p.config().dns_timeout_ms.max(1))
+    });
+    let dns_deadline = tokio::time::Instant::now()
+        .checked_add(dns_timeout)
+        .map_or(deadline, |d| d.min(deadline));
     let started = Instant::now();
     let answer = timeout_at(dns_deadline, tokio::net::lookup_host((name, port))).await;
     add(&mut phases.dns_ms, started.elapsed());
@@ -196,5 +230,12 @@ mod tests {
             parse_host("Example.COM"),
             Host::Domain("example.com".to_string())
         );
+    }
+
+    #[test]
+    fn what_a_server_says_fits_in_one_line() {
+        assert_eq!(quoted("220 ready\r\n"), "\"220 ready\"");
+        assert_eq!(quoted("a\nb\u{1b}[2J"), "\"a\\nb\\u{1b}[2J\"");
+        assert_eq!(quoted(&"é".repeat(81)), format!("\"{}…\"", "é".repeat(80)));
     }
 }

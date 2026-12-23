@@ -515,16 +515,20 @@ synthetic_checks:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `id` | string | Yes | Unique check identifier |
+| `id` | string | Yes | Unique check identifier (startup fails if it is empty or repeated) |
 | `name` | string | Yes | Human-readable name |
 | `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls`, `icmp` |
 | `target` | string | Yes | Target hostname/IP |
-| `port` | Option<u16> | No | Port (for tcp, tls) |
+| `port` | Option<u16> | No | `tcp` (default 80) and `tls` (default 443, or the usual port of `starttls`) |
 | `expected_status` | Option<u16> | No | Required HTTP status of the final response (after redirects). Unset: any HTTP response counts as up |
-| `expected_body` | Option<string> | No | Substring the body must contain (searched in its first 1 MiB) |
+| `expected_body` | Option<string> | No | `http`/`https`: substring the body must contain (searched in its first 1 MiB). `tcp`: text that the server must send on its own when somebody connects, such as `SSH-2.0` (searched in its first 4 KiB) |
 | `headers` | Option<Vec<[string,string]>> | No | HTTP headers, at most 32; they replace the defaults (`User-Agent: netwatch/<version>`, `Accept: */*`, `Host`). Connection headers (`Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, `Upgrade`, `Keep-Alive`) are refused at startup |
 | `timeout_ms` | Option<u64> | No | Timeout in milliseconds |
-| `record_type` | Option<string> | No | DNS record type (A, AAAA, etc.) |
+| `record_type` | Option<string> | No | `dns`: `A` (default), `AAAA`, `CAA`, `CNAME`, `MX`, `NS`, `PTR`, `SOA`, `SRV` or `TXT` |
+| `expected_answers` | Vec<string> | No | `dns`: each of these must be among the answers; at most 32. For `A` and `AAAA`, an address or a network (`192.0.2.0/24`); for `TXT`, the whole text; for the rest, the name, in any case and with or without the final dot (`mail.example.com` or `10 mail.example.com` for `MX`) |
+| `dns_server` | Option<string> | No | `dns`: the server to ask, `IP` or `IP:port`; it must pass the `ssrf` policy. Unset: those of the system (`/etc/resolv.conf`) |
+| `dnssec` | bool | No | `dns` (default `false`): the answer must have a signature that is valid up to the root zone |
+| `starttls` | Option<string> | No | `tls`: `smtp` (port 587), `imap` (143), `pop3` (110) or `ftp` (21), for the ports that begin in clear text: the check asks for TLS and then does the handshake |
 | `check_expiry_days` | Option<u64> | No | `tls`: fail when the certificate expires in fewer days |
 | `verify_hostname` | Option<bool> | No | `tls` (default `true`): the certificate must name `target` (wildcards and IP SANs are honoured). `false` still verifies the chain and the dates, and accepts a certificate issued for another name |
 | `enabled` | bool | Yes | Enable/disable this check |
@@ -538,7 +542,8 @@ themselves and measure each phase: DNS resolution, TCP connect, TLS handshake an
 to first byte (request sent → response headers). The phases are stored with the result
 (`check_results.dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`; `phases` in
 `GET /api/v1/checks`) and exported as
-`netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`. The URL is
+`netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`, like those of the `tcp`, `tls`
+and `dns` checks. The URL is
 `<check_type>://<target>`, so `target` may carry a port and a path
 (`api.example.com:8443/health?x=1`). Requests are HTTP/1.1 `GET` with
 `Connection: close`.
@@ -567,7 +572,64 @@ with the DNS SANs by exact match, so wildcard certificates and IP targets failed
 after the SSRF validation (refused connection, unknown issuer) were reported as
 `SSRF validation failed`.
 
-`icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
+The same check with `starttls` looks at the certificate of a mail or FTP server. If the server
+does not offer TLS, the error has its answer: `starttls: the server answered "502 5.5.1 not here"
+to "STARTTLS"`. Two things that the check does not do on purpose:
+
+- **Revocation (OCSP).** rustls does not evaluate the OCSP response that a server staples, and
+  asking the certificate authority is a service that is disappearing: it is optional for the
+  authorities since 2023, and [Let's Encrypt closed its servers in
+  2025](https://letsencrypt.org/2025/08/06/ocsp-service-has-reached-end-of-life).
+- **Choosing cipher suites.** rustls only negotiates TLS 1.2 and 1.3 with authenticated
+  encryption (AES-GCM or ChaCha20-Poly1305, with ECDHE): a server that offers nothing better
+  than that fails the handshake.
+
+`tcp` checks (`src/monitoring/tcp.rs`) pass when the port accepts the connection. With
+`expected_body` they also wait for the greeting of the server, and the time that it takes is the
+`ttfb` phase:
+
+```yaml
+    - id: "ssh_bastion"
+      name: "SSH bastion"
+      check_type: "tcp"
+      target: "bastion.example.com"
+      port: 22
+      expected_body: "SSH-2.0"
+      enabled: true
+```
+
+`dns` checks (`src/monitoring/dns.rs`) ask for one record and pass when there is an answer, with
+every `expected_answers` in it. The latency is the time of the query: neither `/etc/hosts` nor a
+cache takes part. The check does not connect to the addresses of the answer, so the `ssrf` policy
+decides on the name and on `dns_server`, not on them; a private address is a valid answer. A
+target with a dot is a complete name, and one without it goes through the search list of the
+system. For `PTR`, the target can be the address.
+
+```yaml
+    - id: "mail_records"
+      name: "Mail goes to our servers"
+      check_type: "dns"
+      target: "example.com"
+      record_type: "MX"
+      expected_answers: ["mx1.example.com", "mx2.example.com"]
+      dns_server: "192.0.2.53"
+      dnssec: true
+      enabled: true
+```
+
+With `dnssec` the check verifies the signatures itself, from the keys of the root zone to the
+record, whatever the server says about them. The errors tell the cases apart: `dnssec:
+example.com: the zone is not signed`, or `the signature is not valid, or the server leaves it
+out`. The last one also happens with a forwarder that removes the signatures, such as the DNS
+proxy of WSL: give a `dns_server` that keeps them.
+
+`icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`; its ports do not apply). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
+
+Options of `dns` and `tls` checks in a check of another type, or with a value that makes no sense,
+stop the startup and the reload. Until 2026-12-23 an unknown `record_type` asked for `A`
+records, `expected_body` did nothing in a `tcp` check, a list of ports in `ssrf.allowed_ports`
+refused every `icmp` check, and the errors of `tcp`, `dns` and `icmp` checks said `SSRF validation
+failed` whatever had happened.
 
 ### Telegram Configuration
 

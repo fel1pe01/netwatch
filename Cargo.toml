@@ -51,8 +51,9 @@ async-trait = "0.1"
 reqwest = { version = "0.13", features = ["json", "rustls", "gzip"] }
 # URL parsing
 url = "2.5"
-# DNS resolution
-hickory-resolver = { version = "0.26", features = ["tokio"] }
+# DNS checks. `dnssec-aws-lc-rs` verifies the signatures of the answers with the cryptography
+# that rustls already uses; it adds three small crates (lru-cache, linked-hash-map, untrusted).
+hickory-resolver = { version = "0.26", features = ["tokio", "dnssec-aws-lc-rs"] }
 # HTTP/1.1 client with measured phases (synthetic HTTP checks) and the API server
 # loop with TLS. Already in the dependency graph through axum and reqwest: adding them
 # as direct dependencies adds no crate.

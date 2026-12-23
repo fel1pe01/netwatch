@@ -378,16 +378,15 @@ Verified 2026-12-23: 399 Rust tests pass (0 failed, 0 ignored), 18 web UI tests,
 | Functionality | Status | Evidence / Gap |
 |---------------|--------|----------------|
 | HTTP/HTTPS (status, body match, cert, redirects) | ✅ | `run_http_check()` in `src/monitoring/http.rs`; expected status, body match (first 1 MiB), headers, redirects validated hop by hop, per-check `ca_file`; **integrated with scheduler via config** (`tests/http_probe_tests.rs`) |
-| DNS (resolution, record types, DNSSEC) | ⚠️ | `check_dns()` in `src/monitoring/dns.rs`; supports A, AAAA, CNAME, MX, TXT, NS; **integrated with scheduler via config** (no integration tests) |
-| TCP (connect, banner, STARTTLS) | ✅ | `check_tcp` exists; banner/STARTTLS not yet implemented; **integrated with scheduler via config** (tested via monitor/tcp endpoint) |
-| TLS (expiry, chain, OCSP, ciphers) | ⚠️ | `run_tls_check()` in `src/monitoring/tls.rs`: chain, dates and name verified by rustls (wildcards, IP SANs), expiry threshold, per-check `ca_file`, phases; **integrated with scheduler via config** (`tests/tls_check_tests.rs`). No OCSP, no cipher policy |
+| DNS (resolution, record types, DNSSEC) | ✅ | `run_dns_check()` in `src/monitoring/dns.rs`: 10 record types, expected answers, server to ask, DNSSEC validated from the root keys (tests in the same file, against an in-process server with a signed zone; on 2026-12-23 also against public servers) |
+| TCP (connect, banner, STARTTLS) | ✅ | `run_tcp_check()` in `src/monitoring/tcp.rs`: connection and greeting (`expected_body`), phases (`tests/monitoring_tests.rs`). STARTTLS for SMTP, IMAP, POP3 and FTP is part of the `tls` check (`src/monitoring/starttls.rs`, `tests/tls_check_tests.rs`) |
+| TLS (expiry, chain, OCSP, ciphers) | ✅ | `run_tls_check()` in `src/monitoring/tls.rs`: chain, dates and name verified by rustls (wildcards, IP SANs), expiry threshold, STARTTLS, per-check `ca_file`, phases (`tests/tls_check_tests.rs`). OCSP and a cipher policy are left out on purpose: the reasons are in `docs/CONFIGURATION.md` |
 | Per-phase latency (DNS, TCP, TLS, TTFB, total) | ✅ | Since 2026-12-23: HTTP/HTTPS checks measure DNS resolution, TCP connect, TLS handshake and TTFB (summed over redirects), stored in `check_results` and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`; total by `protocol` in `netwatch_synthetic_check_total_duration_seconds` (`tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`) |
 | Configurable endpoints (headers, auth, expected) | ✅ | HTTP collector supports headers, expected status/body; **integrated with scheduler via config** |
 | Service status independent of host | ✅ | Every synthetic check is an entity of its own (type `service`, id `<check id>`): its state, results, incidents and place in the topology do not depend on the host (`tests/topology_reconcile_tests.rs`). The `services` table of the initial schema, which nothing filled, and the job that read it are gone since 2026-12-23 |
 
-**Tests:** Integration tests in `tests/http_integration_tests.rs` for HTTP/TCP (via monitor endpoints); DNS/TLS collectors NOT integration tested (no E2E tests); the total-duration histogram is tested by `tests/metrics_cardinality_test.rs`.
+**Tests:** `tests/http_probe_tests.rs`, `tests/monitoring_tests.rs` (TCP, ICMP and option validation), `tests/tls_check_tests.rs`, unit tests in `src/monitoring/dns.rs` and `src/monitoring/starttls.rs`, `tests/http_integration_tests.rs` (monitor endpoints), `tests/metrics_cardinality_test.rs`.
 
-**Next Verifiable Step:** Add DNS/TLS integration tests; add STARTTLS to TCP collector.
 
 ---
 

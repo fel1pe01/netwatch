@@ -21,7 +21,6 @@
 use crate::monitoring::connect::{self, Failure};
 use crate::monitoring::{trust, CheckPhases, HealthCheckResult};
 use crate::ssrf::SsrfPolicy;
-use chrono::Utc;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -116,7 +115,6 @@ pub async fn run_http_check(
     policy: &SsrfPolicy,
     check: &HttpCheck,
 ) -> (HealthCheckResult, HttpPhaseTimings) {
-    let now = Utc::now();
     let protocol = if check.url.starts_with("https:") {
         "https"
     } else {
@@ -128,7 +126,7 @@ pub async fn run_http_check(
         match client_config(check.ca_file.as_deref()) {
             Ok(config) => Some(config),
             Err(e) => {
-                let result = result_of(check, protocol, now, &timings, Err(tls_setup(e)));
+                let result = result_of(check, protocol, &timings, Err(tls_setup(e)));
                 return (result, timings);
             }
         }
@@ -139,7 +137,7 @@ pub async fn run_http_check(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(check.timeout_ms.max(1));
     let outcome = probe(policy, check, &mut tls, deadline, &mut timings).await;
     timings.total_ms = started.elapsed().as_millis();
-    let result = result_of(check, protocol, now, &timings, outcome);
+    let result = result_of(check, protocol, &timings, outcome);
     (result, timings)
 }
 
@@ -150,46 +148,28 @@ fn tls_setup(e: anyhow::Error) -> Failure {
 fn result_of(
     check: &HttpCheck,
     protocol: &str,
-    now: chrono::DateTime<Utc>,
     timings: &HttpPhaseTimings,
     outcome: Result<(u16, Vec<u8>), Failure>,
 ) -> HealthCheckResult {
-    let (success, error, evidence) = match outcome {
-        Ok((status, body)) => {
-            let status_ok = check.expected_status.is_none_or(|e| status == e);
-            let body_ok = check
-                .expected_body
-                .as_ref()
-                .is_none_or(|e| String::from_utf8_lossy(&body).contains(e.as_str()));
-            let error = if !status_ok {
-                Some(format!(
-                    "unexpected status: got {}, expected {}",
-                    status,
-                    check.expected_status.unwrap_or_default()
-                ))
-            } else if !body_ok {
-                Some("expected body content not found".to_string())
-            } else {
-                None
-            };
-            (status_ok && body_ok, error, "http_probe")
+    let outcome = outcome.and_then(|(status, body)| {
+        let body = String::from_utf8_lossy(&body);
+        match (&check.expected_status, &check.expected_body) {
+            (Some(expected), _) if status != *expected => Err(Failure::Unexpected(format!(
+                "unexpected status: got {status}, expected {expected}"
+            ))),
+            (_, Some(expected)) if !body.contains(expected.as_str()) => Err(Failure::Unexpected(
+                "expected body content not found".to_string(),
+            )),
+            _ => Ok(timings.total_ms),
         }
-        Err(failure) => {
-            let (error, evidence) = failure.describe(check.timeout_ms, "http_probe");
-            (false, Some(error), evidence)
-        }
-    };
-    HealthCheckResult {
-        target: check.url.clone(),
-        protocol: protocol.to_string(),
-        timestamp: now,
-        success,
-        latency_ms: success.then_some(timings.total_ms),
-        error,
-        observed_at: now,
-        timeout_ms: check.timeout_ms,
-        evidence: evidence.to_string(),
-    }
+    });
+    HealthCheckResult::new(
+        check.url.clone(),
+        protocol,
+        check.timeout_ms,
+        "http_probe",
+        outcome,
+    )
 }
 
 fn origin(url: &Url) -> (String, Option<String>, Option<u16>) {
@@ -292,7 +272,7 @@ async fn send(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| Failure::Ssrf("no port for the URL".to_string()))?;
-    let stream = connect::open(policy, &host, port, deadline, &mut timings.phases).await?;
+    let stream = connect::open(Some(policy), &host, port, deadline, &mut timings.phases).await?;
     if !https {
         return exchange(stream, url, headers, deadline, timings).await;
     }

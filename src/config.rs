@@ -358,11 +358,22 @@ pub struct SyntheticChecksConfig {
 }
 
 impl SyntheticChecksConfig {
-    /// Tags follow the SNMP target rule: at most 16, each 1-64 printable characters.
-    /// HTTP headers must be valid (and not connection headers), at most 32; `ca_file`
-    /// must hold at least one certificate.
+    /// Every check has an id of its own. Tags follow the SNMP target rule: at most 16, each
+    /// 1-64 printable characters. HTTP headers must be valid (and not connection headers), at
+    /// most 32; `ca_file` must hold at least one certificate; the options of a DNS or TLS check
+    /// must make sense, and be in a check that uses them.
     pub fn validate(&self) -> std::result::Result<(), String> {
+        let mut ids = HashSet::new();
         for check in &self.checks {
+            if check.id.trim().is_empty() || !ids.insert(&check.id) {
+                return Err(format!(
+                    "synthetic check {:?}: the id is empty or repeated",
+                    check.id
+                ));
+            }
+            check
+                .validate_options()
+                .map_err(|e| format!("synthetic check {}: {}", check.id, e))?;
             let tag_ok =
                 |t: &String| !t.is_empty() && t.len() <= 64 && !t.chars().any(char::is_control);
             if check.tags.len() > 16 || !check.tags.iter().all(tag_ok) {
@@ -384,7 +395,7 @@ impl SyntheticChecksConfig {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct SyntheticCheck {
     pub id: String,
     pub name: String,
@@ -414,14 +425,55 @@ pub struct SyntheticCheck {
     /// store, e.g. an internal CA.
     #[serde(default)]
     pub ca_file: Option<String>,
+    /// `tls` only: what to say to a port that begins in clear text, before the handshake.
+    #[serde(default)]
+    pub starttls: Option<crate::monitoring::StartTls>,
+    /// `dns` only: each of these must be among the answers.
+    #[serde(default)]
+    pub expected_answers: Vec<String>,
+    /// `dns` only: the server to ask, `IP` or `IP:port`. Default: those of the system.
+    #[serde(default)]
+    pub dns_server: Option<String>,
+    /// `dns` only: the answer must have a valid DNSSEC signature.
+    #[serde(default)]
+    pub dnssec: bool,
+}
+
+impl SyntheticCheck {
+    fn validate_options(&self) -> std::result::Result<(), String> {
+        let dns = self.check_type == SyntheticCheckType::Dns;
+        if !dns && (self.dnssec || self.dns_server.is_some() || !self.expected_answers.is_empty()) {
+            return Err("dns_server, dnssec and expected_answers are for dns checks".to_string());
+        }
+        if self.starttls.is_some() && self.check_type != SyntheticCheckType::Tls {
+            return Err("starttls is for tls checks".to_string());
+        }
+        if dns {
+            self.dns().map(|_| ())?;
+        }
+        Ok(())
+    }
+
+    /// The `dns` check it describes.
+    pub fn dns(&self) -> std::result::Result<crate::monitoring::DnsCheck, String> {
+        crate::monitoring::DnsCheck::new(
+            &self.target,
+            self.record_type.as_deref().unwrap_or("A"),
+            &self.expected_answers,
+            self.dns_server.as_deref(),
+            self.dnssec,
+            self.timeout_ms.unwrap_or(5000),
+        )
+    }
 }
 
 /// Default echo requests per `icmp` check run.
 pub const DEFAULT_ICMP_COUNT: u32 = 5;
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum SyntheticCheckType {
+    #[default]
     Http,
     Https,
     Dns,

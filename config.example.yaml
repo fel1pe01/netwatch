@@ -187,7 +187,10 @@ synthetic_checks:
     #   name: "DNS Resolution Check"
     #   check_type: "dns"
     #   target: "example.com"
-    #   record_type: "A"
+    #   record_type: "A"            # or AAAA, CAA, CNAME, MX, NS, PTR, SOA, SRV, TXT
+    #   # expected_answers: ["192.0.2.0/24"]  # each must be among the answers
+    #   # dns_server: "192.0.2.53"            # instead of the servers of the system
+    #   # dnssec: true                        # the answer must have a valid signature
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -196,6 +199,7 @@ synthetic_checks:
     #   check_type: "tcp"
     #   target: "example.com"
     #   port: 443
+    #   # expected_body: "SSH-2.0"  # what the server says when somebody connects
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -206,6 +210,7 @@ synthetic_checks:
     #   port: 443
     #   check_expiry_days: 30
     #   verify_hostname: true
+    #   # starttls: "smtp"          # or imap, pop3, ftp: ports that begin in clear text
     #   timeout_ms: 5000
     #   enabled: true
     #

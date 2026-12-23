@@ -4,10 +4,11 @@
 //! error labelling.
 
 use axum::{routing::get, Router};
-use netwatch::monitoring::{run_tls_check, TlsCheck};
+use netwatch::monitoring::{run_tls_check, StartTls, TlsCheck};
 use netwatch::server::{serve, TlsReloader};
 use netwatch::ssrf::{SsrfConfig, SsrfPolicy};
 use netwatch::tls::TlsConfig;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -48,6 +49,7 @@ fn check(host: &str, port: u16) -> TlsCheck {
         check_expiry_days: Some(30),
         verify_hostname: true,
         ca_file: Some(fixture("ca.pem")),
+        starttls: None,
     }
 }
 
@@ -166,5 +168,72 @@ async fn the_ssrf_policy_and_the_timeout_apply() {
     assert_eq!(
         res.error.as_deref(),
         Some("timeout after 300 ms (tls handshake)")
+    );
+}
+
+/// A mail server on its submission port: clear text until STARTTLS, then TLS.
+#[tokio::test]
+async fn starttls_reaches_the_certificate_of_a_mail_server() {
+    let config = TlsConfig {
+        enabled: true,
+        cert_file: Some(fixture("server.pem")),
+        key_file: Some(fixture("server.key")),
+        ..TlsConfig::default()
+    };
+    let acceptor = tokio_rustls::TlsAcceptor::from(config.load_server_config().unwrap().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                stream.write_all(b"220 mx ESMTP\r\n").await.unwrap();
+                let mut client = BufReader::new(&mut stream);
+                let mut said = String::new();
+                client.read_line(&mut said).await.unwrap();
+                assert_eq!(said, "EHLO netwatch\r\n");
+                client
+                    .write_all(b"250-mx\r\n250 STARTTLS\r\n")
+                    .await
+                    .unwrap();
+                said.clear();
+                client.read_line(&mut said).await.unwrap();
+                assert_eq!(said, "STARTTLS\r\n");
+                client.write_all(b"220 go ahead\r\n").await.unwrap();
+                let _ = acceptor.accept(stream).await;
+            });
+        }
+    });
+
+    let mail = TlsCheck {
+        starttls: Some(StartTls::Smtp),
+        ..check("localhost", port)
+    };
+    let (res, phases) = run_tls_check(&loopback_policy(), &mail).await;
+    assert_eq!(res.error, None);
+    assert!(phases.tls_ms.is_some());
+
+    let (res, _) = run_tls_check(
+        &loopback_policy(),
+        &TlsCheck {
+            check_expiry_days: Some(1_000_000),
+            ..mail.clone()
+        },
+    )
+    .await;
+    assert!(res.error.unwrap().starts_with("certificate expires in"));
+
+    // Another protocol does not understand this server
+    let (res, _) = run_tls_check(
+        &loopback_policy(),
+        &TlsCheck {
+            starttls: Some(StartTls::Imap),
+            ..mail
+        },
+    )
+    .await;
+    assert_eq!(
+        res.error.unwrap(),
+        r#"starttls: the server answered "220 mx ESMTP" to "the connection""#
     );
 }

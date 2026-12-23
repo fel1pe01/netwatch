@@ -197,6 +197,19 @@ async fn http_monitor_ping_endpoint() {
     assert!(body["latency_ms"].is_number());
     assert_eq!(body["evidence"], "icmp");
     assert_eq!(body["timeout_ms"], 2000);
+    assert!(body.get("quality").is_none());
+
+    // With `count`, the check is the burst
+    let resp = client
+        .post(format!("{}/api/v1/monitor/ping", base_url))
+        .json(&json!({"target": "localhost", "count": 3}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["success"], true, "{body}");
+    assert_eq!(body["quality"]["sent"], 3);
+    assert_eq!(body["quality"]["packet_loss_percent"], 0.0);
 }
 
 #[tokio::test]

@@ -136,17 +136,8 @@ fn create_test_config_with_checks() -> Config {
                 target: "127.0.0.1".to_string(),
                 port: Some(9999), // Unlikely to have a server here
                 timeout_ms: Some(500),
-                expected_status: None,
-                expected_body: None,
-                headers: None,
-                record_type: None,
-                check_expiry_days: None,
-                verify_hostname: None,
                 enabled: true,
-                count: None,
-                depends_on: None,
-                tags: vec![],
-                ca_file: None,
+                ..Default::default()
             },
             SyntheticCheck {
                 id: "test-tcp-success".to_string(),
@@ -155,17 +146,8 @@ fn create_test_config_with_checks() -> Config {
                 target: "127.0.0.1".to_string(),
                 port: Some(8080), // Will fail but we can test the logic
                 timeout_ms: Some(500),
-                expected_status: None,
-                expected_body: None,
-                headers: None,
-                record_type: None,
-                check_expiry_days: None,
-                verify_hostname: None,
                 enabled: true,
-                count: None,
-                depends_on: None,
-                tags: vec![],
-                ca_file: None,
+                ..Default::default()
             },
         ],
     };
@@ -900,37 +882,6 @@ async fn test_api_reads_events_paginated() {
 }
 
 #[tokio::test]
-async fn test_icmp_check_without_ping_binary_fails_explicitly() {
-    // This test verifies that ICMP checks fail explicitly when ping is not available
-    // In our test environment, ping IS available, so we verify the check runs
-    // and produces a proper result (success or failure, not a false success)
-
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("test.sqlite");
-    let _storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
-
-    // Use main SSRF policy which allows loopback in relaxed config
-    let ssrf_config = netwatch::ssrf::SsrfConfig {
-        allow_loopback: true,
-        ..Default::default()
-    };
-    let policy = netwatch::ssrf::SsrfPolicy::new(ssrf_config).unwrap();
-
-    // Run ICMP check against loopback
-    let result = netwatch::monitoring::icmp::ping_with_ssrf(&policy, "127.0.0.1", 2000).await;
-
-    // Should complete (success or failure) but not hang
-    assert!(result.is_ok());
-    let check_result = result.unwrap();
-    // Either success (if ping works) or failure with proper error
-    if !check_result.success {
-        assert!(check_result.error.is_some());
-        // Error should not be "SSRF validation failed"
-        assert!(!check_result.error.as_ref().unwrap().contains("SSRF"));
-    }
-}
-
-#[tokio::test]
 async fn test_api_negative_cases() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("test.sqlite");
@@ -989,6 +940,29 @@ async fn test_api_negative_cases() {
         .as_str()
         .unwrap()
         .contains("limit must be between 1 and 500"));
+
+    // A probe lasts as long as its timeout: nobody can ask for one without end
+    for timeout_ms in [0, 60_001, u64::MAX] {
+        for (path, target) in [
+            (
+                "ping",
+                json!({"target": "192.0.2.1", "timeout_ms": timeout_ms}),
+            ),
+            (
+                "tcp",
+                json!({"host": "192.0.2.1", "port": 80, "timeout_ms": timeout_ms}),
+            ),
+        ] {
+            let resp = client
+                .post(format!("{}/api/v1/monitor/{}", base_url, path))
+                .header("Authorization", format!("Bearer {}", token))
+                .json(&target)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{path} {timeout_ms}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1006,19 +980,10 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         name: "Loopback ICMP".to_string(),
         check_type: SyntheticCheckType::Icmp,
         target: "127.0.0.1".to_string(),
-        port: None,
         timeout_ms: Some(1000),
-        expected_status: None,
-        expected_body: None,
-        headers: None,
-        record_type: None,
-        check_expiry_days: None,
-        verify_hostname: None,
         enabled: true,
         count: Some(3),
-        depends_on: None,
-        tags: vec![],
-        ca_file: None,
+        ..Default::default()
     }];
     let event_bus = Arc::new(netwatch::events::EventBus::new());
     let (writer, check_result_tx) =

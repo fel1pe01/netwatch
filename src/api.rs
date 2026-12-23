@@ -3,11 +3,7 @@ use crate::auth::{AuthUser, Role};
 use crate::capacity_planning::{CapacityConfig, CapacityPlanner};
 use crate::config::Config;
 use crate::incidents::{confirm_root_cause, IncidentStore};
-use crate::monitoring::metrics::{
-    HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-};
-use crate::monitoring::validation::validation_error_result;
-use crate::monitoring::HealthCheckResult;
+use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
 use crate::root_cause::RootCauseAnalyzer;
 use crate::ssrf::SsrfState;
@@ -656,6 +652,19 @@ fn default_timeout_ms() -> u64 {
     2000
 }
 
+/// Longest wait that a caller can ask for: the probe and its connection last as long.
+const MAX_TIMEOUT_MS: u64 = 60_000;
+
+fn check_timeout(timeout_ms: u64) -> Result<(), ApiError> {
+    if (1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::BAD_REQUEST,
+        "timeout_ms must be between 1 and 60000",
+    ))
+}
+
 pub async fn ping_handler(
     State(state): State<AppState>,
     Json(req): Json<PingRequest>,
@@ -666,37 +675,19 @@ pub async fn ping_handler(
             "count must be between 2 and 20",
         ));
     }
+    check_timeout(req.timeout_ms)?;
     let policy = state.ssrf_state.policy();
-    let res = crate::monitoring::icmp::ping_with_ssrf(policy, &req.target, req.timeout_ms)
-        .await
-        .unwrap_or_else(|e| validation_error_result(&req.target, "icmp", req.timeout_ms, e));
-    // Update metrics
-    let proto = res.protocol.as_str();
-    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-    if !res.success {
-        HEALTH_CHECK_FAILURES_TOTAL
-            .with_label_values(&[proto])
-            .inc();
-    }
-    if let Some(latency) = res.latency_ms {
-        let latency_seconds = latency as f64 / 1000.0;
-        HEALTH_CHECK_LATENCY_SECONDS
-            .with_label_values(&[proto])
-            .observe(latency_seconds);
-    }
+    let (res, quality) = run_icmp_check(
+        Some(policy),
+        &req.target,
+        req.count.unwrap_or(1),
+        req.timeout_ms,
+    )
+    .await;
+    res.count();
     let mut body = json!(res);
-    if let (Some(count), true) = (req.count, res.evidence != "ssrf_validation") {
-        match crate::monitoring::icmp::ping_quality(
-            Some(policy),
-            &req.target,
-            count,
-            req.timeout_ms,
-        )
-        .await
-        {
-            Ok(q) => body["quality"] = json!(q),
-            Err(e) => body["quality_error"] = json!(e.to_string()),
-        }
+    if let (Some(quality), Some(_)) = (quality, req.count) {
+        body["quality"] = json!(quality);
     }
     Ok(Json(body))
 }
@@ -712,34 +703,17 @@ pub struct TcpRequest {
 pub async fn tcp_handler(
     State(state): State<AppState>,
     Json(req): Json<TcpRequest>,
-) -> Json<HealthCheckResult> {
-    let policy = state.ssrf_state.policy();
-    let res =
-        crate::monitoring::tcp::check_tcp_with_ssrf(policy, &req.host, req.port, req.timeout_ms)
-            .await
-            .unwrap_or_else(|e| {
-                validation_error_result(
-                    &format!("{}:{}", req.host, req.port),
-                    "tcp",
-                    req.timeout_ms,
-                    e,
-                )
-            });
-    // Update metrics
-    let proto = res.protocol.as_str();
-    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-    if !res.success {
-        HEALTH_CHECK_FAILURES_TOTAL
-            .with_label_values(&[proto])
-            .inc();
-    }
-    if let Some(latency) = res.latency_ms {
-        let latency_seconds = latency as f64 / 1000.0;
-        HEALTH_CHECK_LATENCY_SECONDS
-            .with_label_values(&[proto])
-            .observe(latency_seconds);
-    }
-    Json(res)
+) -> Result<Json<HealthCheckResult>, ApiError> {
+    check_timeout(req.timeout_ms)?;
+    let check = TcpCheck {
+        host: req.host,
+        port: req.port,
+        timeout_ms: req.timeout_ms,
+        expected_banner: None,
+    };
+    let (res, _) = run_tcp_check(Some(state.ssrf_state.policy()), &check).await;
+    res.count();
+    Ok(Json(res))
 }
 
 /// Body of `POST /api/v1/incidents/{id}/hypothesis/confirm`. An `actor` field sent

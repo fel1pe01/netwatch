@@ -10,7 +10,7 @@
 //! certificate issued for another name.
 
 use crate::monitoring::connect::{self, Failure};
-use crate::monitoring::{trust, CheckPhases, HealthCheckResult};
+use crate::monitoring::{trust, CheckPhases, HealthCheckResult, StartTls};
 use crate::ssrf::SsrfPolicy;
 use chrono::{DateTime, Utc};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -32,6 +32,8 @@ pub struct TlsCheck {
     pub verify_hostname: bool,
     /// CA certificates (PEM) trusted on top of the system store.
     pub ca_file: Option<String>,
+    /// The port begins in clear text and changes to TLS when the client asks for it.
+    pub starttls: Option<StartTls>,
 }
 
 /// Chain and validity are verified as usual; a certificate for another name is accepted.
@@ -112,7 +114,6 @@ pub async fn run_tls_check(
     policy: &SsrfPolicy,
     check: &TlsCheck,
 ) -> (HealthCheckResult, CheckPhases) {
-    let now = Utc::now();
     let mut phases = CheckPhases::default();
     let outcome = match client_config(check) {
         Err(e) => Err(Failure::Phase("tls", format!("{e:#}"))),
@@ -122,46 +123,27 @@ pub async fn run_tls_check(
                 tokio::time::Instant::now() + Duration::from_millis(check.timeout_ms.max(1));
             probe(policy, check, config, deadline, &mut phases)
                 .await
-                .map(|days| (days, started.elapsed().as_millis()))
+                .map(|()| started.elapsed().as_millis())
         }
     };
-    let (success, latency_ms, error, evidence) = match outcome {
-        Ok((days, elapsed)) => {
-            let expiry_ok = check
-                .check_expiry_days
-                .is_none_or(|limit| days >= limit as i64);
-            let error = (!expiry_ok).then(|| format!("certificate expires in {days} days"));
-            (expiry_ok, expiry_ok.then_some(elapsed), error, "tls_probe")
-        }
-        Err(failure) => {
-            let (error, evidence) = failure.describe(check.timeout_ms, "tls_probe");
-            (false, None, Some(error), evidence)
-        }
-    };
-    let result = HealthCheckResult {
-        target: format!("{}:{}", check.host, check.port),
-        protocol: "tls".to_string(),
-        timestamp: now,
-        success,
-        latency_ms,
-        error,
-        observed_at: now,
-        timeout_ms: check.timeout_ms,
-        evidence: evidence.to_string(),
-    };
+    let target = format!("{}:{}", check.host, check.port);
+    let result = HealthCheckResult::new(target, "tls", check.timeout_ms, "tls_probe", outcome);
     (result, phases)
 }
 
-/// Connects, completes the handshake and returns the days left on the certificate.
+/// Connects, completes the handshake and looks at the days left on the certificate.
 async fn probe(
     policy: &SsrfPolicy,
     check: &TlsCheck,
     config: Arc<rustls::ClientConfig>,
     deadline: tokio::time::Instant,
     phases: &mut CheckPhases,
-) -> Result<i64, Failure> {
+) -> Result<(), Failure> {
     let host = connect::parse_host(&check.host);
-    let stream = connect::open(policy, &host, check.port, deadline, phases).await?;
+    let mut stream = connect::open(Some(policy), &host, check.port, deadline, phases).await?;
+    if let Some(protocol) = check.starttls {
+        protocol.negotiate(&mut stream, deadline).await?;
+    }
     let tls = connect::handshake(stream, config, &host, deadline, phases).await?;
     let (_, connection) = tls.get_ref();
     let cert = connection
@@ -172,7 +154,13 @@ async fn probe(
         .map_err(|e| Failure::Phase("tls", format!("unparsable certificate: {e}")))?;
     let not_after = DateTime::from_timestamp(x509.validity().not_after.timestamp(), 0)
         .ok_or_else(|| Failure::Phase("tls", "certificate expiry out of range".to_string()))?;
-    Ok((not_after - Utc::now()).num_days())
+    let days = (not_after - Utc::now()).num_days();
+    match check.check_expiry_days {
+        Some(limit) if days < limit as i64 => Err(Failure::Unexpected(format!(
+            "certificate expires in {days} days"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

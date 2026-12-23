@@ -65,7 +65,7 @@ netwatch monitor ping 1.2.3.4
 netwatch monitor ping 1.2.3.4 --count 10   # adds "quality": packet loss and jitter (verified on loopback)
 ```
 
-`--count` (2-20) envía una ráfaga y añade `quality` con `packet_loss_percent`, `rtt_*_ms` y `jitter_ms` (desviación típica del RTT). Es una medición puntual: los checks programados no guardan pérdida ni jitter.
+`--count` (2-20) envía una ráfaga y añade `quality` con `packet_loss_percent`, `rtt_*_ms` y `jitter_ms` (desviación típica del RTT). El comando no guarda nada; para tener el histórico, usa un check `icmp` en `synthetic_checks`.
 
 **Argumentos**:
 - `TARGET` (string, requerido): IP o hostname destino.
@@ -85,9 +85,9 @@ netwatch monitor ping 1.2.3.4 --count 10   # adds "quality": packet loss and jit
 }
 ```
 
-**Timeout**: Hardcoded a 2000ms en CLI (`main.rs:225`).
+**Timeout**: 2000 ms, fijo en la CLI. La política SSRF no se aplica: el destino lo escribe el operador.
 
-**Estado**: ✅ Implementado (`main.rs:76, 223-252`), ✅ `--help` verificado.
+**Estado**: ✅ Implementado, ✅ `--help` verificado.
 
 ---
 
@@ -118,9 +118,9 @@ netwatch monitor tcp example.com 443
 }
 ```
 
-**Timeout**: Hardcoded a 2000ms en CLI (`main.rs:256`).
+**Timeout**: 2000 ms, fijo en la CLI. Hasta el 2026-12-23 `HOST` solo podía ser una IP.
 
-**Estado**: ✅ Implementado (`main.rs:77, 254-283`), ✅ `--help` verificado.
+**Estado**: ✅ Implementado, ✅ `--help` verificado.
 
 ---
 

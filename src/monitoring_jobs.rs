@@ -1,14 +1,16 @@
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
-use crate::config::{Config, SyntheticCheckType};
+use crate::config::{Config, SyntheticCheck, SyntheticCheckType};
 use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
 use crate::events::{EntityType, EventBus};
 use crate::monitoring::metrics::{
-    HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
     SYNTHETIC_CHECK_PHASE_DURATION_SECONDS, SYNTHETIC_CHECK_TOTAL,
     SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
 };
-use crate::monitoring::validation::validation_error_result;
+use crate::monitoring::{
+    run_dns_check, run_http_check, run_icmp_check, run_tcp_check, run_tls_check, CheckPhases,
+    DnsCheck, HealthCheckResult, HttpCheck, PingQuality, StartTls, TcpCheck, TlsCheck,
+};
 use crate::scheduler::{Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
 use crate::storage::{
@@ -47,7 +49,10 @@ pub async fn register_monitoring_jobs(
             }
 
             let recorder = recorder.clone();
-            let check_config = check.clone();
+            let probe = Arc::new(
+                Probe::new(check)
+                    .map_err(|e| anyhow::anyhow!("synthetic check {}: {e}", check.id))?,
+            );
             let policy = ssrf_policy.clone();
             let job_name = format!("synthetic_check_{}", check.id);
             let entity_id = check.id.clone();
@@ -60,100 +65,15 @@ pub async fn register_monitoring_jobs(
                 interval,
                 task: Arc::new(move || {
                     let recorder = recorder.clone();
-                    let check = check_config.clone();
+                    let probe = probe.clone();
                     let policy = policy.clone();
                     let entity_id = entity_id.clone();
                     Box::pin(async move {
-                        let mut phases = None;
-                        let (res, proto, quality) = match check.check_type {
-                            SyntheticCheckType::Http | SyntheticCheckType::Https => {
-                                let https = check.check_type == SyntheticCheckType::Https;
-                                let http_check = crate::monitoring::HttpCheck {
-                                    url: format!(
-                                        "{}://{}",
-                                        if https { "https" } else { "http" },
-                                        check.target
-                                    ),
-                                    timeout_ms: check.timeout_ms.unwrap_or(5000),
-                                    expected_status: check.expected_status,
-                                    expected_body: check.expected_body.clone(),
-                                    headers: check.headers.clone().unwrap_or_default(),
-                                    ca_file: check.ca_file.clone(),
-                                };
-                                let (res, timings) =
-                                    crate::monitoring::run_http_check(&policy, &http_check).await;
-                                let proto = res.protocol.clone();
-                                if !timings.phases.is_empty() {
-                                    phases = Some(timings.phases);
-                                }
-                                (res, proto, None)
-                            }
-                            SyntheticCheckType::Dns => {
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let record_type = check.record_type.clone();
-                                let res = crate::monitoring::dns::check_dns_with_ssrf(
-                                    &policy,
-                                    &check.target,
-                                    record_type,
-                                    None,
-                                    timeout,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    validation_error_result(&check.target, "dns", timeout, e)
-                                });
-                                (res, "dns".to_string(), None)
-                            }
-                            SyntheticCheckType::Tcp => {
-                                let port = check.port.unwrap_or(80);
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let res = crate::monitoring::tcp::check_tcp_with_ssrf(
-                                    &policy,
-                                    &check.target,
-                                    port,
-                                    timeout,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    validation_error_result(
-                                        &format!("{}:{}", check.target, port),
-                                        "tcp",
-                                        timeout,
-                                        e,
-                                    )
-                                });
-                                (res, "tcp".to_string(), None)
-                            }
-                            SyntheticCheckType::Tls => {
-                                let tls_check = crate::monitoring::TlsCheck {
-                                    host: check.target.clone(),
-                                    port: check.port.unwrap_or(443),
-                                    timeout_ms: check.timeout_ms.unwrap_or(5000),
-                                    check_expiry_days: check.check_expiry_days,
-                                    verify_hostname: check.verify_hostname.unwrap_or(true),
-                                    ca_file: check.ca_file.clone(),
-                                };
-                                let (res, measured) =
-                                    crate::monitoring::run_tls_check(&policy, &tls_check).await;
-                                if !measured.is_empty() {
-                                    phases = Some(measured);
-                                }
-                                (res, "tls".to_string(), None)
-                            }
-                            SyntheticCheckType::Icmp => {
-                                let count = check
-                                    .count
-                                    .unwrap_or(crate::config::DEFAULT_ICMP_COUNT)
-                                    .clamp(1, 20);
-                                let timeout = check.timeout_ms.unwrap_or(2000);
-                                let (res, quality) =
-                                    icmp_check(Some(&policy), &check.target, count, timeout).await;
-                                (res, "icmp".to_string(), quality)
-                            }
-                        };
+                        let (res, phases, quality) = probe.run(&policy).await;
+                        let proto = &res.protocol;
 
                         // Record synthetic check metrics
-                        for (phase, ms) in phases.map(|p| p.labelled()).into_iter().flatten() {
+                        for (phase, ms) in phases.labelled() {
                             if let Some(ms) = ms {
                                 SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
                                     .with_label_values(&[proto.as_str(), phase])
@@ -162,17 +82,17 @@ pub async fn register_monitoring_jobs(
                         }
                         let result_label = if res.success { "success" } else { "failure" };
                         SYNTHETIC_CHECK_TOTAL
-                            .with_label_values(&[&proto, result_label])
+                            .with_label_values(&[proto.as_str(), result_label])
                             .inc();
                         if let Some(latency) = res.latency_ms {
                             let latency_seconds = latency as f64 / 1000.0;
                             SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
-                                .with_label_values(&[&proto])
+                                .with_label_values(&[proto])
                                 .observe(latency_seconds);
                         }
                         let mut outcome = CheckOutcome::from(res);
                         outcome.quality = quality;
-                        outcome.phases = phases;
+                        outcome.phases = (!phases.is_empty()).then_some(phases);
                         recorder
                             .record(&entity_id, &EntityType::Service, outcome)
                             .await;
@@ -224,7 +144,7 @@ pub async fn register_monitoring_jobs(
                         // No SSRF policy: the address is the kernel's next hop for the
                         // default route, not user input (the policy refuses private
                         // addresses, which gateways usually are).
-                        let (res, quality) = icmp_check(None, &gateway, 3, 1000).await;
+                        let (res, quality) = run_icmp_check(None, &gateway, 3, 1000).await;
                         if !known.says_something(&entity_id, res.success) {
                             tracing::debug!(
                                 "{} has never answered a ping: its silence is no outage",
@@ -232,12 +152,7 @@ pub async fn register_monitoring_jobs(
                             );
                             continue;
                         }
-                        HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc();
-                        if !res.success {
-                            HEALTH_CHECK_FAILURES_TOTAL
-                                .with_label_values(&["icmp"])
-                                .inc();
-                        }
+                        res.count();
                         let mut outcome = CheckOutcome::from(res);
                         outcome.quality = quality;
                         recorder
@@ -281,25 +196,8 @@ pub async fn register_monitoring_jobs(
                 let policy = policy.clone();
                 let entity_id = entity_id.clone();
                 Box::pin(async move {
-                    let res = crate::monitoring::icmp::ping_with_ssrf(&policy, "127.0.0.1", 2000)
-                        .await
-                        .unwrap_or_else(|e| validation_error_result("127.0.0.1", "icmp", 2000, e));
-
-                    // Record metrics
-                    let proto = res.protocol.as_str();
-                    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-                    if !res.success {
-                        HEALTH_CHECK_FAILURES_TOTAL
-                            .with_label_values(&[proto])
-                            .inc();
-                    }
-                    if let Some(latency) = res.latency_ms {
-                        let latency_seconds = latency as f64 / 1000.0;
-                        HEALTH_CHECK_LATENCY_SECONDS
-                            .with_label_values(&[proto])
-                            .observe(latency_seconds);
-                    }
-
+                    let (res, _) = run_icmp_check(Some(&policy), "127.0.0.1", 1, 2000).await;
+                    res.count();
                     recorder
                         .record(&entity_id, &EntityType::Device, res.into())
                         .await;
@@ -586,47 +484,85 @@ async fn upsert_device(
     Ok(device_id.to_string())
 }
 
-/// Runs an `icmp` synthetic check: a burst of `count` echo requests to a target
-/// validated by the SSRF policy. Up while at least one reply arrives; the latency is
-/// the average RTT. Loss and jitter are returned for the check result row.
-async fn icmp_check(
-    policy: Option<&SsrfPolicy>,
-    target: &str,
-    count: u32,
-    timeout_ms: u64,
-) -> (
-    crate::monitoring::HealthCheckResult,
-    Option<crate::monitoring::icmp::PingQuality>,
-) {
-    match crate::monitoring::icmp::ping_quality(policy, target, count, timeout_ms).await {
-        Ok(quality) => {
-            let now = Utc::now();
-            let success = quality.received > 0;
-            let result = crate::monitoring::HealthCheckResult {
-                target: target.to_string(),
-                protocol: "icmp".to_string(),
-                timestamp: now,
-                success,
-                latency_ms: quality
-                    .rtt_avg_ms
-                    .filter(|_| success)
-                    .map(|ms| ms.round().max(0.0) as u128),
-                error: (!success).then(|| {
-                    format!(
-                        "no reply to {} echo requests (100% packet loss)",
-                        quality.sent
-                    )
-                }),
-                observed_at: now,
+/// What a synthetic check does, ready to run.
+enum Probe {
+    Http(HttpCheck),
+    Dns(DnsCheck),
+    Tcp(TcpCheck),
+    Tls(TlsCheck),
+    Icmp {
+        target: String,
+        count: u32,
+        timeout_ms: u64,
+    },
+}
+
+impl Probe {
+    fn new(check: &SyntheticCheck) -> std::result::Result<Self, String> {
+        let host = check.target.clone();
+        let timeout_ms = check.timeout_ms.unwrap_or(5000);
+        let http = |scheme: &str| {
+            Self::Http(HttpCheck {
+                url: format!("{scheme}://{host}"),
                 timeout_ms,
-                evidence: format!(
-                    "icmp_burst sent={} received={}",
-                    quality.sent, quality.received
-                ),
-            };
-            (result, Some(quality))
-        }
-        Err(e) => (validation_error_result(target, "icmp", timeout_ms, e), None),
+                expected_status: check.expected_status,
+                expected_body: check.expected_body.clone(),
+                headers: check.headers.clone().unwrap_or_default(),
+                ca_file: check.ca_file.clone(),
+            })
+        };
+        Ok(match check.check_type {
+            SyntheticCheckType::Http => http("http"),
+            SyntheticCheckType::Https => http("https"),
+            SyntheticCheckType::Dns => Self::Dns(check.dns()?),
+            SyntheticCheckType::Tcp => Self::Tcp(TcpCheck {
+                host,
+                port: check.port.unwrap_or(80),
+                timeout_ms,
+                expected_banner: check.expected_body.clone(),
+            }),
+            SyntheticCheckType::Tls => Self::Tls(TlsCheck {
+                host,
+                port: check
+                    .port
+                    .unwrap_or(check.starttls.map_or(443, StartTls::default_port)),
+                timeout_ms,
+                check_expiry_days: check.check_expiry_days,
+                verify_hostname: check.verify_hostname.unwrap_or(true),
+                ca_file: check.ca_file.clone(),
+                starttls: check.starttls,
+            }),
+            SyntheticCheckType::Icmp => Self::Icmp {
+                target: host,
+                count: check.count.unwrap_or(crate::config::DEFAULT_ICMP_COUNT),
+                timeout_ms: check.timeout_ms.unwrap_or(2000),
+            },
+        })
+    }
+
+    async fn run(
+        &self,
+        policy: &SsrfPolicy,
+    ) -> (HealthCheckResult, CheckPhases, Option<PingQuality>) {
+        let (res, phases) = match self {
+            Self::Http(check) => {
+                let (res, timings) = run_http_check(policy, check).await;
+                (res, timings.phases)
+            }
+            Self::Dns(check) => run_dns_check(policy, check).await,
+            Self::Tcp(check) => run_tcp_check(Some(policy), check).await,
+            Self::Tls(check) => run_tls_check(policy, check).await,
+            Self::Icmp {
+                target,
+                count,
+                timeout_ms,
+            } => {
+                let (res, quality) =
+                    run_icmp_check(Some(policy), target, *count, *timeout_ms).await;
+                return (res, CheckPhases::default(), quality);
+            }
+        };
+        (res, phases, None)
     }
 }
 

@@ -14,10 +14,7 @@ use netwatch::events::EventBus;
 use netwatch::incidents::{IncidentEngine, IncidentStore};
 use netwatch::logging::init_logging;
 use netwatch::metrics::AppMetrics;
-use netwatch::monitoring::metrics::{
-    HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-};
-use netwatch::monitoring::{check_tcp, ping, HealthCheckResult};
+use netwatch::monitoring::{run_icmp_check, run_tcp_check, TcpCheck};
 use netwatch::monitoring_jobs::register_monitoring_jobs;
 use netwatch::notifications::NotificationManager;
 use netwatch::rate_limit::RateLimiter;
@@ -212,75 +209,22 @@ async fn main() -> Result<()> {
                     if count.is_some_and(|c| !(2..=20).contains(&c)) {
                         anyhow::bail!("--count must be between 2 and 20");
                     }
-                    let res = ping(&target, 2000)
-                        .await
-                        .unwrap_or_else(|e| HealthCheckResult {
-                            target: target.clone(),
-                            protocol: "icmp".to_string(),
-                            timestamp: Utc::now(),
-                            success: false,
-                            latency_ms: None,
-                            error: Some(e.to_string()),
-                            observed_at: Utc::now(),
-                            timeout_ms: 2000,
-                            evidence: "icmp".to_string(),
-                        });
-                    // Record metrics
-                    let proto = res.protocol.as_str();
-                    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-                    if !res.success {
-                        HEALTH_CHECK_FAILURES_TOTAL
-                            .with_label_values(&[proto])
-                            .inc();
-                    }
-                    if let Some(latency) = res.latency_ms {
-                        let latency_seconds = latency as f64 / 1000.0;
-                        HEALTH_CHECK_LATENCY_SECONDS
-                            .with_label_values(&[proto])
-                            .observe(latency_seconds);
-                    }
+                    let (res, quality) =
+                        run_icmp_check(None, &target, count.unwrap_or(1), 2000).await;
                     let mut body = serde_json::to_value(&res)?;
-                    if let Some(count) = count {
-                        match netwatch::monitoring::icmp::ping_quality(None, &target, count, 2000)
-                            .await
-                        {
-                            Ok(q) => body["quality"] = serde_json::to_value(q)?,
-                            Err(e) => {
-                                body["quality_error"] = serde_json::Value::String(e.to_string())
-                            }
-                        }
+                    if let (Some(quality), Some(_)) = (quality, count) {
+                        body["quality"] = serde_json::to_value(quality)?;
                     }
                     println!("{}", to_string(&body)?);
                 }
                 MonitorKind::Tcp { host, port } => {
-                    let res =
-                        check_tcp(&host, port, 2000)
-                            .await
-                            .unwrap_or_else(|e| HealthCheckResult {
-                                target: format!("{}:{}", host, port),
-                                protocol: "tcp".to_string(),
-                                timestamp: Utc::now(),
-                                success: false,
-                                latency_ms: None,
-                                error: Some(e.to_string()),
-                                observed_at: Utc::now(),
-                                timeout_ms: 2000,
-                                evidence: "tcp_probe".to_string(),
-                            });
-                    // Record metrics
-                    let proto = res.protocol.as_str();
-                    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-                    if !res.success {
-                        HEALTH_CHECK_FAILURES_TOTAL
-                            .with_label_values(&[proto])
-                            .inc();
-                    }
-                    if let Some(latency) = res.latency_ms {
-                        let latency_seconds = latency as f64 / 1000.0;
-                        HEALTH_CHECK_LATENCY_SECONDS
-                            .with_label_values(&[proto])
-                            .observe(latency_seconds);
-                    }
+                    let check = TcpCheck {
+                        host,
+                        port,
+                        timeout_ms: 2000,
+                        expected_banner: None,
+                    };
+                    let (res, _) = run_tcp_check(None, &check).await;
                     println!("{}", to_string(&res)?);
                 }
             }

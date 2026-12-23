@@ -28,6 +28,22 @@ fn cli_monitor_ping_success() {
     assert_eq!(json["timeout_ms"], 2000);
 }
 
+/// Without `ping` (package `iputils-ping`) the check fails and says so.
+#[test]
+fn cli_monitor_ping_without_ping() {
+    let empty = tempfile::tempdir().unwrap();
+    let output = netwatch_bin()
+        .args(["monitor", "ping", "127.0.0.1", "--count", "2"])
+        .env("PATH", empty.path())
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["success"], false);
+    let error = json["error"].as_str().unwrap();
+    assert!(error.starts_with("ping: No such file"), "{error}");
+    assert!(json.get("quality").is_none());
+}
+
 #[test]
 fn cli_monitor_tcp_success() {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
