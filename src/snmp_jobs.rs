@@ -1,6 +1,7 @@
 //! Scheduler jobs that poll the configured SNMP targets, persist the results and feed the
 //! normal check pipeline (hysteresis, events, incidents, SLO) with protocol `snmp`.
 
+use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::Config;
 use crate::events::{CheckEvidence, EntityType, EventBus};
 use crate::monitoring::metrics::{
@@ -10,8 +11,8 @@ use crate::scheduler::{Job, Scheduler};
 use crate::snmp::{RateCalculator, SnmpCollector, SnmpTarget};
 use crate::snmp_store::{self, InterfaceSample};
 use crate::ssrf::SsrfPolicy;
-use crate::state_tracker::{EntityState, StateTracker, StateTrackerConfig};
-use crate::storage::{load_last_check_state, CheckResult, CheckResultMessage, Storage};
+use crate::state_tracker::StateTrackerConfig;
+use crate::storage::{CheckResultMessage, Storage};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use sqlx::SqlitePool;
@@ -19,7 +20,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
-use uuid::Uuid;
 
 /// How often interface traffic history is written and for how long it is kept.
 #[derive(Debug, Clone, Copy)]
@@ -37,12 +37,10 @@ const PROTOCOL: &str = "snmp";
 pub struct SnmpPoller {
     collector: Arc<SnmpCollector>,
     pool: SqlitePool,
-    event_bus: Arc<EventBus>,
-    check_result_tx: mpsc::Sender<CheckResultMessage>,
+    recorder: CheckRecorder,
     policy: Arc<SsrfPolicy>,
     rates: Mutex<RateCalculator>,
     last_uptime: Mutex<HashMap<String, u64>>,
-    tracker: Mutex<StateTracker>,
     history: HistoryConfig,
     last_history: Mutex<HashMap<String, chrono::DateTime<Utc>>>,
     last_prune: Mutex<Option<chrono::DateTime<Utc>>>,
@@ -61,12 +59,10 @@ impl SnmpPoller {
         Self {
             collector,
             pool,
-            event_bus,
-            check_result_tx,
+            recorder: CheckRecorder::new(tracker_config, check_result_tx, event_bus),
             policy,
             rates: Mutex::new(RateCalculator::new()),
             last_uptime: Mutex::new(HashMap::new()),
-            tracker: Mutex::new(StateTracker::new(tracker_config)),
             history,
             last_history: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(None),
@@ -118,19 +114,9 @@ impl SnmpPoller {
 
     /// Restores hysteresis state so a restart does not re-announce a known outage.
     pub async fn load_initial_state(&self, target_id: &str) -> Result<()> {
-        let entity_type = format!("{:?}", ENTITY_TYPE);
-        if let Some((ok, failures, successes)) =
-            load_last_check_state(&self.pool, target_id, &entity_type).await?
-        {
-            self.tracker.lock().await.load_state(EntityState::from_db(
-                target_id.to_string(),
-                entity_type,
-                Some(ok),
-                failures,
-                successes,
-            ));
-        }
-        Ok(())
+        self.recorder
+            .restore(&self.pool, target_id, &ENTITY_TYPE)
+            .await
     }
 
     /// One poll of one target: SSRF check, collection, persistence, check result and event.
@@ -263,53 +249,13 @@ impl SnmpPoller {
             latency_ms: success.then_some(latency_ms),
             error: error.clone(),
         };
-        let entity_type = format!("{:?}", ENTITY_TYPE);
-        let transition =
-            self.tracker
-                .lock()
-                .await
-                .process_check(evidence.clone(), &target.id, &entity_type);
-
-        let result = CheckResult {
-            id: Uuid::new_v4().to_string(),
-            entity_id: target.id.clone(),
-            entity_type,
-            target: address.to_string(),
-            protocol: PROTOCOL.to_string(),
-            success,
-            latency_ms: evidence.latency_ms,
-            error,
-            consecutive_failures: transition.consecutive_failures,
-            consecutive_successes: transition.consecutive_successes,
-            last_state_change: transition.should_emit_event,
-            previous_state: transition.previous_state,
-            packet_loss_pct: None,
-            jitter_ms: None,
-            phases: None,
-            observed_at,
-            created_at: Utc::now(),
-        };
-        if let Err(e) = self
-            .check_result_tx
-            .send(CheckResultMessage::WriteCheckResult(result))
-            .await
-        {
-            tracing::error!("Failed to send SNMP check result to writer: {}", e);
-        }
-        if transition.should_emit_event {
-            if let Err(e) = self
-                .event_bus
-                .emit_check_state_change(
-                    target.id.clone(),
-                    ENTITY_TYPE,
-                    evidence,
-                    transition.previous_state,
-                )
-                .await
-            {
-                tracing::error!("Failed to emit SNMP state change event: {}", e);
-            }
-        }
+        self.recorder
+            .record(
+                &target.id,
+                &ENTITY_TYPE,
+                CheckOutcome::new(evidence, observed_at),
+            )
+            .await;
     }
 }
 
@@ -385,16 +331,7 @@ pub async fn register_snmp_jobs(
         event_bus,
         check_result_tx,
         policy.clone(),
-        StateTrackerConfig {
-            consecutive_failures_threshold: config
-                .scheduler
-                .consecutive_failures_threshold
-                .unwrap_or(3),
-            consecutive_successes_threshold: config
-                .scheduler
-                .consecutive_successes_threshold
-                .unwrap_or(1),
-        },
+        (&config.scheduler).into(),
         HistoryConfig {
             interval: Duration::from_secs(config.snmp.history_interval_seconds),
             retention_days: config.snmp.history_retention_days,

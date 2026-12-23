@@ -327,6 +327,7 @@ async fn test_state_tracker_startup_with_down_no_false_transition() {
         Some(false), // last was down
         3,           // at threshold
         0,
+        true, // and its down event was emitted
     ));
 
     let fail_evidence = netwatch::events::CheckEvidence {
@@ -693,6 +694,7 @@ async fn test_scheduler_executes_checks_persists_results() {
 
     // Initialize event bus and check result writer
     let event_bus = Arc::new(netwatch::events::EventBus::new());
+    let mut events = event_bus.subscribe();
     let (writer, check_result_tx) =
         netwatch::storage::CheckResultWriter::new(storage.pool.clone(), 100);
     let _writer_handle = tokio::spawn(async move { writer.run().await });
@@ -745,6 +747,17 @@ async fn test_scheduler_executes_checks_persists_results() {
     let check_ids: Vec<String> = results.items.iter().map(|r| r.entity_id.clone()).collect();
     assert!(check_ids.contains(&"test-tcp-local".to_string()));
     assert!(check_ids.contains(&"test-tcp-success".to_string()));
+
+    // Nothing listens on that port: the second failure in a row (the threshold of this
+    // configuration) announces the outage, once.
+    let mut outages = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.entity_id == "test-tcp-local" {
+            assert_eq!(event.event_type, netwatch::events::EventType::CheckFailed);
+            outages += 1;
+        }
+    }
+    assert_eq!(outages, 1);
 }
 
 #[tokio::test]

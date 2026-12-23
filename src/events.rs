@@ -284,21 +284,15 @@ impl EventBus {
             .map_err(|e| EventError::Broadcast(Box::new(e)))
     }
 
-    /// Emit a check result event ONLY on state change (up->down or down->up)
-    /// Returns true if event was emitted (state changed), false if no state change
+    /// Announces that an entity went down (failed result) or recovered (successful one).
+    /// Whether it did is for the caller to know: `CheckRecorder` calls this when the
+    /// hysteresis of `StateTracker` says so.
     pub async fn emit_check_state_change(
         &self,
         entity_id: String,
         entity_type: EntityType,
         check_result: CheckEvidence,
-        previous_state: Option<bool>,
-    ) -> Result<bool, EventError> {
-        // Only emit if state changed
-        let state_changed = previous_state.is_some_and(|prev| prev != check_result.success);
-        if !state_changed {
-            return Ok(false);
-        }
-
+    ) -> Result<(), EventError> {
         let event_type = if check_result.success {
             EventType::CheckCompleted // up event (recovery)
         } else {
@@ -324,8 +318,7 @@ impl EventBus {
                 raw: None,
             },
         );
-        self.emit(event).await?;
-        Ok(true)
+        self.emit(event).await
     }
 
     /// Legacy method - emits on every check (for backward compatibility)

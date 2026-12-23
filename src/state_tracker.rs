@@ -11,6 +11,20 @@ pub struct StateTrackerConfig {
     pub consecutive_successes_threshold: u32,
 }
 
+impl From<&crate::config::SchedulerConfig> for StateTrackerConfig {
+    fn from(config: &crate::config::SchedulerConfig) -> Self {
+        let default = Self::default();
+        Self {
+            consecutive_failures_threshold: config
+                .consecutive_failures_threshold
+                .unwrap_or(default.consecutive_failures_threshold),
+            consecutive_successes_threshold: config
+                .consecutive_successes_threshold
+                .unwrap_or(default.consecutive_successes_threshold),
+        }
+    }
+}
+
 impl Default for StateTrackerConfig {
     fn default() -> Self {
         Self {
@@ -45,24 +59,21 @@ impl EntityState {
         }
     }
 
+    /// State of an entity as the previous run left it. `outage_announced` says whether the
+    /// outage in progress already has its down event: only then is it not announced again, and
+    /// only then does a success count as a recovery.
     pub fn from_db(
         entity_id: String,
         entity_type: String,
         last_success: Option<bool>,
         consecutive_failures: u32,
         consecutive_successes: u32,
+        outage_announced: bool,
     ) -> Self {
-        // Determine confirmed_state from loaded data:
-        // - If consecutive_failures >= threshold -> down (confirmed_state = Some(false))
-        // - If consecutive_successes >= threshold -> up (confirmed_state = Some(true))
-        // - Otherwise unknown (None)
-        // Note: threshold values not known here, so we infer from counters
-        let confirmed_state = if consecutive_failures >= 3 {
-            Some(false) // was down
-        } else if consecutive_successes >= 1 {
-            Some(true) // was up
+        let confirmed_state = if outage_announced {
+            Some(false)
         } else {
-            None
+            last_success.filter(|up| *up)
         };
         Self {
             entity_id,
@@ -331,6 +342,7 @@ mod tests {
             Some(false), // last was down
             3,           // already at threshold
             0,
+            true, // and its down event was emitted
         ));
 
         // Another failure - should NOT emit new down event (already down)
@@ -359,6 +371,7 @@ mod tests {
             Some(true), // last was up
             0,
             5, // well above threshold
+            false,
         ));
 
         // Success - should NOT emit new up event (already up)

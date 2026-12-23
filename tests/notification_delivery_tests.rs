@@ -189,15 +189,10 @@ async fn a_slow_telegram_does_not_block_the_incident_engine() {
     let mut engine =
         IncidentEngine::new(store.clone(), bus.subscribe(), 0).with_notification_manager(manager);
 
-    for (entity, previous) in [("<web>", true), ("db", true)] {
-        bus.emit_check_state_change(
-            entity.into(),
-            EntityType::Service,
-            failure(),
-            Some(previous),
-        )
-        .await
-        .unwrap();
+    for entity in ["<web>", "db"] {
+        bus.emit_check_state_change(entity.into(), EntityType::Service, failure())
+            .await
+            .unwrap();
     }
     let started = Instant::now();
     while let Ok(event) = rx.try_recv() {

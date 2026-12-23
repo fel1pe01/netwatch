@@ -206,6 +206,7 @@ run_bin() {
     timeout 20 "${BINARY}" "$@"
 }
 
+# start_server [config]: arranca el servidor con la configuración dada (por defecto, la del E2E).
 start_server() {
     log "Starting netwatch server..."
 
@@ -218,7 +219,7 @@ start_server() {
 
     # Use a temporary database file for each test run
     local test_db="${WORK_DIR}/netwatch_${RANDOM}.sqlite"
-    local config_file="${XDG_CONFIG_HOME}/netwatch.yaml"
+    local config_file="${1:-${XDG_CONFIG_HOME}/netwatch.yaml}"
     NETWATCH_STORAGE_PATH="${test_db}" "${BINARY}" --config "${config_file}" >>"${SERVER_LOG}" 2>&1 &
     SERVER_PID=$!
 
@@ -245,15 +246,16 @@ start_server() {
     exit 1
 }
 
-# Listener TCP de un solo proceso: elige puerto libre, lo publica en un fichero y
-# acepta conexiones hasta que se le mata. Deja LISTENER_PID y LISTENER_PORT.
+# Listener TCP de un solo proceso: elige puerto libre (o usa el que se le pasa), lo publica en
+# un fichero y acepta conexiones hasta que se le mata. Deja LISTENER_PID y LISTENER_PORT.
 start_listener() {
     local port_file="${WORK_DIR}/listener.port"
     rm -f "${port_file}"
-    python3 - "${port_file}" <<'PY' &
+    python3 - "${port_file}" "${1:-0}" <<'PY' &
 import socket, sys
 s = socket.socket()
-s.bind(("127.0.0.1", 0))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[2])))
 s.listen(16)
 with open(sys.argv[1], "w") as f:
     f.write(str(s.getsockname()[1]))
@@ -755,6 +757,62 @@ test_app_metrics_no_labels() {
 }
 
 # ===== MAIN =====
+# ===== INCIDENT TESTS =====
+# wait_incident <estado> <segundos>: 0 en cuanto el incidente del check llega a ese estado.
+wait_incident() {
+    local i=0
+    while [[ ${i} -lt $(( $2 * 5 )) ]]; do
+        if curl -s "${BASE_URL}/api/v1/incidents" 2>/dev/null \
+            | jq -e --arg state "$1" \
+                '[.items[] | select(.entity_id == "e2e-port" and .state == $state)] | length == 1' \
+                >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Lo principal: un check que falla abre un incidente y, cuando el servicio vuelve, se resuelve.
+test_failing_check_opens_and_resolves_an_incident() {
+    # Un puerto que está libre: nadie escucha en él hasta la segunda mitad de la prueba.
+    start_listener || return
+    local port="${LISTENER_PORT}"
+    stop_listener
+
+    local config="${WORK_DIR}/checks.yaml"
+    sed '/^synthetic_checks:/,/^  checks: \[\]/d' "${XDG_CONFIG_HOME}/netwatch.yaml" >"${config}"
+    cat >>"${config}" <<EOF
+synthetic_checks:
+  enabled: true
+  interval: 1
+  checks:
+    - id: "e2e-port"
+      name: "E2E port"
+      check_type: tcp
+      target: "127.0.0.1"
+      port: ${port}
+      timeout_ms: 500
+      enabled: true
+EOF
+    stop_server
+    start_server "${config}"
+
+    if wait_incident open 15; then
+        pass "Incidents: a check that fails 3 times in a row opens an incident"
+    else
+        fail "Incidents: no open incident for a failing check: $(curl -s "${BASE_URL}/api/v1/incidents")"
+    fi
+    start_listener "${port}" || return
+    if wait_incident resolved 15; then
+        pass "Incidents: the incident is resolved when the service comes back"
+    else
+        fail "Incidents: not resolved after the recovery: $(curl -s "${BASE_URL}/api/v1/incidents")"
+    fi
+    stop_listener
+}
+
 main() {
     echo "========================================"
     echo "Netwatch E2E Smoke Test"
@@ -790,6 +848,9 @@ main() {
     test_metrics_after_tcp_check
     test_metrics_cardinality
     test_app_metrics_no_labels
+
+    log "=== Incident Tests ==="
+    test_failing_check_opens_and_resolves_an_incident
 
     echo ""
     echo "========================================"

@@ -16,6 +16,8 @@ pub mod capacity_interfaces;
 pub mod capacity_planning;
 #[path = "capture.rs"]
 pub mod capture;
+#[path = "check_recorder.rs"]
+pub mod check_recorder;
 #[path = "config.rs"]
 pub mod config;
 #[path = "config_file_test.rs"]

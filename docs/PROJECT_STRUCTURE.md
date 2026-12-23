@@ -25,6 +25,7 @@ netwatch/
 │   ├── logging.rs             # Logging initialization
 │   ├── storage.rs             # SQLite storage layer and queries
 │   ├── scheduler.rs           # Job scheduler implementation
+│   ├── check_recorder.rs      # Hysteresis, stored result and event of every check
 │   ├── events.rs              # Event bus for inter-component communication
 │   ├── api.rs                 # HTTP API endpoints
 │   ├── alerts.rs              # Alert engine and evaluation
@@ -118,6 +119,7 @@ netwatch/
 | `metrics.rs` | Application-level Prometheus metrics (netwatch_info, netwatch_uptime_seconds) |
 | `storage.rs` | SQLite connection, migrations, observation persistence, queries |
 | `scheduler.rs` | Recurring job scheduler with configurable concurrency |
+| `check_recorder.rs` | Path of every check result: hysteresis (`state_tracker.rs`), `check_results`, state change event |
 | `events.rs` | In-memory event bus for decoupled component communication |
 | `api.rs` | HTTP endpoints (health, metrics, monitoring, devices, topology) |
 | `alerts.rs` | Alert rule evaluation engine with cooldown and deduplication |

@@ -373,18 +373,12 @@ async fn discovered_edges_drive_incident_correlation() {
         "gateway-192.168.1.1".into(),
         EntityType::Gateway,
         failure("192.168.1.1"),
-        Some(true),
     )
     .await
     .unwrap();
-    bus.emit_check_state_change(
-        "web".into(),
-        EntityType::Service,
-        failure("93.184.216.34"),
-        Some(true),
-    )
-    .await
-    .unwrap();
+    bus.emit_check_state_change("web".into(), EntityType::Service, failure("93.184.216.34"))
+        .await
+        .unwrap();
     while let Ok(event) = rx.try_recv() {
         engine.process_event(event).await.unwrap();
     }

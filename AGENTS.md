@@ -66,6 +66,7 @@ src/
   monitoring/          # ICMP, TCP, DNS, HTTP, TLS check implementations
   discovery/           # Linux /sys/class/net + /proc/net/route parsing
   monitoring_jobs.rs   # Registers check jobs from config; discovery persist task
+  check_recorder.rs    # Every check result goes through here: hysteresis, check_results, event
   state_tracker.rs     # Hysteresis: down after N failures, up after M successes
   service.rs           # Service status tracked independently from hosts
   event_recorder.rs    # Persists every EventBus event in events_v2

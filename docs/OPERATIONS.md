@@ -731,6 +731,16 @@ Migrations run automatically on startup:
 sqlite3 /data/netwatch.sqlite "SELECT * FROM _sqlx_migrations;"
 ```
 
+### Incidents of Failing Checks (2026-12-23)
+
+Earlier versions discarded the event of a check that reached `consecutive_failures_threshold`
+whenever the threshold was above 1, and the default is 3: a service, gateway or SNMP device that
+stopped answering was stored as failed but opened no incident and sent no notification, unless an
+alert rule covered it. After the upgrade every outage opens its incident, also the ones that are
+already in progress: they are announced by the first failed check after the start. Expect the
+notifications of whatever is down at that moment, and create a silence first for what should not
+notify.
+
 ### Rolling Upgrade (Zero Downtime)
 
 Not currently supported (single instance). Plan maintenance window.

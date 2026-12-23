@@ -465,6 +465,7 @@ async fn test_load_last_state_after_restart() {
         Some(last_success),
         consecutive_failures,
         consecutive_successes,
+        false,
     ));
 
     // Next check (failure) should not emit event (only 1 failure)

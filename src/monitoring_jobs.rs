@@ -1,6 +1,7 @@
+use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::{Config, SyntheticCheckType};
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
-use crate::events::{CheckEvidence, EntityType, EventBus};
+use crate::events::{EntityType, EventBus};
 use crate::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
     SYNTHETIC_CHECK_PHASE_DURATION_SECONDS, SYNTHETIC_CHECK_TOTAL,
@@ -9,18 +10,13 @@ use crate::monitoring::metrics::{
 use crate::monitoring::validation::validation_error_result;
 use crate::scheduler::{Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
-use crate::state_tracker::{StateTracker, StateTrackerConfig};
-use crate::storage::{
-    load_last_check_state, CheckResult, CheckResultMessage, Storage, UpsertInterfaceMessage,
-    UpsertRouteMessage,
-};
+use crate::storage::{CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 /// Register monitoring jobs from configuration
 pub async fn register_monitoring_jobs(
@@ -31,18 +27,11 @@ pub async fn register_monitoring_jobs(
     config: &Config,
     ssrf_policy: Arc<SsrfPolicy>,
 ) -> Result<()> {
-    // Create state tracker with config
-    let tracker_config = StateTrackerConfig {
-        consecutive_failures_threshold: config
-            .scheduler
-            .consecutive_failures_threshold
-            .unwrap_or(3),
-        consecutive_successes_threshold: config
-            .scheduler
-            .consecutive_successes_threshold
-            .unwrap_or(1),
-    };
-    let state_tracker = Arc::new(tokio::sync::Mutex::new(StateTracker::new(tracker_config)));
+    let recorder = Arc::new(CheckRecorder::new(
+        (&config.scheduler).into(),
+        check_result_tx.clone(),
+        event_bus,
+    ));
 
     // Register synthetic checks from config
     if config.synthetic_checks.enabled.unwrap_or(true) {
@@ -53,46 +42,23 @@ pub async fn register_monitoring_jobs(
                 continue;
             }
 
-            let storage = storage.clone();
-            let event_bus = event_bus.clone();
-            let check_result_tx = check_result_tx.clone();
-            let state_tracker = state_tracker.clone();
+            let recorder = recorder.clone();
             let check_config = check.clone();
             let policy = ssrf_policy.clone();
             let job_name = format!("synthetic_check_{}", check.id);
             let entity_id = check.id.clone();
-            let entity_type = EntityType::Service;
-            let entity_type_str = format!("{:?}", entity_type);
-
-            // Load initial state from DB into state tracker
-            let initial_state =
-                load_last_check_state(&storage.pool, &entity_id, &entity_type_str).await?;
-            if let Some((last_success, consecutive_failures, consecutive_successes)) = initial_state
-            {
-                state_tracker
-                    .lock()
-                    .await
-                    .load_state(crate::state_tracker::EntityState::from_db(
-                        entity_id.clone(),
-                        entity_type_str.clone(),
-                        Some(last_success),
-                        consecutive_failures,
-                        consecutive_successes,
-                    ));
-            }
+            recorder
+                .restore(&storage.pool, &entity_id, &EntityType::Service)
+                .await?;
 
             let job = Job {
                 name: job_name.clone(),
                 interval,
                 task: Arc::new(move || {
-                    let event_bus = event_bus.clone();
-                    let check_result_tx = check_result_tx.clone();
-                    let state_tracker = state_tracker.clone();
+                    let recorder = recorder.clone();
                     let check = check_config.clone();
                     let policy = policy.clone();
                     let entity_id = entity_id.clone();
-                    let entity_type = entity_type.clone();
-                    let entity_type_str = entity_type_str.clone();
                     Box::pin(async move {
                         let mut phases = None;
                         let (res, proto, quality) = match check.check_type {
@@ -200,61 +166,12 @@ pub async fn register_monitoring_jobs(
                                 .with_label_values(&[&proto])
                                 .observe(latency_seconds);
                         }
-                        // Process through state tracker for hysteresis
-                        let check_evidence = CheckEvidence {
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                        };
-                        let transition = state_tracker.lock().await.process_check(
-                            check_evidence.clone(),
-                            &entity_id,
-                            &entity_type_str,
-                        );
-
-                        // Persist check result via actor
-                        let check_result = CheckResult {
-                            id: Uuid::new_v4().to_string(),
-                            entity_id: entity_id.clone(),
-                            entity_type: entity_type_str.clone(),
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                            consecutive_failures: transition.consecutive_failures,
-                            consecutive_successes: transition.consecutive_successes,
-                            last_state_change: transition.should_emit_event,
-                            previous_state: transition.previous_state,
-                            packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
-                            jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
-                            phases,
-                            observed_at: res.observed_at,
-                            created_at: Utc::now(),
-                        };
-                        if let Err(e) = check_result_tx
-                            .send(CheckResultMessage::WriteCheckResult(check_result))
-                            .await
-                        {
-                            tracing::error!("Failed to send check result to writer: {}", e);
-                        }
-
-                        // Emit event ONLY when hysteresis threshold crossed
-                        if transition.should_emit_event {
-                            if let Err(e) = event_bus
-                                .emit_check_state_change(
-                                    entity_id.clone(),
-                                    entity_type.clone(),
-                                    check_evidence,
-                                    transition.previous_state,
-                                )
-                                .await
-                            {
-                                tracing::error!("Failed to emit check state change event: {}", e);
-                            }
-                        }
+                        let mut outcome = CheckOutcome::from(res);
+                        outcome.quality = quality;
+                        outcome.phases = phases;
+                        recorder
+                            .record(&entity_id, &EntityType::Service, outcome)
+                            .await;
 
                         Ok(())
                     })
@@ -270,18 +187,14 @@ pub async fn register_monitoring_jobs(
     if config.discovery.enabled && config.discovery.monitor_gateways {
         let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
         let storage = storage.clone();
-        let event_bus = event_bus.clone();
-        let check_result_tx = check_result_tx.clone();
-        let state_tracker = state_tracker.clone();
+        let recorder = recorder.clone();
         let loaded = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
         scheduler.add_job(Job {
             name: "gateway_checks".to_string(),
             interval,
             task: Arc::new(move || {
                 let storage = storage.clone();
-                let event_bus = event_bus.clone();
-                let check_result_tx = check_result_tx.clone();
-                let state_tracker = state_tracker.clone();
+                let recorder = recorder.clone();
                 let loaded = loaded.clone();
                 Box::pin(async move {
                     let routes = match crate::discovery::routing::discover_routes().await {
@@ -299,25 +212,12 @@ pub async fn register_monitoring_jobs(
                         .filter(|r| r.destination == "0.0.0.0" && r.mask.is_none())
                         .filter_map(|r| r.gateway.clone())
                         .collect();
-                    let entity_type = EntityType::Gateway;
-                    let entity_type_str = format!("{:?}", entity_type);
                     for gateway in gateways {
                         let entity_id = crate::topology_builder::gateway_node_id(&gateway);
                         if loaded.lock().await.insert(entity_id.clone()) {
-                            if let Some((last, failures, successes)) =
-                                load_last_check_state(&storage.pool, &entity_id, &entity_type_str)
-                                    .await?
-                            {
-                                state_tracker.lock().await.load_state(
-                                    crate::state_tracker::EntityState::from_db(
-                                        entity_id.clone(),
-                                        entity_type_str.clone(),
-                                        Some(last),
-                                        failures,
-                                        successes,
-                                    ),
-                                );
-                            }
+                            recorder
+                                .restore(&storage.pool, &entity_id, &EntityType::Gateway)
+                                .await?;
                         }
                         // No SSRF policy: the address is the kernel's next hop for the
                         // default route, not user input (the policy refuses private
@@ -329,56 +229,11 @@ pub async fn register_monitoring_jobs(
                                 .with_label_values(&["icmp"])
                                 .inc();
                         }
-                        let evidence = CheckEvidence {
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                        };
-                        let transition = state_tracker.lock().await.process_check(
-                            evidence.clone(),
-                            &entity_id,
-                            &entity_type_str,
-                        );
-                        let row = CheckResult {
-                            id: Uuid::new_v4().to_string(),
-                            entity_id: entity_id.clone(),
-                            entity_type: entity_type_str.clone(),
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                            consecutive_failures: transition.consecutive_failures,
-                            consecutive_successes: transition.consecutive_successes,
-                            last_state_change: transition.should_emit_event,
-                            previous_state: transition.previous_state,
-                            packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
-                            jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
-                            phases: None,
-                            observed_at: res.observed_at,
-                            created_at: Utc::now(),
-                        };
-                        if let Err(e) = check_result_tx
-                            .send(CheckResultMessage::WriteCheckResult(row))
-                            .await
-                        {
-                            tracing::error!("Failed to send check result to writer: {}", e);
-                        }
-                        if transition.should_emit_event {
-                            if let Err(e) = event_bus
-                                .emit_check_state_change(
-                                    entity_id.clone(),
-                                    entity_type.clone(),
-                                    evidence,
-                                    transition.previous_state,
-                                )
-                                .await
-                            {
-                                tracing::error!("Failed to emit gateway state change: {}", e);
-                            }
-                        }
+                        let mut outcome = CheckOutcome::from(res);
+                        outcome.quality = quality;
+                        recorder
+                            .record(&entity_id, &EntityType::Gateway, outcome)
+                            .await;
                     }
                     Ok(())
                 })
@@ -403,41 +258,19 @@ pub async fn register_monitoring_jobs(
     if !has_synthetic_checks && config.health.interval > 0 && loopback_allowed {
         let interval = Duration::from_secs(config.health.interval);
 
-        let event_bus = event_bus.clone();
-        let check_result_tx = check_result_tx.clone();
-        let state_tracker = state_tracker.clone();
         let policy = ssrf_policy.clone(); // Use MAIN policy (not internal)
         let entity_id = "local".to_string();
-        let entity_type = EntityType::Device;
-        let entity_type_str = format!("{:?}", entity_type);
-
-        // Load initial state from DB into state tracker
-        let initial_state =
-            load_last_check_state(&storage.pool, &entity_id, &entity_type_str).await?;
-        if let Some((last_success, consecutive_failures, consecutive_successes)) = initial_state {
-            state_tracker
-                .lock()
-                .await
-                .load_state(crate::state_tracker::EntityState::from_db(
-                    entity_id.clone(),
-                    entity_type_str.clone(),
-                    Some(last_success),
-                    consecutive_failures,
-                    consecutive_successes,
-                ));
-        }
+        recorder
+            .restore(&storage.pool, &entity_id, &EntityType::Device)
+            .await?;
 
         let job = Job {
             name: "health_check_icmp".to_string(),
             interval,
             task: Arc::new(move || {
-                let event_bus = event_bus.clone();
-                let check_result_tx = check_result_tx.clone();
-                let state_tracker = state_tracker.clone();
+                let recorder = recorder.clone();
                 let policy = policy.clone();
                 let entity_id = entity_id.clone();
-                let entity_type = entity_type.clone();
-                let entity_type_str = entity_type_str.clone();
                 Box::pin(async move {
                     let res = crate::monitoring::icmp::ping_with_ssrf(&policy, "127.0.0.1", 2000)
                         .await
@@ -458,61 +291,9 @@ pub async fn register_monitoring_jobs(
                             .observe(latency_seconds);
                     }
 
-                    // Process through state tracker for hysteresis
-                    let check_evidence = CheckEvidence {
-                        target: res.target.clone(),
-                        protocol: res.protocol.clone(),
-                        success: res.success,
-                        latency_ms: res.latency_ms,
-                        error: res.error.clone(),
-                    };
-                    let transition = state_tracker.lock().await.process_check(
-                        check_evidence.clone(),
-                        &entity_id,
-                        &entity_type_str,
-                    );
-
-                    // Persist check result via actor
-                    let check_result = CheckResult {
-                        id: Uuid::new_v4().to_string(),
-                        entity_id: entity_id.clone(),
-                        entity_type: entity_type_str.clone(),
-                        target: res.target.clone(),
-                        protocol: res.protocol.clone(),
-                        success: res.success,
-                        latency_ms: res.latency_ms,
-                        error: res.error.clone(),
-                        consecutive_failures: transition.consecutive_failures,
-                        consecutive_successes: transition.consecutive_successes,
-                        last_state_change: transition.should_emit_event,
-                        previous_state: transition.previous_state,
-                        packet_loss_pct: None,
-                        jitter_ms: None,
-                        phases: None,
-                        observed_at: res.observed_at,
-                        created_at: Utc::now(),
-                    };
-                    if let Err(e) = check_result_tx
-                        .send(CheckResultMessage::WriteCheckResult(check_result))
-                        .await
-                    {
-                        tracing::error!("Failed to send check result to writer: {}", e);
-                    }
-
-                    // Emit event ONLY when hysteresis threshold crossed
-                    if transition.should_emit_event {
-                        if let Err(e) = event_bus
-                            .emit_check_state_change(
-                                entity_id.clone(),
-                                entity_type.clone(),
-                                check_evidence,
-                                transition.previous_state,
-                            )
-                            .await
-                        {
-                            tracing::error!("Failed to emit check state change event: {}", e);
-                        }
-                    }
+                    recorder
+                        .record(&entity_id, &EntityType::Device, res.into())
+                        .await;
 
                     Ok(())
                 })
