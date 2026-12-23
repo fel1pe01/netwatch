@@ -869,13 +869,19 @@ impl IncidentEngine {
             _ => format!("Event: {}", event.entity_id),
         };
 
+        // Notifications show the description: for an anomaly, what was measured
+        let description = match &event.evidence.anomaly {
+            Some(anomaly) if !anomaly.description.is_empty() => anomaly.description.clone(),
+            _ => format!("{:?}", event.event_type),
+        };
+
         let mut incident = Incident::new(
             event.dedup_key.clone(),
             event.entity_id.clone(),
             format!("{:?}", event.entity_type),
             severity,
             title,
-            Some(format!("{:?}", event.event_type)),
+            Some(description),
             vec![serde_json::to_value(&event.evidence)?],
             HashMap::new(),
             event.correlation_id.clone(),

@@ -383,6 +383,7 @@ async fn test_anomaly_detected_creates_incident() -> Result<()> {
     assert_eq!(incidents.len(), 1);
     assert!(incidents[0].title.contains("Anomaly detected"));
     assert!(incidents[0].title.contains("spike"));
+    assert_eq!(incidents[0].description.as_deref(), Some("Spike detected"));
     Ok(())
 }
 
