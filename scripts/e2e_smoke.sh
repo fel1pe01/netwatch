@@ -523,7 +523,7 @@ test_http_monitor_tcp_failure() {
 }
 
 test_http_placeholder_endpoints() {
-    # VLANs - IMPLEMENTED since 2026-12-23 (SNMP Q-BRIDGE-MIB + /proc/net/vlan/config);
+    # VLANs - IMPLEMENTED since 2026-12-23 (SNMP Q-BRIDGE-MIB + netlink);
     # without SNMP targets only this host's VLAN interfaces can appear
     local ep="/api/v1/vlans"
     assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"

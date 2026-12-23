@@ -289,7 +289,7 @@ pub async fn devices_handler(
 }
 
 /// GET /api/v1/vlans - 802.1Q VLANs reported by SNMP devices (Q-BRIDGE-MIB) and the VLAN
-/// interfaces of this host (`/proc/net/vlan/config`), grouped by VLAN id (Viewer)
+/// interfaces of this host, grouped by VLAN id (Viewer)
 pub async fn vlans_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let devices = crate::snmp_store::list_vlans(&state.storage.pool)
         .await

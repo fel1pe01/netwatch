@@ -941,7 +941,7 @@ Viewer role. Next hops of the routing table: `{ "total": 1, "items": [ { "id": "
 
 #### GET /api/v1/vlans
 
-Viewer role (since 2026-12-23; before, a placeholder that returned `[]`). 802.1Q VLANs grouped by VLAN id, from two sources: the SNMP targets that implement Q-BRIDGE-MIB (`dot1qVlanStaticTable`, collected on every poll; the device is the source of truth, so a VLAN it stops reporting disappears) and the VLAN interfaces of the host netwatch runs on (`/proc/net/vlan/config`, read on each request; absent when the `8021q` module is not loaded).
+Viewer role (since 2026-12-23; before, a placeholder that returned `[]`). 802.1Q VLANs grouped by VLAN id, from two sources: the SNMP targets that implement Q-BRIDGE-MIB (`dot1qVlanStaticTable`, collected on every poll; the device is the source of truth, so a VLAN it stops reporting disappears) and the VLAN interfaces of the host netwatch runs on (asked to the kernel through netlink on each request; no privileges needed). In a container those are the ones of the container, unless it uses the network of the host.
 
 ```json
 {
@@ -966,7 +966,7 @@ Viewer role (since 2026-12-23; before, a placeholder that returned `[]`). 802.1Q
 }
 ```
 
-Ports are ifIndex values (as in `/api/v1/snmp/interfaces`): Q-BRIDGE-MIB numbers bridge ports, translated with BRIDGE-MIB `dot1dBasePortIfIndex`; ports without that mapping are left out. `egress_if_indexes` carry the VLAN tagged or untagged, `untagged_if_indexes` untagged, and `pvid_if_indexes` are the interfaces whose port VLAN id is this VLAN. Not collected: dynamic VLANs that only appear in `dot1qVlanCurrentTable` (GVRP/MVRP).
+Ports are ifIndex values (as in `/api/v1/snmp/interfaces`): Q-BRIDGE-MIB numbers bridge ports, translated with BRIDGE-MIB `dot1dBasePortIfIndex`; ports without that mapping are left out. `parent` is `null` when that interface is in another network namespace. `egress_if_indexes` carry the VLAN tagged or untagged, `untagged_if_indexes` untagged, and `pvid_if_indexes` are the interfaces whose port VLAN id is this VLAN. Not collected: dynamic VLANs that only appear in `dot1qVlanCurrentTable` (GVRP/MVRP).
 
 ---
 

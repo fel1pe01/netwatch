@@ -105,7 +105,7 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 - **Métricas:** `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs` (gauges calculados a partir
   de la BD) y `observability.rs` (enlaces de Grafana y Prometheus para la UI).
 - **VLANs:** desde el 2026-12-23, `/api/v1/vlans` agrupa por id las VLAN de los dispositivos SNMP
-  (Q-BRIDGE-MIB, tabla `snmp_vlans`) y las interfaces VLAN del host (`/proc/net/vlan/config`). La
+  (Q-BRIDGE-MIB, tabla `snmp_vlans`) y las interfaces VLAN del host (netlink, sin ser root). La
   tabla `vlans` de la migración inicial es un resto sin uso. `/subnets` y `/gateways` sirven datos
   reales desde el 2026-12-22.
 

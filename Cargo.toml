@@ -58,6 +58,9 @@ hickory-resolver = { version = "0.26", features = ["tokio"] }
 # as direct dependencies adds no crate.
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+# Netlink socket to ask the kernel for the VLAN interfaces, without unsafe code. In the graph
+# through tokio, like hyper through axum.
+socket2 = "0.6"
 http-body-util = "0.1"
 tower-service = "0.3"
 # TLS

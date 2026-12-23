@@ -103,7 +103,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Prueba de carga (`scripts/load_test.sh`: 1000 checks y 16 clientes de la API; p99 17.5 ms y RSS máximo 39.3 MB el 2026-12-22) | ✅ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, pasarelas de la ruta por defecto vigiladas con ping, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ |
-| `/api/v1/vlans`: VLAN 802.1Q de los dispositivos SNMP (Q-BRIDGE-MIB: nombre, puertos, PVID) y del host (`/proc/net/vlan/config`) | ✅ |
+| `/api/v1/vlans`: VLAN 802.1Q de los dispositivos SNMP (Q-BRIDGE-MIB: nombre, puertos, PVID) y del host (por netlink, sin privilegios) | ✅ |
 | SNMP v1/v2c/v3: sistema, CPU/memoria (HOST-RESOURCES-MIB o UCD-SNMP-MIB), interfaces, tasas, utilización, histórico de tráfico, VLAN, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); traps v1/v2c/v3 e informs v2c/v3 (`snmp.traps`, `/api/v1/snmp/traps`, sondeo inmediato tras linkDown/linkUp; los v3, autenticados y cifrados, probados con `snmptrap` y `snmpinform` de net-snmp) | ✅ |
 | TLS en la API | ✅ HTTPS con rustls en el mismo puerto (`tls.enabled`), TLS 1.2/1.3, mTLS opcional; si el certificado no carga, no arranca (sin vuelta a HTTP) |
 | Recarga de config en caliente | ❌ |
