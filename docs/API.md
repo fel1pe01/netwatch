@@ -5,10 +5,18 @@ This document describes the HTTP API endpoints exposed by Netwatch.
 ## Base URL
 
 ```
-http://<host>:<port>
+http://<host>:<port>     # default
+https://<host>:<port>    # with tls.enabled (same port; plain HTTP is not answered)
 ```
 
-Default: `http://127.0.0.1:8080` (secure by default - binds to loopback only)
+Default: `http://127.0.0.1:8080` (secure by default - binds to loopback only). With
+`tls.enabled` the API, the web UI and `/metrics` are served over HTTPS (TLS 1.2/1.3,
+HTTP/2 and HTTP/1.1, optional mTLS); see CONFIGURATION.md, section TLS.
+
+**Rate limiting:** `429 Too Many Requests` (empty body) once a client exceeds
+`rate_limit.max_requests` per `rate_limit.window_seconds`. A client is its TCP address;
+`X-Forwarded-For` counts only from `rate_limit.trusted_proxies`. `/health` and `/metrics`
+are excluded by default.
 
 ## Authentication
 

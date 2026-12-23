@@ -130,20 +130,113 @@ fn cli_version() {
         .stdout(predicates::str::contains("netwatch"));
 }
 
+/// `config.example.yaml` with `tls` pointing at the test PKI (`tests/fixtures/tls`).
+fn example_config_with_tls(cert: &str) -> String {
+    let example =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.yaml"))
+            .unwrap();
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+    let config = example.replacen(
+        "tls:\n  enabled: false\n  cert_file: \"/data/certs/server.pem\"\n  key_file: \"/data/certs/server.key\"",
+        &format!(
+            "tls:\n  enabled: true\n  cert_file: \"{fixtures}/{cert}\"\n  key_file: \"{fixtures}/server.key\""
+        ),
+        1,
+    );
+    assert_ne!(
+        config, example,
+        "tls anchor not found in config.example.yaml"
+    );
+    config
+}
+
+/// With `tls.enabled` the binary serves HTTPS on the same listener (and nothing
+/// over plain HTTP). Before, it refused to start.
 #[test]
-fn cli_tls_fail_closed() {
-    // Test that TLS fail-closed behavior is implemented in the binary
-    // by running the binary with a config that has TLS enabled
-    // We test this via the e2e_smoke.sh config approach
-    // This test verifies the fail-closed logic exists
+fn cli_serve_https_when_tls_is_enabled() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let work = tempfile::tempdir().unwrap();
+    let config = work.path().join("netwatch.yaml");
+    std::fs::write(&config, example_config_with_tls("server.pem")).unwrap();
+    let port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+        .arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
+        .env("NETWATCH_LOG_LEVEL", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let ca = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/tls/ca.pem"
+    ))
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{port}/health");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut status = None;
+    while Instant::now() < deadline {
+        if let Some(exit) = child.try_wait().unwrap() {
+            panic!("netwatch exited early with {exit}");
+        }
+        if let Ok(resp) = rt.block_on(client.get(&url).send()) {
+            status = Some(resp.status());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Plain HTTP on the TLS port: no HTTP answer
+    let mut plain = String::new();
+    if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let _ = stream.read_to_string(&mut plain);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(status, Some(reqwest::StatusCode::OK), "no HTTPS answer");
+    assert!(!plain.contains("200 OK"), "plain HTTP answered: {plain}");
+}
+
+/// A TLS certificate that cannot be loaded stops the startup: no fallback to HTTP.
+#[test]
+fn cli_serve_refuses_tls_without_a_readable_certificate() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("netwatch.yaml");
+    std::fs::write(&path, example_config_with_tls("missing.pem")).unwrap();
     let mut cmd = netwatch_bin();
-    // Without a config file, defaults to no TLS, so this test is a placeholder
-    // The real test is in e2e_smoke.sh which tests the full config loading
-    // Here we just verify the binary exists and runs CLI commands
-    cmd.arg("--version")
+    cmd.arg("--config")
+        .arg(&path)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
+        .timeout(std::time::Duration::from_secs(20))
         .assert()
-        .success()
-        .stdout(predicates::str::contains("netwatch"));
+        .failure()
+        .stderr(predicates::str::contains(
+            "Failed to load TLS configuration",
+        ));
 }
 
 /// Regression: migrations are embedded in the binary. Before, they were read

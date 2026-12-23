@@ -165,4 +165,4 @@ Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versi
 | `401 Unauthorized` | Sin token en `auth.tokens` o cabecera `Authorization: Bearer …` ausente |
 | `SSRF validation failed` | Destino privado/loopback bloqueado; ajusta `ssrf.*` |
 | Puerto 8080 ocupado (E2E) | Para el otro netwatch |
-| El servidor no arranca con `tls.enabled: true` | TLS en la API no está implementado (fail-closed) |
+| El servidor no arranca con `tls.enabled: true` (`Failed to load TLS configuration`) | `cert_file`/`key_file` no se pueden leer, no son PEM válidos o no casan entre sí, falta `ca_file` con `require_client_auth`, o `min_version` no es `1.2`/`1.3`. No hay vuelta a HTTP |

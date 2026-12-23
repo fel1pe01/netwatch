@@ -100,7 +100,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, pasarelas de la ruta por defecto vigiladas con ping, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ |
 | `/api/v1/vlans` | ⚠️ placeholder (devuelve `[]`) |
 | SNMP v1/v2c/v3: sistema, CPU/memoria, interfaces, tasas, utilización, histórico de tráfico, fabricante, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); sin traps | ⚠️ |
-| TLS en la API | ❌ no implementado (el servidor se niega a arrancar si `tls.enabled: true`) |
+| TLS en la API | ✅ HTTPS con rustls en el mismo puerto (`tls.enabled`), TLS 1.2/1.3, mTLS opcional; si el certificado no carga, no arranca (sin vuelta a HTTP) |
 | Recarga de config en caliente | ❌ |
 | Stack Docker/Compose (límites de CPU/memoria, persistencia tras parar/arrancar, `down -v` limpio; validado con `./scripts/compose_smoke.sh` sobre una copia aislada el 2026-12-22) | ✅ |
 

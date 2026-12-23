@@ -1068,7 +1068,7 @@ EventBus receives CheckFailed/ThresholdBreached
 | Area | Limitation | Confirmed by Source |
 |------|------------|---------------------|
 | Authentication | Token-based auth implemented (enabled by default) | `src/auth.rs` |
-| TLS | NOT implemented — server refuses to start if TLS configured (fail-closed) | `src/tls.rs:46-49`, `src/main.rs` |
+| TLS | Implemented since 2026-12-23 (HTTPS + optional mTLS, fail-closed if the certificate cannot be loaded) | `src/tls.rs`, `src/server.rs` |
 | Config hot-reload | Not supported | `src/config.rs` |
 | Cross-platform | Discovery uses `/sys/class/net` and `/proc/net/route` (Linux-only) | `src/discovery/*.rs` |
 | ICMP implementation | Requires `ping` binary; no raw socket fallback | `src/monitoring/icmp.rs:12` |

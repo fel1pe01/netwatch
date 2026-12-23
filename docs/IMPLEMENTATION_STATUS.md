@@ -534,7 +534,6 @@ cargo build --release
 
 | Limitation | Source |
 |------------|--------|
-| TLS on API NOT implemented | `src/tls.rs:46-49`, server refuses to start if TLS configured (fail-closed) |
 | No config hot-reload | `src/config.rs` no hot-reload mechanism |
 | Linux-only discovery | `src/discovery/interfaces.rs:36`, `routing.rs` |
 | ICMP requires `ping` binary | `src/monitoring/icmp.rs:12` |

@@ -40,7 +40,7 @@
 | Prioridad | ID | Problema | Archivo/Módulo | Impacto | Estado |
 |-----------|----|----------|----------------|---------|--------|
 | **CRITICAL** | SEC-001 | Sin autenticación en API HTTP | `api.rs`, `main.rs` | Cualquier acceso a red expone endpoints de monitorización, configuración, métricas | **RESOLVED** (Bearer con roles administrator/operator/viewer, `src/auth.rs`; tests de API por rol, p. ej. `tests/incident_api_tests.rs`) |
-| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **OPEN, mitigado** (sin TLS propio: con TLS configurado el servidor no arranca; se publica tras un proxy HTTPS, `docs/AUTH.md`) |
+| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **RESOLVED** (2026-12-23: `tls.enabled` sirve HTTPS con rustls en el mismo puerto, TLS 1.2/1.3, ALPN h2/http1.1 y mTLS opcional; si el certificado no carga, el servidor no arranca. `src/server.rs`, `tests/api_tls_tests.rs`, `tests/cli_tests.rs::cli_serve_https_when_tls_is_enabled`) |
 | **HIGH** | SEC-003 | SSRF - Sin validación de destinos | `monitoring/http.rs`, `monitoring/tls.rs` | Posible acceso a metadata cloud (169.254.169.254), localhost, redes privadas | **RESOLVED** (`SsrfPolicy` en los checks HTTP, DNS, TCP, TLS, ICMP y SNMP cuyo destino viene de la configuración o de la API; el job `service_check` la esquivaba hasta el 2026-12-22: `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy`. Excepciones deliberadas: el ping a los gateways de la ruta por defecto, que es una dirección del kernel y no una entrada, y los comandos CLI `monitor ping\|tcp`, que lanza el usuario local) |
 | **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **RESOLVED** (`${VAR}` y `${VAR:-default}` en todo el YAML, `src/config.rs`; secretos por entorno o `.env`) |
 | **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **RESOLVED** (checks sintéticos desde la configuración; el ping a 127.0.0.1 solo se programa sin checks y con loopback permitido) |
@@ -147,7 +147,7 @@
 | **HTTP API Core** | IMPLEMENTED | IMPLEMENTED | `/health`, `/metrics`, `/interfaces`, `/routes`, `/monitor/*` |
 | **HTTP API Inventory** | PARTIAL | PARTIAL | `/devices` OK; 5 endpoints placeholder |
 | **SNMP Collector** | PLACEHOLDER | PLACEHOLDER | Estructuras + client OK; **sin polling job real** |
-| **Auth/TLS API** | NOT_IMPLEMENTED | **Auth: IMPLEMENTED / TLS: FAIL-CLOSED** | Token auth (Bearer) IMPLEMENTED with roles; TLS **fail-closed** — server refuses to start if TLS configured |
+| **Auth/TLS API** | NOT_IMPLEMENTED | **IMPLEMENTED** | Token auth (Bearer) with roles; HTTPS with optional mTLS since 2026-12-23 (fail-closed if the certificate cannot be loaded) |
 | **Config Hot-reload** | NOT_IMPLEMENTED | NOT_IMPLEMENTED | Requiere restart |
 | **SLA/SLO Calculations** | NOT_IMPLEMENTED | NOT_IMPLEMENTED | Availability/percentile queries OK; SLO config faltante |
 | **Maintenance/Silence Engine** | NOT_IMPLEMENTED | NOT_IMPLEMENTED | Campos existen; sin lógica |
@@ -163,10 +163,10 @@
 | ID | Vulnerabilidad | Severidad | Archivo | Estado |
 |----|----------------|-----------|---------|--------|
 | SEC-001 | Sin autenticación API | CRITICAL | `api.rs`, `main.rs` | **FIXED** — Token auth (Bearer) with roles implemented |
-| SEC-002 | Sin TLS/HTTPS | CRITICAL | `main.rs` | **FAIL-CLOSED** — Server refuses to start if TLS configured |
+| SEC-002 | Sin TLS/HTTPS | CRITICAL | `main.rs` | **FIXED** (2026-12-23) — HTTPS + optional mTLS, fail-closed if the certificate cannot be loaded |
 | SEC-003 | SSRF - sin validación destinos | HIGH | `monitoring/http.rs`, `monitoring/tls.rs` | **FIXED** — SSRF policy with allow/block lists implemented |
 | SEC-004 | Secrets `${VAR}` no expandidos | HIGH | `config.rs` | **FIXED** — `${VAR:-default}` expansion implemented |
-| SEC-005 | Sin rate limiting API | MEDIUM | `api.rs` | **FIXED** — IP-based rate limiter implemented |
+| SEC-005 | Sin rate limiting API | MEDIUM | `api.rs` | **FIXED** — rate limiter per client address (keyed on the TCP peer since 2026-12-23, SEC-009) |
 
 ### Riesgos Corregidos / Mitigados
 
@@ -486,11 +486,11 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 | CODE-005 | El check TLS entraba en pánico si fallaba la carga de cualquier archivo del almacén de confianza del sistema | `0937993` |
 | CODE-006 | `unwrap()`/`expect()` fuera de los tests, entre ellos el 429 del rate limiter, que no tenía test | `01c40e5`; solo quedan los `expect` del registro estático de métricas con `Lazy` |
 | CODE-007 | `TelegramBot::with_base_url` ignoraba la URL: los tests del bot llamaban a la API real de Telegram con un token falso. Además, la parada del bot no se atendía durante `getMe` ni durante las esperas tras un error (de 2 a 64 s) | `f4f1b92`; `tests/telegram_bot_tests.rs::shutdown_interrupts_the_backoff_after_a_failed_poll` |
+| SEC-009 | El rate limiter tomaba la clave de `X-Forwarded-For`/`X-Real-IP` de cualquier cliente (cada petición con un valor inventado estrenaba cubo) y metía a todos los clientes sin esas cabeceras en un único cubo `ip:unknown`, de modo que uno solo podía dejar sin servicio al resto | 2026-12-23: la clave es el extremo TCP (`ConnectInfo`), `X-Forwarded-For` solo cuenta desde `rate_limit.trusted_proxies`, y `window_seconds: 0` (que hacía entrar en pánico la tarea de limpieza) se rechaza al arrancar. `src/rate_limit.rs`, `tests/api_tls_tests.rs::the_rate_limit_is_per_peer_and_ignores_forged_forwarded_for` |
 
 ### M.3 Pendiente
 
 - **Sin implementar:**
-  - TLS en la API: con TLS configurado el servidor no arranca (SEC-002).
   - Recarga en caliente de la configuración (ARCH-004).
   - Latencia HTTP por fase.
   - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.

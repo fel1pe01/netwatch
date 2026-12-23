@@ -174,7 +174,7 @@ curl http://127.0.0.1:8080/health
 
 - **Bind por defecto**: `127.0.0.1:8080` (solo localhost, seguro)
 - **Para exponer**: Cambia `agent.listen` a `0.0.0.0:8080` y usa firewall / reverse proxy (nginx, Traefik) con TLS. **No** expongas directamente sin autenticación.
-- **TLS en API**: ⚠️ **NO IMPLEMENTADO** — el servidor rechaza arrancar si `tls.enabled: true` (fail-closed, ver `main.rs:668-674`).
+- **TLS en API**: `tls.enabled: true` sirve HTTPS en el mismo puerto (mTLS opcional con `require_client_auth`). Si el certificado o la clave no cargan, el servidor no arranca (fail-closed). Ver `docs/CONFIGURATION.md`, sección TLS.
 
 ---
 

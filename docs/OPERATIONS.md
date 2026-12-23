@@ -647,12 +647,13 @@ scrape_interval: 30s  # default 15s
 ### Network
 
 - Bind to `0.0.0.0` only in trusted networks
-- Use reverse proxy (nginx, Traefik) for TLS termination
+- Enable `tls.enabled` (optionally with mTLS) or use a reverse proxy (nginx, Traefik) for TLS
+  termination; behind a proxy, list it in `rate_limit.trusted_proxies`
 - Restrict Prometheus/Grafana/Alertmanager to internal networks
 
 ### API
 
-- No authentication currently implemented
+- Bearer token authentication with roles is on by default (`docs/AUTH.md`)
 - Use network policies / firewall rules
 - Consider adding auth proxy (oauth2-proxy, Authelia)
 

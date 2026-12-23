@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use axum::serve;
 use axum::{routing::get, Router};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -462,6 +461,7 @@ async fn main() -> Result<()> {
     init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
     config.slo.validate()?;
     config.snmp.validate()?;
+    config.rate_limit.validate()?;
 
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
@@ -559,9 +559,6 @@ async fn main() -> Result<()> {
     let ssrf_state =
         Arc::new(SsrfState::new(config.ssrf.clone()).context("Failed to create SSRF state")?);
     let ssrf_policy = Arc::new((*ssrf_state.policy()).clone());
-
-    // Initialize rate limiter
-    let _rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
 
     // Initialize CheckResultWriter actor (single writer for check_results and events_v2)
     let (check_result_writer, check_result_tx) = CheckResultWriter::new(storage.pool.clone(), 1000);
@@ -866,31 +863,30 @@ async fn main() -> Result<()> {
         get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
     ));
 
-    // Load TLS config if enabled
-    let tls_config = config
+    // TLS (tls.enabled): any problem loading the certificate or key stops the
+    // startup; there is no fallback to plain HTTP.
+    let tls = config
         .tls
         .load_server_config()
-        .context("Failed to load TLS configuration")?;
+        .context("Failed to load TLS configuration")?
+        .map(netwatch::server::TlsReloader::new);
 
-    println!("Running netwatch on {}", addr);
-
-    // Run server with graceful shutdown
-    if let Some(_tls_config) = tls_config {
-        // TLS is configured but TlsListener is not available in tokio-rustls 0.26.6
-        // Fail closed instead of silently falling back to non-TLS
-        anyhow::bail!(
-            "TLS is configured but not supported in this build (tokio-rustls 0.26.6 missing TlsListener). \
-            Either disable TLS in config or upgrade to a version with proper TLS support."
-        );
-    }
     let listener = TcpListener::bind(addr).await?;
+    println!(
+        "Running netwatch on {}://{}",
+        if tls.is_some() { "https" } else { "http" },
+        addr
+    );
 
+    let server_shutdown = CancellationToken::new();
+    let server = netwatch::server::serve(listener, app, tls, server_shutdown.clone());
     tokio::select! {
-        result = serve(listener, app.into_make_service()) => {
+        result = server => {
             result?;
         }
         _ = shutdown_requested() => {
             tracing::info!("Shutdown signal received; shutting down gracefully...");
+            server_shutdown.cancel();
         }
     }
 

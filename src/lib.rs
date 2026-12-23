@@ -50,6 +50,8 @@ pub mod rate_limit;
 pub mod root_cause;
 #[path = "scheduler.rs"]
 pub mod scheduler;
+#[path = "server.rs"]
+pub mod server;
 #[path = "service.rs"]
 pub mod service;
 #[path = "silences.rs"]

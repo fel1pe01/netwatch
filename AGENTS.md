@@ -186,7 +186,7 @@ Key sections:
 | Anomaly detection | ✅ | Spike, drift, pattern break; baselines; event emission; false positive tracking pending |
 | Capacity planning | ✅ | Linear regression, time-to-saturation, markdown/JSON reports; confidence intervals pending |
 | Auth on API | ✅ | Token-based (Bearer), roles (Admin/Operator/Viewer), public paths `/health`, `/metrics` |
-| TLS on API | ❌ | **NOT implemented** — server refuses to start if TLS configured (fail-closed) |
+| TLS on API | ✅ | HTTPS with rustls on the same port (`tls.enabled`), TLS 1.2/1.3, optional mTLS; fail-closed if the certificate cannot be loaded |
 | Config hot-reload | ❌ | Not implemented |
 
 ---
@@ -230,7 +230,7 @@ Key sections:
 
 | Component | Status |
 |-----------|--------|
-| TLS on API | ❌ **NOT implemented** — server refuses to start if TLS configured (fail-closed) |
+| TLS on API | ✅ HTTPS (`tls.enabled`) with optional mTLS; fail-closed if the certificate cannot be loaded (`tests/api_tls_tests.rs`) |
 | SNMP collector | ✅ v2c/v3 polling verified against a mock agent; ⚠️ no history/inventory |
 | Scheduler → checks → SQLite → events | ✅ **Complete** — jobs run with hysteresis (down after N failures, up after M successes from confirmed down); persist to check_results/events_v2 via CheckResultWriter actor; load last state from DB on startup; REST endpoints /api/v1/checks, /api/v1/events with pagination and filters; retention pruning job; **persistence verified: 5 tests confirm check_results/events_v2 survive restart, migrations on empty/existing DB, load_last_state after restart, pruning preserves recent data** |
 | Auth on API | ✅ Token-based (Bearer), roles, public paths `/health`, `/metrics` |

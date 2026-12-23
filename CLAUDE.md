@@ -131,8 +131,9 @@ externo.
   `0.0.0.0:8080`.
 - Sin autenticación solo quedan los `auth.public_paths` (por defecto `/health` y `/metrics`), que se
   comparan por prefijo.
-- TLS en la API no está implementado. Con TLS configurado el servidor se niega a arrancar
-  (fail-closed, `main.rs`).
+- TLS en la API: con `tls.enabled` el mismo puerto sirve HTTPS (`src/server.rs`, rustls) y
+  mTLS opcional. Si el certificado o la clave no cargan, el servidor no arranca (fail-closed,
+  sin vuelta a HTTP). La PKI de tests está en `tests/fixtures/tls/`.
 - Las migraciones van embebidas en el binario: `build.rs` recompila cuando cambia `migrations/`. El
   binario funciona desde cualquier directorio.
 - Los secretos se pasan solo por entorno o `.env`. Las credenciales de Telegram nunca salen del YAML.

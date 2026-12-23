@@ -590,14 +590,33 @@ tls:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enable TLS (HTTPS) |
-| `cert_file` | Option<string> | `null` | Path to certificate file (PEM format) |
-| `key_file` | Option<string> | `null` | Path to private key file (PEM format) |
-| `min_version` | string | `"1.2"` | Minimum TLS version |
-| `require_client_auth` | bool | `false` | Require client certificate authentication (mTLS) |
-| `ca_file` | Option<string> | `null` | Path to CA certificate file for client verification |
+| `enabled` | bool | `false` | Serve the API, the web UI and `/metrics` over HTTPS on `agent.listen` (the same port; plain HTTP is not answered) |
+| `cert_file` | Option<string> | `null` | Certificate chain (PEM), leaf first. Required when `enabled` |
+| `key_file` | Option<string> | `null` | Private key (PEM: PKCS#8, PKCS#1 or SEC1). Must match the certificate. Required when `enabled` |
+| `min_version` | string | `"1.2"` | `"1.2"` (TLS 1.2 and 1.3) or `"1.3"` (TLS 1.3 only). Any other value stops the startup |
+| `require_client_auth` | bool | `false` | mTLS: every client must present a certificate signed by `ca_file` |
+| `ca_file` | Option<string> | `null` | CA (PEM) that signs the client certificates. Required with `require_client_auth` |
 
-> **Status**: TLS on API is NOT implemented - server refuses to start if TLS configured (fail-closed). This is a security feature.
+Behaviour (`src/tls.rs`, `src/server.rs`, since 2026-12-23):
+
+- **Fail-closed.** If `enabled` and the certificate or key cannot be read, do not parse,
+  do not match each other, or `min_version` is invalid, the server does not start
+  (`Failed to load TLS configuration`). There is no fallback to plain HTTP.
+- ALPN offers `h2` and `http/1.1`; with mTLS too. 0-RTT (early data) is disabled.
+- A client has 10 s to complete the handshake and 30 s to send the headers of an
+  HTTP/1.1 request; the accept loop is never blocked by a slow client.
+- mTLS authenticates the TLS connection only: the API still asks for a Bearer token
+  (`auth`), so a client certificate does not give a role.
+- `/health` is served over HTTPS too: a health check of the container must use
+  `https://` (and trust the CA) once TLS is on.
+
+```bash
+# Self-signed example for a lab (use your own CA in production)
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+  -keyout server.key -out server.pem -subj "/CN=netwatch.lab" \
+  -addext "subjectAltName=DNS:netwatch.lab,IP:192.0.2.10"
+curl --cacert server.pem https://netwatch.lab:8080/health
+```
 
 ### SSRF Protection Configuration
 
@@ -654,8 +673,24 @@ rate_limit:
 | `enabled` | bool | `true` | Enable rate limiting |
 | `max_requests` | u32 | `100` | Maximum requests per window |
 | `window_seconds` | u64 | `60` | Time window in seconds |
-| `key_type` | string | `"ip"` | Key to use for rate limiting: "ip", "user", "token" |
-| `excluded_paths` | Vec<string> | `["/health", "/metrics"]` | Paths to exclude from rate limiting |
+| `key_type` | string | `"ip"` | `"ip"`: one bucket per client address. `"user"` / `"token"`: one bucket per authenticated user (requests without a user fall back to the client address) |
+| `excluded_paths` | Vec<string> | `["/health", "/metrics"]` | Path prefixes that are never limited |
+| `trusted_proxies` | Vec<string> | `[]` | CIDRs (or addresses) of reverse proxies whose `X-Forwarded-For` is believed |
+
+The client address is the TCP peer of the connection. `X-Forwarded-For` is used only
+when the peer is in `trusted_proxies`: the client is then the right-most address of the
+header that is not itself a trusted proxy (entries a client adds on its own are on the
+left and are skipped). Until 2026-12-23 the limiter keyed on `X-Forwarded-For` /
+`X-Real-IP` from anyone, so a client could choose a new bucket on every request, and
+every client without those headers shared one bucket. `max_requests: 0`,
+`window_seconds: 0`, an unknown `key_type` or an invalid CIDR stop the startup.
+
+Behind a reverse proxy on the same host:
+
+```yaml
+rate_limit:
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+```
 
 ## Environment Variable Overrides
 

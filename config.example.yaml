@@ -262,6 +262,9 @@ slo:
 #   url: "http://alertmanager:9093"
 
 # TLS/HTTPS configuration
+# HTTPS for the API, the web UI and /metrics on agent.listen (fail-closed: if the
+# certificate or the key cannot be loaded, the server does not start). min_version:
+# "1.2" or "1.3". require_client_auth: mTLS with client certificates signed by ca_file.
 tls:
   enabled: false
   cert_file: "/data/certs/server.pem"
@@ -310,3 +313,6 @@ rate_limit:
   excluded_paths:
     - "/health"
     - "/metrics"
+  # Reverse proxies whose X-Forwarded-For is believed (CIDRs). Empty: the client is
+  # the TCP peer and the header is ignored.
+  trusted_proxies: []
