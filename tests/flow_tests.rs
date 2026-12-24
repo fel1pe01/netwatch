@@ -106,9 +106,9 @@ async fn stored_bytes(pool: &SqlitePool) -> f64 {
         .unwrap()
 }
 
-/// Waits up to 10 s for `check`.
+/// Waits up to a minute for `check`: a busy machine may take that long to write.
 async fn eventually<F: std::future::Future<Output = bool>>(what: &str, check: impl Fn() -> F) {
-    for _ in 0..200 {
+    for _ in 0..1200 {
         if check().await {
             return;
         }

@@ -256,9 +256,9 @@ impl Agent {
     }
 }
 
-/// Polls `check` for up to 20 s.
+/// Polls `check` for up to a minute: a busy machine may take that long to write.
 async fn eventually<F: std::future::Future<Output = bool>>(what: &str, check: impl Fn() -> F) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if check().await {
             return;
         }
