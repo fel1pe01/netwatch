@@ -56,6 +56,11 @@ const nestedFixtures = {
   "/api/v1/gateways": { total: 1, items: [{ id: "gateway-192.0.2.1", ip: "192.0.2.1", interface: "eth0", default: true, state: "online", serves: ["device-eth0"], dependents: [], observed_at: "2026-01-01T00:00:00Z", last_check: { success: true, latency_ms: 3, packet_loss_pct: 0, observed_at: "2026-01-01T00:00:00Z" } }] },
   "/api/v1/vlans": { total: 2, items: [{ vlan_id: 10, names: ["users"], devices: [{ target_id: "core-sw-1", name: "users", egress_if_indexes: [2, 7], untagged_if_indexes: [2], pvid_if_indexes: [2], observed_at: "2026-01-01T00:00:00Z" }], local_interfaces: [{ interface: "eth0.10", parent: "eth0" }] }, { vlan_id: 30, names: [], devices: [], local_interfaces: [{ interface: "moved", parent: null }] }] },
   "/api/v1/neighbors": { total: 1, limit: 50, offset: 0, items: [{ interface: "eth0", address: "192.0.2.9", mac: null, previous_mac: null, mac_changed_at: "2026-01-01T00:00:00Z", router: false, reachable: true, first_seen: "2026-01-01T00:00:00Z", last_seen: "2026-01-01T00:00:00Z", present: true }] },
+  "/api/v1/incidents/hypotheses": { total: 2, limit: 50, offset: 0, since: "2026-01-01T00:00:00Z", hypotheses: [
+    { id: "h1", basis: "observed", entity_id: "gw", entity_type: "gateway", entity_label: "gw", summary: "gw is down, and so are the 2 that need it", confidence: 0.8333, evidence: [], symptoms: [{ entity_id: "web" }, { entity_id: "<i>db</i>" }, { entity_id: "web" }], started_at: "2026-01-01T00:00:00Z", ended_at: null, confirmed: true, confirmed_by: "ops", confirmed_at: "2026-01-01T00:00:00Z" },
+    { id: "h2", basis: "correlated", entity_id: "switch", entity_type: "device", entity_label: "switch", summary: "switch may be down", confidence: 0.4, evidence: [], symptoms: [], started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T01:00:00Z", confirmed: false, confirmed_by: null, confirmed_at: null },
+  ] },
+  "/api/v1/timeline": { since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z", limit: 100, truncated: false, items: [{ timestamp: "2026-01-01T00:00:00Z", kind: "anomaly", entity_id: "web", summary: "Anomaly: <b>latency</b> spike" }] },
   "/api/v1/topology/snapshots": { total: 1, limit: 50, offset: 0, items: [{ id: "version-1", timestamp: "2026-01-01T00:00:00Z", nodes: 7, edges: 6 }] },
   "/api/v1/snmp/neighbors": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", local_port_num: 7, remote_index: 1, local_if_index: 7, local_port: "Gi1/0/7", chassis_id: null, port_id: "eth0", port_descr: null, sys_name: "server-1", sys_descr: null, observed_at: "2026-01-01T00:00:00Z" }] },
   "/api/v1/capacity/devices": { window: "7d", items: [{ target_id: "core-sw-1", device_name: "core", resources: [
@@ -320,6 +325,11 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   assert.equal(vlans[2], "30 | moved | este equipo | — | — | — | —");
   assert.match((await text("Inventario", "Vecinos"))[0], /^192\.0\.2\.9 \| eth0 \| — \| — \| .+ \| no \| sí \| sí \| /);
   assert.match((await text("Inventario", "Versiones de la topología"))[0], / \| 7 \| 6 \| version-1$/);
+  const causes = await text("Incidentes", "Causas probables");
+  assert.match(causes[0], /^gw is down, and so are the 2 that need it \| 83 \| observed \| web, <i>db<\/i> \| .+ \| — \| confirmada por ops \| h1$/);
+  assert.match(causes[1], /^switch may be down \| 40 \| correlated \| — \| .+ \| .+ \| — \| h2$/);
+  assert.match((await text("Incidentes", "Cronología"))[0], / \| anomaly \| web \| Anomaly: <b>latency<\/b> spike$/);
+  assert.equal(await page.locator("#data-result b").count(), 0);
   assert.match((await text("SNMP y tráfico", "Vecinos LLDP"))[0], /^core-sw-1 \| Gi1\/0\/7 \| server-1 \| — \| eth0 \| — \| — \| /);
   const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
   assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 80 | 18.77 | 12.51 | 11 | — | 1.5 | 0.98 | 100");

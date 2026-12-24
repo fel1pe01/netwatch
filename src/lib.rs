@@ -35,6 +35,8 @@ pub mod events;
 pub mod flow_rules;
 #[path = "flows.rs"]
 pub mod flows;
+#[path = "incident_api.rs"]
+mod incident_api;
 #[path = "incident_report.rs"]
 pub mod incident_report;
 #[path = "incidents.rs"]
@@ -96,6 +98,8 @@ pub mod storage;
 pub mod telegram_bot;
 #[path = "telegram_config.rs"]
 pub mod telegram_config;
+#[path = "timeline.rs"]
+pub mod timeline;
 #[path = "tls.rs"]
 pub mod tls;
 #[path = "topology.rs"]

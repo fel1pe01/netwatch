@@ -2,11 +2,11 @@ use crate::auth::{extract_bearer_token, AuthState};
 use crate::auth::{AuthUser, Role};
 use crate::capacity_planning::{CapacityConfig, CapacityPlanner};
 use crate::config::Config;
-use crate::incidents::{confirm_root_cause, IncidentStore};
+use crate::incident_api;
+use crate::incidents::IncidentStore;
 use crate::mac;
 use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
-use crate::root_cause::RootCauseAnalyzer;
 use crate::ssrf::SsrfState;
 use crate::storage::{
     get_check_results, get_devices, get_events, get_interfaces, get_routes, CheckResult,
@@ -714,119 +714,11 @@ pub async fn tcp_handler(
     Ok(Json(res))
 }
 
-/// Body of `POST /api/v1/incidents/{id}/hypothesis/confirm`. An `actor` field sent
-/// by older clients is ignored: the actor is the authenticated user.
-#[derive(Deserialize)]
-pub struct ConfirmHypothesisRequest {
-    hypothesis_id: String,
-    confirmed: bool,
-}
-
 /// Longest incident or hypothesis id accepted in a path or body.
 const MAX_ID_LEN: usize = 128;
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= MAX_ID_LEN
-}
-
-pub async fn hypotheses_handler(State(state): State<AppState>) -> Json<Value> {
-    let incident_store = IncidentStore::new(state.storage.pool.clone());
-    let _incidents = incident_store.list_open().await.unwrap_or_default();
-    let topology_store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
-    let analyzer = RootCauseAnalyzer::new(Arc::new(topology_store), state.storage.clone());
-    let hypotheses = analyzer
-        .analyze(chrono::Utc::now() - chrono::Duration::hours(24), None)
-        .await
-        .unwrap_or_default();
-    Json(json!({"hypotheses": hypotheses}))
-}
-
-pub async fn hypothesis_detail_handler(
-    State(state): State<AppState>,
-    Path(hypothesis_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    use crate::incidents::IncidentStore;
-    if !valid_id(&hypothesis_id) {
-        return Err(api_error(StatusCode::BAD_REQUEST, "invalid hypothesis id"));
-    }
-    let incident_store = IncidentStore::new(state.storage.pool.clone());
-    match incident_store.find_by_hypothesis_id(&hypothesis_id).await {
-        Ok(Some(incident)) => {
-            let hypothesis = crate::root_cause::Hypothesis {
-                id: incident.root_cause_hypothesis_id.unwrap_or_default(),
-                entity_id: incident.entity_id,
-                entity_type: incident.entity_type,
-                entity_label: incident.title,
-                confidence: 0.7,
-                evidence: vec![],
-                dependency_path: vec![],
-                time_window_start: incident.created_at,
-                time_window_end: incident.updated_at,
-                created_at: incident.created_at,
-                confirmed: incident.root_cause_confirmed,
-                confirmed_by: incident.root_cause_confirmed_by,
-                confirmed_at: incident.root_cause_confirmed_at,
-                is_root_cause: incident.root_cause_confirmed,
-            };
-            Ok(Json(json!(hypothesis)))
-        }
-        Ok(None) => Err(api_error(StatusCode::NOT_FOUND, "hypothesis not found")),
-        Err(e) => {
-            tracing::error!(error = %e, "hypothesis lookup failed");
-            Err(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage error",
-            ))
-        }
-    }
-}
-
-/// POST /api/v1/incidents/{id}/hypothesis/confirm (Operator). Records who confirmed
-/// or rejected the root cause: the authenticated user, never a name from the body.
-pub async fn confirm_hypothesis_handler(
-    State(state): State<AppState>,
-    user: Option<axum::Extension<AuthUser>>,
-    Path(incident_id): Path<String>,
-    Json(req): Json<ConfirmHypothesisRequest>,
-) -> Result<Json<Value>, ApiError> {
-    use crate::incidents::{IncidentError, IncidentStore};
-    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
-    if !valid_id(&incident_id) {
-        return Err(api_error(StatusCode::BAD_REQUEST, "invalid incident id"));
-    }
-    if !valid_id(&req.hypothesis_id) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "hypothesis_id must be 1-128 characters",
-        ));
-    }
-    let incident_store = IncidentStore::new(state.storage.pool.clone());
-    match confirm_root_cause(
-        &incident_store,
-        &incident_id,
-        &req.hypothesis_id,
-        req.confirmed,
-        actor.clone(),
-    )
-    .await
-    {
-        Ok(()) => Ok(Json(json!({
-            "status": "ok",
-            "message": "hypothesis confirmation recorded",
-            "confirmed": req.confirmed,
-            "confirmed_by": actor,
-        }))),
-        Err(IncidentError::NotFound(_)) => {
-            Err(api_error(StatusCode::NOT_FOUND, "incident not found"))
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "hypothesis confirmation failed");
-            Err(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage error",
-            ))
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -1242,7 +1134,7 @@ pub(crate) fn api_error(status: StatusCode, msg: &str) -> ApiError {
 
 /// Resolves the acting user for mutating endpoints: requires at least `required`
 /// when auth is enabled; with auth disabled the actor is "anonymous".
-async fn authorize(
+pub(crate) async fn authorize(
     state: &AppState,
     user: Option<&AuthUser>,
     required: Role,
@@ -1578,7 +1470,7 @@ pub struct SloParams {
     exclude_maintenance: Option<bool>,
 }
 
-fn parse_window(w: &str) -> Option<chrono::Duration> {
+pub(crate) fn parse_window(w: &str) -> Option<chrono::Duration> {
     match w {
         "1h" => Some(chrono::Duration::hours(1)),
         "6h" => Some(chrono::Duration::hours(6)),
@@ -2644,7 +2536,7 @@ pub struct RemoteParams {
     offset: Option<u32>,
 }
 
-fn optional_filter(
+pub(crate) fn optional_filter(
     name: &str,
     value: Option<String>,
     max: usize,
@@ -2825,15 +2717,27 @@ pub fn router(app_state: AppState) -> Router {
             "/api/v1/incidents/:incident_id/close",
             post(incident_close_handler),
         )
-        .route("/api/v1/incidents/hypotheses", get(hypotheses_handler))
+        .route(
+            "/api/v1/incidents/hypotheses",
+            get(incident_api::hypotheses_handler),
+        )
         .route(
             "/api/v1/incidents/hypotheses/:hypothesis_id",
-            get(hypothesis_detail_handler),
+            get(incident_api::hypothesis_detail_handler),
+        )
+        .route(
+            "/api/v1/incidents/:incident_id/hypotheses",
+            get(incident_api::incident_hypotheses_handler),
         )
         .route(
             "/api/v1/incidents/:incident_id/hypothesis/confirm",
-            post(confirm_hypothesis_handler),
+            post(incident_api::confirm_hypothesis_handler),
         )
+        .route(
+            "/api/v1/incidents/:incident_id/report",
+            get(incident_api::incident_report_handler),
+        )
+        .route("/api/v1/timeline", get(incident_api::timeline_handler))
         .route(
             "/api/v1/silences",
             get(silence_list_handler).post(silence_create_handler),

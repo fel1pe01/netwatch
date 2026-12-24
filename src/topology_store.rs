@@ -173,6 +173,28 @@ impl TopologyStore {
         Ok((nodes?, edges?))
     }
 
+    /// The graph as it was at some moment, from the snapshots: each one is what there was until
+    /// the next. The current one if there is none from before.
+    pub async fn graph_at(
+        &self,
+        at: DateTime<Utc>,
+    ) -> Result<(Vec<TopologyNode>, Vec<TopologyEdge>)> {
+        let row: Option<SnapshotRow> = sqlx::query_as(
+            "SELECT * FROM topology_snapshots WHERE timestamp <= ? \
+             ORDER BY timestamp DESC LIMIT 1",
+        )
+        .bind(at.to_rfc3339())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => {
+                let snapshot = row.parse()?;
+                Ok((snapshot.nodes, snapshot.edges))
+            }
+            None => self.graph().await,
+        }
+    }
+
     /// Keeps the newest `keep` snapshots (one is written per structural change).
     pub async fn prune_snapshots(&self, keep: u32) -> Result<u64> {
         let deleted = sqlx::query(

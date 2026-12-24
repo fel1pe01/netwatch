@@ -526,7 +526,7 @@ List incidents (newest first). Requires authentication (Viewer role minimum).
 
 **Query parameters:** `limit` (1-500, default 50), `offset` (default 0), `state` (`open` | `acknowledged` | `resolved` | `closed`).
 
-**Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and the root-cause fields.
+**Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and what was decided about its [root cause](#root-cause-analysis).
 
 The `description` of a check incident says what failed and who needs it: `icmp 10.9.0.1: no reply to 10 echo requests (100% packet loss). Needed by device-eth0, db, web` (five names at most). That of an alert rule or SLO has the measured value: `p95 latency of web (http) in 300 s: 812 ms > 500 ms`; the `labels` of the rule go to `labels`.
 
@@ -908,58 +908,140 @@ Viewer role (since 2026-12-23). CPU/memory points of one device, newest first. Q
 
 ---
 
-### Root Cause Analysis
+### Root cause analysis
+
+Netwatch works out what probably caused the outages from the stored checks, the topology and the
+recorded changes. It is a hypothesis with its evidence until an operator confirms it, and it can
+only be as good as the dependencies of the graph (`depends_on` of the synthetic checks, gateways).
 
 #### GET /api/v1/incidents/hypotheses
 
-List root cause hypotheses for open incidents. Requires authentication (Viewer role minimum).
+What probably caused the outages of a period, each with everything it explains: what fails at once
+and needs the same thing is one problem. Viewer role. First what still fails, and of that the
+surest.
 
-**Response:**
+**Query parameters:** `window` (`1h`, `6h`, `24h` by default, `7d`, `30d`), `limit` (1-500, default
+50), `offset`.
+
+**Response:** `{ "hypotheses": [...], "total": 1, "limit": 50, "offset": 0, "since": "...", "truncated": false }`.
+At most 1000 outages are looked at together, first those that still last and then the most recent;
+`truncated` says that there were more.
+
 ```json
 {
-  "hypotheses": [
+  "id": "5d1f0f8c3a6f4f0b9a5b7c1f2e3d4c5b",
+  "basis": "observed",
+  "entity_id": "gateway-10.0.0.1",
+  "entity_type": "gateway",
+  "entity_label": "10.0.0.1",
+  "summary": "gateway-10.0.0.1 is down, and so are the 2 that need it",
+  "confidence": 0.82,
+  "evidence": [
+    { "kind": "own_check", "detail": "icmp 10.0.0.1: timeout", "timestamp": "2026-12-24T10:00:05Z" },
+    { "kind": "dependents", "detail": "What needs it failed too, and nothing that needs it passed a check meanwhile: web, db", "timestamp": "2026-12-24T10:00:20Z" },
+    { "kind": "order", "detail": "It failed first, 15 s before the others", "timestamp": "2026-12-24T10:00:05Z" }
+  ],
+  "symptoms": [
     {
-      "id": "hyp-1",
-      "entity_id": "device-1",
-      "entity_type": "device",
-      "entity_label": "router-1",
-      "confidence": 0.85,
-      "evidence": [],
-      "dependency_path": [],
-      "created_at": "2024-01-15T10:30:00Z",
-      "confirmed": false
+      "entity_id": "web", "protocol": "http", "error": "connection timed out",
+      "started_at": "2026-12-24T10:00:20Z", "ended_at": null,
+      "dependency_path": [
+        { "from_entity_id": "web", "to_entity_id": "gateway-10.0.0.1", "relationship": "depends_on", "provenance": "routing_table", "confidence": 0.9 }
+      ]
     }
-  ]
+  ],
+  "started_at": "2026-12-24T10:00:05Z",
+  "ended_at": null,
+  "confirmed": false,
+  "confirmed_by": null,
+  "confirmed_at": null
 }
 ```
 
+| `basis` | What it is based on | `confidence` |
+|---|---|---|
+| `observed` | The entity fails its own checks and nothing that needs it worked meanwhile. What fails with no such thing behind it is its own cause. | 0.6 to 0.95 |
+| `correlated` | Two or more entities that need it failed within 2 minutes and none that needs it worked meanwhile, but the entity is not confirmed as down: nobody checks it, or it only failed some of its checks. If it passed them, the problem is beyond it (`What is beyond gateway-10.0.0.1 may be down`): the line of the provider, for example. | 0.3 to 0.55 |
+| `change` | The network changed up to 15 minutes before the incident began, or up to 10 minutes after (discovery takes a while to notice). Only for an incident. | 0.1 to 0.25 |
+
+Inside each range, the confidence grows with how many entities it explains, how sure it is that
+they depend on it, whether it failed first, and whether what it needs works. A router that does not
+answer pings is not blamed while something behind it works. `id` is the same for the same problem
+each time it is worked out. An entity that has not been checked for an hour is not known to be
+still down: `ended_at` is then its last failure.
+
 #### GET /api/v1/incidents/hypotheses/{hypothesis_id}
 
-Get detailed hypothesis information. Requires authentication (Viewer role minimum). `404` if no incident carries that hypothesis, `400` for an empty id or one longer than 128 characters.
+One hypothesis of that list (it accepts `window` too), or one that an operator confirmed or
+rejected, whenever that was. Viewer role. `404` for any other, `400` for an id longer than 128
+characters.
+
+#### GET /api/v1/incidents/{incident_id}/hypotheses
+
+The probable causes of an incident, the surest first: the problem behind it and up to three
+changes of the network, those that name the entity or something it needs before the others. It uses
+the topology of when the outage began. Viewer role. `{ "incident_id": "...", "hypotheses": [...] }`,
+or `404` for an unknown incident.
+
+What an operator decided about each cause stays with the incident, and the cause as it was then:
+the confirmed ones go first and the rejected ones go last, also when the checks they came from have
+been deleted for their age. In the incident itself, `root_cause_hypothesis_id`,
+`root_cause_confirmed`, `root_cause_confirmed_by` and `root_cause_confirmed_at` are those of the
+last confirmed cause or, without one, of the last rejected. Until 2026-12-24 only the id was kept:
+those decisions are in the incident and in its report, and not in this list.
 
 #### POST /api/v1/incidents/{incident_id}/hypothesis/confirm
 
-Confirm or reject a root cause hypothesis. Requires **Operator** role (`403` for Viewer, `401` without token; since 2026-12-23, before any token was enough). The actor recorded is the authenticated username (`anonymous` if auth is disabled); an `actor` field in the body is ignored.
+Confirms or rejects one of those causes, whatever was decided about the others; deciding again about
+the same one replaces its decision. Requires **Operator** role (`403` for Viewer, `401` without
+token). The actor recorded is the authenticated username (`anonymous` if auth is disabled); an
+`actor` field in the body is ignored.
 
 **Request:**
 ```json
 {
-  "hypothesis_id": "hyp-1",
+  "hypothesis_id": "5d1f0f8c3a6f4f0b9a5b7c1f2e3d4c5b",
   "confirmed": true
 }
 ```
 
-**Response:**
+**Response:** `{ "status": "ok", "message": "hypothesis confirmation recorded", "confirmed": true, "confirmed_by": "ops", "hypothesis": {...} }`
+
+`404` for an unknown incident or an id that is not one of its probable causes now (until 2026-12-24
+any text was accepted), `400` for an empty `hypothesis_id` or one longer than 128 characters.
+
+#### GET /api/v1/incidents/{incident_id}/report
+
+The report of `netwatch incident report` ([CLI.md](CLI.md#netwatch-incident)): timeline,
+measurements before, during and after, affected entities, silences, probable causes and suggested
+commands. Viewer role. `format` is `json` (default) or `markdown`; `before_minutes` (30) and
+`after_minutes` (15) accept 0 to 1440. Secrets are redacted.
+
+#### GET /api/v1/timeline
+
+What happened, in one list, the last first. Viewer role.
+
+**Query parameters:** `since` and `until` (RFC 3339; the last 24 hours by default), `entity_id`
+(what is about the entity or something it depends on, and every change of the network), `limit`
+(1-500, default 50). To go further back, ask again with `until` set to the time of the last item;
+`truncated` says whether there is more.
+
 ```json
 {
-  "status": "ok",
-  "message": "hypothesis confirmation recorded",
-  "confirmed": true,
-  "confirmed_by": "ops"
+  "items": [
+    { "timestamp": "2026-12-24T10:01:05Z", "kind": "check_state_change", "entity_id": "web", "summary": "http check on http://10.0.0.5 failed: connection timed out" },
+    { "timestamp": "2026-12-24T09:58:00Z", "kind": "config_change", "entity_id": "routes", "summary": "Configuration change detected (route_changed): +0 -1 routes; removed: ..." }
+  ],
+  "since": "2026-12-23T10:05:00Z",
+  "until": "2026-12-24T10:05:00Z",
+  "limit": 50,
+  "truncated": false
 }
 ```
 
-`404` for an unknown incident, `400` for an empty `hypothesis_id` or one longer than 128 characters.
+`kind`: `check_state_change`, `anomaly`, `alert` (alert rules and SLOs), `job`, `config_change`,
+`incident` (opened), `transition` (of an incident), `silence` or `event` (SNMP notifications and
+packet captures).
 
 ---
 

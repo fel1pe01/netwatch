@@ -18,13 +18,13 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
-| Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
+| Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
 | Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites) |
-| Network | `discovery/` (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLAN interfaces and neighbours through netlink), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `drift.rs` |
+| Network | `discovery/` (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLAN interfaces and neighbours through netlink), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `mac.rs` (finds the MAC addresses that viewers must not get, also inside names and IPv6 addresses), `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
 ### Server Startup and Shutdown
@@ -152,7 +152,7 @@ graph LR
 `build.rs` recompiles when the folder changes). A fresh database
 has these tables (listed on 2026-12-24): `agent_topology`, `agents`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
-`incidents`, `interfaces`, `neighbors`, `networks`,
+`incident_causes`, `incidents`, `interfaces`, `neighbors`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `silences`,
 `sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
 `snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,

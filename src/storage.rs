@@ -721,11 +721,22 @@ pub async fn prune_old_data(
     let check_cutoff = Utc::now() - chrono::Duration::days(check_results_retention_days as i64);
     let events_cutoff = Utc::now() - chrono::Duration::days(events_retention_days as i64);
 
-    let check_deleted = sqlx::query("DELETE FROM check_results WHERE observed_at < ?")
-        .bind(check_cutoff.to_rfc3339())
-        .execute(pool)
-        .await?
-        .rows_affected();
+    // When an outage that still lasts began is not forgotten, however long ago it was
+    let check_deleted = sqlx::query(
+        "DELETE FROM check_results WHERE observed_at < ?1 \
+           AND NOT (last_state_change = 1 AND success = 0 \
+                    AND EXISTS (SELECT 1 FROM check_results n \
+                                WHERE n.entity_id = check_results.entity_id \
+                                  AND n.observed_at >= ?1) \
+                    AND NOT EXISTS (SELECT 1 FROM check_results n \
+                                    WHERE n.entity_id = check_results.entity_id \
+                                      AND n.last_state_change = 1 \
+                                      AND n.observed_at > check_results.observed_at))",
+    )
+    .bind(check_cutoff.to_rfc3339())
+    .execute(pool)
+    .await?
+    .rows_affected();
 
     let events_deleted = sqlx::query("DELETE FROM events_v2 WHERE event_ts < ?")
         .bind(events_cutoff.to_rfc3339())

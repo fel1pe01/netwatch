@@ -11,9 +11,9 @@ use crate::config::{AlertCondition, AlertRule, AlertSeverity, ALERT_TOPOLOGY};
 use crate::events::{
     EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
 };
-use crate::incident_report::describe_change;
 use crate::slo::percentile_cont;
 use crate::storage::alert_announced;
+use crate::timeline::describe_change;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;

@@ -22,7 +22,9 @@ const categories = [
   ] },
   { id: "incidents", name: "Incidentes", description: "Incidentes, causas probables y mantenimiento.", resources: [
     ["Incidentes", "/api/v1/incidents", "limit=50&offset=0"], ["Incidentes abiertos", "/api/v1/incidents", "limit=50&offset=0&state=open"],
-    ["Hipótesis", "/api/v1/incidents/hypotheses", ""], ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
+    ["Causas probables", "/api/v1/incidents/hypotheses", "window=24h&limit=50&offset=0", ["summary", "confidence_pct", "basis", "explains", "started_at", "ended_at", "decision", "id"], hypothesisRow],
+    ["Cronología", "/api/v1/timeline", "limit=100", ["timestamp", "kind", "entity_id", "summary"]],
+    ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
   ] },
   { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP, estadísticas y avisos de los dispositivos.", resources: [
     ["Dispositivos SNMP", "/api/v1/snmp/devices", ""], ["Interfaces SNMP", "/api/v1/snmp/interfaces", ""],
@@ -59,8 +61,10 @@ const operations = [
   ["Reconocer incidente", "POST", "/api/v1/incidents/{id}/acknowledge", { reason: "" }],
   ["Resolver incidente", "POST", "/api/v1/incidents/{id}/resolve", { reason: "" }],
   ["Cerrar incidente", "POST", "/api/v1/incidents/{id}/close", { reason: "" }],
-  ["Detalle de hipótesis", "GET", "/api/v1/incidents/hypotheses/{id}", null],
-  ["Confirmar hipótesis", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true }],
+  ["Causas probables de un incidente", "GET", "/api/v1/incidents/{id}/hypotheses", null],
+  ["Informe de incidente", "GET", "/api/v1/incidents/{id}/report", null],
+  ["Detalle de causa probable", "GET", "/api/v1/incidents/hypotheses/{id}", null],
+  ["Confirmar o descartar una causa", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true }],
   ["Crear silencio", "POST", "/api/v1/silences", { entity_id: null, entity_type: null, reason: "", duration_minutes: 60 }],
   ["Cancelar silencio", "DELETE", "/api/v1/silences/{id}", null],
   ["Cambios en la topología desde una versión", "GET", "/api/v1/topology/diff?from={id}", null],
@@ -177,6 +181,14 @@ function vlanRows({ vlan_id, devices, local_interfaces }) {
     ...devices.map((device) => ({ ...device, vlan_id, seen_on: device.target_id })),
     ...local_interfaces.map(({ interface: name, parent }) => ({ vlan_id, name, seen_on: parent ? `este equipo (${parent})` : "este equipo" }))
   ];
+}
+
+function hypothesisRow(hypothesis) {
+  const { symptoms, confidence, confirmed, confirmed_by: by } = hypothesis;
+  return {
+    ...hypothesis, confidence_pct: Math.round(100 * confidence), explains: [...new Set(symptoms.map((symptom) => symptom.entity_id))],
+    decision: by ? `${confirmed ? "confirmada" : "descartada"} por ${by}` : null
+  };
 }
 
 function trendRow(row) {

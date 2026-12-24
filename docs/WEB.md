@@ -170,12 +170,17 @@ token nunca forma parte de la URL). La categoría activa se marca con
   el tráfico de entrada y salida de una interfaz, `target_id=router1` para la
   CPU y la memoria. Requieren histórico SNMP habilitado y muestras guardadas.
 - Para un SLO introduce, por ejemplo, `entity_id=web&target=99.9&window=24h`.
-- **Operaciones** permite ping y TCP ad hoc, consultar incidentes e hipótesis,
-  reconocer/resolver/cerrar incidentes, confirmar hipótesis, crear/cancelar
-  silencios y generar el informe de capacidad. Selecciona una operación, indica
+- En **Incidentes**, **Causas probables** agrupa lo que falla a la vez por lo que
+  tiene en común: qué lo explica, con qué confianza y a quién afecta (`explains`).
+  **Cronología** pone en una sola lista las caídas, anomalías, alertas, cambios de
+  la red, incidentes y silencios; con `entity_id=` se ve solo lo de una entidad y
+  aquello de lo que depende.
+- **Operaciones** permite ping y TCP ad hoc, consultar incidentes, sus causas
+  probables y su informe, reconocer/resolver/cerrar incidentes, confirmar o
+  descartar una causa, crear/cancelar silencios y generar el informe de capacidad. Selecciona una operación, indica
   el ID cuando corresponda y edita el JSON. Las operaciones que no son GET
   solicitan confirmación. La API sigue validando datos, políticas SSRF y
-  permisos; los errores aparecen en pantalla. Al confirmar una hipótesis queda
+  permisos; los errores aparecen en pantalla. Al confirmar una causa queda
   registrado el usuario del token.
   Para silencios recurrentes y demás campos, consulta [API.md](API.md).
 

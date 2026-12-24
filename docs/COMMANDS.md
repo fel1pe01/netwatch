@@ -114,7 +114,11 @@ B=http://127.0.0.1:8080
 | Agentes multi-sitio y su estado | `curl -H "$H" $B/api/v1/agents` |
 | El mismo destino visto desde cada sitio | `curl -H "$H" "$B/api/v1/sites/compare?window=1h&target=192.0.2.10"` |
 | Resultados, eventos y topología de un agente | `curl -H "$H" "$B/api/v1/agents/results?agent_id=agent-madrid"` · `curl -H "$H" "$B/api/v1/agents/events?agent_id=agent-madrid"` · `curl -H "$H" "$B/api/v1/agents/topology?agent_id=agent-madrid"` |
-| Hipótesis de causa raíz | `curl -H "$H" $B/api/v1/incidents/hypotheses` |
+| Causas probables de lo que ha fallado (`window=1h` a `30d`) | `curl -H "$H" "$B/api/v1/incidents/hypotheses?window=24h"` |
+| Causas probables de un incidente | `curl -H "$H" $B/api/v1/incidents/<ID>/hypotheses` |
+| Confirmar (o descartar, con `false`) una causa (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"hypothesis_id":"<ID de la causa>","confirmed":true}' $B/api/v1/incidents/<ID>/hypothesis/confirm` |
+| Informe de un incidente | `curl -H "$H" "$B/api/v1/incidents/<ID>/report?format=markdown"` |
+| Todo lo ocurrido, en orden (de una entidad con `&entity_id=`) | `curl -H "$H" "$B/api/v1/timeline?limit=100"` |
 | Ping ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"target":"1.1.1.1"}' $B/api/v1/monitor/ping` |
 | TCP ad-hoc | `curl -H "$H" -H "Content-Type: application/json" -d '{"host":"example.com","port":443}' $B/api/v1/monitor/tcp` |
 | Informe de capacidad | `curl -H "$H" -H "Content-Type: application/json" -d '{"format":"markdown"}' $B/api/v1/capacity/report` |

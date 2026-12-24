@@ -378,7 +378,7 @@ scheduler:
 | `concurrency` | usize | `10` | Maximum concurrent scheduled jobs |
 | `consecutive_failures_threshold` | u32 | `3` | Number of consecutive failures before emitting a down event/opening incident. It also applies to the jobs of Netwatch itself |
 | `consecutive_successes_threshold` | u32 | `1` | Number of consecutive successes before emitting an up event/resolving incident (from confirmed down) |
-| `check_results_retention_days` | u32 | `30` | Retention period for check_results in days |
+| `check_results_retention_days` | u32 | `30` | Retention period for check_results in days. The check that confirmed an outage that still lasts is kept until it ends |
 | `events_retention_days` | u32 | `90` | Retention period for events in days |
 | `inventory_retention_days` | u32 | `30` | Retention period for absent inventory (interfaces/routes) in days |
 | `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds |

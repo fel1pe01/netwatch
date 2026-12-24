@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::events::{CheckEvidence, Event, EventType};
 use crate::notifications::{IncidentNotification, NotificationManager};
+use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
 use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
@@ -23,6 +24,10 @@ pub enum IncidentError {
     },
     #[error("incident not found: {0}")]
     NotFound(String),
+    #[error("{0} is not one of the probable causes of the incident")]
+    UnknownHypothesis(String),
+    #[error("root cause analysis failed: {0}")]
+    Analysis(anyhow::Error),
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("serialization error: {0}")]
@@ -151,7 +156,8 @@ pub struct Incident {
     pub transitions: Vec<IncidentTransition>,
     pub cooldown_until: Option<DateTime<Utc>>,
     pub silence_until: Option<DateTime<Utc>>,
-    // Root cause analysis fields (P4)
+    /// The last probable cause that an operator confirmed or, without one, the last that was
+    /// rejected. [`IncidentStore::decisions`] has them all
     pub root_cause_hypothesis_id: Option<String>,
     pub root_cause_confirmed: bool,
     pub root_cause_confirmed_at: Option<DateTime<Utc>>,
@@ -393,9 +399,8 @@ impl IncidentStore {
                 id, dedup_key, correlation_id, entity_id, entity_type, severity, state,\
                 title, description, evidence, labels, created_at, updated_at,\
                 acknowledged_at, acknowledged_by, resolved_at, resolved_by, closed_at,\
-                transitions, cooldown_until, silence_until,\
-                root_cause_hypothesis_id, root_cause_confirmed, root_cause_confirmed_at, root_cause_confirmed_by\
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                transitions, cooldown_until, silence_until\
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&incident.id)
         .bind(&incident.dedup_key)
@@ -418,10 +423,6 @@ impl IncidentStore {
         .bind(&transitions_json)
         .bind(incident.cooldown_until.map(|dt| dt.to_rfc3339()))
         .bind(incident.silence_until.map(|dt| dt.to_rfc3339()))
-        .bind(&incident.root_cause_hypothesis_id)
-        .bind(incident.root_cause_confirmed)
-        .bind(incident.root_cause_confirmed_at.map(|dt| dt.to_rfc3339()))
-        .bind(&incident.root_cause_confirmed_by)
         .execute(&self.pool)
         .await?;
 
@@ -451,6 +452,8 @@ impl IncidentStore {
         row.map(|r| r.to_incident()).transpose()
     }
 
+    /// Writes everything but the decision about its root cause: see
+    /// [`IncidentStore::decide_root_cause`].
     pub async fn update(&self, incident: &Incident) -> Result<(), IncidentError> {
         use sqlx::query;
 
@@ -464,8 +467,7 @@ impl IncidentStore {
                 correlation_id = ?, entity_id = ?, entity_type = ?, severity = ?, state = ?,
                 title = ?, description = ?, evidence = ?, labels = ?, updated_at = ?,
                 acknowledged_at = ?, acknowledged_by = ?, resolved_at = ?, resolved_by = ?,
-                closed_at = ?, transitions = ?, cooldown_until = ?, silence_until = ?,
-                root_cause_hypothesis_id = ?, root_cause_confirmed = ?, root_cause_confirmed_at = ?, root_cause_confirmed_by = ?
+                closed_at = ?, transitions = ?, cooldown_until = ?, silence_until = ?
             WHERE id = ?
             "#,
         )
@@ -487,15 +489,105 @@ impl IncidentStore {
         .bind(&transitions_json)
         .bind(incident.cooldown_until.map(|dt| dt.to_rfc3339()))
         .bind(incident.silence_until.map(|dt| dt.to_rfc3339()))
-        .bind(&incident.root_cause_hypothesis_id)
-        .bind(incident.root_cause_confirmed)
-        .bind(incident.root_cause_confirmed_at.map(|dt| dt.to_rfc3339()))
-        .bind(&incident.root_cause_confirmed_by)
         .bind(&incident.id)
         .execute(&self.pool)
         .await?;
 
         Ok(())
+    }
+
+    /// Records what was decided about a probable cause, as it is now. What was decided about
+    /// others stays, and nothing else of the incident is written: the engine may be changing it
+    /// at the same time.
+    async fn decide_root_cause(
+        &self,
+        incident_id: &str,
+        decided: &Hypothesis,
+    ) -> Result<(), IncidentError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO incident_causes (incident_id, hypothesis_id, hypothesis, confirmed, \
+                                          decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(incident_id, hypothesis_id) DO UPDATE SET \
+                 hypothesis = excluded.hypothesis, confirmed = excluded.confirmed, \
+                 decided_by = excluded.decided_by, decided_at = excluded.decided_at",
+        )
+        .bind(incident_id)
+        .bind(&decided.id)
+        .bind(serde_json::to_string(decided)?)
+        .bind(decided.confirmed)
+        .bind(&decided.confirmed_by)
+        .bind(decided.confirmed_at.map(|at| at.to_rfc3339()))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE incidents SET (root_cause_hypothesis_id, root_cause_confirmed, \
+                                   root_cause_confirmed_by, root_cause_confirmed_at) = \
+                 (SELECT hypothesis_id, confirmed, decided_by, decided_at FROM incident_causes \
+                  WHERE incident_id = ?1 ORDER BY confirmed DESC, decided_at DESC LIMIT 1) \
+             WHERE id = ?1",
+        )
+        .bind(incident_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The causes of an incident that somebody confirmed or rejected, as they were then, the
+    /// last decision first. Those taken before 2026-12-24 only kept the id and are not here.
+    pub async fn decisions(&self, incident_id: &str) -> Result<Vec<Hypothesis>, IncidentError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT hypothesis FROM incident_causes \
+             WHERE incident_id = ? AND hypothesis IS NOT NULL ORDER BY decided_at DESC",
+        )
+        .bind(incident_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(readable(&rows))
+    }
+
+    /// The last decision about each of these causes, in any incident.
+    pub(crate) async fn decisions_about(
+        &self,
+        hypotheses: &[&str],
+    ) -> Result<Vec<Hypothesis>, IncidentError> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT c.hypothesis FROM json_each(?) wanted \
+             JOIN incident_causes c ON c.rowid = \
+                 (SELECT rowid FROM incident_causes \
+                  WHERE hypothesis_id = wanted.value AND hypothesis IS NOT NULL \
+                  ORDER BY decided_at DESC LIMIT 1)",
+        )
+        .bind(serde_json::to_string(hypotheses)?)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(readable(&rows))
+    }
+
+    /// The incidents that something happened to in a period (or that changed after it), the last
+    /// ones it happened to first. `entities` is a JSON list of ids, or `None` for all.
+    pub(crate) async fn touched_between(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        entities: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Incident>, IncidentError> {
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents WHERE updated_at >= ?1 AND created_at <= ?2 \
+               AND (?3 IS NULL OR entity_id IN (SELECT value FROM json_each(?3))) \
+             ORDER BY MAX(created_at, COALESCE( \
+                 (SELECT MAX(value ->> 'timestamp') FROM json_each(transitions) \
+                  WHERE value ->> 'timestamp' <= ?2), '')) DESC LIMIT ?4",
+        )
+        .bind(from.to_rfc3339())
+        .bind(to.to_rfc3339())
+        .bind(entities)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|r| r.to_incident()).collect()
     }
 
     pub async fn list_open(&self) -> Result<Vec<Incident>, IncidentError> {
@@ -552,20 +644,16 @@ impl IncidentStore {
 
         rows.into_iter().map(|r| r.to_incident()).collect()
     }
+}
 
-    pub async fn find_by_hypothesis_id(
-        &self,
-        hypothesis_id: &str,
-    ) -> Result<Option<Incident>, IncidentError> {
-        let row = sqlx::query_as::<_, IncidentRow>(
-            "SELECT * FROM incidents WHERE root_cause_hypothesis_id = ? ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(hypothesis_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(|r| r.to_incident()).transpose()
-    }
+/// The causes kept as JSON. One that cannot be read must not take the others with it.
+fn readable(causes: &[String]) -> Vec<Hypothesis> {
+    let read = |json: &String| {
+        serde_json::from_str(json)
+            .inspect_err(|e| tracing::warn!("A decided root cause is unreadable: {e}"))
+            .ok()
+    };
+    causes.iter().filter_map(read).collect()
 }
 
 /// The failure of an entity that others depend on.
@@ -736,26 +824,29 @@ impl IncidentStore {
     }
 }
 
-/// Confirm or reject a root cause hypothesis for an incident
+/// Confirms or rejects one of the probable causes of an incident ([`root_cause::of_incident`]).
 pub async fn confirm_root_cause(
     store: &IncidentStore,
     incident_id: &str,
     hypothesis_id: &str,
     confirmed: bool,
-    actor: String,
-) -> Result<(), IncidentError> {
-    let mut incident = store
-        .find_by_id(incident_id)
-        .await?
-        .ok_or_else(|| IncidentError::NotFound(incident_id.to_string()))?;
-
-    incident.root_cause_hypothesis_id = Some(hypothesis_id.to_string());
-    incident.root_cause_confirmed = confirmed;
-    incident.root_cause_confirmed_at = Some(Utc::now());
-    incident.root_cause_confirmed_by = Some(actor);
-
-    store.update(&incident).await?;
-    Ok(())
+    actor: &str,
+) -> Result<Hypothesis, IncidentError> {
+    let incident = store.find_by_id(incident_id).await?;
+    let incident = incident.ok_or_else(|| IncidentError::NotFound(incident_id.to_string()))?;
+    let now = Utc::now();
+    let analysis = root_cause::of_incident(&store.pool, &incident, now).await;
+    let analysis = analysis.map_err(IncidentError::Analysis)?;
+    let mut hypothesis = analysis
+        .hypotheses
+        .into_iter()
+        .find(|h| h.id == hypothesis_id)
+        .ok_or_else(|| IncidentError::UnknownHypothesis(hypothesis_id.to_string()))?;
+    hypothesis.confirmed = confirmed;
+    hypothesis.confirmed_by = Some(actor.to_string());
+    hypothesis.confirmed_at = Some(now);
+    store.decide_root_cause(&incident.id, &hypothesis).await?;
+    Ok(hypothesis)
 }
 
 /// Dedup key of the incident a recovery event closes. `Event::new` derives the
@@ -837,7 +928,7 @@ const UNCONFIRMED_WAIT: chrono::Duration = chrono::Duration::minutes(3);
 /// (`window_seconds` in the metadata of the event) if it is longer.
 const SETTLE: chrono::Duration = chrono::Duration::minutes(10);
 /// Checks run at different moments: what is this close together may be the same outage.
-const SIMULTANEOUS: chrono::Duration = chrono::Duration::minutes(2);
+pub(crate) const SIMULTANEOUS: chrono::Duration = chrono::Duration::minutes(2);
 /// A check result older than this says nothing about the present.
 const FRESH: chrono::Duration = chrono::Duration::hours(1);
 /// Incidents opened this long before the outage of what they depend on are its first symptoms.
@@ -1356,9 +1447,18 @@ impl IncidentEngine {
     }
 }
 
+/// The first names of a list, and how many more there are.
+pub(crate) fn name_some<T: AsRef<str>>(names: &[T]) -> String {
+    const NAMED: usize = 5;
+    let named: Vec<&str> = names.iter().take(NAMED).map(AsRef::as_ref).collect();
+    match names.len().saturating_sub(NAMED) {
+        0 => named.join(", "),
+        more => format!("{} and {more} more", named.join(", ")),
+    }
+}
+
 /// `tcp 10.0.0.5:443: connection refused`, and what depends on it.
 fn describe_failure(check: &CheckEvidence, dependents: &[String]) -> String {
-    const NAMED: usize = 5;
     let mut text = format!(
         "{} {}: {}",
         check.protocol,
@@ -1366,11 +1466,7 @@ fn describe_failure(check: &CheckEvidence, dependents: &[String]) -> String {
         check.error.as_deref().unwrap_or("check failed")
     );
     if !dependents.is_empty() {
-        let named: Vec<&str> = dependents.iter().take(NAMED).map(String::as_str).collect();
-        text.push_str(&format!(". Needed by {}", named.join(", ")));
-        if dependents.len() > NAMED {
-            text.push_str(&format!(" and {} more", dependents.len() - NAMED));
-        }
+        text.push_str(&format!(". Needed by {}", name_some(dependents)));
     }
     text
 }

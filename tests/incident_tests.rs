@@ -2,8 +2,7 @@ use anyhow::Result;
 use chrono::{Duration, Utc};
 use netwatch::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use netwatch::incidents::{
-    confirm_root_cause, Incident, IncidentEngine, IncidentError, IncidentSeverity, IncidentState,
-    IncidentStore,
+    Incident, IncidentEngine, IncidentError, IncidentSeverity, IncidentState, IncidentStore,
 };
 use netwatch::storage::Storage;
 use std::sync::Arc;
@@ -94,53 +93,6 @@ async fn test_incident_state_machine() -> Result<()> {
 async fn test_incident_persistence() -> Result<()> {
     let dir = tempdir().unwrap();
     let storage = setup_test_storage(&dir).await;
-
-    // Debug: check the incidents table schema
-    let col_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('incidents')")
-        .fetch_one(&storage.pool)
-        .await?;
-    eprintln!("Incidents table column count: {}", col_count);
-    assert_eq!(col_count, 25, "Incidents table should have 25 columns");
-
-    // Test raw INSERT with all 25 columns
-    let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "INSERT INTO incidents (\
-            id, dedup_key, correlation_id, entity_id, entity_type, severity, state,\
-            title, description, evidence, labels, created_at, updated_at,\
-            acknowledged_at, acknowledged_by, resolved_at, resolved_by, closed_at,\
-            transitions, cooldown_until, silence_until,\
-            root_cause_hypothesis_id, root_cause_confirmed, root_cause_confirmed_at, root_cause_confirmed_by\
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-    .bind("test-id")
-    .bind("test-dedup")
-    .bind("test-corr")
-    .bind("test-entity")
-    .bind("device")
-    .bind("warning")
-    .bind("open")
-    .bind("Test Title")
-    .bind("Test Description")
-    .bind("[]")
-    .bind("{}")
-    .bind(&now)
-    .bind(&now)
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .bind("[]")
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .bind(false)
-    .bind(Option::<String>::None)
-    .bind(Option::<String>::None)
-    .execute(&storage.pool)
-    .await?;
-    eprintln!("Raw INSERT with 25 columns succeeded");
 
     let store = IncidentStore::new(storage.pool.clone());
 
@@ -384,51 +336,6 @@ async fn test_anomaly_detected_creates_incident() -> Result<()> {
     assert!(incidents[0].title.contains("Anomaly detected"));
     assert!(incidents[0].title.contains("spike"));
     assert_eq!(incidents[0].description.as_deref(), Some("Spike detected"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_root_cause_confirmation() -> Result<()> {
-    let dir = tempdir().unwrap();
-    let storage = setup_test_storage(&dir).await;
-    let store = IncidentStore::new(storage.pool.clone());
-
-    let incident = Incident::new(
-        "test-dedup-rc".to_string(),
-        "test-device".to_string(),
-        "device".to_string(),
-        IncidentSeverity::Warning,
-        "Test Incident".to_string(),
-        None,
-        vec![],
-        Default::default(),
-        None,
-    );
-    store.create(&incident).await?;
-
-    // Confirm root cause hypothesis
-    let hypothesis_id = "hyp-123";
-    confirm_root_cause(
-        &store,
-        &incident.id,
-        hypothesis_id,
-        true,
-        "operator1".to_string(),
-    )
-    .await?;
-
-    let updated = store.find_by_id(&incident.id).await?.unwrap();
-    assert_eq!(
-        updated.root_cause_hypothesis_id,
-        Some(hypothesis_id.to_string())
-    );
-    assert!(updated.root_cause_confirmed);
-    assert_eq!(
-        updated.root_cause_confirmed_by,
-        Some("operator1".to_string())
-    );
-    assert!(updated.root_cause_confirmed_at.is_some());
-
     Ok(())
 }
 

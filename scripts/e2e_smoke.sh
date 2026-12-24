@@ -629,6 +629,16 @@ test_http_placeholder_endpoints() {
         fail "HTTP ${ep}: expected paginated response, got: ${resp}"
     fi
 
+    # What happened, in one list: the first discovery is already in it
+    ep="/api/v1/timeline"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.items | type == "array") and (.truncated | type == "boolean")
+              and all(.items[]; (.timestamp and .kind and .summary))' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: list of what happened"
+    else
+        fail "HTTP ${ep}: expected a list of what happened, got: ${resp}"
+    fi
+
     # Events endpoint - IMPLEMENTED (paginated response with items array)
     local ep="/api/v1/events"
     assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
@@ -797,6 +807,28 @@ wait_incident() {
     return 1
 }
 
+# Las causas probables de ese incidente, su confirmación y su informe.
+test_the_cause_of_the_incident() {
+    local id url cause resp
+    id=$(curl -s "${BASE_URL}/api/v1/incidents" | jq -r '[.items[] | select(.entity_id == "e2e-port")][0].id')
+    url="${BASE_URL}/api/v1/incidents/${id}"
+    resp=$(curl -s "${url}/hypotheses")
+    cause=$(jq -r '.hypotheses[0] | select(.entity_id == "e2e-port" and .basis == "observed") | .id' <<< "${resp}")
+    if [[ -z "${cause}" ]]; then
+        fail "Incidents: no probable cause: ${resp}"
+        return
+    fi
+    curl -s -X POST -H 'Content-Type: application/json' "${url}/hypothesis/confirm" \
+        -d "{\"hypothesis_id\": \"${cause}\", \"confirmed\": true}" >/dev/null
+    resp=$(curl -s "${url}/report")
+    if jq -e --arg cause "${cause}" '.probable_cause | .confirmed_by_operator and .hypothesis_id == $cause
+                                     and .hypotheses[0].confirmed' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "Incidents: the report has the cause that was confirmed"
+    else
+        fail "Incidents: the report lacks the confirmed cause: ${resp:0:400}"
+    fi
+}
+
 # Lo principal: un check que falla abre un incidente y, cuando el servicio vuelve, se resuelve.
 test_failing_check_opens_and_resolves_an_incident() {
     # Un puerto que está libre: nadie escucha en él hasta la segunda mitad de la prueba.
@@ -827,6 +859,7 @@ EOF
     else
         fail "Incidents: no open incident for a failing check: $(curl -s "${BASE_URL}/api/v1/incidents")"
     fi
+    test_the_cause_of_the_incident
     start_listener "${port}" || return
     if wait_incident resolved 15; then
         pass "Incidents: the incident is resolved when the service comes back"

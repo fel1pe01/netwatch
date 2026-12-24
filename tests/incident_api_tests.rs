@@ -277,114 +277,290 @@ async fn topology_endpoint_returns_persisted_graph() {
     assert_eq!(body["nodes"][0]["state"], "online");
 }
 
+impl TestServer {
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        let answer = Client::new().get(url).bearer_auth(VIEWER).send().await;
+        let answer = answer.unwrap();
+        let status = answer.status().as_u16();
+        let text = answer.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+    }
+
+    /// `POST .../hypothesis/confirm`: the status and the answer.
+    async fn confirm(&self, incident: &str, token: Option<&str>, body: Value) -> (u16, Value) {
+        let base = &self.base_url;
+        let url = format!("{base}/api/v1/incidents/{incident}/hypothesis/confirm");
+        let mut request = Client::new().post(url).json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let answer = request.send().await.unwrap();
+        let status = answer.status().as_u16();
+        (status, answer.json().await.unwrap_or_default())
+    }
+
+    /// `device-1` works until four minutes ago, and has failed since.
+    async fn seed_outage(&self) {
+        for minutes_ago in (0..10).rev() {
+            let failed = minutes_ago < 4;
+            let at = chrono::Utc::now() - chrono::Duration::minutes(minutes_ago);
+            sqlx::query(
+                "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, \
+                 success, error, last_state_change, observed_at, created_at) \
+                 VALUES (?, 'device-1', 'Device', '10.0.0.1', 'icmp', ?, ?, ?, ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(!failed)
+            .bind(failed.then_some("timeout, token 123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+            .bind(minutes_ago == 1)
+            .bind(at.to_rfc3339())
+            .bind(at.to_rfc3339())
+            .execute(&self.storage.pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
-async fn hypothesis_routes_with_path_params_are_reachable() {
+async fn the_probable_causes_can_be_listed_read_and_paged() {
     let srv = spawn(true).await;
     let id = seed_incident(&srv.storage, "k1").await;
-    let client = Client::new();
+    let (status, nothing) = srv.get("/api/v1/incidents/hypotheses").await;
+    assert_eq!((status, &nothing["total"]), (200, &json!(0)));
+    srv.seed_outage().await;
 
-    let resp = client
-        .get(format!(
-            "{}/api/v1/incidents/hypotheses/unknown",
-            srv.base_url
-        ))
-        .bearer_auth(VIEWER)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
+    let (_, listed) = srv.get("/api/v1/incidents/hypotheses?window=1h").await;
+    assert_eq!(listed["total"], 1);
+    let hypothesis = &listed["hypotheses"][0];
+    assert_eq!(hypothesis["entity_id"], "device-1");
+    assert_eq!(hypothesis["basis"], "observed");
+    assert_eq!(hypothesis["confirmed"], false);
+    assert_eq!(hypothesis["evidence"][0]["kind"], "own_check");
+    let hypothesis_id = hypothesis["id"].as_str().unwrap();
+    let path = format!("/api/v1/incidents/hypotheses/{hypothesis_id}");
+    let (status, detail) = srv.get(&path).await;
+    assert_eq!((status, &detail), (200, hypothesis));
+    let (_, of_incident) = srv.get(&format!("/api/v1/incidents/{id}/hypotheses")).await;
+    assert_eq!(of_incident["incident_id"], json!(id));
+    assert_eq!(of_incident["hypotheses"][0]["id"], json!(hypothesis_id));
+
+    let (_, beyond) = srv.get("/api/v1/incidents/hypotheses?offset=1").await;
     assert_eq!(
-        resp.json::<Value>().await.unwrap()["error"],
-        "hypothesis not found"
+        (&beyond["total"], &beyond["hypotheses"]),
+        (&json!(1), &json!([]))
     );
-
-    let resp = client
-        .post(format!(
-            "{}/api/v1/incidents/{}/hypothesis/confirm",
-            srv.base_url, id
-        ))
-        .bearer_auth(OPERATOR)
-        .json(&json!({"hypothesis_id": "h1", "confirmed": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
+    for (path, status, error) in [
+        ("hypotheses?window=2h", 400, "window must be"),
+        ("hypotheses?limit=0", 400, "limit must be"),
+        ("hypotheses/unknown", 404, "hypothesis not found"),
+        ("missing/hypotheses", 404, "incident not found"),
+        ("missing/report", 404, "incident not found"),
+    ] {
+        let (got, answer) = srv.get(&format!("/api/v1/incidents/{path}")).await;
+        assert_eq!(got, status, "{path}: {answer}");
+        let said = answer["error"].as_str().unwrap();
+        assert!(said.contains(error), "{path}: {said}");
+    }
 }
 
 #[tokio::test]
 async fn confirming_a_hypothesis_needs_an_operator_and_records_the_token_user() {
     let srv = spawn(true).await;
     let id = seed_incident(&srv.storage, "k1").await;
-    let client = Client::new();
-    let confirm = |incident: String, token: Option<&'static str>, body: Value| {
-        let mut req = client
-            .post(format!(
-                "{}/api/v1/incidents/{}/hypothesis/confirm",
-                srv.base_url, incident
-            ))
-            .json(&body);
-        if let Some(token) = token {
-            req = req.bearer_auth(token);
-        }
-        req.send()
-    };
-    let body = json!({"hypothesis_id": "h1", "confirmed": true, "actor": "someone-else"});
+    srv.seed_outage().await;
+    let (_, causes) = srv.get(&format!("/api/v1/incidents/{id}/hypotheses")).await;
+    let hypothesis_id = causes["hypotheses"][0]["id"].as_str().unwrap();
+    let body = json!({"hypothesis_id": hypothesis_id, "confirmed": true, "actor": "someone-else"});
 
-    let resp = confirm(id.clone(), None, body.clone()).await.unwrap();
-    assert_eq!(resp.status(), 401);
-    let resp = confirm(id.clone(), Some(VIEWER), body.clone())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 403);
+    assert_eq!(srv.confirm(&id, None, body.clone()).await.0, 401);
+    assert_eq!(srv.confirm(&id, Some(VIEWER), body.clone()).await.0, 403);
+    // Only what the analysis says can be confirmed
+    let invented = json!({"hypothesis_id": "h1", "confirmed": true});
+    let (status, answer) = srv.confirm(&id, Some(OPERATOR), invented).await;
+    assert_eq!(status, 404);
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .contains("probable causes"));
     let store = IncidentStore::new(srv.storage.pool.clone());
     let untouched = store.find_by_id(&id).await.unwrap().unwrap();
-    assert_eq!(
-        untouched.root_cause_hypothesis_id, None,
-        "a viewer changed it"
-    );
+    assert_eq!(untouched.root_cause_hypothesis_id, None);
 
     // The body's actor is ignored: the record names the token's user
-    let resp = confirm(id.clone(), Some(OPERATOR), body.clone())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let answer: Value = resp.json().await.unwrap();
-    assert_eq!(answer["confirmed_by"], "ops");
+    let (status, answer) = srv.confirm(&id, Some(OPERATOR), body.clone()).await;
+    assert_eq!((status, &answer["confirmed_by"]), (200, &json!("ops")));
+    assert_eq!(answer["hypothesis"]["confirmed"], true);
     let incident = store.find_by_id(&id).await.unwrap().unwrap();
-    assert_eq!(incident.root_cause_hypothesis_id.as_deref(), Some("h1"));
+    let recorded = incident.root_cause_hypothesis_id.as_deref();
+    assert_eq!(recorded, Some(hypothesis_id));
     assert!(incident.root_cause_confirmed);
     assert_eq!(incident.root_cause_confirmed_by.as_deref(), Some("ops"));
 
-    let detail: Value = client
-        .get(format!("{}/api/v1/incidents/hypotheses/h1", srv.base_url))
-        .bearer_auth(VIEWER)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(detail["confirmed"], true);
-    assert_eq!(detail["confirmed_by"], "ops");
+    // It can be read when its checks are gone
+    let path = format!("/api/v1/incidents/hypotheses/{hypothesis_id}");
+    for _ in 0..2 {
+        let (status, detail) = srv.get(&path).await;
+        assert_eq!((status, &detail["confirmed_by"]), (200, &json!("ops")));
+        assert_eq!(detail["confirmed"], true);
+        sqlx::query("DELETE FROM check_results")
+            .execute(&srv.storage.pool)
+            .await
+            .unwrap();
+    }
 
-    let resp = confirm("no-such-incident".into(), Some(ADMIN), body.clone())
+    let missing = srv.confirm("no-such-incident", Some(ADMIN), body).await;
+    assert_eq!(missing.0, 404);
+    for bad in [" ".to_string(), "h".repeat(129)] {
+        let body = json!({"hypothesis_id": bad, "confirmed": true});
+        assert_eq!(srv.confirm(&id, Some(OPERATOR), body).await.0, 400);
+    }
+}
+
+#[tokio::test]
+async fn the_report_of_an_incident_is_the_one_of_the_cli() {
+    let srv = spawn(true).await;
+    let id = seed_incident(&srv.storage, "k1").await;
+    srv.seed_outage().await;
+    let path = format!("/api/v1/incidents/{id}/report");
+    let (status, report) = srv.get(&path).await;
+    assert_eq!(status, 200);
+    assert_eq!(report["incident"]["id"], json!(id));
+    let cause = &report["probable_cause"];
+    assert_eq!(cause["confirmed_by_operator"], false);
+    assert_eq!(cause["hypotheses"][0]["entity_id"], "device-1");
+    let (status, markdown) = srv
+        .get(&format!("{path}?format=markdown&before_minutes=0"))
+        .await;
+    let markdown = markdown.as_str().unwrap();
+    assert_eq!(status, 200);
+    assert!(markdown.starts_with(&format!("# Incident report {id}")));
+    assert!(markdown.contains("1. **device-1 fails, and what it needs is not known**"));
+    // What a check said may have a secret
+    for text in [report.to_string(), markdown.to_string()] {
+        assert!(
+            text.contains("[REDACTED]") && !text.contains("AAAAAAAA"),
+            "{text}"
+        );
+    }
+    for wrong in ["format=pdf", "before_minutes=-1", "after_minutes=1441"] {
+        assert_eq!(srv.get(&format!("{path}?{wrong}")).await.0, 400, "{wrong}");
+    }
+}
+
+#[tokio::test]
+async fn the_timeline_has_everything_in_order() {
+    use netwatch::silences::{NewSilence, SilenceStore};
+
+    let srv = spawn(true).await;
+    srv.seed_outage().await;
+    let id = seed_incident(&srv.storage, "k1").await;
+    let silence = NewSilence {
+        entity_id: Some("printer".to_string()),
+        reason: "new toner".to_string(),
+        created_by: "ops".to_string(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        ..Default::default()
+    };
+    SilenceStore::new(srv.storage.pool.clone())
+        .create(silence)
         .await
         .unwrap();
-    assert_eq!(resp.status(), 404);
-    let resp = confirm(
-        id.clone(),
-        Some(OPERATOR),
-        json!({"hypothesis_id": " ", "confirmed": true}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp.status(), 400);
-    let resp = confirm(
-        id.clone(),
-        Some(OPERATOR),
-        json!({"hypothesis_id": "h".repeat(129), "confirmed": false}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp.status(), 400);
+    let insert = "INSERT INTO events_v2 (id, event_type, event_ts, observed_ts, entity_id, \
+                  entity_type, severity, state, source, evidence, dedup_key, metadata) \
+                  VALUES (?1, ?2, ?3, ?3, ?4, 'System', 'info', 'pending', 'test', ?5, ?1, '{}')";
+    let ago = |minutes| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let diff = json!({"topology_diff": {"removed_nodes": ["iface-eth1"]}});
+    let slow = json!({"anomaly": {"description": "Latency spike"}});
+    for (event_type, minutes, entity, evidence) in [
+        ("topology_changed", 30, "topology", &diff),
+        ("anomaly_detected", 20, "device-1", &slow),
+        ("anomaly_detected", 15, "device-2", &slow),
+        // Told by the check itself
+        ("check_failed", 1, "device-1", &json!({})),
+    ] {
+        sqlx::query(insert)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(event_type)
+            .bind(ago(minutes))
+            .bind(entity)
+            .bind(evidence.to_string())
+            .execute(&srv.storage.pool)
+            .await
+            .unwrap();
+    }
+
+    let kinds = |timeline: &Value| -> Vec<String> {
+        let items = timeline["items"].as_array().unwrap().iter();
+        items
+            .map(|i| i["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (status, all) = srv.get("/api/v1/timeline").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        kinds(&all),
+        [
+            "silence",
+            "incident",
+            "check_state_change",
+            "anomaly",
+            "anomaly",
+            "config_change"
+        ]
+    );
+    assert_eq!(all["truncated"], false);
+    assert!(all["items"][5]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("iface-eth1"));
+    assert_eq!(all["items"][3]["summary"], "Anomaly: Latency spike");
+
+    // Of an entity: what is about it, and the changes of the network
+    let (_, own) = srv.get("/api/v1/timeline?entity_id=device-1").await;
+    assert_eq!(
+        kinds(&own),
+        ["incident", "check_state_change", "anomaly", "config_change"]
+    );
+
+    // Page by page, from the last one back
+    let (_, last) = srv.get("/api/v1/timeline?limit=2").await;
+    assert_eq!((kinds(&last).len(), &last["truncated"]), (2, &json!(true)));
+    // What counts is when things happened, and not when an incident was last written
+    let store = IncidentStore::new(srv.storage.pool.clone());
+    let mut old = store.find_by_id(&id).await.unwrap().unwrap();
+    old.id = "old".to_string();
+    old.created_at -= chrono::Duration::hours(3);
+    old.updated_at += chrono::Duration::hours(1);
+    store.create(&old).await.unwrap();
+    let (_, last) = srv.get("/api/v1/timeline?limit=1&entity_id=device-1").await;
+    let opened = store.find_by_id(&id).await.unwrap().unwrap().created_at;
+    assert_eq!(last["items"][0]["timestamp"], json!(opened), "{last}");
+    let until = ago(18).replace("+00:00", "Z");
+    let since = ago(25).replace("+00:00", "Z");
+    let (_, between) = srv
+        .get(&format!("/api/v1/timeline?since={since}&until={until}"))
+        .await;
+    assert_eq!(kinds(&between), ["anomaly"]);
+
+    for wrong in [
+        format!("since={until}&until={since}"),
+        "since=yesterday".to_string(),
+        "until=-262143-01-01T00:00:00Z".to_string(),
+        "limit=501".to_string(),
+        format!("entity_id={}", "e".repeat(257)),
+    ] {
+        let (status, _) = srv.get(&format!("/api/v1/timeline?{wrong}")).await;
+        assert_eq!(status, 400, "{wrong}");
+    }
+    // A token is needed
+    for path in [
+        "timeline",
+        "incidents/hypotheses",
+        &format!("incidents/{id}/report"),
+    ] {
+        let url = format!("{}/api/v1/{path}", srv.base_url);
+        assert_eq!(Client::new().get(url).send().await.unwrap().status(), 401);
+    }
 }

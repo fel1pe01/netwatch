@@ -362,16 +362,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Timeline: changes + anomalies + checks + incidents merged
 
 ### Acceptance Criteria
-- [x] Given gateway failure + 5 device failures → hypothesis "gateway" with confidence > 0.8 — DependsOn edges from service checks to devices; GatewayOf edges from routes; tested in `tests/root_cause_tests.rs`
-- [x] Hypothesis includes: evidence checks, topology path, time correlation — `Hypothesis` struct in `root_cause.rs:13-34`
-- [x] Operator can mark hypothesis as confirmed; stored in incident — `Incident` model + `confirm_root_cause` API in `api.rs`
-- [x] No hypothesis presented as fact without evidence — `Hypothesis.confidence` + `evidence` fields enforced
-- [x] Unit test: topology fixture + check results → correct hypothesis ranked first — 8/8 tests passing in `tests/root_cause_tests.rs`
-
-### Current State (Checkpoint 2026-11-22)
-- **Implemented:** RootCauseAnalyzer with evidence weighting, Hypothesis model with dependency_path/time_window/confidence, operator confirmation API, `Hypothesis.is_root()` method
-- **Complete:** Dependency graph — GatewayOf edges exist; DependsOn edges from service checks to devices added; service→host→gateway chain functional
-- **All 8 unit tests passing**
+- [x] Given gateway failure + 5 device failures → hypothesis "gateway" with confidence > 0.8 (`tests/root_cause_tests.rs`; the graph says who needs whom, `topology::Dependencies`)
+- [x] Hypothesis includes: evidence checks, topology path, time correlation (`Hypothesis` in `src/root_cause.rs`: evidence, and for each symptom its dependency path)
+- [x] Failing checks that share a dependency are one problem, also when nobody checks what they share or when it works and the problem is beyond it
+- [x] Operator can confirm or reject a hypothesis; it is stored with the incident as it was then, with who and when (`POST /api/v1/incidents/{id}/hypothesis/confirm`)
+- [x] No hypothesis presented as fact without evidence: `basis` says whether it was observed, correlated or is only a change near in time, and each one has its own range of confidence
+- [x] Timeline of changes, anomalies, alerts, checks, incidents and silences in one list (`src/timeline.rs`, `GET /api/v1/timeline`, incident reports, web UI)
+- [x] Unit test: topology fixture + check results → correct hypothesis ranked first (`tests/root_cause_tests.rs`, through the real `CheckRecorder`)
 
 ### Risks
 - Correlation ≠ causation: always label as "probable cause", store confidence

@@ -639,6 +639,46 @@ async fn test_pruning_preserves_recent_data() {
     assert!(events.items.iter().all(|e| e.entity_id == "entity-new"));
 }
 
+/// Without the check that confirmed it, an outage longer than the retention would be nowhere.
+#[tokio::test]
+async fn pruning_keeps_when_an_outage_that_lasts_began() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    // (entity, days ago, passed, whether its state changed)
+    for (entity, days, success, changed) in [
+        ("down", 50, false, true),
+        ("down", 45, true, true),
+        ("down", 40, false, true),
+        ("down", 39, false, false),
+        ("down", 0, false, false),
+        ("fine", 40, false, true),
+        ("fine", 35, true, true),
+        ("fine", 0, true, false),
+        // Nobody checks it any more
+        ("gone", 40, false, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             last_state_change, observed_at) VALUES (?, ?, 'Service', 'x', 'tcp', ?, ?, ?)",
+        )
+        .bind(format!("{entity}-{days}"))
+        .bind(entity)
+        .bind(success)
+        .bind(changed)
+        .bind((Utc::now() - chrono::Duration::days(days)).to_rfc3339())
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+    }
+    prune_old_data(&storage.pool, 30, 30).await.unwrap();
+    let kept: Vec<String> = sqlx::query_scalar("SELECT id FROM check_results ORDER BY id")
+        .fetch_all(&storage.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["down-0", "down-40", "fine-0"]);
+}
+
 /// Test that migration deduplicates devices with duplicate IPs before creating unique indexes
 /// Simulates an "old" database with devices having duplicate IPs and children hanging from both.
 /// After migration: DB starts, PRAGMA foreign_key_check empty, unique indexes present, child data preserved.
@@ -1188,4 +1228,39 @@ async fn routes_and_devices_survive_the_migration_to_neighbours() {
             .await
             .unwrap();
     assert_eq!(chassis, None);
+}
+
+#[tokio::test]
+async fn the_decisions_about_incidents_survive_the_migration_that_keeps_their_causes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261224000002").await;
+    sqlx::query(
+        "INSERT INTO incidents (id, dedup_key, entity_id, entity_type, severity, state, title, \
+         created_at, updated_at, root_cause_hypothesis_id, root_cause_confirmed, \
+         root_cause_confirmed_at, root_cause_confirmed_by) \
+         VALUES ('i1', 'k1', 'web', 'Service', 'critical', 'closed', 'Check failed: web', \
+         '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 'h1', 1, '2026-12-01T01:00:00Z', 'ops')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let store = netwatch::incidents::IncidentStore::new(storage.pool.clone());
+    let incident = store.find_by_id("i1").await.unwrap().unwrap();
+    assert_eq!(incident.title, "Check failed: web");
+    assert_eq!(incident.root_cause_hypothesis_id.as_deref(), Some("h1"));
+    assert!(incident.root_cause_confirmed);
+    assert_eq!(incident.root_cause_confirmed_by.as_deref(), Some("ops"));
+    let decided: Vec<(String, String, Option<String>, bool, String)> = sqlx::query_as(
+        "SELECT incident_id, hypothesis_id, hypothesis, confirmed, decided_by FROM incident_causes",
+    )
+    .fetch_all(&storage.pool)
+    .await
+    .unwrap();
+    let (incident, cause, by) = ("i1".to_string(), "h1".to_string(), "ops".to_string());
+    assert_eq!(decided, [(incident, cause, None, true, by)]);
+    assert!(store.decisions("i1").await.unwrap().is_empty());
 }

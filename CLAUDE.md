@@ -107,7 +107,9 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   la alerta que explica una caída de la que depende la entidad se guarda en `deferred_alerts`, como
   las silenciadas, y se vuelve a mirar cada 5 s. No se descarta: `CheckFailed` solo se emite una vez
   por caída.
-  `incident_report.rs` genera los informes de incidente.
+  `root_cause.rs` deduce las causas probables de los checks guardados y la topología (agrupa lo que
+  falla a la vez por lo que tiene en común), `timeline.rs` junta lo ocurrido en una lista e
+  `incident_report.rs` genera los informes de incidente; sus rutas están en `incident_api.rs`.
 - **Alertas y avisos:** `alerts.rs` (8 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
   `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`
   (webhook).
