@@ -645,3 +645,38 @@ async fn anomalies_are_listed_and_an_operator_says_which_are_false() {
     let (_, body) = srv.get("/api/v1/anomalies?false_positive=true").await;
     assert_eq!(ids(&body), ["a-2"]);
 }
+
+#[tokio::test]
+async fn checks_and_events_are_filtered_and_a_wrong_filter_is_refused() {
+    let srv = spawn(true).await;
+    srv.seed_outage().await;
+    let since = chrono::Utc::now() - chrono::Duration::seconds(150);
+    let since = since.format("%Y-%m-%dT%H:%M:%SZ");
+    for (filter, total) in [
+        ("limit=1".to_string(), 10),
+        ("success=false".to_string(), 4),
+        ("success=true".to_string(), 6),
+        ("success=false&protocol=tcp".to_string(), 0),
+        (format!("since={since}"), 3),
+        (format!("until={since}&success=false"), 1),
+    ] {
+        let (status, body) = srv.get(&format!("/api/v1/checks?{filter}")).await;
+        assert_eq!((status, &body["total"]), (200, &json!(total)), "{filter}");
+    }
+    // A date that is not one was as if there were none, and a long text that is not ASCII
+    // stopped the handler halfway
+    let long = "ñ".repeat(20);
+    for wrong in [
+        "checks?since=yesterday",
+        "checks?until=2026-13-01T00:00:00Z",
+        "checks?limit=0",
+        "events?since=2026-12-24",
+        "events?until=1",
+        "events?offset=-1",
+        &format!("interfaces?present={long}"),
+        &format!("routes?present={long}"),
+    ] {
+        let (status, _) = srv.get(&format!("/api/v1/{wrong}")).await;
+        assert_eq!(status, 400, "{wrong}");
+    }
+}

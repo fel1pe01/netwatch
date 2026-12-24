@@ -333,6 +333,21 @@ mod burn_alerts {
         }
     }
 
+    #[test]
+    fn two_objectives_cannot_share_an_alert() {
+        let of = |protocols: [&str; 2]| -> SloConfig {
+            let objective = |protocol| format!("{{entity_id: web, target: 99, {protocol}}}");
+            let text = format!("objectives: [{}]", protocols.map(objective).join(", "));
+            yaml_serde::from_str(&text).unwrap()
+        };
+        of(["protocol: tcp", "protocol: http"]).validate().unwrap();
+        of(["protocol: tcp", ""]).validate().unwrap();
+        for repeated in [["protocol: tcp"; 2], [""; 2]] {
+            let error = of(repeated).validate().unwrap_err().to_string();
+            assert!(error.contains("objective web: there is another"), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn the_burn_rates_are_those_of_the_objective_or_of_the_section() {
         let dir = tempdir().unwrap();

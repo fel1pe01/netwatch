@@ -449,8 +449,9 @@ List check results with pagination. Requires authentication (Viewer role minimum
 - `entity_type` — Filter by entity type (device, interface, service)
 - `protocol` — Filter by protocol (icmp, tcp, dns, http, https, tls)
 - `success` (`true`|`false`) — Filter by result
-- `since` — Filter by observed_at (RFC3339)
-- `until` — Filter by observed_at (RFC3339)
+- `since`, `until` — Filter by observed_at (RFC 3339, with the `+` of the time zone encoded as `%2B`)
+
+A value that is not valid gives `400`; before 2026-12-24 a wrong date was ignored.
 
 `packet_loss_pct` and `jitter_ms` are only set by `icmp` synthetic checks (`null` otherwise).
 `phases` has what the `http`, `https`, `tcp`, `tls` and `dns` synthetic checks measured: DNS
@@ -513,8 +514,9 @@ List events with pagination. Requires authentication (Viewer role minimum).
 - `event_type` — Filter by event type
 - `entity_id` — Filter by entity ID
 - `entity_type` — Filter by entity type
-- `since` — Filter by event_ts (RFC3339)
-- `until` — Filter by event_ts (RFC3339)
+- `since`, `until` — Filter by event_ts (RFC 3339, with the `+` of the time zone encoded as `%2B`)
+
+A value that is not valid gives `400`; before 2026-12-24 a wrong date was ignored.
 
 ---
 

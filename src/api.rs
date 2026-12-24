@@ -471,26 +471,7 @@ pub async fn interfaces_handler(
         ));
     }
 
-    // Validate present filter
-    let present = match params.present.as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(v) => {
-            // Truncate value in error message to 32 chars to avoid log injection
-            let display_value = if v.len() > 32 {
-                format!("{}...", &v[..29])
-            } else {
-                v.to_string()
-            };
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("Invalid present filter value: {}", display_value),
-                }),
-            ));
-        }
-        None => None,
-    };
+    let present = present_filter(params.present.as_deref())?;
 
     // Get user role from request extensions (set by auth middleware)
     let role = request
@@ -565,26 +546,7 @@ pub async fn routes_handler(
         ));
     }
 
-    // Validate present filter
-    let present = match params.present.as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(v) => {
-            // Truncate value in error message to 32 chars to avoid log injection
-            let display_value = if v.len() > 32 {
-                format!("{}...", &v[..29])
-            } else {
-                v.to_string()
-            };
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("Invalid present filter value: {}", display_value),
-                }),
-            ));
-        }
-        None => None,
-    };
+    let present = present_filter(params.present.as_deref())?;
 
     // Get absence threshold from config (discovery interval * absence_multiplier)
     let absence_threshold =
@@ -976,7 +938,7 @@ pub async fn telegram_alertmanager_handler(
     Ok(Json(json!({"status": "sent", "text": text})))
 }
 
-/// Query parameters for checks and events pagination
+/// Query parameters of `/checks` and `/events`
 #[derive(Deserialize)]
 pub struct PaginationParams {
     limit: Option<i64>,
@@ -985,133 +947,72 @@ pub struct PaginationParams {
     entity_type: Option<String>,
     protocol: Option<String>,
     success: Option<bool>,
-    since: Option<String>,
-    until: Option<String>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
     event_type: Option<String>,
 }
 
-/// Checks handler with pagination - returns { items, total, limit, offset }
+/// GET /api/v1/checks - stored results, newest first (Viewer)
 pub async fn checks_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<PaginationParams>,
-) -> Result<Json<PaginatedResponse<CheckResult>>, (StatusCode, Json<ErrorResponse>)> {
-    // Validate limit and offset - return 400 for invalid values
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "limit must be between 1 and 500".to_string(),
-            }),
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "offset must be non-negative".to_string(),
-            }),
-        ));
-    }
-
-    let since = params.since.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let until = params.until.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-
+) -> Result<Json<PaginatedResponse<CheckResult>>, ApiError> {
+    let (limit, offset) = page(params.limit, params.offset)?;
     let filter = CheckResultsFilter {
         entity_id: params.entity_id,
         entity_type: params.entity_type,
         protocol: params.protocol,
         success: params.success,
-        since,
-        until,
+        since: params.since,
+        until: params.until,
         limit,
         offset,
     };
-
-    match get_check_results(&state.storage.pool, filter).await {
-        Ok(result) => Ok(Json(result)),
-        Err(e) => {
-            tracing::error!("Failed to get checks: {}", e);
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: "Internal server error".to_string(),
-                }),
-            ))
-        }
-    }
+    let found = get_check_results(&state.storage.pool, filter).await;
+    Ok(Json(
+        found.map_err(|e| storage_failure("Failed to get checks", e))?,
+    ))
 }
 
-/// Events handler with pagination - returns { items, total, limit, offset }
+/// GET /api/v1/events - stored events, newest first (Viewer)
 pub async fn events_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<PaginationParams>,
-) -> Result<Json<PaginatedResponse<EventV2>>, (StatusCode, Json<ErrorResponse>)> {
-    // Validate limit and offset - return 400 for invalid values
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "limit must be between 1 and 500".to_string(),
-            }),
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "offset must be non-negative".to_string(),
-            }),
-        ));
-    }
-
-    let since = params.since.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let until = params.until.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-
+) -> Result<Json<PaginatedResponse<EventV2>>, ApiError> {
+    let (limit, offset) = page(params.limit, params.offset)?;
     let filter = EventsFilter {
         entity_id: params.entity_id,
         entity_type: params.entity_type,
         event_type: params.event_type,
-        since,
-        until,
+        since: params.since,
+        until: params.until,
         limit,
         offset,
     };
-
-    match get_events(&state.storage.pool, filter).await {
-        Ok(result) => Ok(Json(result)),
-        Err(e) => {
-            tracing::error!("Failed to get events: {}", e);
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: "Internal server error".to_string(),
-                }),
-            ))
-        }
-    }
+    let found = get_events(&state.storage.pool, filter).await;
+    Ok(Json(
+        found.map_err(|e| storage_failure("Failed to get events", e))?,
+    ))
 }
 
 pub(crate) type ApiError = (StatusCode, Json<ErrorResponse>);
+
+/// `present` of interfaces and routes.
+fn present_filter(value: Option<&str>) -> Result<Option<bool>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(other) => {
+            let mut shown: String = other.chars().take(29).collect();
+            if shown.len() < other.len() {
+                shown.push_str("...");
+            }
+            let error = format!("Invalid present filter value: {shown}");
+            Err(api_error(StatusCode::BAD_REQUEST, &error))
+        }
+    }
+}
 
 /// `limit` (1-500, 50 without it) and `offset` of a listing.
 pub(crate) fn page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), ApiError> {

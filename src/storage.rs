@@ -817,7 +817,8 @@ pub async fn get_check_results(
     }
     if let Some(s) = filter.success {
         where_clauses.push("success = ?".to_string());
-        args.push(s.to_string());
+        // Bound as text, and the column has integers
+        args.push(i64::from(s).to_string());
     }
     if let Some(s) = filter.since {
         where_clauses.push("observed_at >= ?".to_string());
@@ -841,7 +842,7 @@ pub async fn get_check_results(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     // Get paginated results
     let limit = filter.limit.clamp(1, 500);
@@ -923,7 +924,7 @@ pub async fn get_events(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     // Get paginated results
     let limit = filter.limit.clamp(1, 500);
@@ -1033,7 +1034,7 @@ pub async fn get_devices(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     // Validate and clamp limit/offset
     let limit = filter.limit.clamp(1, 500);
@@ -1163,7 +1164,7 @@ pub async fn get_interfaces(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     let limit = filter.limit.clamp(1, 500);
     let offset = filter.offset.max(0);
@@ -1302,7 +1303,7 @@ pub async fn get_routes(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     let limit = filter.limit.clamp(1, 500);
     let offset = filter.offset.max(0);

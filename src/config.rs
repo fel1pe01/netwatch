@@ -950,9 +950,16 @@ impl SloConfig {
         }
         let section = self.thresholds();
         section.validate("slo")?;
+        let mut seen = HashSet::new();
         self.objectives.iter().try_for_each(|objective| {
             objective.validate()?;
             let name = format!("slo objective {}", objective.entity_id);
+            // They would share the alert, and each one would undo what the other says
+            if !seen.insert((&objective.entity_id, &objective.protocol)) {
+                return Err(crate::slo::SloError::Invalid(format!(
+                    "{name}: there is another one for the same protocol"
+                )));
+            }
             objective.thresholds(section).validate(&name)
         })
     }

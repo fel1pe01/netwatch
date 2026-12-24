@@ -747,7 +747,7 @@ slo:
 | `slow_burn_rate` | `6` | Burn rate of a warning; not above `fast_burn_rate` |
 | `objectives[].entity_id` | required | Entity whose `check_results` are evaluated |
 | `objectives[].entity_type` | `device` | Type used for the incident and for silence matching |
-| `objectives[].protocol` | all | Restrict to one protocol |
+| `objectives[].protocol` | all | Restrict to one protocol. Two objectives with the same entity and protocol are refused (since 2026-12-24): their alert is the same one |
 | `objectives[].target` | required | Availability target in percent |
 | `objectives[].fast_burn_rate`, `objectives[].slow_burn_rate` | those of the section | For this objective only (since 2026-12-24) |
 
