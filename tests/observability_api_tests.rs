@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 const VIEWER: &str = "tok-viewer";
 
@@ -58,12 +58,13 @@ async fn mock_prometheus(status: u16) -> String {
     serve(app).await
 }
 
-/// An address nothing listens on.
-async fn closed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}")
+/// An address nothing listens on. The socket is bound but not listening, and it is kept so that
+/// no other test can take the port.
+fn closed_port() -> (TcpSocket, String) {
+    let reserved = TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", reserved.local_addr().unwrap());
+    (reserved, url)
 }
 
 struct TestServer {
@@ -193,14 +194,16 @@ async fn reports_embeddable_grafana_and_unhealthy_prometheus() {
 
 #[tokio::test]
 async fn reports_down_when_unreachable() {
+    let (_grafana, grafana_url) = closed_port();
+    let (_prometheus, prometheus_url) = closed_port();
     let server = spawn(ObservabilityConfig {
         grafana: ServiceLinkConfig {
             url: String::new(),
-            internal_url: closed_port().await,
+            internal_url: grafana_url,
         },
         prometheus: ServiceLinkConfig {
             url: String::new(),
-            internal_url: closed_port().await,
+            internal_url: prometheus_url,
         },
     })
     .await;
