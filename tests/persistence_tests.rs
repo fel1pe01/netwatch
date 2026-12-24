@@ -6,9 +6,7 @@ use netwatch::storage::{
     CheckResultWriter, CheckResultsFilter, EventsFilter, Storage,
 };
 use sqlx::{sqlite::SqlitePoolOptions, Row};
-use std::time::Duration;
 use tempfile::tempdir;
-use tokio::time::sleep;
 
 /// Test that check_results and events_v2 survive process restart (writer actor shutdown + reconnect)
 #[tokio::test]
@@ -82,9 +80,6 @@ async fn test_check_results_and_events_survive_restart() {
     // Shutdown writer (simulates process shutdown)
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
     writer_handle.await.unwrap();
-
-    // Wait a bit to ensure all writes are flushed
-    sleep(Duration::from_millis(100)).await;
 
     // --- Second "process" (reconnect to same DB) ---
     let storage2 = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
@@ -348,7 +343,7 @@ async fn test_migrations_on_existing_database() {
 
     // Verify new writes still work after upgrade
     let (writer, tx) = CheckResultWriter::new(storage2.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     let new_cr = netwatch::storage::CheckResult {
         id: "new-cr-1".to_string(),
@@ -373,7 +368,7 @@ async fn test_migrations_on_existing_database() {
         .await
         .unwrap();
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     let checks = get_check_results(
         &storage2.pool,
@@ -402,7 +397,7 @@ async fn test_load_last_state_after_restart() {
     {
         let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
         let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-        let _writer_handle = tokio::spawn(async move { writer.run().await });
+        let writer_handle = tokio::spawn(async move { writer.run().await });
 
         // Write 3 failures then 1 success (should trigger down event at 3rd failure)
         for i in 0..4 {
@@ -435,7 +430,7 @@ async fn test_load_last_state_after_restart() {
                 .unwrap();
         }
         tx.send(CheckResultMessage::Shutdown).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        writer_handle.await.unwrap();
     }
 
     // Second process: load last state
@@ -499,7 +494,7 @@ async fn test_pruning_preserves_recent_data() {
 
     let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
     let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     let now = Utc::now();
     let old_time = now - chrono::Duration::days(10);
@@ -604,7 +599,7 @@ async fn test_pruning_preserves_recent_data() {
     }
 
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     // Prune with 1 day retention
     let (check_deleted, events_deleted) = prune_old_data(&storage.pool, 1, 1).await.unwrap();

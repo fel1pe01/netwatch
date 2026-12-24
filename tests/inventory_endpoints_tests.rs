@@ -58,6 +58,7 @@ async fn spawn_test_server(auth_enabled: bool) -> (String, tokio::task::JoinHand
     ));
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -617,6 +618,7 @@ async fn spawn_test_server_with_closed_db() -> (String, tokio::task::JoinHandle<
     ));
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -827,6 +829,7 @@ async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>)
     ));
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();

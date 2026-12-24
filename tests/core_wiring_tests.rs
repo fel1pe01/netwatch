@@ -754,7 +754,7 @@ async fn test_api_reads_checks_paginated() {
 
     // Insert some test data via writer
     let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     for i in 0..15 {
         let check_result = netwatch::storage::CheckResult {
@@ -781,7 +781,7 @@ async fn test_api_reads_checks_paginated() {
             .unwrap();
     }
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     // Test pagination - first page
     let resp = client
@@ -838,7 +838,7 @@ async fn test_api_reads_events_paginated() {
 
     // Insert some test events
     let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     for i in 0..15 {
         let event = netwatch::storage::EventV2 {
@@ -864,7 +864,7 @@ async fn test_api_reads_events_paginated() {
             .unwrap();
     }
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     // Test pagination
     let resp = client

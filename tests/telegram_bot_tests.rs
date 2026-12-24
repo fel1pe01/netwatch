@@ -111,11 +111,12 @@ fn create_test_bot_config(_base_url: &str) -> TelegramBotConfig {
     }
 }
 
-async fn create_test_storage() -> Arc<Storage> {
+/// The database is there as long as the directory.
+async fn create_test_storage() -> (Arc<Storage>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("test.sqlite");
     let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
-    Arc::new(storage)
+    (Arc::new(storage), dir)
 }
 
 async fn create_test_incident_store(storage: Arc<Storage>) -> Arc<IncidentStore> {
@@ -137,7 +138,7 @@ fn unique_metric_name(base: &str) -> String {
 #[tokio::test]
 async fn test_authorized_user_gets_response() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -204,7 +205,7 @@ fn parse_counter_value(text: &str, name: &str) -> Option<f64> {
 #[tokio::test]
 async fn test_different_chat_ignored() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -229,7 +230,7 @@ async fn test_different_chat_ignored() {
 #[tokio::test]
 async fn test_empty_allowlist_commands_disabled() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -255,7 +256,7 @@ async fn test_empty_allowlist_commands_disabled() {
 #[tokio::test]
 async fn test_invalid_user_id_entries_discarded_logged() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -308,7 +309,7 @@ async fn test_long_response_truncated_under_4096() {
 #[tokio::test]
 async fn test_per_user_rate_limit_enforced() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -337,7 +338,7 @@ async fn test_per_user_rate_limit_enforced() {
 #[tokio::test]
 async fn test_per_chat_rate_limit_shared_with_notifier_alerts_priority() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -365,7 +366,7 @@ async fn test_per_chat_rate_limit_shared_with_notifier_alerts_priority() {
 #[tokio::test]
 async fn test_network_error_backoff_no_panic() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -405,7 +406,7 @@ async fn test_409_webhook_detected_logged_once_long_backoff() {
 #[tokio::test]
 async fn test_graceful_shutdown_stops_polling_immediately() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -448,7 +449,7 @@ async fn test_graceful_shutdown_stops_polling_immediately() {
 #[tokio::test]
 async fn shutdown_interrupts_the_backoff_after_a_failed_poll() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let polls = Arc::new(AtomicUsize::new(0));
     let counter = polls.clone();
@@ -507,7 +508,7 @@ async fn shutdown_interrupts_the_backoff_after_a_failed_poll() {
 #[tokio::test]
 async fn test_sentinel_token_not_in_logs_or_chat_replies() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -563,7 +564,7 @@ async fn test_command_error_returns_generic_message() {
 #[tokio::test]
 async fn test_incident_engine_continues_during_polling_failure() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = Arc::new(IncidentStore::new(storage.pool.clone()));
     let app_metrics = Arc::new(AppMetrics::new());
 
@@ -625,7 +626,7 @@ async fn test_command_with_bot_suffix_rejected() {
 #[tokio::test]
 async fn test_argument_out_of_range_rejected() {
     let _guard = setup_tracing();
-    let storage = create_test_storage().await;
+    let (storage, _dir) = create_test_storage().await;
     let incident_store = create_test_incident_store(storage.clone()).await;
     let app_metrics = Arc::new(AppMetrics::new());
 

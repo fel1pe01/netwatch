@@ -40,6 +40,12 @@ async fn create_persist_task(
     (task_runner, writer_handle)
 }
 
+/// Waits until the writer has stored all that the job sent: it ends with the job.
+async fn stored<T>(job: T, writer: tokio::task::JoinHandle<()>) {
+    drop(job);
+    writer.await.unwrap();
+}
+
 #[tokio::test]
 async fn discovery_persist_two_executions_no_duplicate_interfaces() {
     let (storage, _tempdir) = create_test_storage().await;
@@ -58,20 +64,16 @@ async fn discovery_persist_two_executions_no_duplicate_interfaces() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // First execution
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
 
     // Second execution
     let handle2 = task_runner();
     handle2.await.unwrap().unwrap();
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Verify no duplicates - only one interface
     let interfaces = get_interfaces(
@@ -110,20 +112,16 @@ async fn discovery_persist_two_executions_no_duplicate_routes() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // First execution
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
 
     // Second execution
     let handle2 = task_runner();
     handle2.await.unwrap().unwrap();
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Verify no duplicates - only one route
     let routes = get_routes(
@@ -163,14 +161,13 @@ async fn discovery_persist_last_seen_updated_on_second_execution() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) =
+        create_persist_task(storage.clone(), discovery_source.clone()).await;
 
     // First execution
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Get first last_seen
     let interfaces1 = get_interfaces(
@@ -194,10 +191,10 @@ async fn discovery_persist_last_seen_updated_on_second_execution() {
     sleep(Duration::from_millis(10)).await;
 
     // Second execution
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
     let handle2 = task_runner();
     handle2.await.unwrap().unwrap();
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Get second last_seen
     let interfaces2 = get_interfaces(
@@ -243,8 +240,7 @@ async fn discovery_persist_stores_what_it_finds_and_says_what_failed() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // The scheduler counts it as a failed run
     let error = task_runner().await.unwrap().unwrap_err();
@@ -253,8 +249,7 @@ async fn discovery_persist_stores_what_it_finds_and_says_what_failed() {
         "{error:#}"
     );
 
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     let interfaces = get_interfaces(
         &storage.pool,
@@ -304,8 +299,7 @@ async fn discovery_persist_concurrent_executions_no_db_locked_no_duplicates() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // Run two executions concurrently
     let handle1 = task_runner();
@@ -323,8 +317,7 @@ async fn discovery_persist_concurrent_executions_no_db_locked_no_duplicates() {
         "Second concurrent execution failed"
     );
 
-    // Wait for writer to process
-    sleep(Duration::from_millis(100)).await;
+    stored(task_runner, writer_handle).await;
 
     // Verify no duplicates
     let interfaces = get_interfaces(
@@ -368,13 +361,11 @@ async fn discovery_persist_reads_proc_in_spawn_blocking() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
     let handle = task_runner();
     handle.await.unwrap().unwrap();
 
-    // Wait for writer to process
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // If we get here without deadlock, spawn_blocking worked
     let interfaces = get_interfaces(
@@ -409,13 +400,12 @@ async fn discovery_persist_absence_detection_interfaces() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // First execution - interface is seen
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Interface should be present=true
     let interfaces1 = get_interfaces(
@@ -442,10 +432,10 @@ async fn discovery_persist_absence_detection_interfaces() {
         should_fail_interfaces: false,
         should_fail_routes: false,
     });
-    let (task_runner2, _writer_handle2) = create_persist_task(storage.clone(), empty_source).await;
+    let (task_runner2, writer_handle2) = create_persist_task(storage.clone(), empty_source).await;
     let handle2 = task_runner2();
     handle2.await.unwrap().unwrap();
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner2, writer_handle2).await;
 
     // Interface should now be present=false (not seen in last 900 seconds, but we just ran)
     // Actually, we need to wait for the threshold to pass. The threshold is 900 seconds.
@@ -518,13 +508,12 @@ async fn discovery_persist_absence_detection_routes() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // First execution
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Route should be present=true
     let routes1 = get_routes(
@@ -590,13 +579,12 @@ async fn discovery_persist_invalid_present_filter() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // First execution
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Test invalid present value (not boolean) - should return 400
     // This tests the API endpoint, not the storage function
@@ -642,13 +630,12 @@ async fn discovery_persist_pruning_absent_inventory() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
-        create_persist_task(storage.clone(), discovery_source).await;
+    let (task_runner, writer_handle) = create_persist_task(storage.clone(), discovery_source).await;
 
     // First execution - insert interface and route
     let handle1 = task_runner();
     handle1.await.unwrap().unwrap();
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Verify both exist
     let interfaces_before = get_interfaces(
@@ -745,13 +732,13 @@ async fn discovery_persist_writer_actor_channel() {
         should_fail_routes: false,
     });
 
-    let (task_runner, _writer_handle) =
+    let (task_runner, writer_handle) =
         create_persist_task(storage.clone(), discovery_source.clone()).await;
 
     // Normal execution should work
     let handle = task_runner();
     handle.await.unwrap().unwrap();
-    sleep(Duration::from_millis(50)).await;
+    stored(task_runner, writer_handle).await;
 
     // Verify data was written
     let interfaces = get_interfaces(

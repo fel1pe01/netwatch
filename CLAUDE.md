@@ -193,9 +193,11 @@ externo.
   `127.0.0.1` hace falta `allow_loopback: true` o `allowed_cidrs`.
 - ICMP usa el binario `ping` del sistema (paquete `iputils-ping`), sin fallback a raw sockets.
 - El E2E falla si el puerto 8080 está ocupado (por ejemplo, por otro netwatch o por `web_demo.sh`).
-- Hay tests con `sleep` fijo que fallan a veces con la máquina cargada (por ejemplo
-  `discovery_persist_*` e `inventory_empty_db_*`). Repite el test aislado antes de dar por hecha una
-  regresión. `scripts/known-failures.txt` solo etiqueta los fallos; los tests siguen ejecutándose.
+- Los tests que miden tiempos (planificador, motor de incidentes) pueden fallar con la máquina muy
+  cargada: repite el test aislado antes de dar por hecha una regresión. En un test nuevo no esperes con
+  un `sleep` fijo: cierra el escritor y espera su `JoinHandle`, y conserva el `TempDir` de la base
+  mientras alguien la use (si se borra antes, la API responde 503 en cuanto abre otra conexión).
+  `scripts/known-failures.txt` solo etiqueta los fallos; los tests siguen ejecutándose.
 - Para ver Grafana embebido en la UI hace falta `GF_SECURITY_ALLOW_EMBEDDING=true`. Un contenedor
   creado antes de ese ajuste mantiene `X-Frame-Options: deny` hasta que se recrea.
 - El modo WAL de SQLite genera `netwatch.sqlite-wal` y `-shm`.

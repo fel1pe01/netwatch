@@ -54,6 +54,7 @@ async fn spawn_default_config_server() -> (String, tokio::task::JoinHandle<()>, 
     ));
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
