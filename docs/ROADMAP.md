@@ -115,7 +115,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Acceptance Criteria
 - [x] Event struct serialized to JSON matches schema v1
 - [x] Incident state machine enforces valid transitions (tested)
-- [x] Deduplication: same dedup_key within cooldown → no new incident
+- [x] Deduplication: same dedup_key within cooldown → no new incident. If the repeated alert is more serious, the severity of the incident goes up and that is told, since 2026-12-24 (`tests/notification_delivery_tests.rs::an_incident_that_gets_worse_is_told_again`)
+- [x] What the engine and an operator change at the same moment is not lost (`tests/incident_tests.rs::what_several_change_at_once_is_not_lost`, since 2026-12-24)
 - [x] Alert rules for each condition of the list, up to the incident they open and resolve (`tests/alert_rule_tests.rs`); the loss threshold and the topology change exist since 2026-12-23. Collector failure needs no rule: a job that keeps failing opens an incident until it works again (`tests/event_pipeline_tests.rs::a_job_that_stops_working_opens_an_incident_until_it_works_again`)
 - [x] Correlation: the outage of a gateway opens one incident and holds back those of what depends on it, also through others, via topology `DependsOn`/`GatewayOf` edges; what is still failing after it alerts then — `tests/event_pipeline_tests.rs::an_outage_opens_one_incident_and_what_outlives_it_opens_its_own`, `a_gateway_that_fails_while_the_rest_works_is_not_to_blame`
 - [x] Telegram: message sent on open/ack/resolve; retry on 429/5xx; no blocking on failure — against a mock Bot API in `tests/notification_delivery_tests.rs`: `a_429_is_retried_after_the_requested_delay`, `server_errors_are_retried_and_bad_requests_are_not`, `a_slow_telegram_does_not_block_the_incident_engine` (opened incidents), `api_transitions_are_notified` (acknowledge/resolve/close). Not verified against the real Telegram API

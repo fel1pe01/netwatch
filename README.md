@@ -148,7 +148,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 |---|----------|--------|
 | 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, y alertas de burn rate con umbrales por objetivo; test de un día simulado) |
 | 2 | Mapa de topología | Implementado (incremental, pasarelas, dependencias de servicios, vecinos ARP/NDP/LLDP, dispositivos SNMP, comparación de versiones, exports Mermaid/DOT/JSON) |
-| 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
+| 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar; la gravedad sube si el problema empeora) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Implementado (sondeo, traps e informs v1/v2c/v3) |
 | 6 | Análisis de tráfico | Implementado (ranking de interfaces por SNMP; consumo por host y servicio y detección de escaneos con NetFlow/IPFIX; capturas PCAP bajo demanda; sin sFlow) |

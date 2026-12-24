@@ -7,8 +7,10 @@ use netwatch::anomaly::{
 };
 use netwatch::config::{AnomalyConfig, Config};
 use netwatch::events::{Event, EventBus, EventType, Severity};
-use netwatch::incidents::{IncidentEngine, IncidentState, IncidentStore};
-use netwatch::silences::EntityLabels;
+use netwatch::incidents::{
+    notification_for, IncidentEngine, IncidentSeverity, IncidentState, IncidentStore,
+};
+use netwatch::silences::{EntityLabels, NewSilence, SilenceStore};
 use netwatch::storage::Storage;
 use std::sync::Arc;
 
@@ -346,6 +348,89 @@ async fn an_anomaly_is_announced_once_and_its_incident_ends_with_it() {
     assert_eq!(list(&lab.storage.pool, &active, 10, 0).await.unwrap().1, 0);
 }
 
+#[tokio::test]
+async fn an_anomaly_that_becomes_critical_makes_its_incident_critical() {
+    let mut lab = Lab::new().await;
+    lab.checks(&around(50.0, 5.0, 60)).await;
+    let found = [EventType::AnomalyDetected];
+    assert_eq!(lab.after(1, &[70.0]).await, found);
+    assert!(lab.after(1, &[75.0]).await.is_empty(), "still a warning");
+    assert_eq!(lab.after(1, &[400.0]).await, found);
+    assert!(lab.after(1, &[500.0]).await.is_empty());
+    let all = lab.engine.store.list_all(10, 0).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].severity, IncidentSeverity::Critical);
+    let description = all[0].description.as_deref().unwrap();
+    assert!(description.contains("400.0 ms"), "{description}");
+    let evidence = all[0].evidence.last().unwrap();
+    assert_eq!(evidence["anomaly"]["current_value"], 400.0);
+    let told = notification_for(&all[0]);
+    assert_eq!(told.protocol.as_deref(), Some("http"));
+}
+
+#[tokio::test]
+async fn that_it_became_critical_is_told_until_it_is_known() {
+    let found = [EventType::AnomalyDetected];
+    let mut lab = Lab::new().await;
+    lab.checks(&around(50.0, 5.0, 60)).await;
+    // Neither of the two arrives, and only the last one is worth it
+    lab.loses = Some(EventType::AnomalyDetected);
+    assert_eq!(lab.after(1, &[70.0]).await, found);
+    assert_eq!(lab.after(1, &[400.0]).await, found);
+    lab.loses = None;
+    assert_eq!(lab.after(1, &[400.0]).await, found);
+    assert!(lab.after(1, &[400.0]).await.is_empty());
+    let all = lab.engine.store.list_all(10, 0).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].severity, IncidentSeverity::Critical);
+
+    // What somebody closed when it was only a warning is told once more
+    let mut lab = Lab::new().await;
+    lab.checks(&around(50.0, 5.0, 60)).await;
+    assert_eq!(lab.after(1, &[70.0]).await, found);
+    let store = lab.engine.store.clone();
+    let id = store.list_all(1, 0).await.unwrap()[0].id.clone();
+    let closed = store.modify(&id, |i| i.resolve("ana".to_string(), None));
+    closed.await.unwrap().unwrap();
+    assert!(lab.after(1, &[70.0]).await.is_empty());
+    assert_eq!(lab.after(1, &[400.0]).await, found);
+    assert!(lab.after(1, &[400.0]).await.is_empty());
+    assert_eq!(lab.incidents(IncidentState::Open).await, 1);
+    assert_eq!(lab.incidents(IncidentState::Resolved).await, 1);
+}
+
+#[tokio::test]
+async fn during_a_silence_the_critical_one_is_the_one_that_waits() {
+    let mut lab = Lab::new().await;
+    let silences = SilenceStore::new(lab.storage.pool.clone());
+    let silence = NewSilence {
+        entity_id: Some("web".to_string()),
+        entity_type: None,
+        subnet: None,
+        tag: None,
+        reason: "moving it".to_string(),
+        created_by: "ana".to_string(),
+        starts_at: None,
+        expires_at: Utc::now() + Duration::hours(1),
+        recurrence: None,
+    };
+    let silence = silences.create(silence).await.unwrap();
+    lab.checks(&around(50.0, 5.0, 60)).await;
+    // The first event is lost: it must not come after the second one
+    lab.loses = Some(EventType::AnomalyDetected);
+    lab.after(1, &[70.0]).await;
+    lab.loses = None;
+    let found = [EventType::AnomalyDetected];
+    assert_eq!(lab.after(1, &[400.0]).await, found);
+    assert!(lab.after(1, &[400.0]).await.is_empty());
+    assert!(lab.engine.store.list_all(1, 0).await.unwrap().is_empty());
+    silences.cancel(&silence.id, "ana").await.unwrap();
+    lab.engine.process_deferred().await.unwrap();
+    let all = lab.engine.store.list_all(10, 0).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].severity, IncidentSeverity::Critical);
+}
+
 /// The job runs every five minutes, with a check each minute.
 async fn for_minutes(lab: &mut Lab, minutes: usize, values: Vec<f64>) -> Vec<EventType> {
     let mut events = Vec::new();
@@ -443,13 +528,11 @@ async fn an_event_that_did_not_arrive_is_sent_again() {
 
     // An incident that somebody closed is not opened again
     let id = lab.engine.store.list_all(1, 0).await.unwrap()[0].id.clone();
-    let mut incident = lab.engine.store.find_by_id(&id).await.unwrap().unwrap();
     for state in [IncidentState::Resolved, IncidentState::Closed] {
-        incident
-            .transition(state, Some("ana".into()), None)
-            .unwrap();
+        let store = &lab.engine.store;
+        let changed = store.modify(&id, |i| i.transition(state, Some("ana".into()), None));
+        changed.await.unwrap().unwrap();
     }
-    lab.engine.store.update(&incident).await.unwrap();
     assert!(lab.after(1, &[300.0]).await.is_empty());
     assert_eq!(lab.incidents(IncidentState::Open).await, 0);
 }

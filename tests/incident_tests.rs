@@ -122,14 +122,69 @@ async fn test_incident_persistence() -> Result<()> {
     assert_eq!(found.dedup_key, "test-dedup-1");
 
     // Update incident
-    let mut updated = found.clone();
-    updated.acknowledge("operator1".to_string(), None)?;
-    store.update(&updated).await?;
+    store
+        .modify(&incident.id, |i| {
+            i.acknowledge("operator1".to_string(), None)
+        })
+        .await?;
 
     let found = store.find_by_id(&incident.id).await?.unwrap();
     assert_eq!(found.state, IncidentState::Acknowledged);
     assert_eq!(found.acknowledged_by, Some("operator1".to_string()));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_several_change_at_once_is_not_lost() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let storage = setup_test_storage(&dir).await;
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let incident = Incident::new(
+        "at-once".to_string(),
+        "test-device".to_string(),
+        "device".to_string(),
+        IncidentSeverity::Critical,
+        "Critical Incident".to_string(),
+        None,
+        vec![],
+        Default::default(),
+        None,
+    );
+    store.create(&incident).await?;
+
+    // The engine adds evidence while an operator acknowledges it
+    let mut changes = Vec::new();
+    for n in 0..20 {
+        let (store, id) = (store.clone(), incident.id.clone());
+        changes.push(tokio::spawn(async move {
+            let change = store.modify(&id, |i| {
+                i.evidence.push(serde_json::json!(n));
+                match n {
+                    7 => i.acknowledge("ana".to_string(), None),
+                    _ => Ok(()),
+                }
+            });
+            change.await.map(|changed| changed.is_some())
+        }));
+    }
+    for change in changes {
+        assert!(change.await.unwrap()?);
+    }
+    let found = store.find_by_id(&incident.id).await?.unwrap();
+    assert_eq!(found.evidence.len(), 20);
+    assert_eq!(found.state, IncidentState::Acknowledged);
+    assert_eq!(found.acknowledged_by.as_deref(), Some("ana"));
+
+    // What is refused changes nothing, and what does not exist is not created
+    let refused = store.modify(&incident.id, |i| {
+        i.title = "another".to_string();
+        i.acknowledge("eva".to_string(), None)
+    });
+    assert!(refused.await.is_err());
+    let found = store.find_by_id(&incident.id).await?.unwrap();
+    assert_eq!(found.title, "Critical Incident");
+    assert!(store.modify("none", |_| Ok(())).await?.is_none());
     Ok(())
 }
 
@@ -240,9 +295,11 @@ async fn test_incident_silence() -> Result<()> {
 
     // Silence the incident
     let incidents = engine.store.list_open().await?;
-    let mut incident = incidents[0].clone();
-    incident.set_silence(600); // 10 minutes
-    engine.store.update(&incident).await?;
+    let silenced = engine.store.modify(&incidents[0].id, |i| {
+        i.set_silence(600); // 10 minutes
+        Ok(())
+    });
+    silenced.await?;
 
     // Emit another failure event for same device
     let event2 = create_test_event("device-1", EventType::CheckFailed);
@@ -345,7 +402,7 @@ async fn test_incident_transition_history() -> Result<()> {
     let storage = setup_test_storage(&dir).await;
     let store = IncidentStore::new(storage.pool.clone());
 
-    let mut incident = Incident::new(
+    let incident = Incident::new(
         "test-dedup-history".to_string(),
         "test-device".to_string(),
         "device".to_string(),
@@ -359,14 +416,19 @@ async fn test_incident_transition_history() -> Result<()> {
     store.create(&incident).await?;
 
     // Perform multiple transitions
-    incident.acknowledge("operator1".to_string(), Some("Ack".to_string()))?;
-    store.update(&incident).await?;
-
-    incident.resolve("operator2".to_string(), Some("Resolved".to_string()))?;
-    store.update(&incident).await?;
-
-    incident.close("operator3".to_string(), Some("Closed".to_string()))?;
-    store.update(&incident).await?;
+    let id = &incident.id;
+    let acknowledged = store.modify(id, |i| {
+        i.acknowledge("operator1".to_string(), Some("Ack".to_string()))
+    });
+    acknowledged.await?;
+    let resolved = store.modify(id, |i| {
+        i.resolve("operator2".to_string(), Some("Resolved".to_string()))
+    });
+    resolved.await?;
+    let closed = store.modify(id, |i| {
+        i.close("operator3".to_string(), Some("Closed".to_string()))
+    });
+    closed.await?;
 
     let found = store.find_by_id(&incident.id).await?.unwrap();
     assert_eq!(found.transitions.len(), 3);

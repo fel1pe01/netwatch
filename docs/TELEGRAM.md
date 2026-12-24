@@ -95,6 +95,7 @@ Desde `src/incidents.rs` (`IncidentEngine::process_event` + `notification_manage
 | Evento | Método `NotificationManager` | Cuándo se dispara |
 |--------|------------------------------|-------------------|
 | Incidente **abierto** (nuevo) | `notify_incident_opened` | `EventType::CheckFailed`, `ThresholdBreached`, `AnomalyDetected` crean incidente nuevo |
+| Incidente que **empeora** | `notify_incident_worse` | La gravedad de un incidente activo sube (por ejemplo, un SLO que pasa de `slow_burn` a `fast_burn`), aunque esté en su cooldown. Con un silencio, o con una caída que lo explique, espera a que terminen |
 | Incidente **resuelto** (auto) | `notify_incident_resolved` | `EventType::CheckCompleted`, `ThresholdRecovered` resuelven incidente abierto/acknowledged |
 | Incidente **reconocido**, **resuelto** o **cerrado** a mano | `notify_incident_acknowledged` / `_resolved` / `_closed` | `POST /api/v1/incidents/:id/acknowledge\|resolve\|close` (`src/api.rs`), con el actor del token y el motivo |
 
@@ -126,9 +127,13 @@ Todos los mensajes usan `parse_mode: "HTML"` (configurable en `telegram.parse_mo
 - `title`: Generado en `IncidentEngine` según `EventType`
 - `severity`: `info` / `warning` / `critical` (desde `IncidentSeverity`)
 - `entity_id` + `entity_type`: Entidad afectada
-- `protocol`: Extraído de `evidence[0].protocol` o `"unknown"`
-- `timestamp`: `incident.created_at`
+- `protocol`: el del check o la anomalía que lo abrió; si no lo hay, el mensaje no tiene esa línea
+- `timestamp`: cuándo pasó lo que cuenta el mensaje (`incident.updated_at`); hasta el 2026-12-24
+  todos llevaban la hora de apertura
 - `description`: `incident.description` o `"N/A"`
+
+Si empeora (`format_incident_worse`), el mensaje es el mismo con el título
+`⬆️ INCIDENT GOT WORSE` y la gravedad y la descripción nuevas.
 
 ---
 

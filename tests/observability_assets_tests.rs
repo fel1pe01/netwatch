@@ -185,9 +185,9 @@ async fn state_gauges_reflect_database() {
     assert_eq!(g("netwatch_slo_objectives", "status", "no_data"), Some(0.0));
 
     // Resolving an incident moves it out of the open gauges on the next refresh
-    let mut c = store.find_by_dedup_key("a").await.unwrap().unwrap();
-    c.resolve("ops".into(), None).unwrap();
-    store.update(&c).await.unwrap();
+    let c = store.find_by_dedup_key("a").await.unwrap().unwrap();
+    let resolved = store.modify(&c.id, |i| i.resolve("ops".into(), None));
+    resolved.await.unwrap().unwrap();
     state_metrics::refresh(pool).await.unwrap();
     assert_eq!(
         g("netwatch_incidents_open", "severity", "critical"),

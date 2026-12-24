@@ -17,7 +17,7 @@ use crate::events::{
     AnomalyEvidence, EntityType, Event, EventBus, EventEvidence, EventType, Severity,
 };
 use crate::silences::EntityLabels;
-use crate::storage::{alert_announced, alerts_announced, Storage};
+use crate::storage::{alerts_announced, Storage};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -651,7 +651,7 @@ impl AnomalyDetector {
         now: DateTime<Utc>,
     ) -> Result<Vec<Found>> {
         let ago = |moment: &str| Ok::<_, anyhow::Error>(now - moment.parse::<DateTime<Utc>>()?);
-        let mut new = Vec::new();
+        let (mut new, mut worse) = (Vec::new(), None);
         let over = match looked {
             Look::Found(found) => match found.iter().find(|found| found.follows(known)) {
                 None => {
@@ -662,7 +662,7 @@ impl AnomalyDetector {
                     Some("it has been so long like this that it is the usual now")
                 }
                 Some(found) => {
-                    self.go_on(known, found, now).await?;
+                    worse = self.go_on(known, found, now).await?;
                     None
                 }
             },
@@ -681,7 +681,10 @@ impl AnomalyDetector {
         };
         match over {
             Some(why) => self.end(bus, known, why, now).await?,
-            None => self.make_sure_it_arrives(bus, known).await?,
+            None => {
+                let current = worse.as_ref().unwrap_or(known);
+                self.make_sure_it_arrives(bus, current).await?;
+            }
         }
         Ok(new)
     }
@@ -708,22 +711,27 @@ impl AnomalyDetector {
     }
 
     /// The process could stop just after storing it, or the engine could fail: until there is
-    /// an incident, or it waits for the end of a silence or of an outage, it is sent again. An
-    /// incident that somebody closed later counts, but not those of the previous anomalies.
+    /// an incident as serious as it is, or it waits for the end of a silence or of an outage, it
+    /// is sent again. An incident that somebody closed later counts, but not those of the
+    /// previous anomalies.
     async fn make_sure_it_arrives(&self, bus: &EventBus, anomaly: &Anomaly) -> Result<()> {
         if anomaly.delivered {
             return Ok(());
         }
-        let key = anomaly.dedup_key();
         let pool = &self.storage.pool;
-        let arrived = alert_announced(pool, &key).await?
-            || sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM incidents WHERE dedup_key = ? AND created_at >= ?)",
-            )
-            .bind(key)
-            .bind(&anomaly.started_at)
-            .fetch_one(pool)
-            .await?;
+        let arrived: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM incidents \
+                            WHERE dedup_key = ?1 AND (?3 <> 'critical' OR severity = ?3) \
+                              AND (state IN ('open', 'acknowledged') OR created_at >= ?2)) \
+                 OR EXISTS (SELECT 1 FROM deferred_alerts \
+                            WHERE dedup_key = ?1 AND (?3 <> 'critical' \
+                              OR json_extract(event_json, '$.severity') = ?3))",
+        )
+        .bind(anomaly.dedup_key())
+        .bind(&anomaly.started_at)
+        .bind(&anomaly.severity)
+        .fetch_one(pool)
+        .await?;
         if !arrived {
             return Ok(bus.emit(detected(anomaly)?).await?);
         }
@@ -777,24 +785,7 @@ impl AnomalyDetector {
         let entity_type = format!("{entity_type:?}").to_lowercase();
         let kind = found.kind.as_str();
         let severity = name_of(&found.severity)?;
-        let evidence = AnomalyEvidence {
-            entity_id: entity.to_string(),
-            entity_type: entity_type.clone(),
-            metric: "latency_ms".to_string(),
-            protocol: protocol.to_string(),
-            anomaly_type: kind.to_string(),
-            severity: severity.clone(),
-            current_value: found.value,
-            baseline_mean: found.baseline.mean,
-            baseline_stddev: found.baseline.stddev,
-            z_score: found.score,
-            sample_count: found.baseline.samples,
-            window_start: found.baseline.from.to_rfc3339(),
-            window_end: found.baseline.to.to_rfc3339(),
-            rule_id: kind.to_string(),
-            confidence: found.confidence,
-            description: found.description.clone(),
-        };
+        let evidence = evidence_of(entity, &entity_type, protocol, &found)?;
         let stored: Anomaly = sqlx::query_as(
             "INSERT INTO anomalies (id, entity_id, entity_type, protocol, kind, severity, value, \
                baseline_mean, baseline_stddev, score, change, spread_change, description, \
@@ -815,15 +806,22 @@ impl AnomalyDetector {
         .bind(found.change)
         .bind(found.spread_change)
         .bind(found.description)
-        .bind(serde_json::to_string(&evidence)?)
+        .bind(evidence)
         .bind(now.to_rfc3339())
         .fetch_one(pool)
         .await?;
         Ok(bus.emit(detected(&stored)?).await?)
     }
 
-    /// Its worst moment is what is kept, and what the feedback is about.
-    async fn go_on(&self, known: &Anomaly, found: &Found, now: DateTime<Utc>) -> Result<()> {
+    /// Its worst moment is what is kept, and what the feedback is about: returns it if it is
+    /// this one. When it becomes critical its event has not arrived yet: the incident has to
+    /// know.
+    async fn go_on(
+        &self,
+        known: &Anomaly,
+        found: &Found,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Anomaly>> {
         let pool = &self.storage.pool;
         sqlx::query("UPDATE anomalies SET last_seen_at = ?, usual_since = NULL WHERE id = ?")
             .bind(now.to_rfc3339())
@@ -831,12 +829,15 @@ impl AnomalyDetector {
             .execute(pool)
             .await?;
         if found.score.abs() <= known.score.abs() {
-            return Ok(());
+            return Ok(None);
         }
+        let evidence = evidence_of(&known.entity_id, &known.entity_type, &known.protocol, found)?;
         // Not if somebody has just said something about what it was
-        sqlx::query(
-            "UPDATE anomalies SET severity = ?, value = ?, score = ?, change = ?, \
-               spread_change = ?, description = ? WHERE id = ? AND false_positive IS NOT 1",
+        Ok(sqlx::query_as(
+            "UPDATE anomalies SET delivered = (delivered AND severity = ?1), severity = ?1, \
+               value = ?2, score = ?3, change = ?4, spread_change = ?5, description = ?6, \
+               evidence = ?7 \
+             WHERE id = ?8 AND false_positive IS NOT 1 RETURNING *",
         )
         .bind(name_of(&found.severity)?)
         .bind(found.value)
@@ -844,10 +845,10 @@ impl AnomalyDetector {
         .bind(found.change)
         .bind(found.spread_change)
         .bind(&found.description)
+        .bind(evidence)
         .bind(&known.id)
-        .execute(pool)
-        .await?;
-        Ok(())
+        .fetch_optional(pool)
+        .await?)
     }
 
     async fn looks_usual(&self, known: &Anomaly, now: DateTime<Utc>) -> Result<()> {
@@ -884,6 +885,29 @@ pub async fn pending(pool: &SqlitePool) -> Result<bool> {
             .fetch_one(pool)
             .await?;
     Ok(lasts || !alerts_announced(pool, PREFIX).await?.is_empty())
+}
+
+/// JSON of what its event says.
+fn evidence_of(entity: &str, entity_type: &str, protocol: &str, found: &Found) -> Result<String> {
+    let kind = found.kind.as_str();
+    Ok(serde_json::to_string(&AnomalyEvidence {
+        entity_id: entity.to_string(),
+        entity_type: entity_type.to_string(),
+        metric: "latency_ms".to_string(),
+        protocol: protocol.to_string(),
+        anomaly_type: kind.to_string(),
+        severity: name_of(&found.severity)?,
+        current_value: found.value,
+        baseline_mean: found.baseline.mean,
+        baseline_stddev: found.baseline.stddev,
+        z_score: found.score,
+        sample_count: found.baseline.samples,
+        window_start: found.baseline.from.to_rfc3339(),
+        window_end: found.baseline.to.to_rfc3339(),
+        rule_id: kind.to_string(),
+        confidence: found.confidence,
+        description: found.description.clone(),
+    })?)
 }
 
 fn detected(anomaly: &Anomaly) -> Result<Event> {

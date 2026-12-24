@@ -8,7 +8,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::events::{CheckEvidence, Event, EventType};
+use crate::events::{CheckEvidence, Event, EventType, Severity};
 use crate::notifications::{IncidentNotification, NotificationManager};
 use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
@@ -87,7 +87,7 @@ impl std::fmt::Display for IncidentState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum IncidentSeverity {
     Info,
@@ -253,6 +253,13 @@ impl Incident {
         self.transitions.push(transition);
 
         Ok(())
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            IncidentState::Open | IncidentState::Acknowledged
+        )
     }
 
     pub fn is_in_cooldown(&self) -> bool {
@@ -444,17 +451,46 @@ impl IncidentStore {
     }
 
     pub async fn find_by_id(&self, id: &str) -> Result<Option<Incident>, IncidentError> {
+        Self::read(&self.pool, id).await
+    }
+
+    async fn read(
+        db: impl sqlx::SqliteExecutor<'_>,
+        id: &str,
+    ) -> Result<Option<Incident>, IncidentError> {
         let row = sqlx::query_as::<_, IncidentRow>("SELECT * FROM incidents WHERE id = ?")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(db)
             .await?;
 
         row.map(|r| r.to_incident()).transpose()
     }
 
-    /// Writes everything but the decision about its root cause: see
+    /// Changes an incident as it is now, and returns it with what `change` says; `None` if
+    /// there is no such one. The engine and the operators change the same incidents: between
+    /// reading one and writing it nobody else can, or what they did would be lost. If `change`
+    /// fails, nothing is written.
+    pub async fn modify<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Incident) -> Result<T, IncidentError>,
+    ) -> Result<Option<(Incident, T)>, IncidentError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(mut incident) = Self::read(&mut *tx, id).await? else {
+            return Ok(None);
+        };
+        let told = change(&mut incident)?;
+        Self::write(&mut *tx, &incident).await?;
+        tx.commit().await?;
+        Ok(Some((incident, told)))
+    }
+
+    /// Everything but the decision about its root cause: see
     /// [`IncidentStore::decide_root_cause`].
-    pub async fn update(&self, incident: &Incident) -> Result<(), IncidentError> {
+    async fn write(
+        db: impl sqlx::SqliteExecutor<'_>,
+        incident: &Incident,
+    ) -> Result<(), IncidentError> {
         use sqlx::query;
 
         let evidence_json = serde_json::to_string(&incident.evidence)?;
@@ -490,7 +526,7 @@ impl IncidentStore {
         .bind(incident.cooldown_until.map(|dt| dt.to_rfc3339()))
         .bind(incident.silence_until.map(|dt| dt.to_rfc3339()))
         .bind(&incident.id)
-        .execute(&self.pool)
+        .execute(db)
         .await?;
 
         Ok(())
@@ -874,14 +910,11 @@ pub fn firing_dedup_key(event: &Event) -> String {
 
 /// Notification payload of an incident (engine transitions and API actions).
 pub fn notification_for(incident: &Incident) -> IncidentNotification {
-    // Extract protocol from evidence if available
-    let protocol = incident
-        .evidence
-        .first()
-        .and_then(|e| e.get("protocol"))
-        .and_then(|p| p.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let protocol = incident.evidence.first().and_then(|evidence| {
+        let of = |kind: &str| evidence.get(kind)?.get("protocol")?.as_str();
+        of("check_result").or_else(|| of("anomaly"))
+    });
+    let last = |to: IncidentState| incident.transitions.iter().rfind(|t| t.to == to);
 
     IncidentNotification {
         id: incident.id.clone(),
@@ -889,31 +922,15 @@ pub fn notification_for(incident: &Incident) -> IncidentNotification {
         severity: incident.severity.to_string().to_string(),
         entity_id: incident.entity_id.clone(),
         entity_type: incident.entity_type.clone(),
-        protocol,
+        protocol: protocol.map(str::to_string),
         description: incident.description.clone(),
-        timestamp: incident.created_at,
+        timestamp: incident.updated_at,
         acknowledged_by: incident.acknowledged_by.clone(),
-        acknowledged_reason: incident
-            .transitions
-            .iter()
-            .find(|t| t.to == IncidentState::Acknowledged)
-            .and_then(|t| t.reason.clone()),
+        acknowledged_reason: last(IncidentState::Acknowledged).and_then(|t| t.reason.clone()),
         resolved_by: incident.resolved_by.clone(),
-        resolved_reason: incident
-            .transitions
-            .iter()
-            .find(|t| t.to == IncidentState::Resolved)
-            .and_then(|t| t.reason.clone()),
-        closed_by: incident
-            .transitions
-            .iter()
-            .find(|t| t.to == IncidentState::Closed)
-            .and_then(|t| t.actor.clone()),
-        closed_reason: incident
-            .transitions
-            .iter()
-            .find(|t| t.to == IncidentState::Closed)
-            .and_then(|t| t.reason.clone()),
+        resolved_reason: last(IncidentState::Resolved).and_then(|t| t.reason.clone()),
+        closed_by: last(IncidentState::Closed).and_then(|t| t.actor.clone()),
+        closed_reason: last(IncidentState::Closed).and_then(|t| t.reason.clone()),
     }
 }
 
@@ -1257,7 +1274,13 @@ impl IncidentEngine {
 
     /// Opens the incident of an alert, or adds it to the one that is active.
     async fn open_incident(&mut self, event: Event, situation: &Situation) -> Result<()> {
-        use crate::events::Severity;
+        let severity = match event.severity {
+            Severity::Info => IncidentSeverity::Info,
+            Severity::Warning => IncidentSeverity::Warning,
+            Severity::Critical => IncidentSeverity::Critical,
+        };
+        let dependents = situation.dependencies.downstream(&event.entity_id);
+        let (title, description) = title_and_description(&event, &dependents);
 
         // Only an open or acknowledged incident absorbs the event. Once it is resolved
         // or closed, a new failure opens a new incident: appending it to the resolved
@@ -1266,70 +1289,37 @@ impl IncidentEngine {
             .store
             .find_by_dedup_key(&event.dedup_key)
             .await?
-            .filter(|i| matches!(i.state, IncidentState::Open | IncidentState::Acknowledged));
-        if let Some(mut existing) = active {
-            if !existing.is_in_cooldown() && !existing.is_silenced() {
-                existing
-                    .evidence
-                    .push(serde_json::to_value(&event.evidence)?);
-                existing.updated_at = Utc::now();
-                existing.set_cooldown(self.cooldown_seconds);
-                self.store.update(&existing).await?;
+            .filter(Incident::is_active);
+        if let Some(existing) = active {
+            let evidence = serde_json::to_value(&event.evidence)?;
+            let absorbed = self.store.modify(&existing.id, |incident| {
+                // Unless somebody has just closed it
+                if !incident.is_active() {
+                    return Ok(None);
+                }
+                let (worse, quiet) = (severity > incident.severity, incident.is_silenced());
+                if worse {
+                    incident.severity = severity;
+                    incident.title = title.clone();
+                    incident.description = Some(description.clone());
+                }
+                if worse || !quiet && !incident.is_in_cooldown() {
+                    incident.evidence.push(evidence);
+                    incident.updated_at = Utc::now();
+                    incident.set_cooldown(self.cooldown_seconds);
+                }
+                Ok(Some(worse && !quiet))
+            });
+            if let Some((incident, Some(tell))) = absorbed.await? {
+                // First of all: nothing would tell it later
+                if let (true, Some(nm)) = (tell, &self.notification_manager) {
+                    nm.notify_incident_worse(&notification_for(&incident))
+                        .await?;
+                }
+                return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
             }
-            return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
         }
 
-        // Determine severity from event
-        let severity = match event.severity {
-            Severity::Info => IncidentSeverity::Info,
-            Severity::Warning => IncidentSeverity::Warning,
-            Severity::Critical => IncidentSeverity::Critical,
-        };
-
-        // Create new incident
-        let title = match event.event_type {
-            EventType::CheckFailed => format!("Check failed: {}", event.entity_id),
-            EventType::ThresholdBreached => {
-                if let Some(th) = &event.evidence.threshold {
-                    format!(
-                        "Threshold breached: {} {} {}",
-                        th.metric, th.operator, th.threshold
-                    )
-                } else {
-                    format!("Threshold breached: {}", event.entity_id)
-                }
-            }
-            EventType::AnomalyDetected => {
-                if let Some(anomaly) = &event.evidence.anomaly {
-                    format!(
-                        "Anomaly detected: {} {} on {} ({})",
-                        anomaly.anomaly_type, anomaly.metric, anomaly.entity_id, anomaly.protocol
-                    )
-                } else {
-                    format!("Anomaly detected: {}", event.entity_id)
-                }
-            }
-            EventType::CollectorError => format!("Job failing: {}", event.entity_id),
-            EventType::InventoryDrift => {
-                let subject = event.metadata.get("subject").and_then(|s| s.as_str());
-                format!("Inventory drift: {}", subject.unwrap_or(&event.entity_id))
-            }
-            _ => format!("Event: {}", event.entity_id),
-        };
-
-        // Notifications show the description: what was measured or what failed
-        let dependents = situation.dependencies.downstream(&event.entity_id);
-        let message = event.metadata.get("message").and_then(|m| m.as_str());
-        let description = match (
-            &event.evidence.anomaly,
-            &event.evidence.check_result,
-            message,
-        ) {
-            (Some(anomaly), ..) if !anomaly.description.is_empty() => anomaly.description.clone(),
-            (_, Some(check), _) => describe_failure(check, &dependents),
-            (.., Some(message)) => message.to_string(),
-            _ => format!("{:?}", event.event_type),
-        };
         let labels = event.metadata.get("labels").cloned();
         let labels = labels
             .and_then(|labels| serde_json::from_value(labels).ok())
@@ -1349,7 +1339,6 @@ impl IncidentEngine {
         incident.set_cooldown(self.cooldown_seconds);
 
         self.store.create(&incident).await?;
-        self.silences.discard_deferred(&event.dedup_key).await?;
 
         // Send Telegram notification for incident opened
         if let Some(ref nm) = self.notification_manager {
@@ -1361,6 +1350,8 @@ impl IncidentEngine {
                 );
             }
         }
+
+        self.silences.discard_deferred(&event.dedup_key).await?;
 
         if event.event_type == EventType::CheckFailed {
             self.mark_symptoms(&event.entity_id, &dependents, situation.now)
@@ -1375,23 +1366,26 @@ impl IncidentEngine {
         // that one: another condition of the same entity (a different alert rule, the
         // check itself) may still be failing and must alert when the silence ends.
         self.silences.discard_deferred(&key).await?;
-        if let Some(mut existing) = self.store.find_by_dedup_key(&key).await? {
-            if existing.state == IncidentState::Open
-                || existing.state == IncidentState::Acknowledged
-            {
-                existing.resolve("auto".to_string(), Some("Condition recovered".to_string()))?;
-                self.store.update(&existing).await?;
-
-                // Send Telegram notification for incident resolved
-                if let Some(ref nm) = self.notification_manager {
-                    let notification = self.incident_to_notification(&existing);
-                    if let Err(e) = nm.notify_incident_resolved(&notification).await {
-                        tracing::error!(
-                            "Failed to send Telegram notification for incident resolved: {}",
-                            e
-                        );
-                    }
-                }
+        let Some(existing) = self.store.find_by_dedup_key(&key).await? else {
+            return Ok(());
+        };
+        let resolved = self.store.modify(&existing.id, |incident| {
+            let was_active = incident.is_active();
+            if was_active {
+                incident.resolve("auto".to_string(), Some("Condition recovered".to_string()))?;
+            }
+            Ok(was_active)
+        });
+        // Send Telegram notification for incident resolved
+        if let (Some((incident, true)), Some(nm)) =
+            (resolved.await?, self.notification_manager.as_ref())
+        {
+            let notification = self.incident_to_notification(&incident);
+            if let Err(e) = nm.notify_incident_resolved(&notification).await {
+                tracing::error!(
+                    "Failed to send Telegram notification for incident resolved: {}",
+                    e
+                );
             }
         }
         Ok(())
@@ -1413,20 +1407,23 @@ impl IncidentEngine {
         if dependents.is_empty() || !self.store.can_break(cause, dependents, now).await? {
             return Ok(());
         }
-        for mut incident in self
+        for incident in self
             .store
             .active_of(dependents, now - SYMPTOM_WINDOW)
             .await?
         {
-            incident.correlation_id = Some(format!("suppressed_by:{cause}"));
-            incident
-                .labels
-                .insert("suppressed".to_string(), "true".to_string());
-            incident
-                .labels
-                .insert("root_cause_entity".to_string(), cause.to_string());
-            incident.updated_at = Utc::now();
-            self.store.update(&incident).await?;
+            let marked = self.store.modify(&incident.id, |incident| {
+                if !incident.is_active() {
+                    return Ok(());
+                }
+                incident.correlation_id = Some(format!("suppressed_by:{cause}"));
+                let labels = &mut incident.labels;
+                labels.insert("suppressed".to_string(), "true".to_string());
+                labels.insert("root_cause_entity".to_string(), cause.to_string());
+                incident.updated_at = Utc::now();
+                Ok(())
+            });
+            marked.await?;
             tracing::info!(
                 "Incident {} of {} marked as a symptom of the outage of {}",
                 incident.id,
@@ -1437,17 +1434,25 @@ impl IncidentEngine {
         Ok(())
     }
 
-    async fn unmark_symptom(&self, mut incident: Incident) -> Result<()> {
-        incident.correlation_id = None;
-        incident.labels.remove("suppressed");
-        let cause = incident.labels.remove("root_cause_entity");
-        incident.updated_at = Utc::now();
-        self.store.update(&incident).await?;
+    async fn unmark_symptom(&self, incident: Incident) -> Result<()> {
+        let unmarked = self.store.modify(&incident.id, |incident| {
+            // What is over was a symptom until its end
+            if !incident.is_active() {
+                return Ok(None);
+            }
+            incident.correlation_id = None;
+            incident.labels.remove("suppressed");
+            incident.updated_at = Utc::now();
+            Ok(incident.labels.remove("root_cause_entity"))
+        });
+        let Some((_, Some(cause))) = unmarked.await? else {
+            return Ok(());
+        };
         tracing::info!(
             "Incident {} of {} outlives the outage of {}: no longer a symptom",
             incident.id,
             incident.entity_id,
-            cause.as_deref().unwrap_or("what it depends on")
+            cause
         );
         Ok(())
     }
@@ -1461,6 +1466,51 @@ pub(crate) fn name_some<T: AsRef<str>>(names: &[T]) -> String {
         0 => named.join(", "),
         more => format!("{} and {more} more", named.join(", ")),
     }
+}
+
+/// What an incident is called and, for the notifications, what was measured or what failed.
+fn title_and_description(event: &Event, dependents: &[String]) -> (String, String) {
+    let title = match event.event_type {
+        EventType::CheckFailed => format!("Check failed: {}", event.entity_id),
+        EventType::ThresholdBreached => {
+            if let Some(th) = &event.evidence.threshold {
+                format!(
+                    "Threshold breached: {} {} {}",
+                    th.metric, th.operator, th.threshold
+                )
+            } else {
+                format!("Threshold breached: {}", event.entity_id)
+            }
+        }
+        EventType::AnomalyDetected => {
+            if let Some(anomaly) = &event.evidence.anomaly {
+                format!(
+                    "Anomaly detected: {} {} on {} ({})",
+                    anomaly.anomaly_type, anomaly.metric, anomaly.entity_id, anomaly.protocol
+                )
+            } else {
+                format!("Anomaly detected: {}", event.entity_id)
+            }
+        }
+        EventType::CollectorError => format!("Job failing: {}", event.entity_id),
+        EventType::InventoryDrift => {
+            let subject = event.metadata.get("subject").and_then(|s| s.as_str());
+            format!("Inventory drift: {}", subject.unwrap_or(&event.entity_id))
+        }
+        _ => format!("Event: {}", event.entity_id),
+    };
+    let message = event.metadata.get("message").and_then(|m| m.as_str());
+    let description = match (
+        &event.evidence.anomaly,
+        &event.evidence.check_result,
+        message,
+    ) {
+        (Some(anomaly), ..) if !anomaly.description.is_empty() => anomaly.description.clone(),
+        (_, Some(check), _) => describe_failure(check, dependents),
+        (.., Some(message)) => message.to_string(),
+        _ => format!("{:?}", event.event_type),
+    };
+    (title, description)
 }
 
 /// `tcp 10.0.0.5:443: connection refused`, and what depends on it.

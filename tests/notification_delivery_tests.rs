@@ -208,10 +208,98 @@ async fn a_slow_telegram_does_not_block_the_incident_engine() {
     // Both are delivered later, in order, with the entity id escaped.
     let texts = mock.wait_for(2, Duration::from_secs(10)).await;
     assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("<b>Protocol:</b> http\n"), "{}", texts[0]);
     assert!(texts[0].contains("INCIDENT OPENED"));
     assert!(texts[0].contains("&lt;web&gt;"), "{}", texts[0]);
     assert!(!texts[0].contains("<web>"));
     assert!(texts[1].contains("db"));
+}
+
+#[tokio::test]
+async fn an_incident_that_gets_worse_is_told_again() {
+    use netwatch::events::{Event, EventEvidence, EventType, Severity};
+    use netwatch::incidents::IncidentSeverity;
+    use netwatch::silences::{NewSilence, SilenceStore};
+    let (base, mock) = spawn_mock(vec![]).await;
+    let mut manager = NotificationManager::new();
+    manager.set_telegram(notifier(&base, 0));
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::connect(dir.path().join("t.sqlite").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let bus = EventBus::new();
+    // In its cooldown, which is for what is only repeated
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 300)
+        .with_notification_manager(Arc::new(manager));
+    let burn = |entity: &str, severity, message: &str| {
+        Event::new(
+            EventType::ThresholdBreached,
+            entity.to_string(),
+            EntityType::Service,
+            severity,
+            "slo_monitor".to_string(),
+            EventEvidence::default(),
+        )
+        .with_metadata("message".to_string(), message.into())
+    };
+    for (severity, message) in [
+        (Severity::Warning, "6 times too fast"),
+        (Severity::Warning, "7 times too fast"),
+        (Severity::Critical, "20 times too fast"),
+        (Severity::Critical, "21 times too fast"),
+        (Severity::Warning, "8 times too fast"),
+    ] {
+        let event = burn("web", severity, message);
+        engine.process_event(event).await.unwrap();
+    }
+    let open = store.list_open().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].severity, IncidentSeverity::Critical);
+    assert_eq!(open[0].description.as_deref(), Some("20 times too fast"));
+    assert_eq!(open[0].evidence.len(), 2);
+
+    let texts = mock.wait_for(2, Duration::from_secs(10)).await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("INCIDENT OPENED") && texts[0].contains("warning"));
+    assert!(
+        !texts[0].contains("Protocol"),
+        "nobody knows it: {}",
+        texts[0]
+    );
+    assert!(texts[1].contains("INCIDENT GOT WORSE"), "{}", texts[1]);
+    assert!(texts[1].contains("critical") && texts[1].contains("20 times"));
+
+    // During a silence it waits for its end
+    let event = burn("db", Severity::Warning, "6 times too fast");
+    engine.process_event(event).await.unwrap();
+    let silences = SilenceStore::new(storage.pool.clone());
+    let silence = NewSilence {
+        entity_id: Some("db".to_string()),
+        entity_type: None,
+        subnet: None,
+        tag: None,
+        reason: "copying it".to_string(),
+        created_by: "ana".to_string(),
+        starts_at: None,
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        recurrence: None,
+    };
+    let silence = silences.create(silence).await.unwrap();
+    let event = burn("db", Severity::Critical, "20 times too fast");
+    engine.process_event(event).await.unwrap();
+    let severity = || async {
+        let open = store.list_open().await.unwrap();
+        open.iter().find(|i| i.entity_id == "db").unwrap().severity
+    };
+    assert_eq!(severity().await, IncidentSeverity::Warning);
+    silences.cancel(&silence.id, "ana").await.unwrap();
+    engine.process_deferred().await.unwrap();
+    assert_eq!(severity().await, IncidentSeverity::Critical);
+    assert_eq!(store.list_open().await.unwrap().len(), 2);
+    let texts = mock.wait_for(4, Duration::from_secs(10)).await;
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert!(texts[3].contains("INCIDENT GOT WORSE"), "{}", texts[3]);
 }
 
 #[tokio::test]
@@ -228,7 +316,7 @@ async fn api_transitions_are_notified() {
             .unwrap(),
     );
     let store = IncidentStore::new(storage.pool.clone());
-    let incident = netwatch::incidents::Incident::new(
+    let mut incident = netwatch::incidents::Incident::new(
         "check_failed:web".to_string(),
         "web".to_string(),
         "Service".to_string(),
@@ -239,6 +327,7 @@ async fn api_transitions_are_notified() {
         HashMap::new(),
         None,
     );
+    incident.created_at = "2026-01-02T03:04:05Z".parse().unwrap();
     store.create(&incident).await.unwrap();
 
     let mut tokens = HashMap::new();
@@ -294,6 +383,8 @@ async fn api_transitions_are_notified() {
     assert!(texts[1].contains("restarted"));
     assert!(texts[2].contains("INCIDENT CLOSED"));
     assert!(texts.iter().all(|t| t.contains(&incident.id)));
+    // The time of each one, not that of the start of the incident
+    assert!(texts.iter().all(|t| !t.contains("03:04:05")), "{texts:?}");
 }
 
 /// `telegram.api_base_url` (a self-hosted Bot API server, or the mock of the Compose

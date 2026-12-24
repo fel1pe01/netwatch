@@ -245,13 +245,10 @@ async fn a_restart_during_an_outage_does_not_announce_it_twice() {
     }
     assert_eq!(drain(&mut engine, &mut rx).await.len(), 4);
     // Someone closes one of them by hand, although the check keeps failing.
-    let mut handled = store
-        .find_by_dedup_key("check_failed:handled")
-        .await
-        .unwrap()
-        .unwrap();
-    handled.resolve("ana".to_string(), None).unwrap();
-    store.update(&handled).await.unwrap();
+    let handled = store.find_by_dedup_key("check_failed:handled").await;
+    let handled = handled.unwrap().unwrap().id;
+    let resolved = store.modify(&handled, |i| i.resolve("ana".to_string(), None));
+    resolved.await.unwrap().unwrap();
     // One of the two successes that end the last outage comes before the restart.
     checks.run("recovering", true, 1).await;
     checks.stop().await;

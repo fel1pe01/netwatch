@@ -686,7 +686,11 @@ async fn the_decision_of_an_operator_outlives_the_checks() {
         .await
         .unwrap();
     // What the engine writes later does not undo it
-    store.update(&incident).await.unwrap();
+    let later = store.modify(&incident.id, |i| {
+        i.evidence.clear();
+        Ok(())
+    });
+    later.await.unwrap().unwrap();
     for table in ["check_results", "events_v2"] {
         let sql = format!("DELETE FROM {table}");
         sqlx::query(sqlx::AssertSqlSafe(sql))

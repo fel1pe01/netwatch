@@ -1235,19 +1235,15 @@ async fn incident_transition(
         ));
     }
     let store = IncidentStore::new(state.storage.pool.clone());
-    let mut incident = match store.find_by_id(&incident_id).await {
-        Ok(Some(i)) => i,
+    let wanted = to.clone();
+    let changed = store
+        .modify(&incident_id, |incident| {
+            incident.transition(wanted, Some(actor), reason)
+        })
+        .await;
+    let incident = match changed {
+        Ok(Some((incident, ()))) => incident,
         Ok(None) => return Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
-        Err(e) => {
-            tracing::error!("Failed to load incident: {}", e);
-            return Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Internal server error",
-            ));
-        }
-    };
-    match incident.transition(to.clone(), Some(actor), reason) {
-        Ok(()) => {}
         Err(IncidentError::InvalidTransition { from, to }) => {
             return Err(api_error(
                 StatusCode::CONFLICT,
@@ -1261,14 +1257,7 @@ async fn incident_transition(
                 "Internal server error",
             ));
         }
-    }
-    if let Err(e) = store.update(&incident).await {
-        tracing::error!("Failed to persist incident: {}", e);
-        return Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Internal server error",
-        ));
-    }
+    };
     // Same notifications as the engine's automatic transitions (queued, never blocks).
     if let Some(nm) = &state.notifications {
         use crate::incidents::IncidentState;

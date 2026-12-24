@@ -526,7 +526,7 @@ List incidents (newest first). Requires authentication (Viewer role minimum).
 
 **Query parameters:** `limit` (1-500, default 50), `offset` (default 0), `state` (`open` | `acknowledged` | `resolved` | `closed`).
 
-**Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and what was decided about its [root cause](#root-cause-analysis).
+**Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and what was decided about its [root cause](#root-cause-analysis). Since 2026-12-24, if what opened it gets worse (an SLO that goes from `slow_burn` to `fast_burn`), `severity` goes up with `title` and `description`; it never goes down. A silence, or an outage that explains it, puts that off until its end, as with a new incident.
 
 The `description` of a check incident says what failed and who needs it: `icmp 10.9.0.1: no reply to 10 echo requests (100% packet loss). Needed by device-eth0, db, web` (five names at most). That of an alert rule or SLO has the measured value: `p95 latency of web (http) in 300 s: 812 ms > 500 ms`; the `labels` of the rule go to `labels`.
 
@@ -1029,8 +1029,9 @@ is `{ "items": [...], "total": n, "limit": 50, "offset": 0 }`, and each item has
 
 Each one is announced with an `anomaly_detected` event (`metadata.anomaly_id`), which opens an incident
 like any other alert (a silence or an outage that explains it puts it off), resolved when it ends
-(`threshold_recovered`, and `metadata.message` says why). `value`, `score`, `severity` and
-`description` are those of its worst moment.
+(`threshold_recovered`, and `metadata.message` says why). If it becomes `critical` it is announced
+again, and its incident becomes `critical` too; if somebody had closed it, there is a new one.
+`value`, `score`, `severity` and `description` are those of its worst moment.
 
 #### POST /api/v1/anomalies/{id}/feedback
 

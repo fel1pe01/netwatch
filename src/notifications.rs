@@ -442,14 +442,27 @@ impl TelegramNotifier {
     /// Format an incident notification. Messages use HTML markup: every value is
     /// escaped, or a `<` in a title or reason makes Telegram reject the message.
     pub fn format_incident_opened(&self, incident: &IncidentNotification) -> String {
+        self.format_alert("🚨 INCIDENT OPENED", incident)
+    }
+
+    /// Its severity has gone up
+    pub fn format_incident_worse(&self, incident: &IncidentNotification) -> String {
+        self.format_alert("⬆️ INCIDENT GOT WORSE", incident)
+    }
+
+    fn format_alert(&self, what: &str, incident: &IncidentNotification) -> String {
         let e = html_escape;
+        let protocol = match &incident.protocol {
+            Some(protocol) => format!("<b>Protocol:</b> {}\n", e(protocol)),
+            None => String::new(),
+        };
         format!(
-            "<b>🚨 INCIDENT OPENED</b>\n\
+            "<b>{what}</b>\n\
             <b>ID:</b> <code>{}</code>\n\
             <b>Title:</b> {}\n\
             <b>Severity:</b> {}\n\
             <b>Entity:</b> {} ({})\n\
-            <b>Protocol:</b> {}\n\
+            {protocol}\
             <b>Time:</b> {}\n\
             <b>Description:</b> {}",
             e(&incident.id),
@@ -457,7 +470,6 @@ impl TelegramNotifier {
             e(&incident.severity),
             e(&incident.entity_id),
             e(&incident.entity_type),
-            e(&incident.protocol),
             incident.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
             e(incident.description.as_deref().unwrap_or("N/A"))
         )
@@ -529,7 +541,7 @@ pub struct IncidentNotification {
     pub severity: String,
     pub entity_id: String,
     pub entity_type: String,
-    pub protocol: String,
+    pub protocol: Option<String>,
     pub description: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub acknowledged_by: Option<String>,
@@ -614,6 +626,14 @@ impl NotificationManager {
         if let Some(telegram) = &self.telegram {
             let message = telegram.format_incident_opened(incident);
             self.enqueue(telegram, "opened", message);
+        }
+        Ok(())
+    }
+
+    pub async fn notify_incident_worse(&self, incident: &IncidentNotification) -> Result<()> {
+        if let Some(telegram) = &self.telegram {
+            let message = telegram.format_incident_worse(incident);
+            self.enqueue(telegram, "worse", message);
         }
         Ok(())
     }
