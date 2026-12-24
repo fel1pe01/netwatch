@@ -316,11 +316,9 @@ ThresholdBreached / CheckFailed / TopologyChange
   → dedup_key + cooldown check
   → create Incident { state: Open, evidence: [...] }
   → incidents of its dependents opened just before: mark them as symptoms
-  → Events::emit(IncidentOpened { incident })
   → Notifier::notify(incident, IncidentEvent::Opened)
   → ...
   → CheckRecovered → IncidentEngine::resolve(incident)
-  → Events::emit(IncidentResolved { incident })
   → Notifier::notify(incident, IncidentEvent::Resolved)
 ```
 
