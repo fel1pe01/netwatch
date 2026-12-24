@@ -40,6 +40,13 @@ is backed up comes back, a damaged or encrypted archive is refused before the st
 is touched, and `--keep` counts both kinds. With a real Docker it is
 `scripts/compose_smoke.sh` that tests them.
 
+`tests/release_test.py` checks what can be checked of the releases without GitHub:
+the version and `latest` that `scripts/release_version.sh` gives to a tag, that
+nothing is published without the checks or without a tag, that the jobs that publish
+use their actions by commit, and that the workflows, the `Dockerfile` and the scripts
+agree with each other.
+`tests/claude_config_test.py` fails if `.claude/` cites a file that no longer exists.
+
 ```bash
 python3 -m unittest discover -s tests -p '*_test.py' -v
 ```
@@ -65,7 +72,8 @@ is in `tests/web_ui.test.cjs`.
 `promtool test rules prometheus/tests/netwatch_rules_test.yml` (alert unit
 tests: each alert fires with the expected labels and annotations, and not
 before its `for`) and `amtool check-config`. The CI docker job and
-`scripts/check.sh` (step `promtool`) run it.
+`scripts/check.sh` (step `promtool`) run it. They also run
+`./scripts/check_workflows.sh`, which passes `actionlint` to `.github/workflows/`.
 
 ### Docker Compose stack
 

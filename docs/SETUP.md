@@ -8,7 +8,7 @@
 
 | Requisito | Versión mínima | Verificación | Notas |
 |-----------|----------------|--------------|-------|
-| Rust toolchain | 1.99+ (edition 2021) | ✅ | `cargo --version` |
+| Rust toolchain | 1.100.1, la de la CI: es la única que se prueba | ✅ | `cargo --version` |
 | `ping` (iputils-ping) | cualquiera | ✅ código | Requerido para ICMP; el Dockerfile lo instala |
 | SQLite3 | 3.x | ✅ código | `libsqlite3-0` en runtime |
 | Linux / WSL2 | kernel 5.10+ | ✅ código | Discovery usa `/sys/class/net` y `/proc/net/route` |

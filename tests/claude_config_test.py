@@ -125,6 +125,9 @@ class Plan(unittest.TestCase):
             "alertmanager/alertmanager.yml": {"compose"},
             "scripts/backup_stack.sh": {"scripts", "compose"},
             "scripts/backup_crypto.sh": {"scripts", "backup", "compose"},
+            "scripts/release_version.sh": {"scripts"},
+            ".github/workflows/release.yml": {"scripts"},
+            "Dockerfile": {"scripts", "image"},
             "config.example.yaml": {"test"},
             "Cargo.lock": CODE | {"deny", "audit"},
             ".cargo/audit.toml": {"deny", "audit"},
@@ -138,7 +141,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(self.steps("scripts/e2e_smoke.sh"), {"release", "e2e"})
 
     def test_files_without_a_check_are_reported(self):
-        self.assertEqual(verify.uncovered(["src/slo.rs", "docs/API.md", "Dockerfile"]), ["Dockerfile"])
+        self.assertEqual(verify.uncovered(["src/slo.rs", "docs/API.md", "deny.sh"]), ["deny.sh"])
 
     def test_commands_are_those_of_claude_md_and_ci(self):
         documented = (ROOT / "CLAUDE.md").read_text() + (ROOT / ".github/workflows/ci.yml").read_text()

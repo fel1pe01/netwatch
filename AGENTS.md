@@ -160,7 +160,7 @@ Key sections:
 
 ## Docker / Compose
 
-- **Dockerfile**: multi-stage, `rust:1.99.0-bookworm` builder → `debian:bookworm-slim` runtime, non-root user, healthcheck
+- **Dockerfile**: multi-stage, `rust:1.100.1-bookworm` builder (the toolchain of the CI; `tests/release_test.py` compares them), which cross-compiles for arm64 → `debian:bookworm-slim` runtime, non-root user, healthcheck
 - **Image tag for validation**: `netwatch:check` (built fresh each `check.sh` run)
 - **Compose profiles**: `core`, `observability`, `messaging`, `full`
 - **WSL2 + Docker Desktop**: enable WSL Integration in Docker Desktop Settings → Resources → WSL Integration

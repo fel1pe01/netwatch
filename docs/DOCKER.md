@@ -9,7 +9,9 @@
 ### Dockerfile (multi-stage)
 
 ```dockerfile
-# Builder: rust:1.99.0-bookworm
+# Builder: rust:1.100.1-bookworm (la versión de la CI); compila en la máquina que construye,
+#          también para arm64 (compilación cruzada). Necesita BuildKit (Docker 23 o posterior)
+# binary:  solo el binario (docker build --target binary --output type=local,dest=. .)
 # Runtime: debian:bookworm-slim
 # Usuario no-root: netwatch (UID 1000)
 # Healthcheck: wget /health

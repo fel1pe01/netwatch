@@ -22,8 +22,8 @@ This guide covers operational procedures for deploying, monitoring, and maintain
 
 ### Prerequisites
 
-- Rust 1.75+ (for building from source)
-- Docker 20.10+ and Docker Compose 2.0+ (for containerized deployment)
+- Rust 1.100.1 (for building from source): the version of the CI, and the only one that is tested
+- Docker 23+, or an older one with BuildKit, and Docker Compose 2.0+ (for containerized deployment)
 - SQLite 3.35+ (included in Docker image)
 - Linux (required for network discovery)
 
@@ -54,6 +54,36 @@ docker run -d \
   -v $(pwd)/config.example.yaml:/data/netwatch.yaml:ro \
   -v netwatch-data:/data \
   netwatch
+```
+
+To build it for the other architecture, `docker buildx build --platform linux/arm64 .`: the compiler
+runs on this one and cross-compiles, and only the packages of the image are installed emulated.
+
+### Releases
+
+A tag `vX.Y.Z` publishes them ([how](../CONTRIBUTING.md#releases)); there is none yet (2026-12-24).
+Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and arm64, the binaries of both
+(`netwatch-vX.Y.Z-linux-x86_64` and `-aarch64`, for glibc 2.34 or later: Debian 12, Ubuntu 22.04) and
+`SHA256SUMS`. The release workflow signs them. This checks that it did, for that tag (cosign 3 or
+later), so it is worth as much as the rule of who may push a tag `v*` to this repository:
+
+```bash
+WORKFLOW=(--certificate-oidc-issuer https://token.actions.githubusercontent.com
+  --certificate-identity https://github.com/fel1pe01/netwatch/.github/workflows/release.yml@refs/tags/vX.Y.Z)
+
+cosign verify "${WORKFLOW[@]}" ghcr.io/fel1pe01/netwatch:X.Y.Z
+
+cosign verify-blob "${WORKFLOW[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+What they are made of (SBOM, in SPDX) is in the image, for each architecture, and beside each
+binary (`.spdx.json`). The binaries also have the list of their crates inside:
+
+```bash
+docker buildx imagetools inspect ghcr.io/fel1pe01/netwatch:X.Y.Z \
+  --format '{{ json (index .SBOM "linux/amd64").SPDX }}'
+cargo audit bin netwatch-vX.Y.Z-linux-x86_64    # those with known vulnerabilities
 ```
 
 ## Running Locally

@@ -399,6 +399,8 @@ else
   docker rmi netwatch:check >/dev/null 2>&1 || true
   # promtool/amtool de las imágenes de compose.yaml (lo mismo que el job docker de la CI)
   step promtool ./scripts/check_observability.sh
+  [ "$STEP_RC" -gt 0 ] && show_tail
+  step actionlint ./scripts/check_workflows.sh
   if [ "$STEP_RC" -gt 0 ]; then show_tail; fi
 fi
 

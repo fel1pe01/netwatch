@@ -43,7 +43,8 @@ CHECKS = [
     ("release", "cargo build --locked --release", CODE),
     ("web", "npm run test:web", r"^web/|^tests/web_ui\.test\.cjs$|^package(-lock)?\.json$"),
     ("scripts", "python3 -m unittest discover -s tests -p '*_test.py' -v",
-     r"^scripts/([^/]+\.py|((backup|restore)_stack|backup_crypto)\.sh)$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"),
+     r"^scripts/([^/]+\.py|((backup|restore)_stack|backup_crypto)\.sh)$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"
+     r"|^\.github/workflows/|^Dockerfile$|^scripts/release_version\.sh$"),
     ("backup", "./scripts/backup_restore_drill.sh",
      r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_crypto|backup_restore_drill)\.sh$"),
     ("e2e", "./scripts/e2e_smoke.sh",
@@ -51,6 +52,7 @@ CHECKS = [
     ("compose", "./scripts/compose_smoke.sh",
      r"^compose\.yaml$|^(prometheus|grafana|alertmanager)/|^scripts/((backup|restore)_stack|backup_crypto|compose_smoke)\.sh$"
      r"|^scripts/compose_smoke/"),
+    ("image", "docker build --pull -t netwatch:check .", r"^Dockerfile$|^\.dockerignore$"),
     ("deny", "cargo deny check advisories bans licenses sources", DEPENDENCIES),
     ("audit", "cargo audit", DEPENDENCIES),
 ]
@@ -95,7 +97,7 @@ def blocked(step: str) -> str | None:
                 return "el puerto 8080 está ocupado"
     if step == "web" and not (ROOT / "node_modules").is_dir():
         return "faltan las dependencias: npm ci && npx playwright install --only-shell chromium"
-    if step == "compose":
+    if step in ("compose", "image"):
         if not shutil.which("docker"):
             return "no hay Docker"
         try:

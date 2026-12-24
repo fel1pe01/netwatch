@@ -9,6 +9,8 @@ on:
     # Semanal: detecta advisories nuevos aunque no haya cambios de código, y prueba el stack.
     - cron: "0 6 * * 1"
   workflow_dispatch:
+  # release.yml pasa estas mismas comprobaciones antes de publicar.
+  workflow_call:
 
 permissions:
   contents: read
@@ -20,7 +22,7 @@ permissions:
 
 # Cancela ejecuciones anteriores de la misma rama/PR.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -34,7 +36,7 @@ jobs:
   check:
     name: Check (fmt, clippy, test, release)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40 # sin caché compila todo tres veces (clippy, tests y release)
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -119,7 +121,7 @@ jobs:
   e2e:
     name: E2E smoke test
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     needs: check
     steps:
       - name: Checkout
@@ -172,6 +174,9 @@ jobs:
       # alert rule unit tests and Alertmanager config (same script as check.sh).
       - name: Validate Prometheus rules and Alertmanager config
         run: ./scripts/check_observability.sh
+
+      - name: Lint the workflows
+        run: ./scripts/check_workflows.sh
 
   # El stack de compose.yaml entero, con su simulacro de backup y restauración. Descarga cerca
   # de 1 GB de imágenes: una vez a la semana y a mano, no en cada cambio.
