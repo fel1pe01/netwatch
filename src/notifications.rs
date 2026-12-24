@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
@@ -154,39 +154,40 @@ pub struct TelegramNotifier {
     rate_limiter: Arc<Mutex<RateLimiter>>,
 }
 
-/// Simple token bucket rate limiter
+/// Simple token bucket. It counts on the monotonic clock: on the wall clock, setting the time
+/// back would hold every notification until the clock caught up.
 struct RateLimiter {
     tokens: f64,
-    last_refill: DateTime<Utc>,
-    max_tokens: f64,
-    refill_rate: f64, // tokens per second
+    last_refill: Instant,
+    /// Tokens added per second, and the most that are kept.
+    per_second: f64,
 }
 
 impl RateLimiter {
-    fn new(max_per_second: f64) -> Self {
+    fn new(per_second: f64) -> Self {
         Self {
-            tokens: max_per_second,
-            last_refill: Utc::now(),
-            max_tokens: max_per_second,
-            refill_rate: max_per_second,
+            tokens: per_second,
+            last_refill: Instant::now(),
+            per_second,
         }
     }
 
+    /// Takes a token, or returns how long to wait before asking again.
+    fn take(&mut self, now: Instant) -> Option<StdDuration> {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        self.tokens = (self.tokens + elapsed.as_secs_f64() * self.per_second).min(self.per_second);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return None;
+        }
+        let wait = StdDuration::from_secs_f64((1.0 - self.tokens) / self.per_second);
+        Some(wait.max(StdDuration::from_millis(10)))
+    }
+
     async fn acquire(&mut self) {
-        loop {
-            let now = Utc::now();
-            let elapsed = (now - self.last_refill).num_milliseconds() as f64 / 1000.0;
-            self.tokens = (self.tokens + elapsed * self.refill_rate).min(self.max_tokens);
-            self.last_refill = now;
-
-            if self.tokens >= 1.0 {
-                self.tokens -= 1.0;
-                return;
-            }
-
-            // Wait for token to be available
-            let wait_ms = ((1.0 - self.tokens) / self.refill_rate * 1000.0) as u64;
-            sleep(StdDuration::from_millis(wait_ms.max(10))).await;
+        while let Some(wait) = self.take(Instant::now()) {
+            sleep(wait).await;
         }
     }
 }
@@ -675,18 +676,32 @@ mod tests {
     #[test]
     fn test_rate_limiter() {
         let mut limiter = RateLimiter::new(10.0);
-        // Should allow 10 immediate requests
-        for _ in 0..10 {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(limiter.acquire());
+        let start = limiter.last_refill;
+        let after = |ms: u64| start + StdDuration::from_millis(ms);
+        for n in 0..10 {
+            assert_eq!(limiter.take(start), None, "burst, message {n}");
         }
-        // 11th should wait (10 tokens/sec = ~100ms per token)
-        let start = std::time::Instant::now();
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(limiter.acquire());
-        let elapsed = start.elapsed();
-        // Rate limiter at 10 tokens/sec = ~100ms per token. Allow very low threshold for flakiness
-        assert!(elapsed.as_millis() >= 1); // Should wait at least some time
+        // The next token comes after 100 ms
+        let wait = limiter.take(start).expect("the bucket is empty");
+        assert_eq!(wait.as_millis(), 100);
+        let wait = limiter.take(after(60)).expect("not yet");
+        assert!((39..=40).contains(&wait.as_millis()), "{wait:?}");
+        assert_eq!(limiter.take(after(101)), None);
+        assert!(limiter.take(after(101)).is_some(), "only one token came");
+        // A long silence does not add up to more than one second of messages
+        for n in 0..10 {
+            assert_eq!(limiter.take(after(3_600_000)), None, "message {n}");
+        }
+        assert!(limiter.take(after(3_600_000)).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_rate_limiter_waits_for_the_next_message() {
+        let mut limiter = RateLimiter::new(10.0);
+        limiter.tokens = 0.0;
+        let start = limiter.last_refill;
+        limiter.acquire().await;
+        assert!(start.elapsed() >= StdDuration::from_millis(100));
     }
 
     #[test]
