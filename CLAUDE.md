@@ -66,6 +66,26 @@ que toques, añade estas comprobaciones:
 
 Antes de un push, ejecuta `./scripts/check.sh` completo.
 
+## Herramientas de Claude Code
+
+Están en `.claude/`; `.claude/README.md` explica cada una, lo que cuesta y de dónde sale.
+
+- **Al terminar un cambio:** skill `verify-change`. Dice qué exige la tabla de arriba para los archivos
+  tocados, lo ejecuta y prepara el informe de cierre. Antes de un push sigue haciendo falta
+  `./scripts/check.sh` completo.
+- **Antes de escribir una migración:** skill `new-migration`.
+- **Antes del commit, con el código ya compilando:** lanza una vez, en paralelo, los subagentes que
+  correspondan. Comprueba cada hallazgo en el código antes de corregirlo. No hacen falta para
+  documentación, para tests sueltos ni para cambios de pocas líneas sin riesgo.
+
+| Si cambias… | Subagente |
+|---|---|
+| El comportamiento de `src/` | `rust-reviewer` |
+| API y roles, SSRF, decodificadores de red, multi-sitio, capturas, secretos o `web/` | `security-reviewer` |
+| `migrations/` o consultas SQL | `sqlite-reviewer` |
+
+El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y gasta mucho: solo si se pide.
+
 ## Mapa del código (`src/`)
 
 - **Entrada:** `main.rs` contiene la CLI (clap), el cableado del servidor, el registro de jobs y el

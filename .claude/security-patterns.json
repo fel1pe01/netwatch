@@ -1,0 +1,35 @@
+{
+  "patterns": [
+    {
+      "rule_name": "netwatch_outbound_traffic",
+      "regex": "\\b(?:TcpStream::connect(?:_timeout)?|reqwest::get|Client::(?:new|builder)|lookup_host|Resolver::builder\\w*)\\s*\\(",
+      "paths": ["src/**/*.rs"],
+      "exclude_paths": ["src/ssrf.rs"],
+      "reminder": "Netwatch: todo tráfico saliente pasa por SsrfPolicy (src/ssrf.rs). Conecta a las direcciones que devuelve resolve_and_validate, sin volver a resolver el nombre, valida cada redirección y pon un timeout. La excepción es la API de Telegram. Si es código de test, ignora este aviso."
+    },
+    {
+      "rule_name": "netwatch_subprocess",
+      "regex": "\\bCommand::new\\s*\\(",
+      "paths": ["src/**/*.rs"],
+      "reminder": "Netwatch: los procesos se lanzan sin shell y con argumentos hechos de valores ya parseados (IpAddr, u16...). Un texto que empiece por «-» se interpretaría como opción. Limita el tiempo y el tamaño de la salida."
+    },
+    {
+      "rule_name": "netwatch_dynamic_sql",
+      "regex": "\\bAssertSqlSafe\\s*\\(",
+      "paths": ["src/**/*.rs"],
+      "reminder": "Netwatch: AssertSqlSafe desactiva la comprobación de sqlx. El texto solo puede salir de constantes del código (columnas y orden, de una lista cerrada); los valores van con .bind()."
+    },
+    {
+      "rule_name": "netwatch_metric_labels",
+      "regex": "with_label_values\\(\\s*&\\[[^\\]]{0,200}(?<![\\w\"])(?:host|hostname|ip|addr|address|target|url|entity_id|device_id|interface|error|err|e)(?![\\w\"])",
+      "paths": ["src/**/*.rs"],
+      "reminder": "Netwatch: las etiquetas de métricas solo toman valores de un conjunto cerrado escrito en el código. Nada de IP, hosts, targets, ids ni textos de error: cada valor distinto crea una serie nueva. Lo vigilan tests/metrics_cardinality_test.rs y tests/observability_assets_tests.rs."
+    },
+    {
+      "rule_name": "netwatch_migration",
+      "regex": "\\S",
+      "paths": ["migrations/*.sql"],
+      "reminder": "Netwatch: las migraciones son append-only. Si este archivo ya está en git, deshaz tu edición y crea uno nuevo: sqlx compara el hash y el servicio no arrancaría. Si es nuevo, sigue la skill new-migration; un DROP TABLE sobre una tabla padre borra las filas de las hijas."
+    }
+  ]
+}

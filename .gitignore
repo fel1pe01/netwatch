@@ -13,5 +13,7 @@ netwatch.sqlite*
 /backups/
 rustup.sh
 __pycache__/
+# Personal Claude Code settings; the shared ones are in .claude/settings.json
+/.claude/settings.local.json
 # Local config (template: config.example.yaml; secrets stay in .env)
 /config.yaml
