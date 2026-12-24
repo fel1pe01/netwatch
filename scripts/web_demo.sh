@@ -143,7 +143,7 @@ fi
 
 grep -q '"${NETWATCH_DEMO_TOKEN}":' "$CONFIG" || die "no se pudo configurar auth (¿cambió config.example.yaml?)"
 if $TELEGRAM_ON; then
-  sed -n '/^telegram:/,/^$/p' "$CONFIG" | grep -q '^  enabled: true' \
+  sed -n '/^telegram:/,/^$/p' "$CONFIG" | grep '^  enabled: true' >/dev/null \
     || die "no se pudo activar telegram (¿cambió config.example.yaml?)"
 fi
 

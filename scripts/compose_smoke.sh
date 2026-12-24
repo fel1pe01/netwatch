@@ -153,7 +153,7 @@ for _ in $(seq 1 30); do
 done
 [ "$got" -ge 1 ] && pass "Alertmanager delivered to /api/v1/alerts/webhook" || fail "alert not received by netwatch"
 # netwatch must be talking to the mock: then the fake token never leaves the stack
-if docker logs "${PROJECT}-netwatch-1" 2>&1 | grep -q "Telegram Bot API base URL: http://telegram-mock:8081"; then
+if docker logs "${PROJECT}-netwatch-1" 2>&1 | grep "Telegram Bot API base URL: http://telegram-mock:8081" >/dev/null; then
   sent=0
   for _ in $(seq 1 15); do
     sent=$(compose exec -T telegram-mock cat /tmp/messages.jsonl 2>/dev/null | grep -c NetwatchSmoke || true)
@@ -189,12 +189,12 @@ compose start >/dev/null 2>&1
 wait_healthy || fail "netwatch not healthy after restart"
 wait_scraped || fail "netwatch not scraped after restart"
 wait_grafana || true
-api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep -q True \
+api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep True >/dev/null \
   && pass "SQLite data kept" || fail "silence lost after restart"
 after=$(samples "$mark")
 [ "$first" -ge 3 ] && [ "$after" -ge "$first" ] && pass "Prometheus data kept ($first -> $after samples)" \
   || fail "Prometheus history lost ($first -> $after samples)"
-graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep -q True \
+graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep True >/dev/null \
   && pass "Grafana data kept" || fail "Grafana folder lost"
 
 echo "== kill -9 Prometheus"
@@ -252,13 +252,13 @@ fi
 wait_healthy || fail "netwatch not healthy after restore"
 wait_scraped || fail "netwatch not scraped after restore"
 wait_grafana || true
-api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep -q True \
+api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep True >/dev/null \
   && pass "SQLite restored (silence)" || fail "silence not restored"
 restored=$(samples "$bmark")
 [ "$before" -ge 3 ] && [ "$restored" -ge "$before" ] \
   && pass "Prometheus restored ($before -> $restored samples of the hour before the backup)" \
   || fail "Prometheus history not restored ($before -> $restored samples)"
-graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep -q True \
+graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep True >/dev/null \
   && pass "Grafana restored (folder)" || fail "Grafana folder not restored"
 amsil=$(curl -sf "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/silences" \
   | j 'sum(1 for s in d if s["status"]["state"] == "active" and any(m["value"] == "NetwatchDrill" for m in s["matchers"]))' \

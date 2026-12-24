@@ -252,7 +252,7 @@ if [ "$STEP_RC" -gt 0 ]; then
     echo "  Tests fallidos:"
     for t in "${FAILED_TESTS[@]}"; do
       base="${t##*::}"
-      if [ -f "$KNOWN_FAILURES_FILE" ] && grep -vE '^\s*(#|$)' "$KNOWN_FAILURES_FILE" | grep -qxF "$base"; then
+      if [ -f "$KNOWN_FAILURES_FILE" ] && grep -vE '^\s*(#|$)' "$KNOWN_FAILURES_FILE" | grep -xF "$base" >/dev/null; then
         printf '    %s[conocido]%s %s\n' "$YELLOW" "$RESET" "$t"; KNOWN=$((KNOWN + 1))
       else
         printf '    %s[NUEVO]%s    %s\n' "$RED" "$RESET" "$t"; NEW=$((NEW + 1))
