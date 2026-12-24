@@ -16,6 +16,8 @@ This document maps the 16 strategic objectives to implementation phases, depende
 **Objective 8 (Engineering Quality) is transversal** — CI/CD, testing, security, documentation apply to every phase.
 
 Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see note) · `[ ]` not done.
+**Tests** names some of the automated tests that check the criteria of each objective, not all of
+them; `tests/roadmap_test.py` fails if one of them no longer exists.
 
 ### Phase Status Summary
 - **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
@@ -32,6 +34,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P0 (foundation) → P1 (SLO calculations)
 **Dependencies:** P0 storage, scheduler, monitoring persistence
+**Tests:** `tests/slo_tests.rs::a_simulated_day_produces_the_expected_slo_values`, `tests/slo_tests.rs::maintenance_window_is_excluded_when_requested`, `tests/core_wiring_tests.rs::test_scheduled_icmp_check_persists_loss_and_jitter`
 
 ### Required Features
 - Per-device/service availability tracking (24h, 7d, 30d rolling windows)
@@ -66,6 +69,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P2
 **Dependencies:** P0 storage, discovery, Objective 5 (SNMP neighbor data)
+**Tests:** `tests/topology_reconcile_tests.rs::a_second_run_with_the_same_data_changes_nothing`, `tests/topology_reconcile_tests.rs::polled_devices_and_what_is_plugged_to_them_are_in_the_graph`, `tests/topology_export_tests.rs::mermaid_export_matches_golden_output`
 
 ### Required Features
 - Graph: devices, interfaces, IPs, MACs, subnets, gateways
@@ -99,6 +103,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 storage, scheduler, monitoring, Objective 4 (Alertmanager/Telegram)
+**Tests:** `tests/alert_rule_tests.rs::every_condition_fires_once_and_clears`, `tests/event_pipeline_tests.rs::an_outage_opens_one_incident_and_what_outlives_it_opens_its_own`, `tests/notification_delivery_tests.rs::a_429_is_retried_after_the_requested_delay`
 
 ### Required Features
 - **Event schema** (versioned): id, type, version, event_ts, observed_ts, entity, severity, state, source, evidence, dedup_key, correlation_id, trace_id, secure_metadata
@@ -136,6 +141,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 Dockerfile, docker-compose
+**Tests:** `tests/observability_assets_tests.rs::dashboards_and_rules_only_use_exported_metrics`, `tests/telegram_api_tests.rs::webhook_forwards_to_telegram_when_enabled`
 
 ### Required Features
 - **Dockerfile**: multi-stage Rust build, non-root user, distroless/scratch final, healthcheck, no build tools in final
@@ -174,6 +180,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P2
 **Dependencies:** P0 storage, discovery, scheduler
+**Tests:** `tests/snmp_tests.rs::polls_system_and_interfaces_from_a_device`, `tests/snmp_tests.rs::snmpv3_auth_priv_works_and_wrong_secret_fails`, `tests/snmp_trap_tests.rs::traps_and_informs_are_stored_announced_and_trigger_a_poll`
 
 ### Required Features
 - **Inventory**: routers, switches, printers, APs, servers, generic; site/network/VLAN/tags
@@ -213,6 +220,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P5
 **Dependencies:** Objective 5 (SNMP interface counters); routers or hosts that export NetFlow/IPFIX
+**Tests:** `tests/flow_tests.rs::what_an_exporter_sends_is_ranked_by_the_api`, `tests/flow_tests.rs::a_scan_opens_an_incident_that_ends_with_it`, `tests/capture_tests.rs::a_capture_keeps_the_headers_and_who_asked_for_it`
 
 > **Status 2026-12-23:** SNMP-based ranking, NetFlow v5/v9 and IPFIX collector, breakdown by host, service, protocol and interface, deterministic detectors and on-demand PCAP captures are implemented. sFlow is out of scope: it samples packets instead of counting flows, so scans go unnoticed.
 
@@ -247,6 +255,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P4
 **Dependencies:** Objective 1 (historical baselines), Objective 3 (events)
+**Tests:** `tests/anomaly_tests.rs::one_check_far_from_the_usual_is_a_spike`, `tests/anomaly_tests.rs::an_anomaly_is_announced_once_and_its_incident_ends_with_it`, `tests/anomaly_tests.rs::a_false_positive_ends_and_does_not_hide_a_bigger_one`
 
 ### Required Features
 - Baselines: rolling p50/p95/p99 latency, volume, check frequency per entity
@@ -280,6 +289,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Critical (transversal)
 **Phase:** All
 **Dependencies:** None (applies to all code)
+**Tests:** `tests/persistence_tests.rs::test_migrations_on_existing_database`, `tests/event_pipeline_tests.rs::the_writer_keeps_every_row_while_the_database_is_locked`, `tests/release_test.py::test_nothing_is_published_without_the_checks_nor_without_a_tag`
 
 ### Required Features
 - **CI (PR)**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, `cargo build --release`, migration tests, API contract tests, metrics cardinality tests, config validation, Dockerfile/Compose validation, dependency vuln scan, secret detection
@@ -297,7 +307,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Load test: 1000 concurrent checks, <100ms p99 API latency, <500MB RSS — `./scripts/load_test.sh` (manual, not in CI): 1000 TCP checks every 10 s (50 at a time) and 16 API clients for 60 s; on 2026-12-22 (i7-9750H, WSL2) p99 17.5 ms over 160 012 requests, 0 errors, peak RSS 39.3 MB, 0 skipped runs. The target was local; slow targets need a larger `scheduler.concurrency` (`docs/TESTING.md`)
 - [x] Resilience test: kill DB → scheduler pauses, resumes on recovery; no data loss — `tests/event_pipeline_tests.rs::the_writer_keeps_every_row_while_the_database_is_locked`: another connection holds the write lock, the writer retries (`netwatch_storage_write_retries_total`), producers block on the bounded queue, and after the lock is released every row is written. A blocked job never overlaps with itself, its ticks are skipped (`scheduler::tests::a_slow_job_never_overlaps_with_itself`). Not covered: a deleted database file or a full disk
 - [~] `cargo audit` / `cargo deny` clean on main — clean on the `feat/roadmap-completion` branch on 2026-12-22: `cargo audit` exit 0 (no vulnerabilities; 2 warnings, `chrono` and `rustls-pemfile` unmaintained, which `cargo audit` reports without failing and `.cargo/deny.toml` ignores with a comment), `cargo deny check advisories bans licenses sources` ok; main gets it when the branch is merged (the CI security job checks it)
-- [ ] All 16 objectives have at least one automated test verifying acceptance criteria — objective 6 only has the SNMP ranking
+- [x] All 16 objectives have at least one automated test verifying acceptance criteria — the line **Tests** of each one (`tests/roadmap_test.py`, since 2026-12-24)
 
 ### Risks
 - CI time: parallelize, cache cargo target
@@ -310,6 +320,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High (long-term)
 **Phase:** P5
 **Dependencies:** Objective 4 (stack), Objective 8 (auth/comms)
+**Tests:** `tests/multisite_tests.rs::the_binary_registers_and_forwards_what_it_measures`, `tests/multisite_tests.rs::the_same_target_is_compared_across_three_sites`, `tests/multisite_tests.rs::an_agent_restarted_while_the_central_is_down_loses_nothing`
 
 ### Required Features
 - Agent registration with site/location metadata
@@ -343,6 +354,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P4
 **Dependencies:** Objective 2 (topology dependencies), Objective 3 (incidents), Objective 11 (change history)
+**Tests:** `tests/root_cause_tests.rs::a_gateway_explains_the_five_devices_behind_it`, `tests/root_cause_tests.rs::the_decision_of_an_operator_outlives_the_checks`
 
 ### Required Features
 - Dependency graph: service → host → gateway → uplink
@@ -372,6 +384,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P3
 **Dependencies:** Objective 2 (topology history), Objective 5 (inventory)
+**Tests:** `tests/drift_tests.rs::a_difference_that_lasts_opens_an_incident_until_it_ends`, `tests/drift_tests.rs::what_there_is_now_can_be_exported_and_differs_in_nothing`
 
 ### Required Features
 - History: interface IP/MAC changes, route changes, device appearance/disappearance
@@ -398,6 +411,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P3
 **Dependencies:** Objective 3 (silences), Objective 4 (Alertmanager)
+**Tests:** `tests/silence_tests.rs::silenced_event_creates_no_incident_until_silence_ends`, `tests/silence_tests.rs::recurrences_follow_their_time_zone_across_dst`
 
 ### Required Features
 - Maintenance calendars (recurring, one-off)
@@ -424,6 +438,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 scheduler, monitoring, storage
+**Tests:** `tests/http_probe_tests.rs::measures_dns_connect_and_time_to_first_byte`, `tests/tls_check_tests.rs::the_expiry_threshold_fails_the_check`, `tests/monitoring_tests.rs::the_greeting_of_the_server_can_be_checked`
 
 ### Required Features
 - HTTP/HTTPS: status code, body match, cert validation, redirect chain
@@ -460,6 +475,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium
 **Phase:** P4
 **Dependencies:** Objective 1 (historicals), Objective 5 (SNMP utilization)
+**Tests:** `tests/capacity_tests.rs::what_is_running_out_is_told_in_advance_until_it_no_longer_is`, `tests/capacity_tests.rs::after_a_jump_only_the_new_level_counts`, `tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`
 
 ### Required Features
 - Traffic/utilization trends (linear, exponential fit)
@@ -498,6 +514,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium
 **Phase:** P3
 **Dependencies:** Objective 3 (incident history), Objective 1 (metrics), Objective 11 (changes)
+**Tests:** `tests/incident_report_tests.rs::report_has_timeline_measurements_and_diagnostics`, `tests/incident_report_tests.rs::report_never_contains_secrets`
 
 ### Required Features
 - Output: JSON + Markdown
@@ -527,6 +544,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P3
 **Dependencies:** Objective 4 (persistent volumes), Objective 8 (backup docs)
+**Tests:** `tests/backup_stack_test.py::test_an_encrypted_backup_needs_its_passphrase`, `scripts/backup_restore_drill.sh`, `scripts/compose_smoke.sh`
 
 ### Required Features
 - Backup: SQLite (`.backup`), Prometheus (snapshot), Grafana (dashboard JSON + DB), Kafka (if used)

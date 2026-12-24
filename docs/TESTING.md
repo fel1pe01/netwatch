@@ -44,8 +44,9 @@ is touched, and `--keep` counts both kinds. With a real Docker it is
 the version and `latest` that `scripts/release_version.sh` gives to a tag, that
 nothing is published without the checks or without a tag, that the jobs that publish
 use their actions by commit, and that the workflows, the `Dockerfile` and the scripts
-agree with each other.
-`tests/claude_config_test.py` fails if `.claude/` cites a file that no longer exists.
+agree with each other. `tests/roadmap_test.py` fails if `docs/ROADMAP.md` cites a test
+that no longer exists, or if an objective has none. `tests/claude_config_test.py` does
+the same with what `.claude/` cites.
 
 ```bash
 python3 -m unittest discover -s tests -p '*_test.py' -v

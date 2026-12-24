@@ -127,6 +127,7 @@ class Plan(unittest.TestCase):
             "scripts/backup_crypto.sh": {"scripts", "backup", "compose"},
             "scripts/release_version.sh": {"scripts"},
             ".github/workflows/release.yml": {"scripts"},
+            "docs/ROADMAP.md": {"scripts"},
             "Dockerfile": {"scripts", "image"},
             "config.example.yaml": {"test"},
             "Cargo.lock": CODE | {"deny", "audit"},
