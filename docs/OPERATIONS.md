@@ -741,6 +741,27 @@ gateway-10.9.0.1 is down`). If the link of the host itself goes down, its routes
 it: the last default gateway stays in the topology, and is still checked, until there is another
 default route or it has not been checked for an hour.
 
+### Neighbours, IPv6 Routes and Route Ids (2026-12-24)
+
+- Run `./scripts/backup.sh` before the upgrade. The previous version does not start with a
+  database that the new one has opened: to go back, restore that copy.
+- The ids of the `routes` table now include the network mask and the metric. Before, two routes
+  to the same destination that differed only in the mask were one row. The migration rewrites the
+  ids and deletes the rows that said the same twice; whoever kept ids of `/api/v1/routes`
+  outside has to read them again.
+- The first discovery after the upgrade adds to the topology what earlier versions did not look
+  at: the IPv6 gateways, the SNMP devices and, with `discovery.neighbors` (the default), the
+  machines that the kernel knows in its own networks. It records one `topology_changed` event,
+  and a `topology_change` alert rule fires once. Create a silence for the entity type `system`
+  first if that should not notify.
+- A host with a default route of IPv6 has one gateway more to watch, as an entity of its own
+  (`gateway-fe80::1%eth0`). When both gateways are the same router, with the same MAC address,
+  its outage opens one incident, the one of IPv4.
+- `neighbors` keeps the MAC address of every machine seen and when: in a network with visitors
+  that is personal data. `discovery.neighbors: false` stops it. What is stored goes away
+  `scheduler.inventory_retention_days` after it was last seen, or at once with
+  `DELETE FROM neighbors;` while the server is stopped.
+
 ### Rolling Upgrade (Zero Downtime)
 
 Not currently supported (single instance). Plan maintenance window.

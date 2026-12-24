@@ -315,8 +315,9 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
 | `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
 
-- `viewer` no recibe direcciones MAC en las respuestas de inventario ni, desde el
-  2026-12-23, en las de topología.
+- `viewer` no recibe direcciones MAC en el inventario, los vecinos ni la topología,
+  tampoco dentro de un nombre o de una dirección IPv6
+  ([API.md](API.md#mac-addresses) dice cuáles son las dos excepciones).
 - Hay un cuarto rol, `agent` (desde el 2026-12-23), para los agentes de la
   monitorización multi-sitio: solo puede enviar al colector
   (`POST /api/v1/agents/register`, `/heartbeat` e `/ingest`, y

@@ -41,6 +41,8 @@ pub mod incident_report;
 pub mod incidents;
 #[path = "logging.rs"]
 pub mod logging;
+#[path = "mac.rs"]
+mod mac;
 #[path = "metrics.rs"]
 pub mod metrics;
 #[path = "metrics_handler_test.rs"]
@@ -52,6 +54,8 @@ pub mod monitoring;
 pub mod monitoring_jobs;
 #[path = "multisite.rs"]
 pub mod multisite;
+#[path = "neighbor_store.rs"]
+pub mod neighbor_store;
 #[path = "netflow.rs"]
 pub mod netflow;
 #[path = "notifications.rs"]
@@ -96,8 +100,12 @@ pub mod telegram_config;
 pub mod tls;
 #[path = "topology.rs"]
 pub mod topology;
+#[path = "topology_api.rs"]
+pub mod topology_api;
 #[path = "topology_builder.rs"]
 pub mod topology_builder;
+#[path = "topology_neighbors.rs"]
+pub mod topology_neighbors;
 #[path = "topology_store.rs"]
 pub mod topology_store;
 #[path = "traffic.rs"]

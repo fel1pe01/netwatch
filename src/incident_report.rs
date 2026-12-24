@@ -325,7 +325,31 @@ pub(crate) fn describe_change(evidence: &str, metadata: &str) -> String {
             .iter()
             .filter_map(|k| list(&diff, k)),
     );
-    parts.extend(list(&metadata, "changed_nodes"));
+    let changes = metadata.get("changes").and_then(|v| v.as_object());
+    match changes.filter(|changes| !changes.is_empty()) {
+        Some(changes) => {
+            // Which properties of each node changed
+            let named: Vec<String> = changes
+                .iter()
+                .map(|(id, fields)| {
+                    let fields: Vec<&str> = fields
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|f| f.as_str())
+                        .collect();
+                    format!("{id} ({})", fields.join(", "))
+                })
+                .collect();
+            parts.extend(list(
+                &serde_json::json!({ "changed_nodes": named }),
+                "changed_nodes",
+            ));
+        }
+        None => parts.extend(list(&metadata, "changed_nodes")),
+    }
+    let raw = evidence.get("raw").unwrap_or(&Value::Null);
+    parts.extend(["added", "removed"].iter().filter_map(|k| list(raw, k)));
     parts.join("; ")
 }
 

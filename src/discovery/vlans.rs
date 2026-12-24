@@ -1,29 +1,16 @@
 //! 802.1Q VLAN interfaces of this host, asked to the kernel through rtnetlink, as `ip -d link`
 //! does. `/proc/net/vlan/config` has the same list, but only root can read it.
 
+use super::netlink::{attributes, dump, read_messages, text, u16_at, u32_at};
 use serde::Serialize;
-use socket2::{Domain, Socket, Type};
 use std::collections::HashMap;
-use std::io::{Error, Read, Result};
-use std::time::Duration;
+use std::io::{Error, Result};
 
-/// The kernel answers at once; this only keeps a surprise from blocking the caller.
-const TIMEOUT: Duration = Duration::from_secs(2);
-/// Datagrams of the answer: each one holds many interfaces.
-const MAX_DATAGRAMS: usize = 10_000;
-
-// linux/socket.h, netlink.h, rtnetlink.h and if_link.h
-const AF_NETLINK: i32 = 16;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
+// linux/rtnetlink.h and if_link.h
 const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
-/// `NLM_F_REQUEST | NLM_F_DUMP`
-const REQUEST_ALL: u16 = 0x301;
-/// Size of `nlmsghdr`, and of the `ifinfomsg` that follows it
-const HEADER: usize = 16;
-/// Attribute types carry two flags in the upper bits
-const TYPE_MASK: u16 = 0x3fff;
+/// Size of `ifinfomsg`
+const IF_INFO: usize = 16;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_LINK: u16 = 5;
 const IFLA_LINKINFO: u16 = 18;
@@ -43,9 +30,9 @@ pub struct LocalVlan {
 
 /// An interface as the kernel describes it.
 #[derive(Debug, PartialEq, Eq)]
-struct Link {
-    index: u32,
-    name: String,
+pub(super) struct Link {
+    pub(super) index: u32,
+    pub(super) name: String,
     /// Only VLAN interfaces have one
     vlan_id: Option<u16>,
     parent: Option<u32>,
@@ -75,47 +62,20 @@ fn vlans_among(links: &[Link]) -> Vec<LocalVlan> {
     vlans
 }
 
-/// Asks the kernel for every interface of this network namespace.
-fn read_links() -> Result<Vec<Link>> {
-    // Protocol 0 is NETLINK_ROUTE; an unconnected netlink socket talks to the kernel
-    let mut socket = Socket::new(Domain::from(AF_NETLINK), Type::DGRAM, None)?;
-    socket.set_read_timeout(Some(TIMEOUT))?;
-    let mut request = [0; 2 * HEADER];
-    request[..4].copy_from_slice(&(2 * HEADER as u32).to_ne_bytes());
-    request[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
-    request[6..8].copy_from_slice(&REQUEST_ALL.to_ne_bytes());
-    socket.send(&request)?;
-
+/// Every interface of this network namespace.
+pub(super) fn read_links() -> Result<Vec<Link>> {
     let mut links = Vec::new();
-    let mut buffer = vec![0; 64 * 1024];
-    for _ in 0..MAX_DATAGRAMS {
-        let read = socket.read(&mut buffer)?;
-        if parse_links(&buffer[..read], &mut links)? {
-            return Ok(links);
-        }
-    }
-    Err(Error::other("the kernel does not finish the list"))
+    dump(RTM_GETLINK, IF_INFO, |datagram| {
+        parse_links(datagram, &mut links)
+    })?;
+    Ok(links)
 }
 
 /// Adds the interfaces in one datagram of the answer; `true` when it is the last one.
-fn parse_links(mut datagram: &[u8], links: &mut Vec<Link>) -> Result<bool> {
-    while let (Some(len), Some(kind)) = (u32_at(datagram, 0), u16_at(datagram, 4)) {
-        let len = len as usize;
-        let Some(message) = datagram.get(HEADER..len) else {
-            return Err(Error::other("a message of the kernel is cut short"));
-        };
-        match kind {
-            NLMSG_DONE => return Ok(true),
-            NLMSG_ERROR => match u32_at(message, 0).map_or(0, |code| code as i32) {
-                0 => {}
-                code => return Err(Error::from_raw_os_error(code.saturating_neg())),
-            },
-            RTM_NEWLINK => links.extend(parse_link(message)),
-            _ => {}
-        }
-        datagram = datagram.get(len.next_multiple_of(4)..).unwrap_or_default();
-    }
-    Ok(false)
+fn parse_links(datagram: &[u8], links: &mut Vec<Link>) -> Result<bool> {
+    read_messages(datagram, RTM_NEWLINK, |message| {
+        links.extend(parse_link(message))
+    })
 }
 
 /// An `ifinfomsg` and its attributes.
@@ -127,7 +87,7 @@ fn parse_link(message: &[u8]) -> Option<Link> {
         parent: None,
     };
     let mut parent_is_elsewhere = false;
-    for (kind, value) in attributes(message.get(HEADER..)?) {
+    for (kind, value) in attributes(message.get(IF_INFO..)?) {
         match kind {
             IFLA_IFNAME => link.name = text(value),
             IFLA_LINK => link.parent = u32_at(value, 0),
@@ -150,54 +110,14 @@ fn vlan_id(info: &[u8]) -> Option<u16> {
     find(data, IFLA_VLAN_ID).and_then(|(_, id)| u16_at(id, 0))
 }
 
-/// Type and value of each attribute, until the end or the first malformed one.
-fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    std::iter::from_fn(move || {
-        let len = usize::from(u16_at(bytes, 0)?);
-        let kind = u16_at(bytes, 2)? & TYPE_MASK;
-        let value = bytes.get(4..len)?;
-        bytes = bytes.get(len.next_multiple_of(4)..).unwrap_or_default();
-        Some((kind, value))
-    })
-}
-
-fn text(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_ne_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::netlink::fixtures::{attribute, message};
+    use super::super::netlink::{HEADER, NLMSG_DONE, NLMSG_ERROR};
     use super::*;
 
-    fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
-        bytes.resize(bytes.len().next_multiple_of(4), 0);
-        bytes
-    }
-
-    fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
-        let len = (value.len() + 4) as u16;
-        padded([&len.to_ne_bytes()[..], &kind.to_ne_bytes(), value].concat())
-    }
-
-    fn message(kind: u16, body: &[u8]) -> Vec<u8> {
-        let len = (body.len() + HEADER) as u32;
-        let mut bytes = [&len.to_ne_bytes()[..], &kind.to_ne_bytes()].concat();
-        bytes.resize(HEADER, 0);
-        bytes.extend(body);
-        padded(bytes)
-    }
-
     fn link(index: u32, name: &str, more: &[Vec<u8>]) -> Vec<u8> {
-        let mut body = vec![0; HEADER];
+        let mut body = vec![0; IF_INFO];
         body[4..8].copy_from_slice(&index.to_ne_bytes());
         body.extend(attribute(IFLA_IFNAME, format!("{name}\0").as_bytes()));
         body.extend(more.concat());

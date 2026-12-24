@@ -3,7 +3,7 @@
 //! Everything a device returns is untrusted: walks are bounded (`max_interfaces`), every request
 //! has a timeout, and a whole poll is capped by [`POLL_DEADLINE`].
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_snmp::{
     oid, Auth, AuthProtocol, Client, Oid, PrivProtocol, Retry, UsmConfig, Value, WalkOptions,
 };
@@ -23,6 +23,10 @@ const MAX_TEXT_LEN: usize = 512;
 const MAX_PHYSICAL_ENTITIES: usize = 512;
 /// How long the hardware of a device is taken as known.
 const HARDWARE_TTL: Duration = Duration::from_secs(3600);
+/// How long its LLDP neighbours are: a cable is not moved every minute.
+const LLDP_TTL: Duration = Duration::from_secs(300);
+/// Neighbours of a device: anything plugged to it can announce itself.
+const MAX_LLDP_NEIGHBORS: usize = 512;
 /// 802.1Q VLAN ids are 1-4094: no device can report more VLANs than this.
 const MAX_VLANS: usize = 4094;
 /// A Q-BRIDGE `PortList` longer than this (4096 ports) is cut.
@@ -237,16 +241,45 @@ pub struct DeviceSystemInfo {
     pub sys_services: u32,
 }
 
+/// `hardware`, `vlans` and `lldp` are `None` when they could not be read, which is not the same as
+/// a device without them: what was known of it is still the best there is.
 #[derive(Debug, Clone)]
 pub struct SnmpPoll {
     pub system: DeviceSystemInfo,
-    pub hardware: Hardware,
+    pub hardware: Option<Hardware>,
     pub host: HostResources,
     pub interfaces: Vec<InterfaceMetrics>,
     /// The device has more interfaces than `max_interfaces`.
     pub interfaces_truncated: bool,
     /// 802.1Q VLANs configured on the device (empty if it does not implement Q-BRIDGE-MIB)
-    pub vlans: Vec<VlanInfo>,
+    pub vlans: Option<Vec<VlanInfo>>,
+    pub lldp: Option<Lldp>,
+}
+
+/// What the device knows through LLDP (LLDP-MIB); empty if it does not implement it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lldp {
+    /// It is not read at every poll
+    pub observed_at: DateTime<Utc>,
+    /// How the device calls itself: what its neighbours know it by
+    pub chassis_id: Option<String>,
+    pub neighbors: Vec<LldpNeighbor>,
+}
+
+/// A device that announces itself on a port of another (LLDP-MIB `lldpRemTable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LldpNeighbor {
+    /// Number LLDP gives to the port, which need not be its ifIndex
+    pub local_port_num: u32,
+    pub remote_index: u32,
+    /// `None` when the port matches no interface
+    pub local_if_index: Option<u32>,
+    pub local_port: String,
+    pub chassis_id: String,
+    pub port_id: String,
+    pub port_descr: Option<String>,
+    pub sys_name: Option<String>,
+    pub sys_descr: Option<String>,
 }
 
 /// An 802.1Q VLAN configured on a device (Q-BRIDGE-MIB `dot1qVlanStaticTable`).
@@ -361,12 +394,47 @@ pub struct Hardware {
     pub software_version: Option<String>,
 }
 
+/// Tables that change so little that reading them at every poll is a waste: the last value of
+/// each target, and when it was read.
+struct Remembered<T>(tokio::sync::Mutex<HashMap<String, (Instant, T)>>);
+
+impl<T: Clone> Remembered<T> {
+    fn new() -> Self {
+        Self(Default::default())
+    }
+
+    /// The value of the target, read again once it is older than `ttl`. Optional MIBs: what
+    /// cannot be read stays as it was (`None` if it never was), without failing the poll.
+    async fn get(
+        &self,
+        target_id: &str,
+        ttl: Duration,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Option<T> {
+        let known = self.0.lock().await.get(target_id).cloned();
+        if let Some((_, value)) = known.as_ref().filter(|(at, _)| at.elapsed() < ttl) {
+            return Some(value.clone());
+        }
+        match read.await {
+            Ok(value) => {
+                let entry = (Instant::now(), value.clone());
+                self.0.lock().await.insert(target_id.to_string(), entry);
+                Some(value)
+            }
+            Err(e) => {
+                tracing::debug!("{target_id}: {e:#}");
+                known.map(|(_, value)| value)
+            }
+        }
+    }
+}
+
 /// SNMP collector with a concurrency limit shared by all targets.
 pub struct SnmpCollector {
     semaphore: Arc<Semaphore>,
     max_interfaces: usize,
-    /// Hardware by target, and when it was read.
-    hardware: tokio::sync::Mutex<HashMap<String, (Instant, Hardware)>>,
+    hardware: Remembered<Hardware>,
+    lldp: Remembered<Lldp>,
 }
 
 fn clean_text(s: &str) -> String {
@@ -386,6 +454,39 @@ fn value_text(v: &Value) -> String {
     }
 }
 
+/// Text of an optional column: `None` when it is empty.
+fn some_text(v: Option<&Value>) -> Option<String> {
+    let text = value_text(v?).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The identifier of a chassis or of a port in LLDP. Its subtype says what the bytes are, and
+/// the one of MAC addresses, which network addresses follow, is not the same for both.
+fn lldp_id(id: &Value, subtype: Option<&Value>, mac_subtype: u64) -> String {
+    let bytes = id.as_bytes().unwrap_or_default();
+    let hex = || {
+        let parts: Vec<String> = bytes.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        parts.join(":")
+    };
+    let subtype = subtype.and_then(|v| v.as_u64());
+    if subtype == Some(mac_subtype) {
+        return hex();
+    }
+    if subtype == Some(mac_subtype + 1) {
+        // Address family of IANA and address
+        let address = match bytes {
+            [1, v4 @ ..] => <[u8; 4]>::try_from(v4).ok().map(IpAddr::from),
+            [2, v6 @ ..] => <[u8; 16]>::try_from(v6).ok().map(IpAddr::from),
+            _ => None,
+        };
+        return address.map_or_else(hex, |a| a.to_string());
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => clean_text(text.trim()),
+        _ => hex(),
+    }
+}
+
 fn is_missing(v: &Value) -> bool {
     matches!(
         v,
@@ -398,7 +499,8 @@ impl SnmpCollector {
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             max_interfaces: DEFAULT_MAX_INTERFACES,
-            hardware: Default::default(),
+            hardware: Remembered::new(),
+            lldp: Remembered::new(),
         }
     }
 
@@ -490,12 +592,23 @@ impl SnmpCollector {
                     host.memory_used_bytes = ucd.memory_used_bytes;
                 }
             }
-            let hardware = self.hardware_of(&client, &target.id).await;
+            let read = self.read_hardware(&client);
+            let hardware = self.hardware.get(&target.id, HARDWARE_TTL, read).await;
             let (mut interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
-            let (vlans, pvids) = self.read_vlans(&client).await.unwrap_or_default();
-            for interface in &mut interfaces {
-                interface.pvid = pvids.get(&interface.if_index).copied();
-            }
+            let vlans = match self.read_vlans(&client).await {
+                Ok((vlans, pvids)) => {
+                    for interface in &mut interfaces {
+                        interface.pvid = pvids.get(&interface.if_index).copied();
+                    }
+                    Some(vlans)
+                }
+                Err(e) => {
+                    tracing::debug!("{}: VLANs not read: {e:#}", target.id);
+                    None
+                }
+            };
+            let read = self.read_lldp(&client, &interfaces);
+            let lldp = self.lldp.get(&target.id, LLDP_TTL, read).await;
             Ok(SnmpPoll {
                 system,
                 hardware,
@@ -503,6 +616,7 @@ impl SnmpCollector {
                 interfaces,
                 interfaces_truncated,
                 vlans,
+                lldp,
             })
         })
         .await
@@ -579,27 +693,6 @@ impl SnmpCollector {
         })
     }
 
-    /// The hardware does not change from one poll to the next, and its table can be long: it is
-    /// read again after [`HARDWARE_TTL`].
-    async fn hardware_of(&self, session: &Session, target_id: &str) -> Hardware {
-        let known = self.hardware.lock().await.get(target_id).cloned();
-        if let Some((_, hardware)) = known.as_ref().filter(|(at, _)| at.elapsed() < HARDWARE_TTL) {
-            return hardware.clone();
-        }
-        match self.read_hardware(session).await {
-            Ok(hardware) => {
-                let entry = (Instant::now(), hardware.clone());
-                let mut cache = self.hardware.lock().await;
-                cache.insert(target_id.to_string(), entry);
-                hardware
-            }
-            Err(e) => {
-                tracing::debug!("{target_id}: ENTITY-MIB not read: {e}");
-                known.map(|(_, hardware)| hardware).unwrap_or_default()
-            }
-        }
-    }
-
     /// Model, serial number and software of the chassis (ENTITY-MIB `entPhysicalTable`).
     async fn read_hardware(&self, session: &Session) -> Result<Hardware> {
         const CHASSIS: u64 = 3; // entPhysicalClass
@@ -610,7 +703,8 @@ impl SnmpCollector {
         };
         let (classes, _) = self
             .walk_column(session, column(&[5]), MAX_PHYSICAL_ENTITIES)
-            .await?;
+            .await
+            .context("ENTITY-MIB not read")?;
         let Some(chassis) = classes
             .iter()
             .find(|(_, class)| class.as_u64() == Some(CHASSIS))
@@ -619,14 +713,10 @@ impl SnmpCollector {
             return Ok(Hardware::default());
         };
         let value = |col: u32| self.get_value(session, column(&[col, chassis]));
-        let text = |v: Option<Value>| {
-            v.map(|v| value_text(&v).trim().to_string())
-                .filter(|text| !text.is_empty())
-        };
         Ok(Hardware {
-            model: text(value(13).await?),
-            serial_number: text(value(11).await?),
-            software_version: text(value(10).await?),
+            model: some_text(value(13).await?.as_ref()),
+            serial_number: some_text(value(11).await?.as_ref()),
+            software_version: some_text(value(10).await?.as_ref()),
         })
     }
 
@@ -782,14 +872,123 @@ impl SnmpCollector {
         Ok((vlans, pvids))
     }
 
-    /// Walks one table column; returns `ifIndex -> value` (at most `limit` rows) and whether the
-    /// walk was cut short.
+    /// Who is at the other end of each port (LLDP-MIB `lldpRemTable`).
+    async fn read_lldp(&self, session: &Session, interfaces: &[InterfaceMetrics]) -> Result<Lldp> {
+        const CHASSIS_MAC: u64 = 4; // LldpChassisIdSubtype
+        const PORT_MAC: u64 = 3; // LldpPortIdSubtype
+        let lldp = |arcs: &[u32]| {
+            let mut oid = vec![1, 0, 8802, 1, 1, 2, 1];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        // Rows are indexed by lldpRemTimeMark, local port and lldpRemIndex. The mark is when the
+        // row changed, and an agent can list a row under several: the last one counts
+        let remote = |column: u32| async move {
+            let (rows, _) = self
+                .walk_table(session, lldp(&[4, 1, 1, column]), 3, MAX_LLDP_NEIGHBORS)
+                .await
+                .context("LLDP-MIB not read")?;
+            let rows = rows
+                .into_iter()
+                .filter_map(|(index, value)| match index[..] {
+                    [_, port, remote] => Some(((port, remote), value)),
+                    _ => None,
+                });
+            Ok::<BTreeMap<(u32, u32), Value>, anyhow::Error>(rows.collect())
+        };
+        let chassis = remote(5).await?;
+        let own_subtype = self.get_value(session, lldp(&[3, 1, 0])).await?;
+        let own_id = self.get_value(session, lldp(&[3, 2, 0])).await?;
+        let chassis_id = own_id
+            .map(|id| lldp_id(&id, own_subtype.as_ref(), CHASSIS_MAC))
+            .filter(|id| !id.is_empty());
+        let observed_at = Utc::now();
+        if chassis.is_empty() {
+            return Ok(Lldp {
+                observed_at,
+                chassis_id,
+                neighbors: Vec::new(),
+            });
+        }
+        let (chassis_subtype, port_subtype, port_id) =
+            (remote(4).await?, remote(6).await?, remote(7).await?);
+        let (port_descr, sys_name, sys_descr) =
+            (remote(8).await?, remote(9).await?, remote(10).await?);
+
+        let local =
+            |column: u32| self.walk_column(session, lldp(&[3, 7, 1, column]), self.max_interfaces);
+        let ((local_subtype, _), (local_id, _), (local_descr, _)) =
+            (local(2).await?, local(3).await?, local(4).await?);
+        // The name of a port is what LLDP and IF-MIB have in common: their numbers often agree,
+        // but nothing says that they must
+        let port = |number: u32| -> (Option<u32>, String) {
+            let id = local_id.get(&number);
+            let id = id.map(|id| lldp_id(id, local_subtype.get(&number), PORT_MAC));
+            let descr = some_text(local_descr.get(&number));
+            let names: Vec<&String> = [&id, &descr]
+                .into_iter()
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .collect();
+            let mut same = interfaces
+                .iter()
+                .filter(|i| names.iter().any(|n| **n == i.if_name || **n == i.if_descr))
+                .map(|i| i.if_index);
+            let if_index = same.next().filter(|_| same.next().is_none());
+            let name = descr.or(id).filter(|name| !name.is_empty());
+            (if_index, name.unwrap_or_else(|| format!("port {number}")))
+        };
+        let neighbors = chassis
+            .iter()
+            .map(|(key, chassis)| {
+                let (local_if_index, local_port) = port(key.0);
+                LldpNeighbor {
+                    local_port_num: key.0,
+                    remote_index: key.1,
+                    local_if_index,
+                    local_port,
+                    chassis_id: lldp_id(chassis, chassis_subtype.get(key), CHASSIS_MAC),
+                    port_id: port_id
+                        .get(key)
+                        .map(|id| lldp_id(id, port_subtype.get(key), PORT_MAC))
+                        .unwrap_or_default(),
+                    port_descr: some_text(port_descr.get(key)),
+                    sys_name: some_text(sys_name.get(key)),
+                    sys_descr: some_text(sys_descr.get(key)),
+                }
+            })
+            .collect();
+        Ok(Lldp {
+            observed_at,
+            chassis_id,
+            neighbors,
+        })
+    }
+
+    /// Walks one column of a table indexed by a number; returns `ifIndex -> value` (at most
+    /// `limit` rows) and whether the walk was cut short.
     async fn walk_column(
         &self,
         session: &Session,
         base: Oid,
         limit: usize,
     ) -> Result<(BTreeMap<u32, Value>, bool)> {
+        let (rows, truncated) = self.walk_table(session, base, 1, limit).await?;
+        let rows = rows
+            .into_iter()
+            .filter_map(|(index, value)| Some((*index.first()?, value)))
+            .collect();
+        Ok((rows, truncated))
+    }
+
+    /// Like [`Self::walk_column`], for a table with `index_len` arcs in its index.
+    async fn walk_table(
+        &self,
+        session: &Session,
+        base: Oid,
+        index_len: usize,
+        limit: usize,
+    ) -> Result<(BTreeMap<Vec<u32>, Value>, bool)> {
         session.pacer.wait().await;
         let options = WalkOptions {
             result_limit: None,
@@ -803,18 +1002,18 @@ impl SnmpCollector {
         let mut truncated = false;
         while let Some(item) = stream.next().await {
             let vb = item.map_err(|e| anyhow!("SNMP walk failed: {}", e))?;
-            if !vb.oid.starts_with(&base) || vb.oid.len() != base.len() + 1 || is_missing(&vb.value)
-            {
+            if !vb.oid.starts_with(&base) || is_missing(&vb.value) {
                 continue;
             }
-            let Some(index) = vb.oid.arcs().last().copied() else {
+            let index = &vb.oid.arcs()[base.len()..];
+            if index.len() != index_len {
                 continue;
-            };
+            }
             if rows.len() >= limit {
                 truncated = true;
                 break;
             }
-            rows.insert(index, vb.value);
+            rows.insert(index.to_vec(), vb.value);
         }
         Ok((rows, truncated))
     }
@@ -1007,6 +1206,21 @@ mod tests {
             );
         }
         assert!(debug.contains("monitor"));
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_read_is_what_it_was() {
+        let remembered = Remembered::new();
+        let failure = || async { Err(anyhow!("no answer")) };
+        let now = std::time::Duration::ZERO;
+        assert_eq!(remembered.get("a", now, failure()).await, None);
+        assert_eq!(remembered.get("a", now, async { Ok(1) }).await, Some(1));
+        assert_eq!(remembered.get("a", now, failure()).await, Some(1));
+        assert_eq!(remembered.get("b", now, failure()).await, None);
+        // Not asked for again before its time
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(remembered.get("a", hour, async { Ok(2) }).await, Some(1));
+        assert_eq!(remembered.get("a", now, async { Ok(2) }).await, Some(2));
     }
 
     #[tokio::test]

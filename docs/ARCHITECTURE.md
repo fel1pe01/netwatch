@@ -8,7 +8,7 @@ This document describes the **current architecture** (as implemented) and the **
 
 Checked against the code on 2026-12-22. One binary: without a subcommand it runs the
 server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
-`monitor ping|tcp`, `capacity report`, `incident report`, `capture`).
+`monitor ping|tcp`, `topology export`, `capacity report`, `incident report`, `capture`).
 
 ### Module Map
 
@@ -16,7 +16,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 |------|---------|
 | Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
-| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs` |
+| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs`, `incident_report.rs` |
 | Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
@@ -24,7 +24,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
 | Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites) |
-| Network | `discovery/` (`/sys/class/net`, `/proc/net/route`), `topology.rs`, `topology_builder.rs`, `drift.rs` |
+| Network | `discovery/` (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLAN interfaces and neighbours through netlink), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
 ### Server Startup and Shutdown
@@ -64,7 +64,7 @@ next run that works: the incident engine opens and resolves an incident of the j
 | `health_check_icmp` (legacy ping to 127.0.0.1) | no synthetic checks **and** the SSRF policy allows loopback | `health.interval` |
 | `gateway_checks` (ping of the default-route gateways, entity `gateway-<ip>`) | `discovery.enabled` and `discovery.monitor_gateways` | `discovery.gateway_check_interval` (≥ 5 s) |
 | `discovery_persist` (interfaces, routes, devices) | `discovery.enabled` and `discovery.interval > 0` | `discovery.interval` |
-| `topology_discovery` (incremental reconcile; snapshot and `topology_changed` only on change) | same | `discovery.interval` |
+| `topology_discovery` (reads the neighbours of the host with `discovery.neighbors`; incremental reconcile; `topology_changed` only on change, and a snapshot unless only neighbours changed) | same | `discovery.interval` |
 | `snmp_poll_<target id>` | `snmp.enabled`, one per target | `snmp.interval` |
 | `alert_evaluation` | `alert.enabled` | `alert.interval` |
 | `anomaly_detection` | `anomaly.enabled` | `anomaly.interval` |
@@ -149,13 +149,13 @@ graph LR
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
-`build.rs` recompiles when the folder changes; 25 on 2026-12-23). A fresh database
-has these tables (listed on 2026-12-23): `agent_topology`, `agents`, `captures`, `check_results`,
+`build.rs` recompiles when the folder changes). A fresh database
+has these tables (listed on 2026-12-24): `agent_topology`, `agents`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
-`incidents`, `interfaces`, `networks`,
+`incidents`, `interfaces`, `neighbors`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `silences`,
 `sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
-`snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
+`snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
 `upstream_outbox`, and `services` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with

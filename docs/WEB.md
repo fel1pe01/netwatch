@@ -127,8 +127,9 @@ token nunca forma parte de la URL). La categoría activa se marca con
   estado; las flechas y sus descripciones representan las relaciones. El grafo
   está vacío hasta que se descubre y persiste la topología. Si algún agente
   remoto ha enviado la suya (multi-sitio), **Red descubierta por** permite verla.
-- **Inventario** (con subredes, gateways y VLAN), **Monitorización**,
-  **Incidentes**, **SNMP y tráfico** (con los traps e informs recibidos),
+- **Inventario** (con subredes, gateways, VLAN, los vecinos del host y las
+  versiones de la topología), **Monitorización**, **Incidentes**, **SNMP y
+  tráfico** (con los traps e informs recibidos y los vecinos LLDP),
   **Flujos**, **Multi-sitio** y **Capacidad y SLO**: selecciona un recurso y, si
   hace falta, introduce los parámetros de consulta como `limit=50&offset=0`. Hay
   accesos directos a

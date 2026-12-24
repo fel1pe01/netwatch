@@ -17,6 +17,7 @@ PORT=8080
 BASE_URL="http://127.0.0.1:${PORT}"
 
 SERVER_PID=""
+SERVER_DB=""
 LISTENER_PID=""
 LISTENER_PORT=""
 HTTP_STATUS=""
@@ -218,9 +219,9 @@ start_server() {
     fi
 
     # Use a temporary database file for each test run
-    local test_db="${WORK_DIR}/netwatch_${RANDOM}.sqlite"
+    SERVER_DB="${WORK_DIR}/netwatch_${RANDOM}.sqlite"
     local config_file="${1:-${XDG_CONFIG_HOME}/netwatch.yaml}"
-    NETWATCH_STORAGE_PATH="${test_db}" "${BINARY}" --config "${config_file}" >>"${SERVER_LOG}" 2>&1 &
+    NETWATCH_STORAGE_PATH="${SERVER_DB}" "${BINARY}" --config "${config_file}" >>"${SERVER_LOG}" 2>&1 &
     SERVER_PID=$!
 
     # Wait for server to be ready (hasta ~20 s: los runners de CI pueden ser lentos)
@@ -420,7 +421,8 @@ test_cli_capture_keeps_files() {
 test_cli_discover_local() {
     local output
     output=$(run_bin discover local 2>&1)
-    if grep -q "Discovered.*interfaces" <<< "${output}" && grep -q "Discovered.*routes" <<< "${output}"; then
+    if grep -q "Discovered.*interfaces" <<< "${output}" && grep -q "Discovered.*routes" <<< "${output}" \
+        && grep -q "Discovered.*neighbors" <<< "${output}"; then
         pass "CLI discover local"
     else
         fail "CLI discover local: unexpected output: ${output}"
@@ -594,6 +596,27 @@ test_http_placeholder_endpoints() {
         pass "HTTP ${ep}: object with nodes and edges arrays"
     else
         fail "HTTP ${ep}: expected { nodes, edges }, got: ${resp}"
+    fi
+
+    # Its versions and the neighbours of this host (none in some containers)
+    for ep in "/api/v1/topology/snapshots" "/api/v1/neighbors" "/api/v1/snmp/neighbors"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e '(.items | type == "array") and (.total | type == "number") and .limit == 50 and .offset == 0' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: paginated response with items array"
+        else
+            fail "HTTP ${ep}: expected paginated response, got: ${resp}"
+        fi
+    done
+
+    # The drawing of the API and that of the CLI, from the database of the server
+    resp=$(curl -s "${BASE_URL}/api/v1/topology?format=mermaid" 2>/dev/null)
+    local exported
+    exported=$(NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin topology export 2>&1)
+    if [[ "${resp}" == "graph TD"* && "${exported}" == "graph TD"* ]]; then
+        pass "Topology as Mermaid: API and netwatch topology export"
+    else
+        fail "Topology as Mermaid: API gave '${resp:0:200}', CLI gave '${exported:0:200}'"
     fi
 
     # Incidents endpoint - IMPLEMENTED (paginated response with items array)

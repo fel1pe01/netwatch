@@ -282,11 +282,12 @@ impl AlertEngine {
                 })
             }
             AlertCondition::TopologyChange { window_seconds } => {
-                // The first graph is not a change
+                // The first graph is not a change, nor are the neighbours that come and go
                 let changes: Vec<(String, String)> = sqlx::query_as(
                     "SELECT evidence, metadata FROM events_v2 \
                      WHERE event_type = 'topology_changed' AND event_ts >= ? \
                        AND json_extract(metadata, '$.initial') IS NOT 1 \
+                       AND json_extract(metadata, '$.only_neighbors') IS NOT 1 \
                      ORDER BY event_ts DESC LIMIT 1000",
                 )
                 .bind(since(now, *window_seconds))

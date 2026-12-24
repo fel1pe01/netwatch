@@ -1,11 +1,14 @@
 //! Persistence and queries for SNMP poll results (`snmp_devices`, `snmp_interfaces`,
-//! `snmp_vlans`).
+//! `snmp_vlans`, `snmp_lldp_neighbors`).
 
-use crate::snmp::{vendor_from_object_id, HostResources, InterfaceMetrics, SnmpPoll, SnmpTarget};
+use crate::snmp::{
+    vendor_from_object_id, HostResources, InterfaceMetrics, Lldp, SnmpPoll, SnmpTarget, VlanInfo,
+};
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
+use std::collections::HashMap;
 
 fn ts(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -107,8 +110,8 @@ pub async fn record_success(
         "INSERT INTO snmp_devices (target_id, address, sys_name, sys_descr, sys_object_id, vendor, \
          sys_location, sys_contact, sys_up_time_ticks, cpu_load_percent, memory_total_bytes, \
          memory_used_bytes, site, device_type, tags, interface_count, interfaces_truncated, \
-         last_polled_at, last_success_at, model, serial_number, software_version, last_error) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
+         last_polled_at, last_success_at, last_error) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) \
          ON CONFLICT(target_id) DO UPDATE SET address = excluded.address, \
          sys_name = excluded.sys_name, sys_descr = excluded.sys_descr, \
          sys_object_id = excluded.sys_object_id, vendor = excluded.vendor, \
@@ -121,8 +124,7 @@ pub async fn record_success(
          interface_count = excluded.interface_count, \
          interfaces_truncated = excluded.interfaces_truncated, \
          last_polled_at = excluded.last_polled_at, last_success_at = excluded.last_success_at, \
-         model = excluded.model, serial_number = excluded.serial_number, \
-         software_version = excluded.software_version, last_error = NULL",
+         last_error = NULL",
     )
     .bind(target_id)
     .bind(address)
@@ -143,11 +145,20 @@ pub async fn record_success(
     .bind(poll.interfaces_truncated)
     .bind(ts(now))
     .bind(ts(now))
-    .bind(&poll.hardware.model)
-    .bind(&poll.hardware.serial_number)
-    .bind(&poll.hardware.software_version)
     .execute(&mut *tx)
     .await?;
+    if let Some(hardware) = &poll.hardware {
+        sqlx::query(
+            "UPDATE snmp_devices SET model = ?, serial_number = ?, software_version = ? \
+             WHERE target_id = ?",
+        )
+        .bind(&hardware.model)
+        .bind(&hardware.serial_number)
+        .bind(&hardware.software_version)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     // Inventory: make the device visible in /api/v1/devices. A device already discovered with
     // the same IP is updated instead of duplicated (the IP is the unique key there).
@@ -172,6 +183,20 @@ pub async fn record_success(
     .execute(&mut *tx)
     .await?;
 
+    // The VLAN of each port, if it could not be read this time
+    let known_pvids: Vec<(i64, i64)> = match &poll.vlans {
+        Some(_) => Vec::new(),
+        None => {
+            sqlx::query_as(
+                "SELECT if_index, pvid FROM snmp_interfaces \
+                 WHERE target_id = ? AND pvid IS NOT NULL",
+            )
+            .bind(target_id)
+            .fetch_all(&mut *tx)
+            .await?
+        }
+    };
+    let known_pvids: HashMap<i64, i64> = known_pvids.into_iter().collect();
     // The device is the source of truth: interfaces it no longer reports are dropped
     sqlx::query("DELETE FROM snmp_interfaces WHERE target_id = ?")
         .bind(target_id)
@@ -208,16 +233,35 @@ pub async fn record_success(
         .bind(s.in_bps)
         .bind(s.out_bps)
         .bind(ts(now))
-        .bind(m.pvid.map(i64::from))
+        .bind(match known_pvids.get(&i64::from(m.if_index)) {
+            Some(known) => Some(*known),
+            None => m.pvid.map(i64::from),
+        })
         .execute(&mut *tx)
         .await?;
     }
 
+    if let Some(vlans) = &poll.vlans {
+        replace_vlans(&mut tx, target_id, vlans, now).await?;
+    }
+    if let Some(lldp) = &poll.lldp {
+        replace_lldp(&mut tx, target_id, lldp).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn replace_vlans(
+    connection: &mut SqliteConnection,
+    target_id: &str,
+    vlans: &[VlanInfo],
+    now: DateTime<Utc>,
+) -> Result<()> {
     sqlx::query("DELETE FROM snmp_vlans WHERE target_id = ?")
         .bind(target_id)
-        .execute(&mut *tx)
+        .execute(&mut *connection)
         .await?;
-    for vlan in &poll.vlans {
+    for vlan in vlans {
         sqlx::query(
             "INSERT INTO snmp_vlans (target_id, vlan_id, name, egress_if_indexes, \
              untagged_if_indexes, observed_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -228,11 +272,89 @@ pub async fn record_success(
         .bind(serde_json::to_string(&vlan.egress_if_indexes)?)
         .bind(serde_json::to_string(&vlan.untagged_if_indexes)?)
         .bind(ts(now))
-        .execute(&mut *tx)
+        .execute(&mut *connection)
         .await?;
     }
-    tx.commit().await?;
     Ok(())
+}
+
+async fn replace_lldp(
+    connection: &mut SqliteConnection,
+    target_id: &str,
+    lldp: &Lldp,
+) -> Result<()> {
+    sqlx::query("UPDATE snmp_devices SET lldp_chassis_id = ? WHERE target_id = ?")
+        .bind(&lldp.chassis_id)
+        .bind(target_id)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DELETE FROM snmp_lldp_neighbors WHERE target_id = ?")
+        .bind(target_id)
+        .execute(&mut *connection)
+        .await?;
+    for n in &lldp.neighbors {
+        sqlx::query(
+            "INSERT INTO snmp_lldp_neighbors (target_id, local_port_num, remote_index, \
+             local_if_index, local_port, chassis_id, port_id, port_descr, sys_name, sys_descr, \
+             observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(target_id)
+        .bind(i64::from(n.local_port_num))
+        .bind(i64::from(n.remote_index))
+        .bind(n.local_if_index.map(i64::from))
+        .bind(&n.local_port)
+        .bind(&n.chassis_id)
+        .bind(&n.port_id)
+        .bind(&n.port_descr)
+        .bind(&n.sys_name)
+        .bind(&n.sys_descr)
+        .bind(ts(lldp.observed_at))
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+/// What is at the other end of a port of an SNMP device, as the device says (LLDP-MIB).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct LldpNeighborRow {
+    pub target_id: String,
+    pub local_port_num: i64,
+    pub remote_index: i64,
+    pub local_if_index: Option<i64>,
+    pub local_port: String,
+    /// `None` for viewers when it is a MAC address, like the id of the port
+    pub chassis_id: Option<String>,
+    pub port_id: Option<String>,
+    pub port_descr: Option<String>,
+    pub sys_name: Option<String>,
+    pub sys_descr: Option<String>,
+    pub observed_at: String,
+}
+
+/// Ordered by device and port; returns (rows, total matching).
+pub async fn list_lldp_neighbors(
+    pool: &SqlitePool,
+    target_id: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<LldpNeighborRow>, i64)> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM snmp_lldp_neighbors WHERE (?1 IS NULL OR target_id = ?1)",
+    )
+    .bind(target_id)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as(
+        "SELECT * FROM snmp_lldp_neighbors WHERE (?1 IS NULL OR target_id = ?1) \
+         ORDER BY target_id, local_port_num, remote_index LIMIT ?2 OFFSET ?3",
+    )
+    .bind(target_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
 }
 
 /// A VLAN as one device reports it, with the interfaces whose PVID is that VLAN.
@@ -367,26 +489,18 @@ pub async fn prune_unknown_targets(pool: &SqlitePool, configured: &[String]) -> 
         .fetch_all(pool)
         .await?;
     for id in existing.into_iter().filter(|id| !configured.contains(id)) {
-        sqlx::query("DELETE FROM snmp_interfaces WHERE target_id = ?")
-            .bind(&id)
-            .execute(pool)
-            .await?;
-        sqlx::query("DELETE FROM snmp_interface_history WHERE target_id = ?")
-            .bind(&id)
-            .execute(pool)
-            .await?;
-        sqlx::query("DELETE FROM snmp_vlans WHERE target_id = ?")
-            .bind(&id)
-            .execute(pool)
-            .await?;
-        sqlx::query("DELETE FROM snmp_device_history WHERE target_id = ?")
-            .bind(&id)
-            .execute(pool)
-            .await?;
-        sqlx::query("DELETE FROM snmp_devices WHERE target_id = ?")
-            .bind(&id)
-            .execute(pool)
-            .await?;
+        let mut tx = pool.begin().await?;
+        for delete in [
+            "DELETE FROM snmp_interfaces WHERE target_id = ?",
+            "DELETE FROM snmp_interface_history WHERE target_id = ?",
+            "DELETE FROM snmp_vlans WHERE target_id = ?",
+            "DELETE FROM snmp_lldp_neighbors WHERE target_id = ?",
+            "DELETE FROM snmp_device_history WHERE target_id = ?",
+            "DELETE FROM snmp_devices WHERE target_id = ?",
+        ] {
+            sqlx::query(delete).bind(&id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
     }
     Ok(())
 }

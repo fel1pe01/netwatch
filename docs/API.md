@@ -25,7 +25,7 @@ Token-based authentication is enabled by default (Bearer token). The `/health` a
 **Roles:**
 - **Administrator**: everything Operator can do, and [packet captures](#packet-captures)
 - **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages)
-- **Viewer**: reads; MAC addresses are omitted from the inventory and the topology. Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
+- **Viewer**: reads; without MAC addresses ([what is hidden](#mac-addresses)). Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
 - **Agent** (since 2026-12-23): a remote agent. It can only send to the [multi-site collector](#multi-site-agents-and-collector); everything else, reads included, answers `403`
 
 **Request header:** `Authorization: Bearer <token>`
@@ -37,6 +37,16 @@ no endpoint that issues them). Step-by-step guide and the exact role matrix:
 **Error responses:**
 - `401 Unauthorized`: Missing or invalid token
 - `403 Forbidden`: Insufficient role for the requested operation
+
+### MAC addresses
+
+Only Administrator and Operator get them. For a Viewer:
+
+- `mac` and `previous_mac` are omitted or `null`.
+- A name or a description that has one (`SEP001122334455`) is `null`; in the topology, the label of the node is then its id.
+- So is an IPv6 address made from one (EUI-64, like `fe80::5eff:fe00:5301`) in the neighbours and in the topology.
+
+Two names are always shown, because checks, incidents and events are called by them: the address of an IPv6 gateway and the name of a network interface. If one of them is made from a MAC address (a router with an EUI-64 address, an interface called `enx…`), a Viewer can work it out.
 
 ## Endpoints
 
@@ -162,12 +172,12 @@ List persisted routing table entries. Requires authentication (Viewer role minim
 {
   "items": [
     {
-      "id": "0.0.0.0|eth0",
+      "id": "0.0.0.0||eth0|172.21.80.1|0",
       "destination": "0.0.0.0",
       "gateway": "172.21.80.1",
       "interface": "eth0",
       "metric": 0,
-      "mask": "",
+      "mask": null,
       "family": "ipv4",
       "last_seen": "2026-11-22T20:21:57.163262192+00:00",
       "created_at": "2026-11-22T20:21:57.163262192+00:00",
@@ -184,13 +194,13 @@ List persisted routing table entries. Requires authentication (Viewer role minim
 **Fields:**
 | Field | Type | Description |
 |-------|------|-------------|
-| `id` | string | Route identifier (destination|interface) |
-| `destination` | string | Destination CIDR |
-| `gateway` | string | Gateway IP or `null` (direct) |
+| `id` | string | Route identifier: `destination\|mask\|interface\|gateway\|metric` (since 2026-12-24; before, routes that differed only in the mask shared a row) |
+| `destination` | string | Destination network address |
+| `gateway` | string | Gateway IP (`fe80::1%eth0` when link-local) or `null` (direct) |
 | `interface` | string | Interface name |
 | `metric` | integer | Route metric |
-| `mask` | string | Netmask |
-| `family` | string | Address family (`ipv4`) |
+| `mask` | string | Netmask and prefix (`255.255.240.0/20`; `/64` for IPv6); `null` for a default route |
+| `family` | string | Address family: `ipv4` or, since 2026-12-24, `ipv6` |
 | `last_seen` | string | Last seen timestamp (RFC3339) |
 | `created_at` | string | Creation timestamp (RFC3339) |
 | `updated_at` | string | Last update timestamp (RFC3339) |
@@ -463,19 +473,19 @@ List events with pagination. Requires authentication (Viewer role minimum).
     {
       "id": "evt-1",
       "schema_version": 1,
-      "event_type": "CheckCompleted",
+      "event_type": "topology_changed",
       "event_ts": "2024-01-15T10:30:00Z",
       "observed_ts": "2024-01-15T10:30:00Z",
-      "entity_id": "device-1",
-      "entity_type": "device",
+      "entity_id": "local",
+      "entity_type": "system",
       "severity": "info",
-      "state": "up",
-      "source": "scheduler",
-      "evidence": "icmp",
-      "dedup_key": "device-1:icmp",
-      "correlation_id": "corr-1",
-      "trace_id": "trace-1",
-      "metadata": {}
+      "state": "firing",
+      "source": "discovery",
+      "evidence": "{\"topology_diff\":{\"added_nodes\":[\"gateway-192.168.1.1\"], ...}}",
+      "dedup_key": "topology_changed:local",
+      "correlation_id": null,
+      "trace_id": null,
+      "metadata": "{\"summary\":\"+1 -0 ~0 nodes, +2 -0 edges\", ...}"
     }
   ],
   "total": 1,
@@ -483,6 +493,19 @@ List events with pagination. Requires authentication (Viewer role minimum).
   "offset": 0
 }
 ```
+
+`evidence` and `metadata` are JSON as text. What each `event_type` tells:
+
+| `event_type` | When |
+|--------------|------|
+| `check_failed`, `check_completed` | What is checked went down (after `scheduler.consecutive_failures_threshold` failures) or came back |
+| `threshold_breached`, `threshold_recovered` | An alert rule or an SLO objective; also `threshold_recovered` when a finding of `flows` ends |
+| `anomaly_detected` | A detector of `anomaly` or of `flows` |
+| `topology_changed` | The structure of the graph changed (see [`/api/v1/topology`](#get-apiv1topology)) |
+| `route_changed` | Routes of this host appeared or disappeared: `evidence.raw` lists them as `ip route` writes them, in `added` and `removed` (50 of each at most; `metadata.summary` has the total) |
+| `collector_error`, `collector_recovered` | A job of Netwatch itself fails, or works again |
+| `snmp_trap` | A trap or inform was received |
+| `packet_capture` | An administrator started a capture (without its filter or its reason) |
 
 **Query Parameters:**
 - `limit` (1-500, default 50) — Page size
@@ -642,6 +665,10 @@ Viewer role. Optional filters: `site`, `tag` (exact match). `{ "items": [ { targ
 #### GET /api/v1/snmp/interfaces
 
 Viewer role. Query: `target_id` (optional), `limit` (1-500, default 50), `offset`. Returns `{ items, total, limit, offset }`; each item has `if_index`, `if_name`, `if_descr`, `if_type`, `if_mtu`, `speed_bps`, `admin_status`/`oper_status` (1 up, 2 down...), `in_octets`/`out_octets` (+ `counter_bits` 32 or 64), error/discard counters, `in_bps`/`out_bps` (from the previous poll; `null` on the first one), `in_utilization_pct`/`out_utilization_pct` (`rate / speed * 100`) and `pvid` (port VLAN id from Q-BRIDGE-MIB `dot1qPvid`; `null` when the device is not an 802.1Q bridge).
+
+#### GET /api/v1/snmp/neighbors
+
+Viewer role. What each device says it has at the other end of its ports, read from LLDP-MIB at most every 5 minutes: `{ items, total, limit, offset }`, by device and port. Each item has `target_id`, `local_port` (its name), `local_if_index` (`null` when LLDP numbers the port in a way that matches no interface), `local_port_num` and `remote_index` (the key in the MIB), `chassis_id`, `port_id`, `port_descr`, `sys_name` and `sys_descr` of the neighbour, and `observed_at`. For viewers, the texts that have a MAC address are `null` (`port N` for `local_port`). 512 per device at most. Query: `target_id`, `limit` (1-500, default 50), `offset`. A device without LLDP has no rows; CDP is not read. What a device does not answer about stays as it was, with its `observed_at`.
 
 #### GET /api/v1/snmp/traps
 
@@ -940,11 +967,67 @@ Confirm or reject a root cause hypothesis. Requires **Operator** role (`403` for
 
 #### GET /api/v1/topology
 
-Persisted topology graph built by the discovery/topology job. Requires authentication (Viewer role minimum).
+Persisted topology graph built by the discovery/topology job. Requires authentication (Viewer role minimum). With `?format=mermaid` or `?format=dot` (Graphviz) the answer is the drawing as `text/plain`, with names and states and without properties; `json` is the default and any other value gives 400. `netwatch topology export` prints the same.
 
-**Response:** `{ "nodes": [...], "edges": [...] }`. Nodes carry `id`, `node_type` (device, interface, subnet, gateway, service), `label`, `state` (online, degraded, offline, unknown) and `properties` (without `mac` for the Viewer role since 2026-12-23); edges carry `source`, `target`, `edge_type`, `provenance`, `confidence` and `observed_at`. Both arrays are empty until the first topology cycle has run.
+**Response:** `{ "nodes": [...], "edges": [...] }`. Nodes carry `id`, `node_type` (device, interface, subnet, gateway, service), `label`, `state` (online, degraded, offline, unknown) and `properties` ([without MAC addresses](#mac-addresses) for the Viewer role); edges carry `source`, `target`, `edge_type`, `provenance`, `confidence` and `observed_at`. Both arrays are empty until the first topology cycle has run.
 
-The discovery job reconciles the graph incrementally (deterministic ids: `device-<if>`, `iface-<if>`, `subnet-<cidr>`, `gateway-<ip>`, services by check id; edges `nw:<type>:<source>-><target>`): vanished interfaces, routes and checks are removed, nodes of other sources (SNMP) are kept, and a snapshot plus a `topology_changed` event are written only when the structure changes. Gateways of default routes get `gateway_of` edges to the device they serve; synthetic checks get `depends_on` edges (explicit `depends_on`, or the gateway of the route of an IPv4 target). States: gateways and services from their latest check; anything depending on an offline gateway/upstream is `degraded`.
+The discovery job reconciles the graph incrementally: what vanished is removed, nodes put there by others are kept, and a `topology_changed` event is written only when the structure changes, with a snapshot unless all that changed are neighbours (machines that this host sees, or that a polled device has at a port, and that nobody polls). Ids are deterministic (edges: `nw:<type>:<source>-><target>`):
+
+| Node | Id | Where it comes from |
+|------|----|---------------------|
+| device, interface, subnet | `device-<if>`, `iface-<if>`, `subnet-<cidr>` | the interfaces of this host |
+| gateway | `gateway-<ip>` (`gateway-<ip>%<if>` for link-local IPv6) | the next hops of its IPv4 and IPv6 routes. Of the default gateways, 8 at most: first the ones of IPv4 and then the ones that have been answering for longest |
+| service | id of the check | `synthetic_checks` |
+| device, interface | `<target id>`, `iface-<target id>-<ifIndex>` | the devices polled by SNMP, and their ports that have an LLDP neighbour |
+| device | `host-<ipv4>`, or `host-n<id>` when it only has IPv6 (the `id` of `GET /api/v1/neighbors`) | the neighbours of this host (`discovery.neighbors`) seen in the last 24 hours, at most 256. All the addresses of a card in an interface are one machine |
+| device | `lldp-<name>`, or `lldp-<target id>-<port>` when it has no name of its own or the name has a MAC address | what an SNMP device has at the other end of a port, when it is none of the above |
+
+| Edge | Meaning | `provenance` and `confidence` |
+|------|---------|-------------------------------|
+| `contains`, `connected_to`, `routes_through` | device to interface, interface to subnet, interface to gateway | `discovery` (`snmp` for the ports of a polled device), `routing_table` |
+| `gateway_of` | the gateway of a default route to the device it serves | `routing_table`, 0.95 |
+| `depends_on` | a check to what its target is behind: its `depends_on`, the device or machine that has that address, or the gateway of its route | `manual`, `snmp`, `arp`, `ndp` or `routing_table` |
+| `depends_on` | an SNMP device to the gateway of its route; a gateway to the only SNMP device that has its address (one machine asked in two ways); the IPv6 gateway to the IPv4 one with the same MAC address | `routing_table` 0.9, `snmp` 0.95, `ndp` 0.9 |
+| `l2_adjacency` | this host sees that machine directly (ARP or IPv6 neighbour discovery), or two ports are wired to each other (LLDP) | `arp` or `ndp` 0.9, `lldp` 1.0 |
+
+A link is only drawn when somebody saw it: a switch without LLDP is not in the graph. States: whatever has checks (gateways, services, SNMP devices) from the latest one, a port from its operational status, a neighbour `online` while the kernel has it as reachable and `unknown` otherwise; anything depending on an offline gateway or upstream is `degraded`.
+
+The `topology_changed` event names the nodes and links that appeared, disappeared and changed, and for these which properties, without values. `metadata.only_neighbors` is `true` when nothing but neighbours came or went: the `topology_change` alert rule does not count those. To be told when a machine leaves, poll it or check it.
+
+#### GET /api/v1/topology/snapshots
+
+Viewer role. The versions of the graph, newest first: one per change of the structure (neighbours that come and go do not make another one: `GET /api/v1/neighbors` has when each was seen), and the last 200 are kept: `{ "items": [ { "id": "...", "timestamp": "...", "nodes": 12, "edges": 14 } ], "total", "limit", "offset" }`, where `nodes` and `edges` are counts. Query: `limit` (1-500, default 50), `offset`.
+
+#### GET /api/v1/topology/diff
+
+Viewer role. What changed from the snapshot `from` to the snapshot `to` or, without `to`, to the current graph: `{ "from": { "id", "timestamp" }, "to": { "id", "timestamp" }, "diff": { "added_nodes", "removed_nodes", "changed_nodes", "added_edges", "removed_edges", "changed_edges" } }`. What changed is a pair, before and after. States and dates do not count as changes, and neither do MAC addresses for a viewer, who does not get them. `404` for an unknown snapshot, `400` without `from`.
+
+#### GET /api/v1/neighbors
+
+Viewer role. The machines this host has exchanged packets with in its own networks, as its kernel knows them through ARP (IPv4) and neighbour discovery (IPv6), the last ones seen first. They are read every `discovery.interval` and kept `scheduler.inventory_retention_days` since they were last seen, 10,000 at most. In a container they are those of the container, unless it uses the network of the host.
+
+```json
+{
+  "items": [
+    {
+      "id": 7,
+      "interface": "eth0",
+      "address": "192.168.1.20",
+      "mac": "02:00:5e:00:53:20",
+      "previous_mac": null,
+      "mac_changed_at": null,
+      "router": false,
+      "reachable": true,
+      "first_seen": "2026-12-24T08:00:00.000Z",
+      "last_seen": "2026-12-24T10:00:00.000Z",
+      "present": true
+    }
+  ],
+  "total": 1, "limit": 50, "offset": 0
+}
+```
+
+`mac_changed_at` says when another card took the address, which is what replacing a machine or ARP spoofing look like, and `previous_mac` which one had it. For viewers these two are `null`, and so is an `address` made from a MAC address. `router` is set by IPv6 routers. `reachable` is what the kernel said in the last look; `present` is whether it was seen in the last `discovery.interval * absence_multiplier` seconds. Query: `interface`, `present` (`true` or `false`), `limit` (1-500, default 50), `offset`.
 
 #### GET /api/v1/subnets
 

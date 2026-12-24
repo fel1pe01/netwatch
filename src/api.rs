@@ -3,6 +3,7 @@ use crate::auth::{AuthUser, Role};
 use crate::capacity_planning::{CapacityConfig, CapacityPlanner};
 use crate::config::Config;
 use crate::incidents::{confirm_root_cause, IncidentStore};
+use crate::mac;
 use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
 use crate::root_cause::RootCauseAnalyzer;
@@ -57,10 +58,12 @@ pub struct InterfaceResponse {
 }
 
 fn filter_device_row(row: DeviceRow, role: &Role) -> DeviceResponse {
-    let show_mac = matches!(role, Role::Administrator | Role::Operator);
+    let show_mac = mac::visible_to(*role);
     DeviceResponse {
         id: row.id,
-        hostname: row.hostname,
+        hostname: row
+            .hostname
+            .filter(|name| show_mac || !mac::reveals_mac(name)),
         ip: row.ip,
         mac: if show_mac { row.mac } else { None },
         device_type: row.device_type,
@@ -77,7 +80,7 @@ fn filter_interface_row(
     role: &Role,
     absence_threshold_seconds: i64,
 ) -> InterfaceResponse {
-    let show_mac = matches!(role, Role::Administrator | Role::Operator);
+    let show_mac = mac::visible_to(*role);
     // Compute present based on last_seen and absence threshold
     let present = row
         .last_seen
@@ -107,6 +110,7 @@ use crate::alertmanager::{
     format_telegram_message, AlertmanagerPayload, ReceivedAlerts, TELEGRAM_MAX_CHARS,
 };
 use crate::notifications::{SendOptions, TelegramNotifier, TelegramSendError};
+use crate::topology_api;
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
@@ -355,15 +359,9 @@ async fn topology_items(
         tracing::error!("Failed to load topology: {}", e);
         api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
     };
-    let mut nodes: Vec<_> = store
-        .list_nodes()
-        .await
-        .map_err(unavailable)?
-        .into_iter()
-        .filter(|n| n.node_type == node_type)
-        .collect();
+    let (mut nodes, edges) = store.graph().await.map_err(unavailable)?;
+    nodes.retain(|n| n.node_type == node_type);
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    let edges = store.list_edges().await.map_err(unavailable)?;
     Ok((nodes, edges))
 }
 
@@ -1213,9 +1211,27 @@ pub async fn events_handler(
     }
 }
 
-type ApiError = (StatusCode, Json<ErrorResponse>);
+pub(crate) type ApiError = (StatusCode, Json<ErrorResponse>);
 
-fn api_error(status: StatusCode, msg: &str) -> ApiError {
+/// `limit` (1-500, 50 without it) and `offset` of a listing.
+pub(crate) fn page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), ApiError> {
+    let (limit, offset) = (limit.unwrap_or(50), offset.unwrap_or(0));
+    if !(1..=500).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500",
+        ));
+    }
+    if offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "offset must be non-negative",
+        ));
+    }
+    Ok((limit, offset))
+}
+
+pub(crate) fn api_error(status: StatusCode, msg: &str) -> ApiError {
     (
         status,
         Json(ErrorResponse {
@@ -1424,44 +1440,6 @@ pub async fn incident_close_handler(
         crate::incidents::IncidentState::Closed,
     )
     .await
-}
-
-/// The nodes of a topology as `user` may see them: without the `mac` property for
-/// viewers, like the inventory.
-fn visible_nodes(
-    user: Option<axum::Extension<AuthUser>>,
-    mut nodes: Vec<crate::topology::TopologyNode>,
-) -> Vec<crate::topology::TopologyNode> {
-    let role = user.map_or(Role::Viewer, |u| u.role);
-    if !matches!(role, Role::Administrator | Role::Operator) {
-        for node in &mut nodes {
-            node.properties.remove("mac");
-        }
-    }
-    nodes
-}
-
-/// GET /api/v1/topology - persisted topology graph as { nodes, edges }
-pub async fn topology_handler(
-    State(state): State<AppState>,
-    user: Option<axum::Extension<AuthUser>>,
-) -> Result<Json<Value>, ApiError> {
-    let store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
-    let nodes = store.list_nodes().await;
-    let edges = store.list_edges().await;
-    match (nodes, edges) {
-        (Ok(nodes), Ok(edges)) => Ok(Json(json!({
-            "nodes": visible_nodes(user, nodes),
-            "edges": edges,
-        }))),
-        (Err(e), _) | (_, Err(e)) => {
-            tracing::error!("Failed to load topology: {}", e);
-            Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Internal server error",
-            ))
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -1691,6 +1669,7 @@ pub struct SnmpDeviceParams {
 /// GET /api/v1/snmp/devices - latest SNMP poll per configured target (Viewer)
 pub async fn snmp_devices_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<SnmpDeviceParams>,
 ) -> Result<Json<Value>, ApiError> {
     match crate::snmp_store::list_devices(
@@ -1700,7 +1679,14 @@ pub async fn snmp_devices_handler(
     )
     .await
     {
-        Ok(items) => Ok(Json(json!({"items": items}))),
+        Ok(mut items) => {
+            if !topology_api::sees_macs(&user) {
+                for item in &mut items {
+                    mac::hide_in([&mut item.sys_name, &mut item.sys_descr]);
+                }
+            }
+            Ok(Json(json!({"items": items})))
+        }
         Err(e) => {
             tracing::error!("Failed to list SNMP devices: {}", e);
             Err(api_error(
@@ -1716,20 +1702,7 @@ pub async fn snmp_interfaces_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<SnmpInterfaceParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "limit must be between 1 and 500",
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "offset must be non-negative",
-        ));
-    }
+    let (limit, offset) = page(params.limit, params.offset)?;
     if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
     }
@@ -1769,20 +1742,7 @@ pub async fn snmp_traps_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<SnmpTrapParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "limit must be between 1 and 500",
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "offset must be non-negative",
-        ));
-    }
+    let (limit, offset) = page(params.limit, params.offset)?;
     if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
     }
@@ -2512,7 +2472,7 @@ fn check_envelope(schema: u32, site_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn storage_failure(what: &str, e: impl std::fmt::Display) -> ApiError {
+pub(crate) fn storage_failure(what: &str, e: impl std::fmt::Display) -> ApiError {
     tracing::error!("{what}: {e}");
     api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
 }
@@ -2667,7 +2627,7 @@ pub async fn agent_topology_handler(
                 "no topology from this agent (see GET /api/v1/agents)",
             )
         })?;
-    topology.nodes = visible_nodes(user, topology.nodes);
+    topology.nodes = topology_api::visible_nodes(&user, topology.nodes);
     Ok(Json(topology))
 }
 
@@ -2838,7 +2798,16 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/routes", get(routes_handler))
         .route("/api/v1/monitor/ping", post(ping_handler))
         .route("/api/v1/monitor/tcp", post(tcp_handler))
-        .route("/api/v1/topology", get(topology_handler))
+        .route("/api/v1/topology", get(topology_api::topology_handler))
+        .route(
+            "/api/v1/topology/snapshots",
+            get(topology_api::topology_snapshots_handler),
+        )
+        .route(
+            "/api/v1/topology/diff",
+            get(topology_api::topology_diff_handler),
+        )
+        .route("/api/v1/neighbors", get(topology_api::neighbors_handler))
         .route("/api/v1/incidents", get(incidents_list_handler))
         .route(
             "/api/v1/incidents/:incident_id",
@@ -2903,6 +2872,10 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
         .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))
         .route("/api/v1/snmp/traps", get(snmp_traps_handler))
+        .route(
+            "/api/v1/snmp/neighbors",
+            get(topology_api::snmp_neighbors_handler),
+        )
         .route(
             "/api/v1/snmp/devices/history",
             get(snmp_device_history_handler),

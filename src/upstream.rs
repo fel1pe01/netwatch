@@ -665,8 +665,7 @@ impl Forwarder {
     /// was sent.
     pub async fn sync_topology(&self, sent: &mut Option<String>) -> Result<bool, Failure> {
         let store = TopologyStore::new(self.pool.clone());
-        let mut nodes = store.list_nodes().await.map_err(storage)?;
-        let mut edges = store.list_edges().await.map_err(storage)?;
+        let (mut nodes, mut edges) = store.graph().await.map_err(storage)?;
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
         edges.sort_by(|a, b| a.id.cmp(&b.id));
         let hash = topology_hash(&nodes, &edges);

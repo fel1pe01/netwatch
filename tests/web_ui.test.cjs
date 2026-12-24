@@ -55,6 +55,9 @@ const nestedFixtures = {
   "/api/v1/subnets": { total: 1, items: [{ id: "subnet-1", cidr: "192.0.2.0/24", evidence: "routing_table", confidence: 1, interfaces: ["iface-eth0", "iface-eth1"], observed_at: "2026-01-01T00:00:00Z" }] },
   "/api/v1/gateways": { total: 1, items: [{ id: "gateway-192.0.2.1", ip: "192.0.2.1", interface: "eth0", default: true, state: "online", serves: ["device-eth0"], dependents: [], observed_at: "2026-01-01T00:00:00Z", last_check: { success: true, latency_ms: 3, packet_loss_pct: 0, observed_at: "2026-01-01T00:00:00Z" } }] },
   "/api/v1/vlans": { total: 2, items: [{ vlan_id: 10, names: ["users"], devices: [{ target_id: "core-sw-1", name: "users", egress_if_indexes: [2, 7], untagged_if_indexes: [2], pvid_if_indexes: [2], observed_at: "2026-01-01T00:00:00Z" }], local_interfaces: [{ interface: "eth0.10", parent: "eth0" }] }, { vlan_id: 30, names: [], devices: [], local_interfaces: [{ interface: "moved", parent: null }] }] },
+  "/api/v1/neighbors": { total: 1, limit: 50, offset: 0, items: [{ interface: "eth0", address: "192.0.2.9", mac: null, previous_mac: null, mac_changed_at: "2026-01-01T00:00:00Z", router: false, reachable: true, first_seen: "2026-01-01T00:00:00Z", last_seen: "2026-01-01T00:00:00Z", present: true }] },
+  "/api/v1/topology/snapshots": { total: 1, limit: 50, offset: 0, items: [{ id: "version-1", timestamp: "2026-01-01T00:00:00Z", nodes: 7, edges: 6 }] },
+  "/api/v1/snmp/neighbors": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", local_port_num: 7, remote_index: 1, local_if_index: 7, local_port: "Gi1/0/7", chassis_id: null, port_id: "eth0", port_descr: null, sys_name: "server-1", sys_descr: null, observed_at: "2026-01-01T00:00:00Z" }] },
   "/api/v1/capacity/devices": { window: "7d", items: [{ target_id: "core-sw-1", device_name: "core", resources: [
     { resource: "cpu", threshold_pct: 80, status: "growing", buckets: 100, current_pct: 61.23456, headroom_pct: 18.76544, fit: { n: 100, slope_per_day: 1.5, intercept: 50, r2: 0.98, slope_se_per_day: 0.1 }, time_to_threshold: { days: 12.51, days_low: 11, days_high: null } },
     { resource: "memory", threshold_pct: 85, status: "insufficient_data", buckets: 3, current_pct: null, headroom_pct: null, fit: null, time_to_threshold: null },
@@ -315,6 +318,9 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   assert.match(vlans[0], /^10 \| users \| core-sw-1 \| 2 \| 2, 7 \| 2 \| /);
   assert.equal(vlans[1], "10 | eth0.10 | este equipo (eth0) | — | — | — | —");
   assert.equal(vlans[2], "30 | moved | este equipo | — | — | — | —");
+  assert.match((await text("Inventario", "Vecinos"))[0], /^192\.0\.2\.9 \| eth0 \| — \| — \| .+ \| no \| sí \| sí \| /);
+  assert.match((await text("Inventario", "Versiones de la topología"))[0], / \| 7 \| 6 \| version-1$/);
+  assert.match((await text("SNMP y tráfico", "Vecinos LLDP"))[0], /^core-sw-1 \| Gi1\/0\/7 \| server-1 \| — \| eth0 \| — \| — \| /);
   const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
   assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 80 | 18.77 | 12.51 | 11 | — | 1.5 | 0.98 | 100");
   assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| insufficient_data \| 85 /);

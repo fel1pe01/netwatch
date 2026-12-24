@@ -736,6 +736,9 @@ pub async fn prune_old_data(
     Ok((check_deleted, events_deleted))
 }
 
+/// Routes kept, the last ones seen: anyone in an IPv6 network can announce new ones all the time.
+const MAX_ROUTE_ROWS: i64 = 20_000;
+
 /// Prune absent interfaces and routes based on retention config
 /// Deletes interfaces and routes where last_seen is older than retention_days
 pub async fn prune_absent_inventory(pool: &SqlitePool, retention_days: u32) -> Result<(u64, u64)> {
@@ -749,12 +752,15 @@ pub async fn prune_absent_inventory(pool: &SqlitePool, retention_days: u32) -> R
             .await?
             .rows_affected();
 
-    let routes_deleted =
-        sqlx::query("DELETE FROM routes WHERE last_seen IS NOT NULL AND last_seen < ?")
-            .bind(&cutoff_str)
-            .execute(pool)
-            .await?
-            .rows_affected();
+    let routes_deleted = sqlx::query(
+        "DELETE FROM routes WHERE last_seen < ?1 OR rowid IN \
+         (SELECT rowid FROM routes ORDER BY last_seen DESC LIMIT -1 OFFSET ?2)",
+    )
+    .bind(&cutoff_str)
+    .bind(MAX_ROUTE_ROWS)
+    .execute(pool)
+    .await?
+    .rows_affected();
 
     Ok((interfaces_deleted, routes_deleted))
 }

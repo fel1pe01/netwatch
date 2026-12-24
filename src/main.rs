@@ -9,6 +9,7 @@ use netwatch::auth::AuthState;
 use netwatch::capacity_planning::{CapacityConfig, CapacityPlanner};
 use netwatch::config::Config;
 use netwatch::discovery::interfaces::discover_interfaces;
+use netwatch::discovery::neighbors::discover_neighbors;
 use netwatch::discovery::routing::discover_routes;
 use netwatch::events::EventBus;
 use netwatch::incidents::{IncidentEngine, IncidentStore};
@@ -67,6 +68,11 @@ enum NetwatchCommand {
     Incident {
         #[clap(subcommand)]
         kind: IncidentKind,
+    },
+    #[command(name = "topology")]
+    Topology {
+        #[clap(subcommand)]
+        kind: TopologyKind,
     },
     /// Capture packets into a file with tcpdump, only their headers unless --payload is given.
     /// Needs the privileges tcpdump needs (root or CAP_NET_RAW); Ctrl+C ends it early
@@ -135,12 +141,30 @@ enum IncidentKind {
     },
 }
 #[derive(Subcommand)]
+enum TopologyKind {
+    /// Print the discovered graph, to draw it with Mermaid or Graphviz or to keep it as JSON
+    Export {
+        /// mermaid, dot or json
+        #[arg(long, default_value = "mermaid")]
+        format: String,
+    },
+}
+#[derive(Subcommand)]
 enum CapacityKind {
     /// Generate capacity planning report
     Report {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+}
+
+/// The database of the server with this configuration. A report never creates an empty one.
+async fn existing_database(config: &Config) -> Result<Storage> {
+    let path = &config.storage.path;
+    if !std::path::Path::new(path).exists() {
+        anyhow::bail!("database not found at {path} (use --config or NETWATCH_STORAGE_PATH)");
+    }
+    Storage::connect(path).await
 }
 
 /// `netwatch capture`: prints the outcome as JSON and leaves no file when it fails.
@@ -233,8 +257,20 @@ async fn main() -> Result<()> {
         Some(NetwatchCommand::Discover { kind }) => {
             match kind {
                 DiscoverKind::Local => {
-                    let interfaces = discover_interfaces().await.unwrap_or_default();
-                    let routes = discover_routes().await.unwrap_or_default();
+                    // What can be read is shown, and what cannot is not passed off as empty
+                    let mut failures = Vec::new();
+                    let interfaces = discover_interfaces().await.unwrap_or_else(|e| {
+                        failures.push(format!("interfaces: {e}"));
+                        Vec::new()
+                    });
+                    let routes = discover_routes().await.unwrap_or_else(|e| {
+                        failures.push(format!("routes: {e}"));
+                        Vec::new()
+                    });
+                    let neighbors = discover_neighbors().await.unwrap_or_else(|e| {
+                        failures.push(format!("neighbors: {e}"));
+                        Vec::new()
+                    });
                     println!("Discovered {} interfaces:", interfaces.len());
                     for iface in interfaces {
                         println!(
@@ -258,20 +294,27 @@ async fn main() -> Result<()> {
                             rt.mask.unwrap_or_else(|| "none".to_string())
                         );
                     }
+                    println!("Discovered {} neighbors:", neighbors.len());
+                    for n in neighbors {
+                        println!(
+                            "  - address: {}, mac: {}, dev: {}, seen: {} s ago{}",
+                            n.address,
+                            n.mac,
+                            n.interface,
+                            n.seen_seconds_ago,
+                            if n.router { ", router" } else { "" }
+                        );
+                    }
+                    if !failures.is_empty() {
+                        anyhow::bail!("not everything could be read: {}", failures.join("; "));
+                    }
                 }
             }
             return Ok(());
         }
         Some(NetwatchCommand::Capacity { kind }) => match kind {
             CapacityKind::Report { format } => {
-                // Same database as `serve` with this config; never create an empty one.
-                if !std::path::Path::new(&config.storage.path).exists() {
-                    anyhow::bail!(
-                        "database not found at {} (use --config or NETWATCH_STORAGE_PATH)",
-                        config.storage.path
-                    );
-                }
-                let storage = Storage::connect(&config.storage.path).await?;
+                let storage = existing_database(&config).await?;
                 let config = CapacityConfig::default();
                 let mut planner = CapacityPlanner::new(Arc::new(storage), config);
                 let report = planner.analyze_capacity().await?;
@@ -296,13 +339,7 @@ async fn main() -> Result<()> {
                 if !(0..=1440).contains(&before_minutes) || !(0..=1440).contains(&after_minutes) {
                     anyhow::bail!("--before-minutes/--after-minutes must be between 0 and 1440");
                 }
-                if !std::path::Path::new(&config.storage.path).exists() {
-                    anyhow::bail!(
-                        "database not found at {} (use --config or NETWATCH_STORAGE_PATH)",
-                        config.storage.path
-                    );
-                }
-                let storage = Storage::connect(&config.storage.path).await?;
+                let storage = existing_database(&config).await?;
                 let options = netwatch::incident_report::ReportOptions {
                     before: chrono::Duration::minutes(before_minutes),
                     after: chrono::Duration::minutes(after_minutes),
@@ -320,6 +357,21 @@ async fn main() -> Result<()> {
                 } else {
                     println!("{}", report.to_markdown());
                 }
+                return Ok(());
+            }
+        },
+        Some(NetwatchCommand::Topology { kind }) => match kind {
+            TopologyKind::Export { format } => {
+                let storage = existing_database(&config).await?;
+                let store = Arc::new(TopologyStore::new(storage.pool.clone()));
+                let builder = TopologyBuilder::new(store);
+                let drawing = match format.as_str() {
+                    "mermaid" => builder.export_mermaid().await?,
+                    "dot" => builder.export_dot().await?,
+                    "json" => builder.export_json().await?,
+                    _ => anyhow::bail!("--format must be 'mermaid', 'dot' or 'json'"),
+                };
+                println!("{}", drawing.trim_end());
                 return Ok(());
             }
         },
@@ -505,6 +557,8 @@ async fn main() -> Result<()> {
                 let results =
                     prune_old_data(pool, check_results_retention_days, events_retention_days);
                 let inventory = prune_absent_inventory(pool, inventory_retention_days);
+                let neighbors =
+                    netwatch::neighbor_store::prune(pool, now, inventory_retention_days);
                 // Results and events of remote agents (collector.retention_days)
                 let remote = netwatch::multisite::prune(pool, keep_remote_since);
                 let flows =
@@ -513,6 +567,7 @@ async fn main() -> Result<()> {
                 all_of([
                     results.await.map(drop).context("results and events"),
                     inventory.await.map(drop).context("absent inventory"),
+                    neighbors.await.map(drop).context("neighbours"),
                     remote.await.map(drop).context("remote results"),
                     flows.await.map(drop).context("flow records"),
                     captures.await.map(drop).context("captures"),
@@ -545,6 +600,7 @@ async fn main() -> Result<()> {
         let topology_builder = topology_builder.clone();
         let interval = Duration::from_secs(config.discovery.interval);
         let bus = event_bus.clone();
+        let neighbors = config.discovery.neighbors.then(|| storage.pool.clone());
         let job = netwatch::scheduler::Job {
             name: "topology_discovery".to_string(),
             interval,
@@ -553,15 +609,24 @@ async fn main() -> Result<()> {
                 Arc::new(move || {
                     let builder = builder.clone();
                     let bus = bus.clone();
+                    let neighbors = neighbors.clone();
                     Box::pin(async move {
-                        let outcome = builder.build_from_discovery().await?;
-                        if outcome.changed() {
-                            tracing::info!("Topology changed: {}", outcome.summary());
-                            bus.emit(outcome.to_event())
-                                .await
-                                .context("the change was not published")?;
-                        }
-                        Ok(())
+                        // Without the neighbours the rest of the graph is still right
+                        let neighbors = match &neighbors {
+                            Some(pool) => netwatch::neighbor_store::observe(pool).await,
+                            None => Ok(()),
+                        };
+                        let topology = async {
+                            let outcome = builder.build_from_discovery().await?;
+                            if outcome.changed() {
+                                tracing::info!("Topology changed: {}", outcome.summary());
+                                bus.emit(outcome.to_event())
+                                    .await
+                                    .context("the change was not published")?;
+                            }
+                            Ok(())
+                        };
+                        all_of([neighbors, topology.await])
                     })
                 })
             },

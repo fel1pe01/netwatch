@@ -962,11 +962,6 @@ async fn test_migration_deduplicates_duplicate_ips() {
         indexes.contains(&"idx_services_device_port_proto".to_string()),
         "idx_services_device_port_proto unique index should exist"
     );
-    assert!(
-        indexes.contains(&"idx_routes_dest_iface_gw_metric".to_string()),
-        "idx_routes_dest_iface_gw_metric unique index should exist"
-    );
-
     // Verify PRAGMA foreign_key_check is empty (no FK violations)
     let fk_check: Vec<sqlx::sqlite::SqliteRow> = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&storage.pool)
@@ -1076,4 +1071,121 @@ async fn test_migration_deduplicates_duplicate_ips() {
         has_last_seen_routes, 1,
         "routes.last_seen column should exist"
     );
+}
+
+/// A database as the version before `migration` left it.
+async fn database_before(path: &std::path::Path, migration: &str) -> sqlx::SqlitePool {
+    let previous = tempdir().unwrap();
+    for file in std::fs::read_dir("migrations").unwrap() {
+        let file = file.unwrap();
+        if file.file_name().to_str().unwrap() < migration {
+            std::fs::copy(file.path(), previous.path().join(file.file_name())).unwrap();
+        }
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let migrator = sqlx::migrate::Migrator::new(previous.path()).await.unwrap();
+    migrator.run(&pool).await.unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn routes_and_devices_survive_the_migration_to_neighbours() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261224000000").await;
+    type Route<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<i64>,
+        Option<&'a str>,
+        &'a str,
+    );
+    let routes: [Route; 4] = [
+        // Two equal routes without a gateway, which the unique index allowed
+        (
+            "a",
+            "10.0.0.0",
+            None,
+            Some(0),
+            Some("255.0.0.0/8"),
+            "2026-12-01",
+        ),
+        (
+            "b",
+            "10.0.0.0",
+            None,
+            Some(0),
+            Some("255.0.0.0/8"),
+            "2026-12-02",
+        ),
+        (
+            "0.0.0.0|eth0",
+            "0.0.0.0",
+            Some("10.0.0.1"),
+            Some(100),
+            None,
+            "2026-12-02",
+        ),
+        (
+            "172.16.0.0|eth0",
+            "172.16.0.0",
+            None,
+            None,
+            Some("255.240.0.0/12"),
+            "2026-12-02",
+        ),
+    ];
+    for (id, destination, gateway, metric, mask, last_seen) in routes {
+        sqlx::query(
+            "INSERT INTO routes (id, destination, gateway, interface, metric, mask, family, \
+             last_seen, created_at, updated_at) VALUES (?, ?, ?, 'eth0', ?, ?, 'ipv4', ?, '', '')",
+        )
+        .bind(id)
+        .bind(destination)
+        .bind(gateway)
+        .bind(metric)
+        .bind(mask)
+        .bind(last_seen)
+        .execute(&old)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO snmp_devices (target_id, address, last_polled_at) VALUES ('sw', 'x:161', '')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let ids: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, last_seen FROM routes ORDER BY destination")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    let last = |id: &str| (id.to_string(), "2026-12-02".to_string());
+    assert_eq!(
+        ids,
+        [
+            last("0.0.0.0||eth0|10.0.0.1|100"),
+            last("10.0.0.0|255.0.0.0/8|eth0||0"),
+            last("172.16.0.0|255.240.0.0/12|eth0||"),
+        ]
+    );
+    let chassis: Option<String> =
+        sqlx::query_scalar("SELECT lldp_chassis_id FROM snmp_devices WHERE target_id = 'sw'")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+    assert_eq!(chassis, None);
 }

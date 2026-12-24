@@ -28,7 +28,7 @@ Descubrimiento pasivo de red local.
 
 #### `netwatch discover local`
 
-Escanea interfaces y rutas del host local (Linux `/sys/class/net`, `/proc/net/route`).
+Lista las interfaces, las rutas IPv4 e IPv6 y los vecinos (ARP y NDP) del host local. Los lee del kernel (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` y netlink); no envía nada a la red.
 
 ```bash
 netwatch discover local
@@ -44,11 +44,14 @@ Discovered N interfaces:
 Discovered M routes:
   - dest: 0.0.0.0/0, via: 192.168.1.1, dev: eth0, metric: 100, mask: 0.0.0.0
   ...
+Discovered K neighbors:
+  - address: 192.168.1.1, mac: 02:00:5e:00:53:01, dev: eth0, seen: 4 s ago
+  ...
 ```
 
 **Estado**: ✅ Implementado (`main.rs:288-316`), ✅ `--help` verificado.
 
-**Código**: `discovery::interfaces::discover_interfaces()`, `discovery::routing::discover_routes()`.
+**Código**: `discovery::interfaces::discover_interfaces()`, `discovery::routing::discover_routes()`, `discovery::neighbors::discover_neighbors()`.
 
 ---
 
@@ -187,6 +190,22 @@ El `<ID>` sale de `GET /api/v1/incidents`. Contenido: cabecera, **timeline** (tr
 - Redacción: valores de claves tipo token/password/secret/authorization/api_key/cookie/community y cadenas con aspecto de token de Telegram o `Bearer ...` salen como `[REDACTED]`.
 - Límite de 5000 filas por sección; si se alcanza, el informe lo indica en `truncated`.
 - No incluye comandos `snmpwalk` (la recolección SNMP no está implementada).
+
+---
+
+### `netwatch topology`
+
+#### `netwatch topology export [--format mermaid|dot|json]`
+
+Imprime el grafo que ha descubierto el servidor, leído de la base de `storage.path` del `--config` (o `NETWATCH_STORAGE_PATH`); si el fichero no existe falla sin crearlo.
+
+```bash
+netwatch --config config.yaml topology export                                  # Mermaid, para un README o GitHub
+netwatch --config config.yaml topology export --format dot | dot -Tsvg > red.svg   # con Graphviz
+netwatch --config config.yaml topology export --format json > red.json
+```
+
+Mermaid y DOT llevan los nombres y los estados. El JSON lleva también las propiedades, con las direcciones MAC. La API da lo mismo en `GET /api/v1/topology?format=` ([API.md](API.md#topology)).
 
 ---
 

@@ -85,8 +85,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 | Área | Estado |
 |------|--------|
-| CLI (`monitor ping/tcp`, `discover local`, `capacity report`, `incident report`, `capture`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
+| CLI (`monitor ping/tcp`, `discover local`, `topology export`, `capacity report`, `incident report`, `capture`) | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `topology/snapshots`, `topology/diff`, `neighbors`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/neighbors`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección a la que conectan, también tras una redirección. DNS: 10 tipos de registro, respuestas esperadas, servidor propio y DNSSEC; TCP: saludo del servidor; TLS: caducidad, cadena y STARTTLS (SMTP, IMAP, POP3 y FTP) | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) y de CPU/memoria por dispositivo SNMP con histórico (`/api/v1/capacity/devices`, umbrales 80 % y 85 %) | ✅ |
@@ -102,7 +102,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Backup/restore de SQLite con verificación + simulacro en CI, también con el binario (la API sirve lo restaurado; RTO medido ≈ 10 s con 342 MB); backup/restore del stack de Compose (`scripts/backup_stack.sh`, `scripts/restore_stack.sh`: snapshot de Prometheus, Grafana, silencios de Alertmanager) con simulacro en `compose_smoke.sh` (RTO 9,2-11,8 s; fuera de la CI) | ✅ |
 | Prueba de carga (`scripts/load_test.sh`: 1000 checks y 16 clientes de la API; p99 17.5 ms y RSS máximo 39.3 MB el 2026-12-22) | ✅ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
-| Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, pasarelas de la ruta por defecto vigiladas con ping, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ |
+| Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, rutas IPv4 e IPv6, pasarelas de la ruta por defecto vigiladas con ping, dispositivos SNMP y sus enlaces LLDP, vecinos del host por ARP y NDP, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente), comparación entre versiones (`/api/v1/topology/diff`), exportación a Mermaid, DOT y JSON (`netwatch topology export`) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ (LLDP, probado con un agente SNMP simulado, no con un switch real) |
 | `/api/v1/vlans`: VLAN 802.1Q de los dispositivos SNMP (Q-BRIDGE-MIB: nombre, puertos, PVID) y del host (por netlink, sin privilegios) | ✅ |
 | SNMP v1/v2c/v3: sistema, CPU/memoria (HOST-RESOURCES-MIB o UCD-SNMP-MIB), interfaces, tasas, utilización, histórico de tráfico, VLAN, fabricante, modelo y número de serie, inventario (sitio/tipo/etiquetas), pacing, API y estado up/down (`snmp.targets`); traps v1/v2c/v3 e informs v2c/v3 (`snmp.traps`, `/api/v1/snmp/traps`, sondeo inmediato tras linkDown/linkUp; los v3, autenticados y cifrados, probados con `snmptrap` y `snmpinform` de net-snmp) | ✅ |
 | TLS en la API | ✅ HTTPS con rustls en el mismo puerto (`tls.enabled`), TLS 1.2/1.3, mTLS opcional; si el certificado no carga, no arranca (sin vuelta a HTTP) |
@@ -147,7 +147,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | # | Objetivo | Estado |
 |---|----------|--------|
 | 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, burn rate y alertas; test de un día simulado) |
-| 2 | Mapa de topología | Implementado con descubrimiento local (incremental, pasarelas, dependencias de servicios, exports Mermaid/DOT/JSON); sin vecinos LLDP/ARP |
+| 2 | Mapa de topología | Implementado (incremental, pasarelas, dependencias de servicios, vecinos ARP/NDP/LLDP, dispositivos SNMP, comparación de versiones, exports Mermaid/DOT/JSON) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Implementado (sondeo, traps e informs v1/v2c/v3) |

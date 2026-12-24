@@ -120,6 +120,10 @@ pub struct DiscoveryConfig {
     /// Seconds between gateway checks (default: 30).
     #[serde(default = "default_gateway_check_interval")]
     pub gateway_check_interval: u64,
+    /// Record the neighbours the kernel knows (ARP and IPv6 neighbour discovery) and add them
+    /// to the topology (default: true). Nothing is sent to the network.
+    #[serde(default = "default_true")]
+    pub neighbors: bool,
 }
 
 fn default_absence_multiplier() -> u64 {
@@ -843,6 +847,7 @@ impl Default for Config {
                 absence_multiplier: 3,
                 monitor_gateways: true,
                 gateway_check_interval: default_gateway_check_interval(),
+                neighbors: true,
             },
             health: HealthConfig { interval: 15 },
             snmp: SnmpConfig {

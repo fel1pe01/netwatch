@@ -124,3 +124,22 @@ fn mermaid_ids_stay_unique_when_they_collapse() {
         .collect();
     assert_eq!(ids.len(), 3, "{out}");
 }
+
+/// Whoever is plugged to a switch chooses the name it announces.
+#[test]
+fn a_label_means_nothing_to_mermaid() {
+    let mut g = TopologyGraph::new();
+    g.add_node(node(
+        "ap",
+        "%%{init:{'themeCSS':'x'}}%% <b>`a`</b> & #35;\n\"",
+        TopologyNodeType::Device,
+        NodeState::Unknown,
+    ));
+    let out = g.to_mermaid();
+    let line = out.lines().nth(1).unwrap();
+    assert_eq!(
+        line,
+        "    n_ap[\"#37;#37;{init:{'themeCSS':'x'}}#37;#37; #60;b#62;#96;a#96;#60;/b#62; \
+         #38; #35;35; ' (device)\"]:::unknown"
+    );
+}

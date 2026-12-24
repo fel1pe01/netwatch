@@ -30,7 +30,8 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch --version` / `--help` | Versión / ayuda |
 | `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON |
 | `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON |
-| `netwatch discover local` | Interfaces y rutas del host (Linux) |
+| `netwatch discover local` | Interfaces, rutas y vecinos del host (Linux) |
+| `netwatch topology export [--format mermaid\|dot\|json]` | El grafo descubierto por el servidor, para dibujarlo o guardarlo |
 | `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
 | `netwatch incident report <ID> [--format markdown\|json]` | Informe reproducible de un incidente (ver [CLI.md](CLI.md)) |
 | `netwatch capture --interface <IF> --seconds <N> --output <FICHERO>` | Captura paquetes con `tcpdump`, solo las cabeceras (necesita root o `CAP_NET_RAW`; ver [CLI.md](CLI.md)) |
@@ -43,6 +44,7 @@ Ejemplos:
 ./target/release/netwatch discover local
 ./target/release/netwatch capacity report --format json
 ./target/release/netwatch --config config.yaml incident report <ID_INCIDENTE>
+./target/release/netwatch --config config.yaml topology export --format dot | dot -Tsvg > red.svg   # necesita Graphviz
 sudo ./target/release/netwatch capture --interface eth0 --seconds 30 --port 53 --output dns.pcap
 ```
 
@@ -90,7 +92,10 @@ B=http://127.0.0.1:8080
 | Dispositivos / hosts | `curl -H "$H" $B/api/v1/devices` · `curl -H "$H" $B/api/v1/hosts` |
 | Resultados de checks | `curl -H "$H" "$B/api/v1/checks?limit=10&protocol=icmp&success=false"` |
 | Eventos | `curl -H "$H" "$B/api/v1/events?limit=10&event_type=check_completed"` |
-| Topología (nodos y aristas) | `curl -H "$H" $B/api/v1/topology` |
+| Topología (nodos y aristas) / dibujada | `curl -H "$H" $B/api/v1/topology` · `curl -H "$H" "$B/api/v1/topology?format=mermaid"` |
+| Versiones de la topología / qué ha cambiado desde una | `curl -H "$H" $B/api/v1/topology/snapshots` · `curl -H "$H" "$B/api/v1/topology/diff?from=<ID>"` |
+| Equipos vistos en las redes del host (ARP y NDP) | `curl -H "$H" "$B/api/v1/neighbors?present=true"` |
+| Qué hay conectado a cada puerto de los equipos SNMP (LLDP) | `curl -H "$H" "$B/api/v1/snmp/neighbors?target_id=core-sw-1"` |
 | Incidentes (filtra con `?state=open`) | `curl -H "$H" "$B/api/v1/incidents?state=open"` |
 | Reconocer / resolver / cerrar incidente (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"reason":"..."}' $B/api/v1/incidents/<ID>/acknowledge` (también `resolve`, `close`) |
 | Silenciar una entidad 30 min (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"entity_id":"device-1","reason":"mantenimiento","duration_minutes":30}' $B/api/v1/silences` |

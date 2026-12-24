@@ -1,3 +1,4 @@
+use super::routing::is_link_local;
 use anyhow::anyhow;
 use anyhow::Result;
 use if_addrs::get_if_addrs;
@@ -56,7 +57,9 @@ pub async fn discover_interfaces() -> Result<Vec<LocalInterface>> {
                 }
             }
             std::net::IpAddr::V6(ipv6) => {
-                if entry.ipv6.is_none() {
+                // Every interface has a link-local address: any other says more
+                let known = entry.ipv6.as_deref().and_then(|ip| ip.parse().ok());
+                if known.is_none_or(|ip| is_link_local(&ip) && !is_link_local(&ipv6)) {
                     entry.ipv6 = Some(ipv6.to_string());
                 }
             }

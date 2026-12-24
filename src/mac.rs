@@ -1,0 +1,79 @@
+//! MAC addresses. They say which machine is which wherever it goes, so the API only shows them
+//! to operators and administrators: not in their own fields, nor inside a name, a description
+//! or an IPv6 address made from one.
+
+use crate::auth::Role;
+use std::net::{IpAddr, SocketAddr};
+
+pub(crate) fn visible_to(role: Role) -> bool {
+    matches!(role, Role::Administrator | Role::Operator)
+}
+
+/// Whether a text is a MAC address or has one, however it is written: `aa:bb:cc:dd:ee:ff`,
+/// `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff`, `aabbccddeeff`, or as the IPv6 address that a card
+/// makes from it, `fe80::a8bb:ccff:fedd:eeff`.
+pub(crate) fn reveals_mac(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, ':' | '-' | '.')))
+        .any(|word| {
+            let word = word.trim_matches(['-', '.']);
+            let groups = word.split([':', '-', '.']);
+            if groups.clone().count() >= 6 && groups.clone().all(|group| group.len() == 2) {
+                return true;
+            }
+            let address = word.parse().or_else(|_| {
+                let with_port: Result<SocketAddr, _> = word.parse();
+                with_port.map(|address| address.ip())
+            });
+            match address {
+                Ok(IpAddr::V6(address)) => address.octets()[11..13] == [0xff, 0xfe],
+                Ok(IpAddr::V4(_)) => false,
+                Err(_) => groups.map(str::len).sum::<usize>() >= 12,
+            }
+        })
+}
+
+/// Removes the texts that have a MAC address.
+pub(crate) fn hide_in<const N: usize>(texts: [&mut Option<String>; N]) {
+    for text in texts {
+        *text = text.take().filter(|text| !reveals_mac(text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reveals_mac;
+
+    #[test]
+    fn a_mac_address_is_recognised_however_it_is_written() {
+        for text in [
+            "aa:bb:cc:dd:ee:ff",
+            "AA-BB-CC-DD-EE-FF",
+            "aabb.ccdd.eeff",
+            "aabb-ccdd-eeff",
+            "aabbccddeeff",
+            "aa:bb:cc:ff:fe:dd:ee:ff",
+            "port of aabb.ccdd.eeff",
+            "SEP001122334455",
+            "phone-00:11:22:33:44:55.",
+            "fe80::a8bb:ccff:fedd:eeff",
+            "gateway-fe80::a8bb:ccff:fedd:eeff%eth0",
+            "2001:db8::a8bb:ccff:fedd:eeff/64",
+        ] {
+            assert!(reveals_mac(text), "{text}");
+        }
+        for text in [
+            "",
+            "eth0",
+            "Gi1/0/24",
+            "sw-01.example.com",
+            "10.0.0.9",
+            "192.168.100.200:16161",
+            "fe80::1%eth0",
+            "2001:db8::aabb:ccdd:1",
+            "host-2001:db8::aabb:ccdd:1",
+            "Linux 6.18.58 #1 SMP 2026-12-24 10:11:12 x86_64",
+        ] {
+            assert!(!reveals_mac(text), "{text}");
+        }
+    }
+}

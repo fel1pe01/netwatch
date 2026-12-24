@@ -343,6 +343,17 @@ impl TopologyGraph {
         }
     }
 
+    pub fn from_parts(nodes: Vec<TopologyNode>, edges: Vec<TopologyEdge>) -> Result<Self> {
+        let mut graph = Self::new();
+        for node in nodes {
+            graph.add_node(node);
+        }
+        for edge in edges {
+            graph.add_edge(edge)?;
+        }
+        Ok(graph)
+    }
+
     /// Adds a node, or replaces the one with the same id (no duplicates).
     pub fn add_node(&mut self, node: TopologyNode) -> NodeIndex {
         if let Some(&idx) = self.node_indices.get(&node.id) {
@@ -422,73 +433,14 @@ impl TopologyGraph {
             edges: self.edges().into_iter().cloned().collect(),
         }
     }
-
-    pub fn diff(&self, other: &TopologyGraph) -> TopologyDiff {
-        let mut added_nodes = Vec::new();
-        let mut removed_nodes = Vec::new();
-        let mut changed_nodes = Vec::new();
-        let mut added_edges = Vec::new();
-        let mut removed_edges = Vec::new();
-        let mut changed_edges = Vec::new();
-
-        // Node diff
-        for node in self.nodes() {
-            if let Some(other_node) = other.get_node(&node.id) {
-                if node != other_node {
-                    changed_nodes.push((node.clone(), other_node.clone()));
-                }
-            } else {
-                removed_nodes.push(node.clone());
-            }
-        }
-
-        for node in other.nodes() {
-            if !self.node_indices.contains_key(&node.id) {
-                added_nodes.push(node.clone());
-            }
-        }
-
-        // Edge diff
-        for edge in self.edges() {
-            if let Some(other_edge) = other.get_edge(&edge.source, &edge.target) {
-                if edge != other_edge {
-                    changed_edges.push((edge.clone(), other_edge.clone()));
-                }
-            } else {
-                removed_edges.push(edge.clone());
-            }
-        }
-
-        for edge in other.edges() {
-            // Endpoints missing here (new nodes) mean the edge is new too; indexing
-            // `node_indices` directly panicked in that case.
-            let known = match (
-                self.node_indices.get(&edge.source),
-                self.node_indices.get(&edge.target),
-            ) {
-                (Some(&s), Some(&t)) => self.graph.find_edge(s, t).is_some(),
-                _ => false,
-            };
-            if !known {
-                added_edges.push(edge.clone());
-            }
-        }
-
-        TopologyDiff {
-            added_nodes,
-            removed_nodes,
-            added_edges,
-            removed_edges,
-            changed_nodes,
-            changed_edges,
-        }
-    }
 }
 
 impl TopologyGraph {
     /// Mermaid flowchart. Node ids are reduced to `[A-Za-z0-9_]` (made unique when two ids
     /// collapse to the same text) and labels are quoted, so addresses and names with dots,
     /// dashes or colons stay valid. Output order follows the sorted node ids: deterministic.
+    /// Others choose some of the labels, so nothing in them is left to mean something to
+    /// Mermaid, as `%%{init: …}%%` or HTML would.
     pub fn to_mermaid(&self) -> String {
         let mut nodes = self.nodes();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -513,9 +465,17 @@ impl TopologyGraph {
 
         let mut out = String::from("graph TD\n");
         for node in &nodes {
-            let label = format!("{} ({})", node.label, node.node_type)
-                .replace('"', "'")
-                .replace(['\n', '\r'], " ");
+            let mut label = String::new();
+            for c in format!("{} ({})", node.label, node.node_type).chars() {
+                match c {
+                    '"' => label.push('\''),
+                    '\n' | '\r' => label.push(' '),
+                    '#' | '%' | '&' | '<' | '>' | '`' => {
+                        label.push_str(&format!("#{};", u32::from(c)))
+                    }
+                    c => label.push(c),
+                }
+            }
             out.push_str(&format!(
                 "    {}[\"{}\"]:::{}\n",
                 ids[node.id.as_str()],

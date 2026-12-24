@@ -222,6 +222,7 @@ discovery:
   enabled: true
   interval: 300
   absence_multiplier: 3
+  neighbors: true
   monitor_gateways: true
   gateway_check_interval: 30
 ```
@@ -231,7 +232,8 @@ discovery:
 | `enabled` | bool | `true` | Enable network discovery |
 | `interval` | u64 | `300` | Discovery interval in seconds (topology reconciliation runs at the same interval) |
 | `absence_multiplier` | u64 | `3` | Absence detection threshold multiplier. An element is considered absent if `last_seen > interval * absence_multiplier` |
-| `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and holds back the incidents of what depends on it (`docs/API.md`, Incidents). A gateway that has never answered a ping is not recorded, because many routers and those of public clouds ignore them; if there is no default route left, the last known gateways are still checked. The address comes from the kernel routing table, so it is not checked against `ssrf` |
+| `neighbors` | bool | `true` | Keep the machines this host sees in its own networks, as its kernel knows them (ARP and IPv6 neighbour discovery; nothing is sent), and add them to the topology. `GET /api/v1/neighbors` lists them. They are deleted `scheduler.inventory_retention_days` after they were last seen. In a network with visitors it is a record of who was connected and when: set `false` if you must not keep it |
+| `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and holds back the incidents of what depends on it (`docs/API.md`, Incidents). A gateway that has never answered a ping is not recorded, because many routers and those of public clouds ignore them; while IPv4 or IPv6 has no default route left, its last known gateways are still checked. At most 8 are: first the ones of IPv4, and then the ones that have been answering for longest, because anyone in an IPv6 network can announce routers. The address comes from the kernel routing table, so it is not checked against `ssrf` |
 | `gateway_check_interval` | u64 | `30` | Seconds between gateway checks (minimum 5) |
 
 ### Health Check Configuration (Legacy)
@@ -294,7 +296,7 @@ How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
 - Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences.
 - **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
 - **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
-- Concurrency is limited by `scheduler.concurrency`. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes`. What HOST-RESOURCES-MIB does not provide is taken from UCD-SNMP-MIB (net-snmp agents; since 2026-12-23): CPU = `100 - ssCpuIdle`, memory = `memTotalReal` and, as used, `memTotalReal - memAvailReal - memBuffer - memCached`. With neither MIB the fields are absent (the poll does not fail). Devices that implement Q-BRIDGE-MIB also report their 802.1Q VLANs (name, egress and untagged ports) and the PVID of each port, served on `GET /api/v1/vlans` (since 2026-12-23). Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: SET.
+- Concurrency is limited by `scheduler.concurrency`. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes`. What HOST-RESOURCES-MIB does not provide is taken from UCD-SNMP-MIB (net-snmp agents; since 2026-12-23): CPU = `100 - ssCpuIdle`, memory = `memTotalReal` and, as used, `memTotalReal - memAvailReal - memBuffer - memCached`. With neither MIB the fields are absent (the poll does not fail). Devices that implement Q-BRIDGE-MIB also report their 802.1Q VLANs (name, egress and untagged ports) and the PVID of each port, served on `GET /api/v1/vlans` (since 2026-12-23). Devices that implement LLDP-MIB report what is plugged to their ports, read at most every 5 minutes: it is served on `GET /api/v1/snmp/neighbors` and drawn in the topology. Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: SET.
 
 #### SNMP traps and informs (`snmp.traps`, since 2026-12-23)
 
@@ -484,7 +486,7 @@ A rule opens one incident per entity and protocol, and resolves it when its cond
 | `failure_rate` | `threshold: f64` (0.1 is 10%), `window_seconds: i64` | More than this fraction of the checks in the window failed |
 | `sustained_degradation` | `failure_count: u32`, `window_seconds: i64` | The last `failure_count` checks failed, all of them within the window |
 | `packet_loss` | `threshold_pct: f64` (0-100), `window_seconds: i64` | The bursts of an `icmp` check in the window lost more than this on average |
-| `topology_change` | `window_seconds: i64` | Discovery found a change in the network of the host (interfaces, subnets, gateways, services) within the window. Only with `entity_type: "topology"`, without `protocol`, and with `discovery.enabled`. The incident names what appeared and disappeared. On a host with Docker every container that starts or stops is a change |
+| `topology_change` | `window_seconds: i64` | Discovery found a change in the network of the host (interfaces, subnets, gateways, services, SNMP devices and their links) within the window. Neighbours that come and go do not count. Only with `entity_type: "topology"`, without `protocol`, and with `discovery.enabled`. The incident names what appeared and disappeared. On a host with Docker every container that starts or stops is a change |
 
 `window_seconds` goes from 1 to 604800 (7 days).
 

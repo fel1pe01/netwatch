@@ -28,6 +28,9 @@ logging:
 discovery:
   enabled: true
   interval: 300
+  # Keep the machines the kernel sees in its own networks (ARP and IPv6 neighbour discovery) and
+  # draw them in the topology: in a network with visitors, a record of who was there and when
+  neighbors: true
   # Ping the gateways of the default routes (incident root cause for what depends on them)
   monitor_gateways: true
   gateway_check_interval: 30

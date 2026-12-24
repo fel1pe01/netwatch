@@ -62,8 +62,8 @@ pub(crate) fn quoted(text: &str) -> String {
     format!("{line:?}")
 }
 
-/// The host of a check target: an IPv4 or IPv6 address (with or without brackets) or a
-/// DNS name.
+/// The host of a check target: an IPv4 or IPv6 address (with or without brackets), a DNS name
+/// or a link-local address with its interface (`fe80::1%eth0`), whose name is case-sensitive.
 pub(crate) fn parse_host(target: &str) -> Host<String> {
     let bare = target
         .strip_prefix('[')
@@ -72,6 +72,7 @@ pub(crate) fn parse_host(target: &str) -> Host<String> {
     match bare.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => Host::Ipv4(ip),
         Ok(IpAddr::V6(ip)) => Host::Ipv6(ip),
+        Err(_) if bare.contains('%') => Host::Domain(bare.to_string()),
         Err(_) => Host::Domain(bare.to_ascii_lowercase()),
     }
 }
@@ -229,6 +230,11 @@ mod tests {
         assert_eq!(
             parse_host("Example.COM"),
             Host::Domain("example.com".to_string())
+        );
+        // The name of an interface is case-sensitive
+        assert_eq!(
+            parse_host("fe80::1%enX0"),
+            Host::Domain("fe80::1%enX0".to_string())
         );
     }
 

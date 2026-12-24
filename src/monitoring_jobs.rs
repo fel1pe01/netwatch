@@ -2,7 +2,7 @@ use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::{Config, SyntheticCheck, SyntheticCheckType};
 use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
-use crate::events::{EntityType, EventBus};
+use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::monitoring::metrics::{
     SYNTHETIC_CHECK_PHASE_DURATION_SECONDS, SYNTHETIC_CHECK_TOTAL,
     SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
@@ -16,9 +16,10 @@ use crate::ssrf::SsrfPolicy;
 use crate::storage::{
     has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
 };
+use crate::topology_builder::{gateway_node_id, watched_routes};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use futures::future::BoxFuture;
+use futures::future::{join_all, BoxFuture};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +37,7 @@ pub async fn register_monitoring_jobs(
     let recorder = Arc::new(CheckRecorder::new(
         (&config.scheduler).into(),
         check_result_tx.clone(),
-        event_bus,
+        event_bus.clone(),
     ));
 
     // Register synthetic checks from config
@@ -124,20 +125,23 @@ pub async fn register_monitoring_jobs(
                     let routes = crate::discovery::routing::discover_routes()
                         .await
                         .context("the routing table is unreadable")?;
+                    let routes = watched_routes(&storage.pool, routes).await?;
                     let mut known = known.lock().await;
-                    for gateway in known.update(&routes) {
-                        let entity_id = crate::topology_builder::gateway_node_id(&gateway);
-                        if !known.answered.contains_key(&entity_id) {
-                            recorder
-                                .restore(&storage.pool, &entity_id, &EntityType::Gateway)
-                                .await?;
-                            let answered = has_passed_a_check(&storage.pool, &entity_id).await?;
-                            known.answered.insert(entity_id.clone(), answered);
-                        }
-                        // No SSRF policy: the address is the kernel's next hop for the
-                        // default route, not user input (the policy refuses private
-                        // addresses, which gateways usually are).
-                        let (res, quality) = run_icmp_check(None, &gateway, 3, 1000).await;
+                    let gateways = known.update(&routes);
+                    for entity_id in known.never_seen() {
+                        recorder
+                            .restore(&storage.pool, &entity_id, &EntityType::Gateway)
+                            .await?;
+                        let answered = has_passed_a_check(&storage.pool, &entity_id).await?;
+                        known.answered.insert(entity_id, answered);
+                    }
+                    // At once: the silence of one must not delay the others. No SSRF policy:
+                    // the address is the kernel's next hop for the default route, not user
+                    // input (the policy refuses private addresses, which gateways usually are).
+                    let pings = gateways.iter().map(|ip| run_icmp_check(None, ip, 3, 1000));
+                    let results = join_all(pings).await;
+                    for (gateway, (res, quality)) in gateways.iter().zip(results) {
+                        let entity_id = gateway_node_id(gateway);
                         if !known.says_something(&entity_id, res.success) {
                             tracing::debug!(
                                 "{} has never answered a ping: its silence is no outage",
@@ -209,7 +213,8 @@ pub async fn register_monitoring_jobs(
         let check_result_tx = check_result_tx.clone();
         let discovery_source = Arc::new(SystemDiscoverySource);
 
-        let task = create_discovery_persist_task(storage, check_result_tx, discovery_source);
+        let task =
+            create_discovery_persist_task(storage, check_result_tx, discovery_source, event_bus);
 
         let job = Job {
             name: "discovery_persist".to_string(),
@@ -232,18 +237,37 @@ struct KnownGateways {
 }
 
 impl KnownGateways {
-    /// The gateways to ping now. A link that goes down can take the default route with it: with
-    /// no default route at all, the gateways of before are still the ones to look at.
+    /// The gateways to ping now. A link that goes down can take the default route with it: when
+    /// a family (IPv4 or IPv6) has none left, its gateways of before are still the ones to look
+    /// at.
     fn update(&mut self, routes: &[RouteEntry]) -> Vec<String> {
-        let found: BTreeSet<String> = routes
-            .iter()
-            .filter(|r| r.is_default())
-            .filter_map(|r| r.gateway.clone())
-            .collect();
-        if !found.is_empty() {
-            self.current = found;
+        for ipv6 in [false, true] {
+            let of_family = |gateway: &String| gateway.contains(':') == ipv6;
+            let mut found = routes
+                .iter()
+                .filter(|r| r.is_default())
+                .filter_map(|r| r.gateway.clone())
+                .filter(of_family)
+                .peekable();
+            if found.peek().is_some() {
+                self.current.retain(|gateway| !of_family(gateway));
+                self.current.extend(found);
+            }
         }
+        let ids = self.ids();
+        self.answered.retain(|id, _| ids.contains(id));
         self.current.iter().cloned().collect()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.current.iter().map(|ip| gateway_node_id(ip)).collect()
+    }
+
+    /// The ones whose past is not known yet.
+    fn never_seen(&self) -> Vec<String> {
+        let mut ids = self.ids();
+        ids.retain(|id| !self.answered.contains_key(id));
+        ids
     }
 
     /// Whether the result of a ping says something about the gateway. Many routers, and those of
@@ -261,6 +285,9 @@ struct DiscoveryPersistTask {
     storage: Arc<Storage>,
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     discovery_source: Arc<dyn DiscoverySource>,
+    event_bus: Arc<EventBus>,
+    /// The routes of the previous run (`None` until there is one).
+    routes: Arc<tokio::sync::Mutex<Option<BTreeSet<String>>>>,
 }
 
 impl DiscoveryPersistTask {
@@ -268,6 +295,8 @@ impl DiscoveryPersistTask {
         let storage = self.storage.clone();
         let check_result_tx = self.check_result_tx.clone();
         let discovery_source = self.discovery_source.clone();
+        let event_bus = self.event_bus.clone();
+        let known_routes = self.routes.clone();
         let now = Utc::now();
         Box::pin(async move {
             // Run discovery in spawn_blocking (blocking I/O)
@@ -351,16 +380,19 @@ impl DiscoveryPersistTask {
 
             match flatten(routes_result) {
                 Ok(routes) => {
+                    let announced =
+                        announce_routes(&storage.pool, &event_bus, &known_routes, &routes).await;
+                    failed.push(announced.context("changes of routes"));
                     for route in routes {
                         // Send route upsert through writer actor
                         let route_msg = UpsertRouteMessage {
-                            id: format!("{}|{}", route.destination, route.interface),
+                            id: route_id(&route),
                             destination: route.destination.clone(),
                             gateway: route.gateway.clone(),
                             interface: route.interface.clone(),
                             metric: route.metric.map(|v| v as i64),
                             mask: route.mask.clone(),
-                            family: "ipv4".to_string(),
+                            family: route.family().to_string(),
                             last_seen: now_str.clone(),
                             created_at: now_str.clone(),
                             updated_at: now_str.clone(),
@@ -379,6 +411,107 @@ impl DiscoveryPersistTask {
     }
 }
 
+/// Everything that identifies a route. The migration of the ids writes the same.
+fn route_id(route: &RouteEntry) -> String {
+    [
+        route.destination.as_str(),
+        route.mask.as_deref().unwrap_or_default(),
+        &route.interface,
+        route.gateway.as_deref().unwrap_or_default(),
+        &route.metric.map(|m| m.to_string()).unwrap_or_default(),
+    ]
+    .join("|")
+}
+
+/// Publishes what changed in the routes since the previous run, if there was one.
+async fn announce_routes(
+    pool: &sqlx::SqlitePool,
+    event_bus: &EventBus,
+    known: &tokio::sync::Mutex<Option<BTreeSet<String>>>,
+    routes: &[RouteEntry],
+) -> Result<()> {
+    let mut known = known.lock().await;
+    let text = |routes: &[RouteEntry]| -> BTreeSet<String> {
+        routes.iter().map(RouteEntry::to_string).collect()
+    };
+    let change = match known.as_ref() {
+        Some(known) => route_change(known, &text(routes)),
+        None => {
+            let stored = last_stored_routes(pool).await?;
+            // Up to 2026-12-24 only the routes of IPv4 were stored: the others are not new
+            let mut comparable = routes.to_vec();
+            if !stored.iter().any(|r| r.family() == "ipv6") {
+                comparable.retain(|r| r.family() != "ipv6");
+            }
+            match stored.is_empty() {
+                true => None,
+                false => route_change(&text(&stored), &text(&comparable)),
+            }
+        }
+    };
+    if let Some(event) = change {
+        // With an error, the next run compares again with what was known
+        event_bus.emit(event).await?;
+    }
+    *known = Some(text(routes));
+    Ok(())
+}
+
+/// The routes that the last run before the start of this process stored.
+async fn last_stored_routes(pool: &sqlx::SqlitePool) -> Result<Vec<RouteEntry>> {
+    type Row = (String, Option<String>, String, Option<i64>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT destination, gateway, interface, metric, mask FROM routes \
+         WHERE last_seen = (SELECT MAX(last_seen) FROM routes)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let routes =
+        rows.into_iter().map(
+            |(destination, gateway, interface, metric, mask)| RouteEntry {
+                destination,
+                gateway,
+                interface,
+                metric: metric.and_then(|m| u32::try_from(m).ok()),
+                mask,
+                evidence: "routing_table",
+            },
+        );
+    Ok(routes.collect())
+}
+
+/// Routes named in an event, of the new ones and of the ones that are gone. The summary has the
+/// total.
+const MAX_NAMED_ROUTES: usize = 50;
+
+/// What to announce about the routes that are new or gone, if there are any.
+fn route_change(known: &BTreeSet<String>, found: &BTreeSet<String>) -> Option<Event> {
+    let added: Vec<&String> = found.difference(known).collect();
+    let removed: Vec<&String> = known.difference(found).collect();
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let summary = format!("+{} -{} routes", added.len(), removed.len());
+    tracing::info!("Routes changed: {summary}");
+    let some = |routes: &[&String]| -> Vec<String> {
+        let some = routes.iter().take(MAX_NAMED_ROUTES);
+        some.map(|route| route.to_string()).collect()
+    };
+    let evidence = EventEvidence {
+        raw: Some(serde_json::json!({"added": some(&added), "removed": some(&removed)})),
+        ..Default::default()
+    };
+    let event = Event::new(
+        EventType::RouteChanged,
+        "local".to_string(),
+        EntityType::System,
+        Severity::Info,
+        "discovery".to_string(),
+        evidence,
+    );
+    Some(event.with_metadata("summary".to_string(), summary.into()))
+}
+
 fn flatten<T>(outcome: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
     outcome.map_err(anyhow::Error::from)?
 }
@@ -388,11 +521,14 @@ pub fn create_discovery_persist_task(
     storage: Arc<Storage>,
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     discovery_source: Arc<dyn DiscoverySource>,
+    event_bus: Arc<EventBus>,
 ) -> Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync> {
     let task = DiscoveryPersistTask {
         storage,
         check_result_tx,
         discovery_source,
+        event_bus,
+        routes: Default::default(),
     };
     Arc::new(move || task.run())
 }
@@ -576,6 +712,18 @@ mod tests {
         assert_eq!(known.update(&[]), ["10.0.0.1"]);
         let other = route("0.0.0.0", Some("10.0.0.2"), None);
         assert_eq!(known.update(&[other]), ["10.0.0.2"]);
+        // The way out of IPv6 does not replace the one of IPv4
+        let v6 = route("::", Some("fe80::1%eth0"), None);
+        assert_eq!(known.update(&[v6]), ["10.0.0.2", "fe80::1%eth0"]);
+        let another_v6 = route("::", Some("fe80::2%eth0"), None);
+        assert_eq!(known.update(&[another_v6]), ["10.0.0.2", "fe80::2%eth0"]);
+        // What is known of the ones that left is forgotten
+        assert_eq!(known.never_seen().len(), 2);
+        known.answered.insert("gateway-10.0.0.2".to_string(), true);
+        known.answered.insert("gateway-10.0.0.1".to_string(), true);
+        known.update(&[]);
+        assert_eq!(known.never_seen(), ["gateway-fe80::2%eth0"]);
+        assert_eq!(known.answered.len(), 1);
     }
 
     #[test]

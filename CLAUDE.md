@@ -2,8 +2,8 @@
 
 Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL. Un solo binario
 hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
-funciona como CLI: `discover local`, `monitor ping|tcp`, `capacity report`, `incident report` y
-`capture`.
+funciona como CLI: `discover local`, `monitor ping|tcp`, `topology export`, `capacity report`,
+`incident report` y `capture`.
 
 Este archivo sustituye a `AGENTS.md` para Claude Code. Si se cargan los dos y no coinciden, manda
 este: los datos de abajo se comprobaron contra el código el 2026-12-22.
@@ -127,8 +127,13 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   que se escribe en la misma transacción que el resultado o el evento, y reenvío al central.
   `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y
   comparación de sitios. Los resultados remotos no abren incidentes en el central.
-- **Red:** `discovery/` (lee `/sys/class/net` y `/proc/net/route`), `topology*.rs` (grafo y exportación
-  a Mermaid, DOT o JSON), `drift.rs` y `ssrf.rs`.
+- **Red:** `discovery/` (lee `/sys/class/net`, `/proc/net/route` y `/proc/net/ipv6_route`; las VLAN y
+  los vecinos, por netlink), `drift.rs` y `ssrf.rs`. El grafo está en `topology*.rs`: `topology.rs` (modelo,
+  exportación a Mermaid, DOT o JSON y `Dependencies`), `topology_builder.rs` (lo de este host y la
+  reconciliación), `topology_neighbors.rs` (lo que aportan otros: dispositivos SNMP, enlaces LLDP y
+  vecinos), `topology_store.rs` y `topology_api.rs`. `neighbor_store.rs` guarda los vecinos ARP y NDP.
+  Las MAC solo las ven `operator` y `administrator` (`mac.rs` las reconoce también dentro de un nombre o
+  de una IPv6), así que ningún evento ni ningún id puede llevarlas.
 - **Métricas:** `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs` (gauges calculados a partir
   de la BD) y `observability.rs` (enlaces de Grafana y Prometheus para la UI).
 - **VLANs:** desde el 2026-12-23, `/api/v1/vlans` agrupa por id las VLAN de los dispositivos SNMP
