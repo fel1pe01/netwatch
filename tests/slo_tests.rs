@@ -1,4 +1,4 @@
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthConfig, AuthState};
 use netwatch::config::Config;
@@ -44,11 +44,17 @@ async fn seed(st: &Storage) {
     insert_check(st, "device-2", "icmp", false, 1).await;
 }
 
-/// Boundaries sit half a minute off the checks (one per whole minute) so timing jitter
-/// between inserts can never move a check across a boundary.
-async fn insert_past_silence(st: &Storage, entity: &str, from_min_ago: i64, to_min_ago: i64) {
+/// Boundaries sit half a minute off the checks (one per whole minute). `now` is the one of the
+/// checks: writing many of them can take longer than that.
+async fn insert_past_silence(
+    st: &Storage,
+    now: DateTime<Utc>,
+    entity: &str,
+    from_min_ago: i64,
+    to_min_ago: i64,
+) {
     let f = |m: i64| {
-        (Utc::now() - Duration::seconds(m * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true)
+        (now - Duration::seconds(m * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true)
     };
     sqlx::query(
         "INSERT INTO silences (id, entity_id, reason, created_by, created_at, starts_at, expires_at) \
@@ -121,9 +127,9 @@ async fn maintenance_window_is_excluded_when_requested() {
     let st = storage(&dir).await;
     seed(&st).await;
     // Covers the 10 failures plus the successes at 9, 20, 21 and 22 minutes ago
-    insert_past_silence(&st, "device-1", 22, 8).await;
+    insert_past_silence(&st, Utc::now(), "device-1", 22, 8).await;
     // A silence for another entity must not matter
-    insert_past_silence(&st, "device-2", 60, 1).await;
+    insert_past_silence(&st, Utc::now(), "device-2", 60, 1).await;
 
     let with = compute_slo(&st.pool, query("device-1", true))
         .await
@@ -201,7 +207,7 @@ async fn cancelled_silence_only_excludes_until_cancellation() {
     let st = storage(&dir).await;
     seed(&st).await;
     // Window nominally covers minutes 22..8 ago but was cancelled 15 minutes ago
-    insert_past_silence(&st, "device-1", 22, 8).await;
+    insert_past_silence(&st, Utc::now(), "device-1", 22, 8).await;
     let cancelled_at =
         (Utc::now() - Duration::seconds(15 * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query("UPDATE silences SET cancelled_at = ?, cancelled_by = 'ops'")
@@ -508,7 +514,7 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
     }
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
     writer_handle.await.unwrap();
-    insert_past_silence(&st, "web", 660, 600).await;
+    insert_past_silence(&st, now, "web", 660, 600).await;
 
     // Expected values, by hand.
     let counted: Vec<i64> = (0..1440).filter(|i| !maintenance.contains(i)).collect();
