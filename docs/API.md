@@ -642,15 +642,15 @@ Viewer role. Computed on demand from persisted `check_results`.
     "latency_ms": { "samples": 90, "p50": 12.0, "p95": 30.5, "p99": 41.1 },
     "packet_loss_pct": 10.4, "jitter_ms": 0.8
   },
-  "burn": { "rate_1h": 16.7, "rate_6h": 10.0, "status": "slow_burn" }
+  "burn": { "rate_1h": 16.7, "rate_6h": 10.0, "fast_burn_rate": 14.4, "slow_burn_rate": 6.0, "status": "slow_burn" }
 }
 ```
 
 * `availability = successful / total`; with no observations `status` is `no_data` and availability/budget are `null` (not treated as an outage).
 * `consumed_ratio = (1 - availability) / (1 - target)`; `>= 1` means the budget is exhausted. This is also the burn rate of that window.
-* `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= 14.4`; `slow_burn` when both are `>= 6`; otherwise `ok` (`null` without data). Thresholds are fixed constants (`src/slo.rs`).
+* `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= fast_burn_rate`; `slow_burn` when both are `>= slow_burn_rate`; otherwise `ok` (`null` without data). They are those of the objective of `slo.objectives` with this entity, protocol and target or, if there is none, those of the `slo` section.
 * `latency_ms`: p50/p95/p99 of the raw latency of the successful checks counted in the window, by linear interpolation between closest ranks (`percentile_cont`), `null` without samples. `packet_loss_pct` / `jitter_ms`: mean over the counted checks that measured them (`icmp` checks), `null` otherwise.
-* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md). Not implemented: configurable thresholds, materialised aggregates (computed from raw rows each call).
+* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md). Not implemented: materialised aggregates (computed from raw rows each call).
 
 ---
 

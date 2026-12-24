@@ -690,23 +690,33 @@ telegram:
 slo:
   enabled: true
   interval: 60
+  fast_burn_rate: 14.4
+  slow_burn_rate: 6
   objectives:
     - entity_id: "device-1"
-      entity_type: "device"   # device (default) | service | interface
+      entity_type: "device"   # device (default) | service | interface | gateway
       protocol: "icmp"        # optional
       target: 99.9            # percent, between 0 and 100 (exclusive)
+    - entity_id: "gateway-192.0.2.1"
+      entity_type: "gateway"
+      target: 90
+      fast_burn_rate: 8       # with 90 % it is 10 at most
+      slow_burn_rate: 4
 ```
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Run the evaluation job (only if `objectives` is not empty) |
 | `interval` | `60` | Seconds between evaluations (must be > 0) |
+| `fast_burn_rate` | `14.4` | Burn rate of a critical alert: how many times too fast the error budget is consumed |
+| `slow_burn_rate` | `6` | Burn rate of a warning; not above `fast_burn_rate` |
 | `objectives[].entity_id` | required | Entity whose `check_results` are evaluated |
 | `objectives[].entity_type` | `device` | Type used for the incident and for silence matching |
 | `objectives[].protocol` | all | Restrict to one protocol |
 | `objectives[].target` | required | Availability target in percent |
+| `objectives[].fast_burn_rate`, `objectives[].slow_burn_rate` | those of the section | For this objective only (since 2026-12-24) |
 
-The whole section is optional (older config files keep working); invalid values make the server refuse to start. When the 1h **and** 6h burn rates are both `>= 14.4` a critical `ThresholdBreached` event is emitted (`>= 6`: warning); when they drop back, `ThresholdRecovered` resolves the incident. Dedup key: `slo_burn:<entity_id>:<protocol|any>`. Windows without observations neither fire nor recover. Active silences suppress the incident and their time is excluded from the maths.
+The whole section is optional (older config files keep working); invalid values make the server refuse to start. When the 1h **and** 6h burn rates are both `>= fast_burn_rate` a critical `ThresholdBreached` event is emitted (`>= slow_burn_rate`: warning). The highest possible burn rate, when everything fails, is `100 / (100 - target)`: with a target below about 93 % the default critical alert can never fire, and the server warns about it when it starts. When the rates drop back, `ThresholdRecovered` resolves the incident. Dedup key: `slo_burn:<entity_id>:<protocol|any>`. Windows without observations neither fire nor recover. Active silences suppress the incident and their time is excluded from the maths.
 
 ### Observability Links (Grafana / Prometheus)
 

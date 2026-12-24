@@ -241,6 +241,13 @@ async fn slo_endpoint_reports_budget_and_burn() {
     let st = storage(&dir).await;
     seed(&st).await;
 
+    let slo = "{fast_burn_rate: 12, slow_burn_rate: 11, objectives: [
+        {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1}]}";
+    let config = Config {
+        slo: yaml_serde::from_str(slo).unwrap(),
+        ..Config::default()
+    };
+    config.validate().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = AppState::new(
@@ -251,7 +258,7 @@ async fn slo_endpoint_reports_budget_and_burn() {
             ..AuthConfig::default()
         })),
         Arc::new(RateLimiter::new(RateLimitConfig::default())),
-        Arc::new(Config::default()),
+        Arc::new(config),
     );
     let app = router(state);
     tokio::spawn(async move {
@@ -273,10 +280,18 @@ async fn slo_endpoint_reports_budget_and_burn() {
         .unwrap();
     assert_eq!(body["report"]["total_checks"], 100);
     assert_eq!(body["report"]["availability"], 0.9);
-    // Last hour: 10 failures in 60 checks (16.7x); last 6h: 10 in 100 (10x) -> slow burn only
+    // Last hour: 10 failures in 60 checks (16.7x); last 6h: 10 in 100 (10x), which is not enough
+    // for the burn rates of the section
     assert!(body["burn"]["rate_1h"].as_f64().unwrap() > 14.4);
     assert!((body["burn"]["rate_6h"].as_f64().unwrap() - 10.0).abs() < 1e-9);
-    assert_eq!(body["burn"]["status"], "slow_burn");
+    assert_eq!(body["burn"]["status"], "ok");
+    assert_eq!(body["burn"]["fast_burn_rate"], 12.0);
+    // What is an objective is judged with its own burn rates: 10 failures in 60 checks and in
+    // 100, with 5 % allowed, are 3.3 and 2 times too fast
+    let url = format!("{base}/api/v1/slo?entity_id=device-1&target=95&protocol=icmp");
+    let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["burn"]["fast_burn_rate"], 1.5);
+    assert_eq!(body["burn"]["status"], "fast_burn");
 
     for bad in [
         "entity_id=device-1&target=100",
@@ -306,6 +321,8 @@ mod burn_alerts {
             entity_type: "device".to_string(),
             protocol: Some("icmp".to_string()),
             target: 99.0,
+            fast_burn_rate: None,
+            slow_burn_rate: None,
         }
     }
 
@@ -313,6 +330,66 @@ mod burn_alerts {
     async fn seed_hour(st: &Storage, failing: bool) {
         for i in 0..60 {
             insert_check(st, "device-1", "icmp", !(failing && i % 2 == 0), i).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_burn_rates_are_those_of_the_objective_or_of_the_section() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        // Half of the checks fail: with a target of 90 %, five times too fast
+        seed_hour(&st, true).await;
+        let judged = |slo: SloConfig| {
+            let pool = st.pool.clone();
+            async move {
+                slo.validate().unwrap();
+                let bus = Arc::new(EventBus::new());
+                let mut rx = bus.subscribe();
+                let mut monitor = SloMonitor::new(pool, bus).with_thresholds(slo.thresholds());
+                monitor.evaluate(&slo.objectives, Utc::now()).await.unwrap();
+                rx.try_recv().ok()
+            }
+        };
+        let of = |section: &str, objective: &str| -> SloConfig {
+            let text = format!(
+                "{{{section} objectives: [{{entity_id: device-1, entity_type: gateway, \
+                   protocol: icmp, target: 90{objective}}}]}}"
+            );
+            yaml_serde::from_str(&text).unwrap()
+        };
+
+        let slo = of("", "");
+        // The critical one never fires with this target
+        let warnings = slo.unreachable();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("fast_burn_rate is 14.4"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("10.0 at most"), "{warnings:?}");
+        assert!(judged(slo).await.is_none());
+
+        let section = "fast_burn_rate: 8, slow_burn_rate: 3,";
+        let slo = of(section, "");
+        assert!(slo.unreachable().is_empty());
+        let event = judged(slo).await.unwrap();
+        assert_eq!(event.severity, netwatch::events::Severity::Warning);
+        assert_eq!(event.entity_type, netwatch::events::EntityType::Gateway);
+        assert_eq!(event.evidence.threshold.unwrap().threshold, 3.0);
+
+        let event = judged(of(section, ", fast_burn_rate: 4")).await.unwrap();
+        assert_eq!(event.severity, netwatch::events::Severity::Critical);
+        assert_eq!(event.evidence.threshold.unwrap().threshold, 4.0);
+
+        for (section, objective, whose) in [
+            ("fast_burn_rate: 5,", "", "slo:"),
+            ("slow_burn_rate: 0,", "", "slo:"),
+            ("slow_burn_rate: .nan,", "", "slo:"),
+            ("", ", fast_burn_rate: 5", "slo objective device-1:"),
+            ("", ", slow_burn_rate: -1", "slo objective device-1:"),
+        ] {
+            let error = of(section, objective).validate().unwrap_err().to_string();
+            assert!(error.contains(whose), "{section}{objective}: {error}");
         }
     }
 

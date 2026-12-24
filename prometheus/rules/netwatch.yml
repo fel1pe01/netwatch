@@ -145,7 +145,7 @@ groups:
           severity: critical
         annotations:
           summary: "SLO error budget burning fast"
-          description: "{{ $value }} objective(s) have a 1h and 6h burn rate >= 14.4"
+          description: "{{ $value }} objective(s) have 1h and 6h burn rates above their fast_burn_rate"
 
       - alert: NetwatchSloNoData
         expr: netwatch_slo_objectives{status="no_data"} > 0

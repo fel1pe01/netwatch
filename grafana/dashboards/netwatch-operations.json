@@ -801,7 +801,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "1h and 6h burn rate >= 14.4",
+      "description": "1h and 6h burn rates >= fast_burn_rate (14.4 by default)",
       "id": 14,
       "title": "Objectives in fast burn",
       "type": "stat",
@@ -859,7 +859,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "1h and 6h burn rate >= 6",
+      "description": "1h and 6h burn rates >= slow_burn_rate (6 by default)",
       "id": 15,
       "title": "Objectives in slow burn",
       "type": "stat",

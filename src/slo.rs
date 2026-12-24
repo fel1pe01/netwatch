@@ -30,9 +30,36 @@ pub enum SloError {
     Silence(#[from] crate::silences::SilenceError),
 }
 
-/// Fast/slow burn thresholds (multi-window alerting from the Google SRE workbook).
-pub const FAST_BURN_THRESHOLD: f64 = 14.4;
-pub const SLOW_BURN_THRESHOLD: f64 = 6.0;
+/// Burn rates of a fast and a slow burn. The default ones are those of the multi-window alerts
+/// of the Google SRE workbook, for targets of 99 % or more.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct BurnThresholds {
+    pub fast: f64,
+    pub slow: f64,
+}
+
+impl Default for BurnThresholds {
+    fn default() -> Self {
+        Self {
+            fast: 14.4,
+            slow: 6.0,
+        }
+    }
+}
+
+impl BurnThresholds {
+    /// `whose`: where they are in the configuration.
+    pub fn validate(&self, whose: &str) -> Result<(), SloError> {
+        if self.fast.is_finite() && self.slow > 0.0 && self.fast >= self.slow {
+            return Ok(());
+        }
+        Err(SloError::Invalid(format!(
+            "{whose}: fast_burn_rate ({}) must be at least slow_burn_rate ({}), and both greater \
+             than 0",
+            self.fast, self.slow
+        )))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ErrorBudget {
@@ -90,10 +117,13 @@ pub fn burn_rate(target: f64, availability: f64) -> Result<f64, SloError> {
 
 /// Fast burn requires both the short and long window above the fast threshold (so a brief
 /// spike that already recovered does not page); slow burn likewise with the slow threshold.
-pub fn classify_burn(short_window_rate: f64, long_window_rate: f64) -> BurnStatus {
-    if short_window_rate >= FAST_BURN_THRESHOLD && long_window_rate >= FAST_BURN_THRESHOLD {
+pub fn classify_burn(short: f64, long: f64, thresholds: &BurnThresholds) -> BurnStatus {
+    // With everything failing and a target of 99 % it comes out as 99.99999999999991, and an
+    // alert at 100 has to fire
+    let both = short.min(long) * (1.0 + 1e-9);
+    if both >= thresholds.fast {
         BurnStatus::FastBurn
-    } else if short_window_rate >= SLOW_BURN_THRESHOLD && long_window_rate >= SLOW_BURN_THRESHOLD {
+    } else if both >= thresholds.slow {
         BurnStatus::SlowBurn
     } else {
         BurnStatus::Ok
@@ -256,13 +286,18 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SloObjective {
     pub entity_id: String,
-    /// `device` (default), `service` or `interface`
+    /// `device` (default), `service`, `interface` or `gateway`
     #[serde(default = "default_entity_type")]
     pub entity_type: String,
     #[serde(default)]
     pub protocol: Option<String>,
     /// Target availability as a percentage, e.g. 99.9
     pub target: f64,
+    /// Instead of the ones of the section
+    #[serde(default)]
+    pub fast_burn_rate: Option<f64>,
+    #[serde(default)]
+    pub slow_burn_rate: Option<f64>,
 }
 
 fn default_entity_type() -> String {
@@ -276,10 +311,10 @@ impl SloObjective {
         }
         if !matches!(
             self.entity_type.as_str(),
-            "device" | "service" | "interface"
+            "device" | "service" | "interface" | "gateway"
         ) {
             return Err(SloError::Invalid(format!(
-                "slo objective {}: entity_type must be device, service or interface",
+                "slo objective {}: entity_type must be device, service, interface or gateway",
                 self.entity_id
             )));
         }
@@ -291,6 +326,19 @@ impl SloObjective {
                     self.entity_id
                 ))
             })
+    }
+
+    /// Its own burn rates or, for what it does not say, those of the section.
+    pub fn thresholds(&self, section: BurnThresholds) -> BurnThresholds {
+        BurnThresholds {
+            fast: self.fast_burn_rate.unwrap_or(section.fast),
+            slow: self.slow_burn_rate.unwrap_or(section.slow),
+        }
+    }
+
+    /// The burn rate when everything fails: it cannot be higher.
+    pub fn highest_burn_rate(&self) -> f64 {
+        100.0 / (100.0 - self.target)
     }
 
     fn key(&self) -> String {
@@ -305,6 +353,7 @@ impl SloObjective {
         match self.entity_type.as_str() {
             "service" => EntityType::Service,
             "interface" => EntityType::Interface,
+            "gateway" => EntityType::Gateway,
             _ => EntityType::Device,
         }
     }
@@ -317,6 +366,7 @@ pub struct SloMonitor {
     bus: Arc<EventBus>,
     last: HashMap<String, BurnStatus>,
     labels: crate::silences::EntityLabels,
+    thresholds: BurnThresholds,
 }
 
 impl SloMonitor {
@@ -326,7 +376,14 @@ impl SloMonitor {
             bus,
             last: HashMap::new(),
             labels: crate::silences::EntityLabels::default(),
+            thresholds: BurnThresholds::default(),
         }
+    }
+
+    /// For the objectives without their own.
+    pub fn with_thresholds(mut self, thresholds: BurnThresholds) -> Self {
+        self.thresholds = thresholds;
+        self
     }
 
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
@@ -363,7 +420,8 @@ impl SloMonitor {
                 *tally.entry("no_data").or_default() += 1;
                 continue;
             };
-            let status = classify_burn(sb.consumed_ratio, lb.consumed_ratio);
+            let thresholds = obj.thresholds(self.thresholds);
+            let status = classify_burn(sb.consumed_ratio, lb.consumed_ratio, &thresholds);
             *tally.entry(status.as_str()).or_default() += 1;
             let key = obj.key();
             let previous = match self.last.get(&key) {
@@ -394,16 +452,17 @@ impl SloMonitor {
     }
 
     fn build_event(&self, obj: &SloObjective, status: BurnStatus, short: f64, long: f64) -> Event {
+        let thresholds = obj.thresholds(self.thresholds);
         let (event_type, severity, threshold) = match status {
             BurnStatus::FastBurn => (
                 EventType::ThresholdBreached,
                 Severity::Critical,
-                FAST_BURN_THRESHOLD,
+                thresholds.fast,
             ),
             BurnStatus::SlowBurn => (
                 EventType::ThresholdBreached,
                 Severity::Warning,
-                SLOW_BURN_THRESHOLD,
+                thresholds.slow,
             ),
             BurnStatus::Ok => (EventType::ThresholdRecovered, Severity::Info, 0.0),
         };
@@ -495,10 +554,26 @@ mod tests {
 
     #[test]
     fn multiwindow_burn_classification() {
-        assert_eq!(classify_burn(20.0, 15.0), BurnStatus::FastBurn);
+        let classify = |short, long| classify_burn(short, long, &BurnThresholds::default());
+        assert_eq!(classify(20.0, 15.0), BurnStatus::FastBurn);
         // Short spike already over, long window still low -> no fast burn
-        assert_eq!(classify_burn(20.0, 2.0), BurnStatus::Ok);
-        assert_eq!(classify_burn(8.0, 6.5), BurnStatus::SlowBurn);
-        assert_eq!(classify_burn(1.0, 1.0), BurnStatus::Ok);
+        assert_eq!(classify(20.0, 2.0), BurnStatus::Ok);
+        assert_eq!(classify(8.0, 6.5), BurnStatus::SlowBurn);
+        assert_eq!(classify(1.0, 1.0), BurnStatus::Ok);
+        let tighter = BurnThresholds {
+            fast: 8.0,
+            slow: 2.0,
+        };
+        assert_eq!(classify_burn(8.0, 8.0, &tighter), BurnStatus::FastBurn);
+        assert_eq!(classify_burn(8.0, 2.0, &tighter), BurnStatus::SlowBurn);
+        for target in [90.0, 95.0, 96.0, 98.0, 99.0, 99.5, 99.9] {
+            let highest = BurnThresholds {
+                fast: (100.0_f64 / (100.0 - target)).round(),
+                slow: 1.0,
+            };
+            let rate = burn_rate(target / 100.0, 0.0).unwrap();
+            let status = classify_burn(rate, rate, &highest);
+            assert_eq!(status, BurnStatus::FastBurn, "{target}: {rate}");
+        }
     }
 }

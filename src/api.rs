@@ -1529,9 +1529,17 @@ pub async fn slo_handler(
     let report = run(window).await.map_err(slo_error)?;
     let short = run(chrono::Duration::hours(1)).await.map_err(slo_error)?;
     let long = run(chrono::Duration::hours(6)).await.map_err(slo_error)?;
+    // Those of its objective, if this is one
+    let slo = &state.config.slo;
+    let objective = slo.objectives.iter().find(|o| {
+        o.entity_id == params.entity_id
+            && o.protocol == params.protocol
+            && o.target == params.target
+    });
+    let thresholds = objective.map_or(slo.thresholds(), |o| o.thresholds(slo.thresholds()));
     let rate = |r: &crate::slo::SloReport| r.error_budget.map(|b| b.consumed_ratio);
     let status = match (rate(&short), rate(&long)) {
-        (Some(s), Some(l)) => Some(classify_burn(s, l)),
+        (Some(s), Some(l)) => Some(classify_burn(s, l, &thresholds)),
         _ => None,
     };
     Ok(Json(json!({
@@ -1540,6 +1548,8 @@ pub async fn slo_handler(
         "burn": {
             "rate_1h": rate(&short),
             "rate_6h": rate(&long),
+            "fast_burn_rate": thresholds.fast,
+            "slow_burn_rate": thresholds.slow,
             "status": status,
         },
     })))

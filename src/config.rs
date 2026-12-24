@@ -818,8 +818,22 @@ pub struct SloConfig {
     /// Seconds between evaluations
     #[serde(default = "default_slo_interval")]
     pub interval: u64,
+    /// Burn rate, in one hour and in six, of a critical alert
+    #[serde(default = "default_fast_burn_rate")]
+    pub fast_burn_rate: f64,
+    /// And of a warning
+    #[serde(default = "default_slow_burn_rate")]
+    pub slow_burn_rate: f64,
     #[serde(default)]
     pub objectives: Vec<crate::slo::SloObjective>,
+}
+
+fn default_fast_burn_rate() -> f64 {
+    crate::slo::BurnThresholds::default().fast
+}
+
+fn default_slow_burn_rate() -> f64 {
+    crate::slo::BurnThresholds::default().slow
 }
 
 fn default_slo_enabled() -> bool {
@@ -835,6 +849,8 @@ impl Default for SloConfig {
         Self {
             enabled: true,
             interval: 60,
+            fast_burn_rate: default_fast_burn_rate(),
+            slow_burn_rate: default_slow_burn_rate(),
             objectives: Vec::new(),
         }
     }
@@ -847,7 +863,40 @@ impl SloConfig {
                 "slo.interval must be greater than 0".to_string(),
             ));
         }
-        self.objectives.iter().try_for_each(|o| o.validate())
+        let section = self.thresholds();
+        section.validate("slo")?;
+        self.objectives.iter().try_for_each(|objective| {
+            objective.validate()?;
+            let name = format!("slo objective {}", objective.entity_id);
+            objective.thresholds(section).validate(&name)
+        })
+    }
+
+    pub fn thresholds(&self) -> crate::slo::BurnThresholds {
+        crate::slo::BurnThresholds {
+            fast: self.fast_burn_rate,
+            slow: self.slow_burn_rate,
+        }
+    }
+
+    /// Alerts that can never fire: with a target of 90 %, the budget burns 10 times too fast at
+    /// most, when everything fails. What to tell the operator about each one.
+    pub fn unreachable(&self) -> Vec<String> {
+        let mut unreachable = Vec::new();
+        for objective in &self.objectives {
+            let highest = objective.highest_burn_rate();
+            let thresholds = objective.thresholds(self.thresholds());
+            for (name, rate) in [("fast", thresholds.fast), ("slow", thresholds.slow)] {
+                if rate > highest {
+                    unreachable.push(format!(
+                        "slo objective {}: {name}_burn_rate is {rate}, and with a target of {} % \
+                         it is {highest:.1} at most: that alert never fires",
+                        objective.entity_id, objective.target
+                    ));
+                }
+            }
+        }
+        unreachable
     }
 }
 

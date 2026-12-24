@@ -825,8 +825,12 @@ async fn main() -> Result<()> {
 
     // Register SLO burn-rate job
     if config.slo.enabled && !config.slo.objectives.is_empty() {
+        for warning in config.slo.unreachable() {
+            tracing::warn!("{warning}");
+        }
         let monitor = Arc::new(tokio::sync::Mutex::new(
             netwatch::slo::SloMonitor::new(storage.pool.clone(), event_bus.clone())
+                .with_thresholds(config.slo.thresholds())
                 .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
         ));
         let objectives = Arc::new(config.slo.objectives.clone());

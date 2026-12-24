@@ -299,14 +299,16 @@ auth:
   token_header: "Authorization"
 
 # SLO burn-rate alerts (optional). Each objective raises an incident when the error budget burns
-# too fast (1h and 6h burn rate >= 14.4 critical, >= 6 warning). Checks inside silences are excluded.
+# too fast in 1h and in 6h. Checks inside silences are excluded.
 slo:
   enabled: true
   interval: 60                      # seconds between evaluations
+  fast_burn_rate: 14.4              # times too fast: critical
+  slow_burn_rate: 6                 # and warning; an objective can have its own
   objectives: []
   # objectives:
   #   - entity_id: "device-1"
-  #     entity_type: "device"       # device (default) | service | interface
+  #     entity_type: "device"       # device (default) | service | interface | gateway
   #     protocol: "icmp"            # optional; omit to use all protocols
   #     target: 99.9                # availability target, percent
 

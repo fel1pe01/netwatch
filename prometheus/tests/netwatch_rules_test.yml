@@ -128,7 +128,7 @@ tests:
           - exp_labels: {severity: critical, status: fast_burn, job: netwatch, instance: i}
             exp_annotations:
               summary: "SLO error budget burning fast"
-              description: "2 objective(s) have a 1h and 6h burn rate >= 14.4"
+              description: "2 objective(s) have 1h and 6h burn rates above their fast_burn_rate"
 
   - interval: 1m
     input_series:

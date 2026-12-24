@@ -146,7 +146,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 
 | # | Objetivo | Estado |
 |---|----------|--------|
-| 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, burn rate y alertas; test de un día simulado) |
+| 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, y alertas de burn rate con umbrales por objetivo; test de un día simulado) |
 | 2 | Mapa de topología | Implementado (incremental, pasarelas, dependencias de servicios, vecinos ARP/NDP/LLDP, dispositivos SNMP, comparación de versiones, exports Mermaid/DOT/JSON) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar) |
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
