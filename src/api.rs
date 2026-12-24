@@ -1,6 +1,6 @@
 use crate::auth::{extract_bearer_token, AuthState};
 use crate::auth::{AuthUser, Role};
-use crate::capacity_planning::{CapacityConfig, CapacityPlanner};
+use crate::capacity_planning::CapacityPlanner;
 use crate::config::Config;
 use crate::incident_api;
 use crate::incidents::IncidentStore;
@@ -731,26 +731,34 @@ fn default_markdown() -> String {
     "markdown".to_string()
 }
 
-/// Capacity planning report handler
+/// POST /api/v1/capacity/report - trend of the latencies (any role: it only reads)
 pub async fn capacity_report_handler(
     State(state): State<AppState>,
     Json(req): Json<CapacityReportRequest>,
-) -> Json<Value> {
-    let config = CapacityConfig::default();
-    let mut planner = CapacityPlanner::new(state.storage.clone(), config);
-    match planner.analyze_capacity().await {
-        Ok(report) => match req.format.as_str() {
-            "json" => match report.to_json() {
-                Ok(json_str) => Json(
-                    serde_json::from_str(&json_str)
-                        .unwrap_or(json!({"error": "Failed to parse JSON"})),
-                ),
-                Err(e) => Json(json!({"error": e.to_string()})),
-            },
-            _ => Json(json!({"report": report.to_markdown()})),
-        },
-        Err(e) => Json(json!({"error": e.to_string()})),
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(req.format.as_str(), "markdown" | "json") {
+        let error = "format must be markdown or json";
+        return Err(api_error(StatusCode::BAD_REQUEST, error));
     }
+    // With months of checks it takes a while, and a connection
+    static REPORTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(only_one) = REPORTS.try_acquire() else {
+        let error = "another capacity report is being made";
+        return Err(api_error(StatusCode::TOO_MANY_REQUESTS, error));
+    };
+    let planner = CapacityPlanner::new(state.storage.clone(), state.config.capacity.report());
+    // On its own: SQLite goes on with the query when the client does not wait for the answer
+    let report = tokio::spawn(async move {
+        let _only_one = only_one;
+        planner.analyze_capacity().await
+    });
+    let failed = "Failed to analyze the capacity";
+    let report = report.await.map_err(|e| storage_failure(failed, e))?;
+    let report = report.map_err(|e| storage_failure(failed, e))?;
+    Ok(Json(match req.format.as_str() {
+        "json" => json!(report),
+        _ => json!({"report": report.to_markdown()}),
+    }))
 }
 
 /// POST /api/v1/alerts/webhook - Alertmanager webhook receiver.
@@ -1733,6 +1741,7 @@ pub struct TrafficTopParams {
 /// GET /api/v1/traffic/top - interface ranking from SNMP history (Viewer)
 pub async fn traffic_top_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<TrafficTopParams>,
 ) -> Result<Json<Value>, ApiError> {
     let window_name = params.window.as_deref().unwrap_or("1h");
@@ -1789,13 +1798,19 @@ pub async fn traffic_top_handler(
     )
     .await
     {
-        Ok((items, truncated)) => Ok(Json(json!({
-            "window": window_name,
-            "by": params.by.as_deref().unwrap_or("avg_bps"),
-            "direction": params.direction.as_deref().unwrap_or("total"),
-            "truncated": truncated,
-            "items": items,
-        }))),
+        Ok((mut items, truncated)) => {
+            if !topology_api::sees_macs(&user) {
+                let names = items.iter_mut().map(|item| &mut item.device_name);
+                names.for_each(|name| mac::hide_in([name]));
+            }
+            Ok(Json(json!({
+                "window": window_name,
+                "by": params.by.as_deref().unwrap_or("avg_bps"),
+                "direction": params.direction.as_deref().unwrap_or("total"),
+                "truncated": truncated,
+                "items": items,
+            })))
+        }
         Err(e) => {
             tracing::error!("Traffic ranking failed: {}", e);
             Err(api_error(
@@ -1816,9 +1831,10 @@ pub struct CapacityInterfaceParams {
 /// GET /api/v1/capacity/interfaces - utilization trend and time to threshold per interface (Viewer)
 pub async fn capacity_interfaces_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<CapacityInterfaceParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let window_name = params.window.as_deref().unwrap_or("7d");
+    let window_name = params.window.as_deref().unwrap_or("30d");
     let window = match window_name {
         "24h" | "7d" | "30d" => parse_window(window_name),
         _ => None,
@@ -1829,8 +1845,9 @@ pub async fn capacity_interfaces_handler(
             "window must be one of: 24h, 7d, 30d",
         )
     })?;
-    let threshold = params.threshold.unwrap_or(80.0);
-    if !(1.0..=100.0).contains(&threshold) {
+    let configured = state.config.capacity.saturation_threshold_pct;
+    let threshold = params.threshold.unwrap_or(configured);
+    if threshold != configured && !(1.0..=100.0).contains(&threshold) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "threshold must be between 1 and 100 (percent)",
@@ -1848,12 +1865,18 @@ pub async fn capacity_interfaces_handler(
     )
     .await
     {
-        Ok(items) => Ok(Json(json!({
-            "window": window_name,
-            "threshold_pct": threshold,
-            "model": "linear least squares on hourly average utilization (busier direction); 95% interval from the slope's standard error (normal approximation)",
-            "items": items,
-        }))),
+        Ok(mut items) => {
+            if !topology_api::sees_macs(&user) {
+                let names = items.iter_mut().map(|item| &mut item.device_name);
+                names.for_each(|name| mac::hide_in([name]));
+            }
+            Ok(Json(json!({
+                "window": window_name,
+                "threshold_pct": threshold,
+                "model": crate::capacity_interfaces::MODEL,
+                "items": items,
+            })))
+        }
         Err(e) => {
             tracing::error!("Interface capacity failed: {}", e);
             Err(api_error(
@@ -1876,9 +1899,10 @@ pub struct CapacityDeviceParams {
 /// (Viewer)
 pub async fn capacity_devices_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<CapacityDeviceParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let window_name = params.window.as_deref().unwrap_or("7d");
+    let window_name = params.window.as_deref().unwrap_or("30d");
     let window = match window_name {
         "24h" | "7d" | "30d" => parse_window(window_name),
         _ => None,
@@ -1915,13 +1939,19 @@ pub async fn capacity_devices_handler(
     )
     .await
     {
-        Ok(items) => Ok(Json(json!({
-            "window": window_name,
-            "cpu_threshold_pct": thresholds.cpu_pct,
-            "memory_threshold_pct": thresholds.memory_pct,
-            "model": "linear least squares on hourly averages of CPU load and memory used (percent of total); 95% interval from the slope's standard error (normal approximation)",
-            "items": items,
-        }))),
+        Ok(mut items) => {
+            if !topology_api::sees_macs(&user) {
+                let names = items.iter_mut().map(|item| &mut item.device_name);
+                names.for_each(|name| mac::hide_in([name]));
+            }
+            Ok(Json(json!({
+                "window": window_name,
+                "cpu_threshold_pct": thresholds.cpu_pct,
+                "memory_threshold_pct": thresholds.memory_pct,
+                "model": crate::capacity_interfaces::MODEL,
+                "items": items,
+            })))
+        }
         Err(e) => {
             tracing::error!("Device capacity failed: {}", e);
             Err(api_error(

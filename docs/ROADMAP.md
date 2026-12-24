@@ -470,25 +470,25 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23)
-- [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs:60-92`
+- [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs`
 - [x] Report generated via CLI **and API** (`/api/v1/capacity/report`), includes uncertainty disclaimer — markdown/JSON
-- [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs` (11 tests passing)
+- [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs`
 
 ### Additional Implemented Features (Checkpoint 2026-11-22)
 - [x] Linear regression uses actual timestamps (seconds since window_start) not sequential indices
 - [x] Saturation threshold uses configurable percentage of max observed (or nominal_capacity if set)
 - [x] `capacity_source` field tracks "nominal_capacity" vs "max_observed_proxy"
-- [x] Denominator zero check for identical timestamps
+- [x] Regression over hourly averages, so that many checks in an hour do not make the interval narrower than it is
 - [x] Reports include capacity source and uncertainty disclaimer
-- [x] Scheduler integration complete (runs at configured interval)
+- [x] The `capacity_planning` job opens an incident before an interface, a CPU or a memory reaches its threshold (`capacity.warn_within_days`). Until 2026-12-24 it computed the report and threw it away. What it has to remember between two looks (a growth is told when it has lasted two days) is in the table `capacity_watch`, so that a restart every night does not hide anything (`tests/capacity_tests.rs::what_is_running_out_is_told_in_advance_until_it_no_longer_is`)
 
 ### Gaps Remaining
-- [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error; the older latency-based planner still has no intervals and its `confidence_level` config is unused)
+- [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error) and, since 2026-12-24, of the latencies of the report (`capacity.confidence_level`)
 - [x] Exponential fit alternative to linear regression — `fit_exponential` in `capacity_planning.rs`; chosen (`model: exponential`) only when it at least halves the squared error of the line; `tests/capacity_tests.rs::exponential_growth_uses_the_exponential_model` (projection within 10 %)
 - [x] SNMP utilization data: interface utilization trends, and since 2026-12-23 CPU/memory history per device (`snmp_device_history`) with its trend and time to the roadmap thresholds (CPU 80 %, memory 85 %) in `GET /api/v1/capacity/devices` (`tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`)
 
 ### Risks
-- Non-linear growth (step changes): detect and segment
+- Non-linear growth: a jump of the level is detected, and the trend is the one since then; with two weeks of history each day is compared with the same one of the week before, so that the rhythm of the week is not a growth (2026-12-24)
 - Max-observed proxy underestimates true capacity; nominal_capacity config mitigates but requires manual input
 
 ---

@@ -115,7 +115,9 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   (webhook).
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
   informs v1, v2c y v3), `traffic.rs`,
-  `capacity_interfaces.rs` y `capacity_planning.rs`.
+  `capacity_interfaces.rs` (el modelo: crecimiento semana a semana, saltos), `capacity_devices.rs`,
+  `capacity_planning.rs` (informe de latencias) y `capacity_watch.rs` (el job que avisa antes de que
+  algo se agote).
 - **Anomalías:** `anomaly.rs` compara las latencias con lo habitual (`detect` es pura) y guarda cada anomalía
   en `anomalies` desde que empieza hasta que acaba. Lo que un operador marca como falso positivo no se
   vuelve a anunciar en 30 días. Sus rutas están en `incident_api.rs`.

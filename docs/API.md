@@ -46,7 +46,7 @@ Only Administrator and Operator get them. For a Viewer:
 - A name or a description that has one (`SEP001122334455`) is `null`; in the topology, the label of the node is then its id.
 - So is an IPv6 address made from one (EUI-64, like `fe80::5eff:fe00:5301`) in the neighbours and in the topology.
 
-Two names are always shown, because checks, incidents and events are called by them: the address of an IPv6 gateway and the name of a network interface. If one of them is made from a MAC address (a router with an EUI-64 address, an interface called `enx…`), a Viewer can work it out.
+Two names are always shown, because checks, incidents and events are called by them: the address of an IPv6 gateway and the name of a network interface (`if_name`, `if_descr`). If one of them is made from a MAC address (a router with an EUI-64 address, an interface called `enx…`), a Viewer can work it out.
 
 ## Endpoints
 
@@ -718,7 +718,7 @@ Viewer role. Ranks interfaces by traffic using the SNMP history (`snmp.history_i
 | `target_id` | all | restrict to one SNMP target |
 | `limit` | `10` | 1-100 |
 
-Each item: `target_id`, `device_name`, `if_index`, `if_name`, `if_descr`, `speed_bps`, `samples`, `first_sample_at`, `last_sample_at`, `inbound` / `outbound` / `total` (`avg_bps`, `peak_bps`, `p95_bps`, `volume_bytes`) and `avg_utilization_pct` (busier direction over the speed). `volume_bytes` holds each sample's rate until the next sample (gaps over 1 h are not extrapolated), so it is an estimate whose accuracy depends on the history interval. At most 200 000 history rows are read; `truncated: true` flags a cut-off.
+Each item: `target_id`, `device_name` ([without MAC addresses](#mac-addresses) for a Viewer), `if_index`, `if_name`, `if_descr`, `speed_bps`, `samples`, `first_sample_at`, `last_sample_at`, `inbound` / `outbound` / `total` (`avg_bps`, `peak_bps`, `p95_bps`, `volume_bytes`) and `avg_utilization_pct` (busier direction over the speed). `volume_bytes` holds each sample's rate until the next sample (gaps over 1 h are not extrapolated), so it is an estimate whose accuracy depends on the history interval. At most 200 000 history rows are read; `truncated: true` flags a cut-off.
 
 ---
 
@@ -877,15 +877,32 @@ Every capture leaves a `packet_capture` event with the interface, the user, the 
 
 #### GET /api/v1/capacity/interfaces
 
-Viewer role. Fits a straight line to the hourly average utilization (busier direction, percent of interface speed) taken from the SNMP history and reports when the threshold will be reached.
+Viewer role. How much the hourly average utilization (busier direction, percent of interface speed)
+grows in the SNMP history, and when the threshold will be reached.
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `7d` | `24h`, `7d`, `30d` (history retention must cover it: `snmp.history_retention_days`) |
-| `threshold` | `80` | 1-100 (percent) |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d` (no more than `snmp.history_retention_days` keeps) |
+| `threshold` | `capacity.saturation_threshold_pct` (`80`) | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
 
-Each item: `target_id`, `device_name`, `if_index`, `if_name`, `speed_bps`, `status` (`growing`, `ok`, `saturated`, `insufficient_data` when fewer than 24 hourly buckets), `current_utilization_pct` (fitted value now), `headroom_pct`, `fit` (`n`, `slope_per_day`, `intercept`, `r2`, `slope_se_per_day`) and `time_to_threshold` (`days`, `days_low`, `days_high`). The interval is the 95 % range from the slope's standard error (normal approximation): `days_high` is `null` when the slowest plausible slope is not positive, i.e. the threshold may never be reached. Items are ordered most constrained first. Interfaces with unknown speed are skipped. The model assumes linear growth; step changes and seasonality are not handled.
+Each item: `target_id`, `device_name` ([without MAC addresses](#mac-addresses) for a Viewer), `if_index`, `if_name`, `speed_bps` and
+
+| Field | Description |
+|-------|-------------|
+| `status` | `growing`, `ok`, `saturated`, or `insufficient_data` with fewer than 24 hours with points (`buckets`) or none in the last day: then the other fields are `null` |
+| `current_utilization_pct`, `headroom_pct` | The trend right now, and how far it is from the threshold |
+| `last_24h_pct` | Average of the last 24 hours that have points, whatever the trend is. For a port that is off at night they are of several days, three at most. `null` if they are fewer than 12 |
+| `fit` | `model`, `n` (hours), `slope_per_day`, its 95 % interval (`slope_low_per_day`, `slope_high_per_day`), `slope_se_per_day`, `intercept` and `r2` |
+| `time_to_threshold` | `days`, `days_low`, `days_high`. The last one is `null` when it may not be growing: the threshold may never be reached |
+| `step_change` | `{ days_ago, before_pct, after_pct }` if the level jumped (two averages explain the window much better than a line): the trend is the one of what came after. `null` if it did not |
+
+With two weeks of history (since the last jump) the `model` is `weekly`: what each 24 hours have more
+than the same ones a week before, so that neither the rhythm of the day nor that of the week looks
+like a growth. The growth is the median of all of them, so that an odd day does not count. With less,
+it is `linear`, a least-squares line, and a weekend can look like a trend: see its `r2`. In the first
+24 hours after a jump there is no `fit`, and the current value is their average. Items are ordered
+most constrained first. Interfaces with unknown speed are skipped.
 
 ### Device CPU and memory trend
 
@@ -895,12 +912,12 @@ Viewer role (since 2026-12-23). The same model applied to the CPU load and the m
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `7d` | `24h`, `7d`, `30d` |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d` |
 | `cpu_threshold` | `80` | 1-100 (percent) |
 | `memory_threshold` | `85` | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
 
-Returns `{ window, cpu_threshold_pct, memory_threshold_pct, model, items }`; each item is `{ target_id, device_name, resources: [ { resource: "cpu" | "memory", threshold_pct, status, buckets, current_pct, headroom_pct, fit, time_to_threshold } ] }` with the fields and statuses of the interface trend. A resource the device never reported is absent. Devices are ordered most constrained first (their most urgent resource).
+Returns `{ window, cpu_threshold_pct, memory_threshold_pct, model, items }`; each item is `{ target_id, device_name, resources: [ { resource: "cpu" | "memory", threshold_pct, status, buckets, current_pct, headroom_pct, last_24h_pct, fit, time_to_threshold, step_change } ] }` with the fields and statuses of the interface trend. A resource the device never reported is absent. Devices are ordered most constrained first (their most urgent resource).
 
 #### GET /api/v1/snmp/devices/history
 
@@ -1273,50 +1290,36 @@ Viewer role. Every target as each site sees it. Query: `window` (`15m`, `1h` by 
 
 #### POST /api/v1/capacity/report
 
-Generate a capacity planning report. Requires a valid token (any role; it only reads stored data).
+The trend of the latency of everything checked in `capacity.lookback_window_seconds`, by hourly
+averages, with the settings of the [`capacity`](CONFIGURATION.md#capacity-planning-configuration)
+section. Requires a valid token (any role; it only reads stored data).
 
-**Request:**
-```json
-{
-  "format": "markdown"
-}
-```
+**Request:** `{ "format": "markdown" }` or `"json"`; anything else is a `400`. A failure of the
+database is a `503` (until 2026-12-24, a `200` with an `error` field). With many checks it takes a
+while, so only one is made at once: the others get a `429`.
 
-**Response (markdown)** — real output for two synthetic 30-day series, one doubling weekly and one linear (trimmed):
-```markdown
-# Capacity Planning Report
+**Response (markdown):** `{ "report": "# Capacity Planning Report\n..." }`
 
-**Generated:** 2026-12-22 21:07:00 UTC
-**Analysis Period:** 30 days
-**Trends Analyzed:** 2
-**Critical Resources:** 0
-**Insufficient Data:** 2
-
-## All Trends
-
-| Resource | Entity | Trend | R² | Samples | Capacity Source | Warning |
-|----------|--------|-------|-----|---------|-----------------|--------|
-| icmp_latency_ms | router-1 | exponential, x2 every 168.0 h | 1.000 | 29 | max_observed_proxy |  |
-| icmp_latency_ms | switch-1 | linear, 0.000046/s | 1.000 | 29 | max_observed_proxy |  |
-```
-
-Resources with a time to saturation are also listed, most urgent first, under `## Critical Resources (Time to Saturation)`.
-
-**Response (json):** `{ generated_at, analysis_period_days, trends, critical_resources, insufficient_data, config_used }`. Each trend:
+**Response (json):** `{ generated_at, analysis_period_days, trends, critical_resources, insufficient_data, config_used }`.
+`critical_resources` are the trends that reach the threshold, most urgent first. With
+`nominal_capacity`, the first ones are those that are over it already, whether they grow or not
+(after a jump it takes `capacity.min_samples` hours).
+`insufficient_data` says why each of the others has no trend. Each trend:
 
 | Field | Description |
 |-------|-------------|
 | `model` | Model used for `time_to_saturation`: `linear`, or `exponential` when the exponential fit at least halves the squared error of the line (so a linear series keeps `linear`) |
-| `slope`, `intercept`, `r_squared`, `std_error` | Linear regression over the window (x in seconds since `window_start`) |
-| `exponential` | Fit of `y = initial_value · e^(growth_rate · x)` on ln(y): `initial_value`, `growth_rate` (per second), `r_squared` (on the original values, comparable with the linear one), `sse`, `doubling_time_seconds`; `null` when a sample is not positive |
-| `time_to_saturation` | When the chosen model reaches `saturation_threshold` from `current_value`; `null` if it is not growing, is already above the threshold or the date is out of range |
-| `saturation_threshold`, `capacity_source` | `saturation_threshold_pct` of `nominal_capacity`, or of the maximum observed value (`max_observed_proxy`) |
-| `insufficient_data_warning` | Fewer than 10 samples, R² of the chosen model below 0.3, or unordered samples |
+| `slope`, `intercept`, `r_squared`, `std_error` | Linear regression (x in seconds since `window_start`) |
+| `exponential` | Fit of `y = initial_value · e^(growth_rate · x)` on ln(y): `initial_value`, `growth_rate` (per second), `growth_rate_se`, `r_squared` (on the original values, comparable with the linear one), `sse`, `doubling_time_seconds`; `null` when a sample is not positive |
+| `sample_count` | Hours with checks |
+| `step_change` | `{ at, before, after }` when the level jumped: the trend is the one of what came after. `null` if it did not |
+| `current_value` | Average of the last hour with checks |
+| `time_to_saturation` | When the chosen model reaches `saturation_threshold` from `current_value`; the date of the report if it is over the one of `nominal_capacity` already. `null` if it is not growing, is above that of the highest value that was seen, or the date is out of range |
+| `time_to_saturation_low`, `time_to_saturation_high` | Interval of `confidence_level`, from the standard error of the growth. The second is `null` when it may never be reached |
+| `saturation_threshold`, `capacity_source` | `saturation_threshold_pct` of `nominal_capacity`, or of the highest hourly average (`max_observed_proxy`) |
 
-**Request Fields:**
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `format` | string | `"markdown"` | Output format: `markdown` or `json` |
+A series whose model explains less than 30 % (R² below 0.3), or without checks for two days, has no
+trend.
 
 ---
 

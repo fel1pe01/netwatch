@@ -133,41 +133,21 @@ Reportes de planificación de capacidad.
 
 #### `netwatch capacity report [--format <FORMAT>]`
 
-Genera reporte de capacity planning (regresión lineal, time-to-saturation).
+Tendencia de las latencias guardadas, por medias horarias: recta o exponencial, la fecha en que cada una
+llega al umbral con su intervalo de confianza y, si el nivel dio un salto, solo lo posterior a él. Usa la
+sección `capacity` de `--config`, aunque tenga `enabled: false`.
 
 ```bash
-netwatch capacity report                    # markdown (default)
-netwatch capacity report --format markdown  # explícito
-netwatch capacity report --format json      # JSON
+netwatch --config config.yaml capacity report                # markdown (por defecto)
+netwatch --config config.yaml capacity report --format json  # JSON
 ```
 
 **Opciones**:
-- `--format <FORMAT>`: `markdown` (default) o `json`.
+- `--format <FORMAT>`: `markdown` (por defecto) o `json`.
 
-**Salida esperada (markdown)**:
-```markdown
-# Capacity Planning Report
-Generated: 2026-12-01T12:00:00Z
-
-## Series Analyzed
-- metric: cpu_usage, entity: server-1, points: 168
-  - Slope: 0.05%/hour
-  - R²: 0.72
-  - Time to saturation (90%): 45 days
-  ...
-```
-
-**Salida esperada (json)**:
-```json
-{
-  "series": [...],
-  "projections": {
-    "cpu_usage": { "time_to_saturation_days": 45, "slope": 0.05, "r2": 0.72 }
-  }
-}
-```
-
-**Estado**: ✅ Implementado (`main.rs:80-86, 320-332`), ✅ `--help` verificado.
+Los campos del JSON están en [API.md](API.md#capacity-planning). La capacidad de las interfaces y de la CPU
+y la memoria de los equipos SNMP está en `GET /api/v1/capacity/interfaces` y `/devices`, y el job
+`capacity_planning` avisa antes de que se agoten.
 
 **Código**: `capacity_planning::CapacityPlanner::analyze_capacity()`.
 

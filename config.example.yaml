@@ -99,6 +99,13 @@ scheduler:
 capacity:
   enabled: true
   interval: 3600
+  warn_within_days: 14            # opens an incident before an interface, a CPU or a memory of the
+                                  # SNMP devices reaches its threshold; 0 = never
+  lookback_window_seconds: 2592000
+  saturation_threshold_pct: 80    # of the interfaces and, in the report, of the latencies
+  min_samples: 10                 # report: hours with checks
+  confidence_level: 0.95          # report: 0.8, 0.9, 0.95 or 0.99
+  # nominal_capacity: 200         # report: milliseconds that are 100 %; default, the highest seen
 
 anomaly:
   enabled: true

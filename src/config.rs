@@ -520,9 +520,94 @@ impl Default for SchedulerConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct CapacityConfig {
     pub enabled: Option<bool>,
     pub interval: Option<u64>,
+    /// The job warns about what reaches its threshold in fewer days; never with 0
+    pub warn_within_days: u32,
+    /// Of the history that is looked at
+    pub lookback_window_seconds: i64,
+    /// Of the interfaces and, in the report, of the latencies
+    pub saturation_threshold_pct: f64,
+    /// Report: hours with checks to talk about a trend
+    pub min_samples: usize,
+    /// Report: of the interval of its dates
+    pub confidence_level: f64,
+    /// Report: milliseconds that are 100 %; the highest ones seen if there is none
+    pub nominal_capacity: Option<f64>,
+}
+
+impl Default for CapacityConfig {
+    fn default() -> Self {
+        let report = crate::capacity_planning::CapacityConfig::default();
+        Self {
+            enabled: Some(true),
+            interval: Some(3600),
+            warn_within_days: 14,
+            lookback_window_seconds: report.lookback_window_seconds,
+            saturation_threshold_pct: report.saturation_threshold_pct,
+            min_samples: report.min_samples,
+            confidence_level: report.confidence_level,
+            nominal_capacity: report.nominal_capacity,
+        }
+    }
+}
+
+impl CapacityConfig {
+    pub fn warns(&self) -> bool {
+        self.enabled.unwrap_or(true) && self.warn_within_days > 0
+    }
+
+    /// What to tell the operator if there can be hardly any warnings: they need three days of
+    /// history without a gap.
+    pub fn too_short(&self) -> Option<String> {
+        let days = self.lookback_window_seconds / 86_400;
+        (self.warns() && days < 4).then(|| {
+            format!(
+                "capacity.lookback_window_seconds is {days} days: with fewer than 4 there are \
+                 hardly any warnings about what grows, only about what is over its threshold"
+            )
+        })
+    }
+
+    pub fn report(&self) -> crate::capacity_planning::CapacityConfig {
+        crate::capacity_planning::CapacityConfig {
+            min_samples: self.min_samples,
+            lookback_window_seconds: self.lookback_window_seconds,
+            saturation_threshold_pct: self.saturation_threshold_pct,
+            confidence_level: self.confidence_level,
+            nominal_capacity: self.nominal_capacity,
+        }
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.interval == Some(0) {
+            return Err("capacity.interval must be greater than 0".into());
+        }
+        if self.warn_within_days > 365 {
+            return Err("capacity.warn_within_days must be at most 365".into());
+        }
+        if !(86_400..=31_536_000).contains(&self.lookback_window_seconds) {
+            return Err(
+                "capacity.lookback_window_seconds must be between 86400 and 31536000".into(),
+            );
+        }
+        if !(self.saturation_threshold_pct > 0.0 && self.saturation_threshold_pct <= 100.0) {
+            return Err("capacity.saturation_threshold_pct must be between 0 and 100".into());
+        }
+        if self.min_samples < 3 {
+            return Err("capacity.min_samples must be at least 3".into());
+        }
+        if crate::capacity_planning::quantile(self.confidence_level).is_none() {
+            return Err("capacity.confidence_level must be 0.8, 0.9, 0.95 or 0.99".into());
+        }
+        let nominal = self.nominal_capacity;
+        if nominal.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
+            return Err("capacity.nominal_capacity must be greater than 0".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -978,10 +1063,7 @@ impl Default for Config {
                 traps: crate::snmp_traps::SnmpTrapsConfig::default(),
             },
             scheduler: SchedulerConfig::default(),
-            capacity: CapacityConfig {
-                enabled: Some(true),
-                interval: Some(3600),
-            },
+            capacity: CapacityConfig::default(),
             anomaly: AnomalyConfig::default(),
             alert: AlertConfig {
                 enabled: Some(true),
@@ -1080,6 +1162,7 @@ impl Config {
         self.synthetic_checks.validate().map_err(Error::msg)?;
         self.alert.validate().map_err(Error::msg)?;
         self.anomaly.validate().map_err(Error::msg)?;
+        self.capacity.validate().map_err(Error::msg)?;
         self.slo.validate()?;
         self.snmp.validate()?;
         self.rate_limit.validate()?;

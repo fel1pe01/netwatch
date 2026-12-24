@@ -6,7 +6,8 @@ use netwatch::alerts::AlertEngine;
 use netwatch::anomaly::AnomalyDetector;
 use netwatch::api::{router as api_router, AppState};
 use netwatch::auth::AuthState;
-use netwatch::capacity_planning::{CapacityConfig, CapacityPlanner};
+use netwatch::capacity_planning::CapacityPlanner;
+use netwatch::capacity_watch::CapacityWatch;
 use netwatch::config::Config;
 use netwatch::discovery::interfaces::discover_interfaces;
 use netwatch::discovery::neighbors::discover_neighbors;
@@ -335,8 +336,7 @@ async fn main() -> Result<()> {
         Some(NetwatchCommand::Capacity { kind }) => match kind {
             CapacityKind::Report { format } => {
                 let storage = existing_database(&config).await?;
-                let config = CapacityConfig::default();
-                let mut planner = CapacityPlanner::new(Arc::new(storage), config);
+                let planner = CapacityPlanner::new(Arc::new(storage), config.capacity.report());
                 let report = planner.analyze_capacity().await?;
 
                 match format.as_str() {
@@ -479,11 +479,6 @@ async fn main() -> Result<()> {
         AnomalyDetector::new(storage.clone(), config.anomaly.clone())
             .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
     );
-
-    // Initialize capacity planner
-    let capacity_config = CapacityConfig::default();
-    let capacity_planner = CapacityPlanner::new(storage.clone(), capacity_config);
-    let capacity_planner = Arc::new(tokio::sync::Mutex::new(capacity_planner));
 
     // Initialize SNMP collector
 
@@ -849,23 +844,26 @@ async fn main() -> Result<()> {
         scheduler.add_job(job);
     }
 
-    // Register capacity planning job
-    if config.capacity.enabled.unwrap_or(true) {
-        let capacity_planner = capacity_planner.clone();
-        let interval = Duration::from_secs(config.capacity.interval.unwrap_or(3600));
-        let job = netwatch::scheduler::Job {
+    // What is running out. Turned off, it still ends what it left announced
+    if config.capacity.warns() || netwatch::capacity_watch::pending(&storage.pool).await? {
+        if let Some(warning) = config.capacity.too_short() {
+            tracing::warn!("{warning}");
+        }
+        let (pool, bus) = (storage.pool.clone(), event_bus.clone());
+        let watch = Arc::new(tokio::sync::Mutex::new(CapacityWatch::default()));
+        let capacity = Arc::new(config.capacity.clone());
+        scheduler.add_job(netwatch::scheduler::Job {
             name: "capacity_planning".to_string(),
-            interval,
+            interval: Duration::from_secs(capacity.interval.unwrap_or(3600)),
             task: Arc::new(move || {
-                let capacity_planner = capacity_planner.clone();
+                let (pool, bus, capacity) = (pool.clone(), bus.clone(), capacity.clone());
+                let watch = watch.clone();
                 Box::pin(async move {
-                    tracing::info!("Running capacity planning analysis...");
-                    let mut planner = capacity_planner.lock().await;
-                    planner.analyze_capacity().await.map(drop)
+                    let mut watch = watch.lock().await;
+                    watch.run(&pool, &bus, &capacity, Utc::now()).await
                 })
             }),
-        };
-        scheduler.add_job(job);
+        });
     }
 
     // Register alert evaluation job

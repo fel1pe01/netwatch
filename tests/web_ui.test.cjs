@@ -66,7 +66,7 @@ const nestedFixtures = {
   "/api/v1/topology/snapshots": { total: 1, limit: 50, offset: 0, items: [{ id: "version-1", timestamp: "2026-01-01T00:00:00Z", nodes: 7, edges: 6 }] },
   "/api/v1/snmp/neighbors": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", local_port_num: 7, remote_index: 1, local_if_index: 7, local_port: "Gi1/0/7", chassis_id: null, port_id: "eth0", port_descr: null, sys_name: "server-1", sys_descr: null, observed_at: "2026-01-01T00:00:00Z" }] },
   "/api/v1/capacity/devices": { window: "7d", items: [{ target_id: "core-sw-1", device_name: "core", resources: [
-    { resource: "cpu", threshold_pct: 80, status: "growing", buckets: 100, current_pct: 61.23456, headroom_pct: 18.76544, fit: { n: 100, slope_per_day: 1.5, intercept: 50, r2: 0.98, slope_se_per_day: 0.1 }, time_to_threshold: { days: 12.51, days_low: 11, days_high: null } },
+    { resource: "cpu", threshold_pct: 80, status: "growing", buckets: 100, current_pct: 61.23456, headroom_pct: 18.76544, last_24h_pct: 60.5, fit: { model: "weekly", n: 100, slope_per_day: 1.5, intercept: 50, r2: 0.98, slope_se_per_day: 0.1 }, time_to_threshold: { days: 12.51, days_low: 11, days_high: null } },
     { resource: "memory", threshold_pct: 85, status: "insufficient_data", buckets: 3, current_pct: null, headroom_pct: null, fit: null, time_to_threshold: null },
   ] }] },
   "/api/v1/snmp/devices/history": { total: 1, limit: 200, items: [{ observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
@@ -334,8 +334,8 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   assert.equal(await page.locator("#data-result b").count(), 0);
   assert.match((await text("SNMP y tráfico", "Vecinos LLDP"))[0], /^core-sw-1 \| Gi1\/0\/7 \| server-1 \| — \| eth0 \| — \| — \| /);
   const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
-  assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 80 | 18.77 | 12.51 | 11 | — | 1.5 | 0.98 | 100");
-  assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| insufficient_data \| 85 /);
+  assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 60.5 | 80 | 18.77 | 12.51 | 11 | — | 1.5 | weekly | 0.98 | 100");
+  assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| insufficient_data \| — \| 85 /);
   // Amounts are readable, and exact on hover
   assert.match((await text("Flujos", "Quién usa la red"))[0], /^192\.0\.2\.10 \| 1\.5 MB \| 9 \| 1 \| 75 \| 3\.3 kbps \| /);
   assert.equal(await page.locator("#data-result td").nth(1).getAttribute("title"), "1500000");

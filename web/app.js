@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 // Resources: [name, path, query, columns?, rows?]. Without columns, those of the answer; the ones
 // that no row has are left out. rows() turns an item with others inside into plain rows.
-const TREND_COLUMNS = ["status", "threshold_pct", "headroom_pct", "days_to_threshold", "days_low", "days_high", "slope_per_day", "r2", "buckets"];
+const TREND_COLUMNS = ["status", "last_24h_pct", "threshold_pct", "headroom_pct", "days_to_threshold", "days_low", "days_high", "slope_per_day", "model", "r2", "buckets"];
 const categories = [
   { id: "overview", name: "Resumen", description: "Una vista general del estado de tu red." },
   { id: "topology", name: "Topología", description: "Explora los dispositivos y sus relaciones." },

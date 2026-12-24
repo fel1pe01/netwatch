@@ -389,12 +389,47 @@ scheduler:
 capacity:
   enabled: true
   interval: 3600
+  warn_within_days: 14
+  lookback_window_seconds: 2592000
+  saturation_threshold_pct: 80
+  min_samples: 10
+  confidence_level: 0.95
+  nominal_capacity: 200
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | Option<bool> | `Some(true)` | Enable capacity planning job |
-| `interval` | Option<u64> | `Some(3600)` | Analysis interval in seconds |
+| `enabled` | bool | `true` | Run the `capacity_planning` job, which warns about what is running out |
+| `interval` | u64 | `3600` | Seconds between two looks (must be > 0) |
+| `warn_within_days` | u32 | `14` | Days in advance (at most 365). `0`: it never warns |
+| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). No more than `snmp.history_retention_days` and `scheduler.check_results_retention_days` keep |
+| `saturation_threshold_pct` | f64 | `80` | Percent of the speed of an interface and, in the report, of the capacity of a latency |
+| `min_samples` | usize | `10` | Report: hours with checks to talk about a trend (at least 3) |
+| `confidence_level` | f64 | `0.95` | Report: of the interval of its dates. `0.8`, `0.9`, `0.95` or `0.99` |
+| `nominal_capacity` | f64 | none | Report: milliseconds that are 100 %. Without it, the highest hourly average |
+
+Since 2026-12-24 the job looks at the SNMP history of the interfaces, and of the CPU (80 %) and the
+memory (85 %) of the devices, with the model of [`GET /api/v1/capacity/interfaces`](API.md#get-apiv1capacityinterfaces).
+Each one emits a `threshold_breached` event of the device that opens an incident, with `dedup_key`
+`capacity:<target>:<if<ifIndex>|cpu|memory>`:
+
+- `critical` if the average of its last 24 hours with history is over the threshold.
+- `warning` if it gets there within `warn_within_days`, and it has been so for two days. It needs two
+  weeks of history (`snmp.history_retention_days` keeps them by default, and slower growths are seen
+  with 30) or, before that, three days that are almost a line, like a memory leak. The growth has to be
+  clear: the low end of its interval is at least a quarter of it. If it gets over the threshold, it is
+  told again and the incident becomes `critical`.
+
+It ends when that average is under 90 % of the threshold and, if it still grows, there are more than
+one and a half times `warn_within_days` left. A `warning` has to be so for two days, and after a jump
+nothing ends until there are 24 hours of the new level. It also ends without history for three days,
+and all that was announced ends if this is turned off.
+
+At most 20 new ones in each run, the most urgent first. What an operator resolves by hand is not told
+again for a week, unless it gets worse or it has been well in between.
+
+The rest is for the report about latencies (`netwatch capacity report` and
+`POST /api/v1/capacity/report`), which works also with `enabled: false`.
 
 ### Anomaly Detection Configuration
 
