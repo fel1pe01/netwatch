@@ -411,21 +411,40 @@ anomaly:
   enable_pattern_break_detection: false
   anomaly_cooldown_seconds: 300
   min_absolute_change: 10.0
+  pattern_mean_change: 0.5
+  pattern_stddev_change: 1.0
+  rules: []
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | Option<bool> | `Some(true)` | Enable anomaly detection |
-| `interval` | Option<u64> | `Some(300)` | Analysis interval in seconds |
-| `min_samples` | Option<usize> | `Some(10)` | Minimum observations for baseline |
-| `lookback_window_seconds` | Option<i64> | `Some(3600)` | Time window for baseline |
-| `sensitivity` | Option<f64> | `Some(1.0)` | Detection sensitivity multiplier |
-| `min_z_score` | Option<f64> | `Some(3.0)` | Minimum Z-score for anomalies |
-| `enable_spike_detection` | Option<bool> | `Some(true)` | Enable spike detection |
-| `enable_drift_detection` | Option<bool> | `Some(true)` | Enable drift detection |
-| `enable_pattern_break_detection` | Option<bool> | `Some(false)` | Enable pattern break detection |
-| `anomaly_cooldown_seconds` | Option<i64> | `Some(300)` | Cooldown between anomaly alerts |
-| `min_absolute_change` | Option<f64> | `Some(10.0)` | Minimum absolute change for alerts |
+| `interval` | Option<u64> | `Some(300)` | Analysis interval in seconds (1-86400) |
+| `min_samples` | Option<usize> | `Some(10)` | Checks needed to know what is usual (at least 1) |
+| `lookback_window_seconds` | Option<i64> | `Some(3600)` | What is usual is taken from this long before (60-604800) |
+| `min_z_score` | Option<f64> | `Some(3.0)` | Standard deviations that make a spike; half of them, if nearly all the last checks agree, make a drift. Greater than 0 |
+| `sensitivity` | Option<f64> | `Some(1.0)` | Multiplies `min_z_score`: higher finds less. Greater than 0 |
+| `min_absolute_change` | Option<f64> | `Some(10.0)` | Milliseconds. A smaller difference is never an anomaly, whatever the detector. `0`: there is no floor |
+| `enable_spike_detection` | Option<bool> | `Some(true)` | A check of the last 5 minutes, or of the last `interval` if it is longer, far from the previous ones |
+| `enable_drift_detection` | Option<bool> | `Some(true)` | 80 % of the checks of the last 10 minutes to the same side, or of the last five if they take longer. They have to be in `lookback_window_seconds`, like the `min_samples` before them |
+| `enable_pattern_break_detection` | Option<bool> | `Some(false)` | The mean or the spread of the last window is another one than in the window before |
+| `pattern_mean_change`, `pattern_stddev_change` | Option<f64> | `Some(0.5)`, `Some(1.0)` | How much they have to change (0.5 = 50 %). Greater than 0 |
+| `anomaly_cooldown_seconds` | Option<i64> | `Some(300)` | An anomaly ends, and its incident is resolved, when the checks have been as usual for this long, and in two looks at least (0-604800) |
+| `rules[]` | list | `[]` | What is different for some entities: `entities` (ids) or `tags`, and `detectors` (`spike`, `drift`, `pattern_break`; empty for none), `sensitivity` and `min_absolute_change`. The first rule that names the entity counts |
+
+While an anomaly lasts, the checks are compared with what was usual when it began: with the previous
+hour, a latency that goes up and stays up would soon be the usual one. It ends when they are as they
+were or after 24 hours (two windows, if they are longer), when that is the usual now. Without checks
+that pass nobody knows, and it stays: 24 hours more at most.
+
+An anomaly that an operator marks as a false positive (`POST /api/v1/anomalies/{id}/feedback`) ends in
+the next look, and is not announced again for that entity, protocol and detector during 30 days,
+unless it is to the other side, or the change or the latency it gets to is over 10 % bigger. Turning
+the detection off, or a rule without that detector, ends the ones that last. The incidents of
+anomalies that a version before 2026-12-24 opened have to be closed by hand: it did not follow them.
+
+Since 2026-12-24 a value out of these ranges stops the start, also with `enabled: false`. They were
+not checked before.
 
 ### Alert Configuration
 

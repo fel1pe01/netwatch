@@ -152,7 +152,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
 | 5 | Inventario y SNMP | Implementado (sondeo, traps e informs v1/v2c/v3) |
 | 6 | Análisis de tráfico | Implementado (ranking de interfaces por SNMP; consumo por host y servicio y detección de escaneos con NetFlow/IPFIX; capturas PCAP bajo demanda; sin sFlow) |
-| 7 | Detección de anomalías | Implementado |
+| 7 | Detección de anomalías | Implementado: picos, desvíos y cambios de patrón en las latencias; reglas por entidad o etiqueta y falsos positivos marcados por un operador (`/api/v1/anomalies`) |
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
 | 9 | Multi-sitio | Planificado |
 | 10 | Análisis de causa raíz | Implementado |

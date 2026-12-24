@@ -599,7 +599,7 @@ test_http_placeholder_endpoints() {
     fi
 
     # Its versions and the neighbours of this host (none in some containers)
-    for ep in "/api/v1/topology/snapshots" "/api/v1/neighbors" "/api/v1/snmp/neighbors"; do
+    for ep in "/api/v1/anomalies" "/api/v1/topology/snapshots" "/api/v1/neighbors" "/api/v1/snmp/neighbors"; do
         assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
         resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
         if jq -e '(.items | type == "array") and (.total | type == "number") and .limit == 50 and .offset == 0' >/dev/null 2>&1 <<< "${resp}"; then

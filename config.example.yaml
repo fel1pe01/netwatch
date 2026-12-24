@@ -111,7 +111,13 @@ anomaly:
   enable_drift_detection: true
   enable_pattern_break_detection: false
   anomaly_cooldown_seconds: 300
-  min_absolute_change: 10.0
+  min_absolute_change: 10.0         # ms; a smaller difference is never an anomaly
+  pattern_mean_change: 0.5          # pattern break: 0.5 = the mean changed 50 %
+  pattern_stddev_change: 1.0
+  rules: []                         # the first one that names the entity counts
+  # rules:
+  #   - { tags: ["backup"], detectors: [] }                   # nothing is looked for in these
+  #   - { entities: ["wan"], detectors: ["spike"], min_absolute_change: 50 }
 
 alert:
   enabled: true

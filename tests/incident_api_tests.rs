@@ -564,3 +564,84 @@ async fn the_timeline_has_everything_in_order() {
         assert_eq!(Client::new().get(url).send().await.unwrap().status(), 401);
     }
 }
+
+#[tokio::test]
+async fn anomalies_are_listed_and_an_operator_says_which_are_false() {
+    let srv = spawn(true).await;
+    for (id, entity, kind, ended) in [
+        ("a-1", "web", "spike", Some("2026-12-24T10:10:00+00:00")),
+        ("a-2", "web", "drift", None),
+        ("a-3", "dns", "spike", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO anomalies (id, entity_id, entity_type, protocol, kind, severity, value, \
+               baseline_mean, baseline_stddev, score, change, spread_change, description, \
+               evidence, started_at, last_seen_at, ended_at) \
+             VALUES (?1, ?2, 'service', 'http', ?3, 'warning', 300, 50, 5, 50, 250, 0, 'x', '{}', \
+               '2026-12-24T10:00:0' || substr(?1, 3), '2026-12-24T10:05:00+00:00', ?4)",
+        )
+        .bind(id)
+        .bind(entity)
+        .bind(kind)
+        .bind(ended)
+        .execute(&srv.storage.pool)
+        .await
+        .unwrap();
+    }
+    let ids = |body: &Value| -> Vec<String> {
+        let items = body["items"].as_array().unwrap().iter();
+        items.map(|i| i["id"].as_str().unwrap().into()).collect()
+    };
+    let (status, all) = srv.get("/api/v1/anomalies").await;
+    assert_eq!(
+        (status, ids(&all)),
+        (200, vec!["a-3".into(), "a-2".into(), "a-1".into()])
+    );
+    assert_eq!(all["items"][1]["false_positive"], Value::Null);
+    for (query, expected) in [
+        ("entity_id=web", vec!["a-2", "a-1"]),
+        ("kind=spike&active=true", vec!["a-3"]),
+        ("active=false", vec!["a-1"]),
+        ("limit=1&offset=1", vec!["a-2"]),
+        ("false_positive=true", vec![]),
+    ] {
+        let (status, body) = srv.get(&format!("/api/v1/anomalies?{query}")).await;
+        assert_eq!(
+            (status, ids(&body)),
+            (200, expected.iter().map(|s| s.to_string()).collect()),
+            "{query}"
+        );
+    }
+    for wrong in ["kind=other", "active=maybe", "limit=0", "offset=-1"] {
+        assert_eq!(
+            srv.get(&format!("/api/v1/anomalies?{wrong}")).await.0,
+            400,
+            "{wrong}"
+        );
+    }
+
+    let say = |id: &'static str, token: Option<&'static str>, body: Value| {
+        let url = format!("{}/api/v1/anomalies/{id}/feedback", srv.base_url);
+        async move {
+            let mut request = Client::new().post(url).json(&body);
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let answer = request.send().await.unwrap();
+            let status = answer.status().as_u16();
+            (status, answer.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let yes = json!({"false_positive": true});
+    assert_eq!(say("a-2", None, yes.clone()).await.0, 401);
+    assert_eq!(say("a-2", Some(VIEWER), yes.clone()).await.0, 403);
+    assert_eq!(say("none", Some(OPERATOR), yes.clone()).await.0, 404);
+    assert_eq!(say("a-2", Some(OPERATOR), json!({})).await.0, 422);
+    let (status, said) = say("a-2", Some(OPERATOR), yes).await;
+    assert_eq!(
+        (status, &said["anomaly"]["feedback_by"]),
+        (200, &json!("ops"))
+    );
+    let (_, body) = srv.get("/api/v1/anomalies?false_positive=true").await;
+    assert_eq!(ids(&body), ["a-2"]);
+}

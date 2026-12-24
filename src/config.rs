@@ -538,6 +538,69 @@ pub struct AnomalyConfig {
     pub enable_pattern_break_detection: Option<bool>,
     pub anomaly_cooldown_seconds: Option<i64>,
     pub min_absolute_change: Option<f64>,
+    /// Pattern break: how much the mean and the spread have to change (0.5 = 50 %)
+    pub pattern_mean_change: Option<f64>,
+    pub pattern_stddev_change: Option<f64>,
+    /// What is different for some entities: the first one that names the entity counts
+    #[serde(default)]
+    pub rules: Vec<AnomalyRule>,
+}
+
+/// One entry of `anomaly.rules`.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AnomalyRule {
+    /// Ids of checks, gateways or SNMP targets
+    #[serde(default)]
+    pub entities: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// The only ones that run; none with an empty list
+    pub detectors: Option<Vec<crate::anomaly::AnomalyKind>>,
+    pub sensitivity: Option<f64>,
+    pub min_absolute_change: Option<f64>,
+}
+
+impl AnomalyConfig {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let positive = |name: &str, value: Option<f64>| match value {
+            Some(value) if !(value.is_finite() && value > 0.0) => {
+                Err(format!("anomaly.{name} must be greater than 0"))
+            }
+            _ => Ok(()),
+        };
+        let not_negative = |name: &str, value: Option<f64>| match value {
+            Some(0.0) => Ok(()),
+            value => positive(name, value),
+        };
+        positive("sensitivity", self.sensitivity)?;
+        positive("min_z_score", self.min_z_score)?;
+        not_negative("min_absolute_change", self.min_absolute_change)?;
+        positive("pattern_mean_change", self.pattern_mean_change)?;
+        positive("pattern_stddev_change", self.pattern_stddev_change)?;
+        if self.interval.is_some_and(|v| !(1..=86_400).contains(&v)) {
+            return Err("anomaly.interval must be between 1 and 86400".into());
+        }
+        if self.min_samples == Some(0) {
+            return Err("anomaly.min_samples must be at least 1".into());
+        }
+        let window = self.lookback_window_seconds;
+        if window.is_some_and(|v| !(60..=604_800).contains(&v)) {
+            return Err("anomaly.lookback_window_seconds must be between 60 and 604800".into());
+        }
+        let cooldown = self.anomaly_cooldown_seconds;
+        if cooldown.is_some_and(|v| !(0..=604_800).contains(&v)) {
+            return Err("anomaly.anomaly_cooldown_seconds must be between 0 and 604800".into());
+        }
+        for rule in &self.rules {
+            if rule.entities.is_empty() && rule.tags.is_empty() {
+                return Err("anomaly.rules: every rule needs entities or tags".into());
+            }
+            positive("rules: sensitivity", rule.sensitivity)?;
+            not_negative("rules: min_absolute_change", rule.min_absolute_change)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -740,6 +803,9 @@ impl Default for AnomalyConfig {
             enable_pattern_break_detection: Some(false),
             anomaly_cooldown_seconds: Some(300),
             min_absolute_change: Some(10.0),
+            pattern_mean_change: Some(0.5),
+            pattern_stddev_change: Some(1.0),
+            rules: Vec::new(),
         }
     }
 }
@@ -964,6 +1030,7 @@ impl Config {
         self.auth.validate().map_err(Error::msg)?;
         self.synthetic_checks.validate().map_err(Error::msg)?;
         self.alert.validate().map_err(Error::msg)?;
+        self.anomaly.validate().map_err(Error::msg)?;
         self.slo.validate()?;
         self.snmp.validate()?;
         self.rate_limit.validate()?;

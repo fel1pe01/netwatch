@@ -258,29 +258,19 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - False positive tracking: operator feedback loop
 
 ### Acceptance Criteria
-- [x] Baseline computed from last N observations (configurable) — `AnomalyDetector::compute_baseline` in `anomaly.rs:241-300`
-- [x] Anomaly event includes: rule, entity, baseline stats, current value, evidence — `AnomalyEvent` + `AnomalyEvidence` in `anomaly.rs:125-141`, `events.rs:124-142`
-- [x] Unit test: synthetic baseline + injected spike → anomaly fired with correct evidence — `tests/anomaly_tests.rs` (13 tests passing)
-- [x] Correlation: anomaly during known change window → linked in incident timeline — AnomalyDetected events consumed by IncidentEngine
-- [x] No ML dependency in core; optional model behind feature flag — No ML deps
-- [x] Constant-series spike detection (zero stddev) using `min_absolute_change` threshold
-- [x] Anomaly deduplication cache with configurable cooldown (`anomaly_cooldown_seconds`)
-- [x] Pattern break detection comparing recent vs historical windows (mean/variance change)
-- [x] Drift detection uses non-overlapping recent window (ends at baseline window_start)
-- [x] Separate baseline window (excl. last 5 min) and check window (last 5 min)
-
-### Additional Implemented Features (Checkpoint 2026-11-22)
-- [x] Constant-series spike detection (zero stddev) using `min_absolute_change` threshold
-- [x] Anomaly deduplication cache with configurable cooldown (`anomaly_cooldown_seconds`)
-- [x] Pattern break detection comparing recent vs historical windows (mean/variance change)
-- [x] Drift detection uses non-overlapping recent window (ends at baseline window_start)
-- [x] Separate baseline window (excl. last 5 min) and check window (last 5 min)
+- [x] Baseline computed from the checks of a configurable window, that does not include what is compared with it (`detect` in `src/anomaly.rs`)
+- [x] Anomaly event includes: detector, entity, baseline stats, current value, evidence (`AnomalyEvidence`)
+- [x] Unit test: synthetic baseline + injected spike → anomaly fired with correct evidence (`tests/anomaly_tests.rs`)
+- [x] Each one is stored, announced once (also after a restart) and ends when the latencies are as they were when it began: its incident is resolved. Until 2026-12-24 none ended
+- [x] Drift looks at the last 10 minutes. Until 2026-12-24 it looked at the ones before the baseline, so it told what was already over
+- [x] Detectors enabled per entity or tag (`anomaly.rules`), and the thresholds of the pattern break in the configuration
+- [x] False positives: an operator marks them and the ones like them are not announced for 30 days (`POST /api/v1/anomalies/{id}/feedback`)
+- [x] Correlation: anomalies are in the timeline and in the incident reports, with the changes
+- [x] No ML dependency in core
 
 ### Risks
-- Seasonal patterns (daily/weekly) need sufficient history; start with simple rolling window
-- Alert fatigue: tune cooldowns, require sustained deviation
-- Pattern break thresholds hardcoded (50% mean, 100% stddev); no config exposure yet
-- False positive rate unknown for pattern break; no feedback loop implemented
+- Seasonal patterns (daily/weekly) are not modelled: what changes every night at the same time is told every night, until it is marked as a false positive or a rule leaves it out
+- Only latencies are analysed; traffic has its own detectors (`flows.rules`)
 
 ---
 

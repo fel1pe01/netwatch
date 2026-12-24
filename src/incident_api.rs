@@ -1,6 +1,7 @@
 //! REST handlers of what the incidents mean: their probable causes, their report and the
 //! timeline of what happened.
 
+use crate::anomaly::{self, AnomalyFilter, AnomalyKind};
 use crate::api::{
     api_error, authorize, optional_filter, page, parse_window, storage_failure, valid_id, ApiError,
     AppState,
@@ -220,6 +221,64 @@ pub struct TimelineParams {
     until: Option<DateTime<Utc>>,
     entity_id: Option<String>,
     limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct AnomalyParams {
+    entity_id: Option<String>,
+    kind: Option<String>,
+    active: Option<bool>,
+    false_positive: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// GET /api/v1/anomalies - unusual latencies, the last ones first (Viewer)
+pub async fn anomalies_handler(
+    State(state): State<AppState>,
+    Query(params): Query<AnomalyParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (limit, offset) = page(params.limit, params.offset)?;
+    let kind = optional_filter("kind", params.kind, 32)?;
+    let kind = kind.map(|kind| {
+        let known = AnomalyKind::parse(&kind);
+        known.ok_or_else(|| bad_request("kind must be one of: spike, drift, pattern_break"))
+    });
+    let filter = AnomalyFilter {
+        entity_id: optional_filter("entity_id", params.entity_id, 128)?,
+        kind: kind.transpose()?,
+        active: params.active,
+        false_positive: params.false_positive,
+    };
+    let found = anomaly::list(&state.storage.pool, &filter, limit, offset).await;
+    let (items, total) = found.map_err(|e| storage_failure("Failed to list the anomalies", e))?;
+    Ok(Json(
+        json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct FeedbackRequest {
+    false_positive: bool,
+}
+
+/// POST /api/v1/anomalies/{id}/feedback - whether it was a false positive (Operator)
+pub async fn anomaly_feedback_handler(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<String>,
+    Json(request): Json<FeedbackRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user = user.as_ref().map(|user| &user.0);
+    let actor = authorize(&state, user, Role::Operator).await?;
+    if !valid_id(&id) {
+        return Err(bad_request("invalid anomaly id"));
+    }
+    let pool = &state.storage.pool;
+    let said = anomaly::give_feedback(pool, &id, request.false_positive, &actor, Utc::now()).await;
+    let said = said.map_err(|e| storage_failure("Failed to store the feedback", e))?;
+    let said = said.ok_or_else(|| not_found("anomaly not found"))?;
+    Ok(Json(json!({"status": "ok", "anomaly": said})))
 }
 
 /// GET /api/v1/timeline - outages, anomalies, alerts, changes, incidents and silences in one

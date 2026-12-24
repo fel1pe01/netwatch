@@ -1017,6 +1017,26 @@ measurements before, during and after, affected entities, silences, probable cau
 commands. Viewer role. `format` is `json` (default) or `markdown`; `before_minutes` (30) and
 `after_minutes` (15) accept 0 to 1440. Secrets are redacted.
 
+#### GET /api/v1/anomalies
+
+Unusual latencies found by the detectors of [`anomaly`](CONFIGURATION.md#anomaly-detection-configuration),
+the last ones first. Viewer role. Filters: `entity_id`, `kind` (`spike`, `drift`, `pattern_break`),
+`active` (`true`: the ones that last) and `false_positive`; `limit` (1-500) and `offset`. The answer
+is `{ "items": [...], "total": n, "limit": 50, "offset": 0 }`, and each item has `id`, `entity_id`,
+`entity_type`, `protocol`, `kind`, `severity`, `value` (ms), `baseline_mean`, `baseline_stddev`,
+`score` (standard deviations; for a `pattern_break`, how much it changed), `description`,
+`started_at`, `last_seen_at`, `ended_at`, `false_positive`, `feedback_by` and `feedback_at`.
+
+Each one is announced with an `anomaly_detected` event (`metadata.anomaly_id`), which opens an incident
+like any other alert (a silence or an outage that explains it puts it off), resolved when it ends
+(`threshold_recovered`, and `metadata.message` says why). `value`, `score`, `severity` and
+`description` are those of its worst moment.
+
+#### POST /api/v1/anomalies/{id}/feedback
+
+Operator role. `{ "false_positive": true }` ends it in the next look and stops others like it for 30 days;
+`false` takes it back or says that it was real. `404` for an unknown id.
+
 #### GET /api/v1/timeline
 
 What happened, in one list, the last first. Viewer role.

@@ -96,6 +96,7 @@ B=http://127.0.0.1:8080
 | Eventos | `curl -H "$H" "$B/api/v1/events?limit=10&event_type=check_completed"` |
 | Topología (nodos y aristas) / dibujada | `curl -H "$H" $B/api/v1/topology` · `curl -H "$H" "$B/api/v1/topology?format=mermaid"` |
 | Versiones de la topología / qué ha cambiado desde una | `curl -H "$H" $B/api/v1/topology/snapshots` · `curl -H "$H" "$B/api/v1/topology/diff?from=<ID>"` |
+| Latencias anómalas que siguen | `curl -H "$H" "$B/api/v1/anomalies?active=true"` |
 | Diferencias con el inventario esperado | `curl -H "$H" "$B/api/v1/inventory/drift"` |
 | Equipos vistos en las redes del host (ARP y NDP) | `curl -H "$H" "$B/api/v1/neighbors?present=true"` |
 | Qué hay conectado a cada puerto de los equipos SNMP (LLDP) | `curl -H "$H" "$B/api/v1/snmp/neighbors?target_id=core-sw-1"` |

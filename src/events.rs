@@ -317,35 +317,6 @@ impl EventBus {
         );
         self.emit(event).await
     }
-
-    pub async fn emit_anomaly_detected(
-        &self,
-        entity_id: String,
-        entity_type: EntityType,
-        anomaly_evidence: AnomalyEvidence,
-    ) -> Result<(), EventError> {
-        let severity = match anomaly_evidence.severity.as_str() {
-            "critical" => Severity::Critical,
-            "warning" => Severity::Warning,
-            _ => Severity::Info,
-        };
-        let event = Event::new(
-            EventType::AnomalyDetected,
-            entity_id.clone(),
-            entity_type,
-            severity,
-            "anomaly_detector".to_string(),
-            EventEvidence {
-                check_result: None,
-                threshold: None,
-                topology_diff: None,
-                collector_error: None,
-                anomaly: Some(anomaly_evidence),
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
 }
 
 impl Default for EventBus {

@@ -25,6 +25,7 @@ const categories = [
     ["Incidentes", "/api/v1/incidents", "limit=50&offset=0"], ["Incidentes abiertos", "/api/v1/incidents", "limit=50&offset=0&state=open"],
     ["Causas probables", "/api/v1/incidents/hypotheses", "window=24h&limit=50&offset=0", ["summary", "confidence_pct", "basis", "explains", "started_at", "ended_at", "decision", "id"], hypothesisRow],
     ["Cronología", "/api/v1/timeline", "limit=100", ["timestamp", "kind", "entity_id", "summary"]],
+    ["Anomalías", "/api/v1/anomalies", "limit=50&offset=0", ["severity", "kind", "entity_id", "protocol", "description", "started_at", "ended_at", "false_positive", "feedback_by", "id"]],
     ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
   ] },
   { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP, estadísticas y avisos de los dispositivos.", resources: [
@@ -66,6 +67,7 @@ const operations = [
   ["Informe de incidente", "GET", "/api/v1/incidents/{id}/report", null],
   ["Detalle de causa probable", "GET", "/api/v1/incidents/hypotheses/{id}", null],
   ["Confirmar o descartar una causa", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true }],
+  ["Valorar una anomalía", "POST", "/api/v1/anomalies/{id}/feedback", { false_positive: true }],
   ["Crear silencio", "POST", "/api/v1/silences", { entity_id: null, entity_type: null, reason: "", duration_minutes: 60 }],
   ["Cancelar silencio", "DELETE", "/api/v1/silences/{id}", null],
   ["Cambios en la topología desde una versión", "GET", "/api/v1/topology/diff?from={id}", null],

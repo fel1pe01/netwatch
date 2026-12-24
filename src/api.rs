@@ -2741,6 +2741,11 @@ pub fn router(app_state: AppState) -> Router {
             "/api/v1/inventory/drift",
             get(topology_api::inventory_drift_handler),
         )
+        .route("/api/v1/anomalies", get(incident_api::anomalies_handler))
+        .route(
+            "/api/v1/anomalies/:id/feedback",
+            post(incident_api::anomaly_feedback_handler),
+        )
         .route("/api/v1/timeline", get(incident_api::timeline_handler))
         .route(
             "/api/v1/silences",

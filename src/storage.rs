@@ -690,16 +690,22 @@ pub async fn alert_announced(pool: &SqlitePool, dedup_key: &str) -> Result<bool>
 
 /// The jobs announced as failing that have not worked since.
 pub async fn failing_jobs(pool: &SqlitePool) -> Result<HashSet<String>> {
+    let keys = alerts_announced(pool, JOB_FAILING).await?;
+    let name = |key: String| key.strip_prefix(JOB_FAILING).map(str::to_string);
+    Ok(keys.into_iter().filter_map(name).collect())
+}
+
+/// The known alerts (see [`alert_announced`]) with a `dedup_key` that starts like this.
+pub async fn alerts_announced(pool: &SqlitePool, prefix: &str) -> Result<HashSet<String>> {
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT dedup_key FROM incidents \
          WHERE instr(dedup_key, ?1) = 1 AND state IN ('open', 'acknowledged') \
          UNION SELECT dedup_key FROM deferred_alerts WHERE instr(dedup_key, ?1) = 1",
     )
-    .bind(JOB_FAILING)
+    .bind(prefix)
     .fetch_all(pool)
     .await?;
-    let name = |key: String| key.strip_prefix(JOB_FAILING).map(str::to_string);
-    Ok(keys.into_iter().filter_map(name).collect())
+    Ok(keys.into_iter().collect())
 }
 
 /// Whether an entity has passed a check at least once (within the retention period).

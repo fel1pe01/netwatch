@@ -3,7 +3,7 @@ use axum::{routing::get, Router};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use netwatch::alerts::AlertEngine;
-use netwatch::anomaly::{AnomalyConfig as AnomalyDetectorConfig, AnomalyDetector};
+use netwatch::anomaly::AnomalyDetector;
 use netwatch::api::{router as api_router, AppState};
 use netwatch::auth::AuthState;
 use netwatch::capacity_planning::{CapacityConfig, CapacityPlanner};
@@ -475,9 +475,10 @@ async fn main() -> Result<()> {
     );
 
     // Initialize anomaly detector
-    let anomaly_config: AnomalyDetectorConfig = config.anomaly.clone().into();
-    let anomaly_detector = AnomalyDetector::new(storage.clone(), anomaly_config);
-    let anomaly_detector = Arc::new(tokio::sync::Mutex::new(anomaly_detector));
+    let anomaly_detector = Arc::new(
+        AnomalyDetector::new(storage.clone(), config.anomaly.clone())
+            .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
+    );
 
     // Initialize capacity planner
     let capacity_config = CapacityConfig::default();
@@ -610,6 +611,7 @@ async fn main() -> Result<()> {
                 let remote = netwatch::multisite::prune(pool, keep_remote_since);
                 let flows =
                     netwatch::flows::prune(pool, now, flows_retention_days, events_retention_days);
+                let anomalies = netwatch::anomaly::prune(pool, now, events_retention_days);
                 let captures = netwatch::capture::prune(pool, now, events_retention_days);
                 all_of([
                     results.await.map(drop).context("results and events"),
@@ -617,6 +619,7 @@ async fn main() -> Result<()> {
                     neighbors.await.map(drop).context("neighbours"),
                     remote.await.map(drop).context("remote results"),
                     flows.await.map(drop).context("flow records"),
+                    anomalies.await.map(drop).context("anomalies"),
                     captures.await.map(drop).context("captures"),
                 ])
             })
@@ -803,7 +806,8 @@ async fn main() -> Result<()> {
     };
 
     // Register anomaly detection job
-    if config.anomaly.enabled.unwrap_or(true) {
+    // Turned off, it still ends what it left open
+    if config.anomaly.enabled.unwrap_or(true) || netwatch::anomaly::pending(&storage.pool).await? {
         let anomaly_detector = anomaly_detector.clone();
         let event_bus = event_bus.clone();
         let interval = Duration::from_secs(config.anomaly.interval.unwrap_or(300));
@@ -813,11 +817,7 @@ async fn main() -> Result<()> {
             task: Arc::new(move || {
                 let anomaly_detector = anomaly_detector.clone();
                 let event_bus = event_bus.clone();
-                Box::pin(async move {
-                    tracing::info!("Running anomaly detection analysis...");
-                    let mut detector = anomaly_detector.lock().await;
-                    detector.analyze_and_emit(&event_bus).await
-                })
+                Box::pin(async move { anomaly_detector.analyze(&event_bus, Utc::now()).await })
             }),
         };
         scheduler.add_job(job);

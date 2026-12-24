@@ -115,7 +115,10 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   (webhook).
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
   informs v1, v2c y v3), `traffic.rs`,
-  `capacity_interfaces.rs`, `capacity_planning.rs` y `anomaly.rs`.
+  `capacity_interfaces.rs` y `capacity_planning.rs`.
+- **Anomalías:** `anomaly.rs` compara las latencias con lo habitual (`detect` es pura) y guarda cada anomalía
+  en `anomalies` desde que empieza hasta que acaba. Lo que un operador marca como falso positivo no se
+  vuelve a anunciar en 30 días. Sus rutas están en `incident_api.rs`.
 - **Tráfico (NetFlow/IPFIX):** `netflow.rs` decodifica v5, v9 e IPFIX. `flows.rs` es el colector UDP
   (`flows.enabled`): suma por conversación, guarda cubos de 5 minutos en `flow_stats` y sirve
   `/api/v1/flows/*`, solo para `operator`. `flow_rules.rs` tiene los detectores (escaneos, picos y

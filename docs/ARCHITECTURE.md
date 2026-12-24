@@ -151,7 +151,7 @@ graph LR
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
 `build.rs` recompiles when the folder changes). A fresh database
-has these tables (listed on 2026-12-24): `agent_topology`, `agents`, `captures`, `check_results`,
+has these tables (listed on 2026-12-24): `agent_topology`, `agents`, `anomalies`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
 `incident_causes`, `incidents`, `interfaces`, `inventory_findings`, `neighbors`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `silences`,
