@@ -61,8 +61,8 @@ que toques, añade estas comprobaciones:
 | `web/` | `npm run test:web` (los assets van con `include_str!`, así que hay que recompilar para verlos) |
 | `scripts/*.py` | tests de scripts Python |
 | CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
-| `storage.rs`, `migrations/` o `scripts/backup.sh` y `scripts/restore.sh` | `./scripts/backup_restore_drill.sh` |
-| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh` o `scripts/restore_stack.sh` | `./scripts/compose_smoke.sh` (necesita Docker; no está en la CI) |
+| `storage.rs`, `migrations/`, `scripts/backup.sh`, `scripts/restore.sh` o `scripts/backup_crypto.sh` | `./scripts/backup_restore_drill.sh` |
+| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, cada semana y a mano) y, si es uno de los scripts, los tests de scripts Python |
 
 Antes de un push, ejecuta `./scripts/check.sh` completo.
 

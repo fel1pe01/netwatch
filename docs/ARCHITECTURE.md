@@ -400,7 +400,7 @@ at the start and requires a restart.
 | 13 | ~~Maintenance/silence engine~~ **DONE** | Objective 12 |
 | 14 | ~~Change audit + drift detection~~ **DONE** | Objective 11 |
 | 15 | ~~Incident report generator~~ **DONE** | Objective 15 |
-| 16 | ~~Backup/restore scripts + CI drill~~ **DONE** (SQLite in CI; the whole stack with `compose_smoke.sh`) | Objective 16 |
+| 16 | ~~Backup/restore scripts + CI drill~~ **DONE** (SQLite in CI for each change; the whole stack with `compose_smoke.sh`, every week) | Objective 16 |
 | 17 | ~~Synthetic collectors (HTTP, DNS, TLS)~~ **DONE** | Objective 13 |
 | 18 | ~~Anomaly detectors + baselines~~ **DONE** | Objective 7 |
 | 19 | ~~Root cause hypotheses~~ **DONE** | Objective 10 |
@@ -434,7 +434,7 @@ at the start and requires a restart.
 5. **SNMP** — read-only: no SET. v1/v2c traps do not authenticate the sender, only SNMPv3 ones do
 6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; captures need tcpdump and its privileges
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
-8. **Backups** — the restore of the whole Compose stack is only exercised by `scripts/compose_smoke.sh`, not in the CI
+8. **Backups** — the restore of the whole Compose stack is exercised by `scripts/compose_smoke.sh` every week in the CI; for each change, only against a fake Docker
 9. **Telegram** — verified against a mock Bot API, not the real service
 
 ---

@@ -3,8 +3,8 @@
 #
 # Crea una base con el esquema real (migrations/*.sql) y datos, la respalda mientras
 # hay un escritor activo, restaura en otra ruta y comprueba: filas idénticas, rechazo
-# de archivos manipulados, negativa a sobrescribir sin --force y retención (--keep).
-# No necesita Docker; sí python3 y sha256sum.
+# de archivos manipulados, negativa a sobrescribir sin --force, retención (--keep) y
+# cifrado (con gpg; sin él lo omite y lo dice). No necesita Docker; sí python3 y sha256sum.
 #
 # Con NETWATCH_BIN (p. ej. NETWATCH_BIN=target/release/netwatch) hace además el
 # simulacro con el binario real: netwatch genera datos (resultados de un check TCP y
@@ -104,6 +104,46 @@ done
 count="$(ls -1 "$TMP"/out/netwatch-*.tar.gz | wc -l)"
 [ "$count" = "2" ] || fail "retención: esperados 2 backups, hay $count"
 ok "retención --keep 2"
+
+# Cifrado: sin la frase, con otra o con un byte cambiado no se restaura nada.
+if command -v gpg >/dev/null; then
+  (umask 077; echo "la frase del simulacro" >"$TMP/pass"; echo "otra frase" >"$TMP/other")
+  "$ROOT/scripts/backup.sh" --db "$TMP/live.sqlite" --out "$TMP/enc" >/dev/null
+  sleep 1
+  SECRET="$("$ROOT/scripts/backup.sh" --db "$TMP/live.sqlite" --out "$TMP/enc" --keep 1 --passphrase-file "$TMP/pass")"
+  [ "$(ls "$TMP/enc")" = "$(basename "$SECRET")" ] || fail "--keep 1 debía dejar solo el cifrado: $(ls "$TMP/enc")"
+  [ "$(stat -c %a "$SECRET")" = "600" ] || fail "el backup cifrado lo pueden leer otros"
+  ! tar -tzf "$SECRET" >/dev/null 2>&1 || fail "el backup no está cifrado"
+  python3 - "$SECRET" "$TMP/damaged.tar.gz.gpg" <<'PY'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+data[len(data) // 2] ^= 1
+open(sys.argv[2], "wb").write(data)
+PY
+  refused() { # refused <motivo> <argumentos de restore.sh>
+    local why="$1"; shift
+    ! "$ROOT/scripts/restore.sh" "$@" --db "$TMP/secret.sqlite" >/dev/null 2>&1 || fail "restore aceptó $why"
+    [ ! -e "$TMP/secret.sqlite" ] || fail "se creó el destino con $why"
+  }
+  refused "un cifrado sin la frase" "$SECRET"
+  refused "otra frase" "$SECRET" --passphrase-file "$TMP/other"
+  refused "un cifrado dañado" "$TMP/damaged.tar.gz.gpg" --passphrase-file "$TMP/pass"
+  # Para hacerlo no hace falta saber la frase, y gpg no se queja al abrirlo
+  mkdir -m 700 "$TMP/gnupg"
+  "$ROOT/scripts/backup.sh" --db "$TMP/live.sqlite" --out "$TMP/plain" >/dev/null
+  gpg --homedir "$TMP/gnupg" --no-autostart --batch --quiet --output "$TMP/plain.tar.gz.gpg" \
+    --store "$TMP"/plain/netwatch-*.tar.gz
+  refused "uno que no está cifrado" "$TMP/plain.tar.gz.gpg" --passphrase-file "$TMP/pass"
+  chmod 644 "$TMP/pass"
+  refused "una frase que leen otros" "$SECRET" --passphrase-file "$TMP/pass"
+  chmod 600 "$TMP/pass"
+  BACKUP_PASSPHRASE_FILE="$TMP/pass" "$ROOT/scripts/restore.sh" "$SECRET" --db "$TMP/secret.sqlite" >/dev/null
+  rows="$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM check_results').fetchone()[0])" "$TMP/secret.sqlite")"
+  [ "$rows" = "200" ] || fail "filas del backup cifrado: $rows"
+  ok "backup cifrado: solo se restaura con su frase"
+else
+  echo "omitido: backup cifrado (falta gpg)"
+fi
 
 # --- Con el binario: la API sirve los datos restaurados -------------------------
 if [ -z "${NETWATCH_BIN:-}" ]; then

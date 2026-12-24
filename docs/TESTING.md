@@ -34,6 +34,12 @@ release binary in a temporary directory (it loads that directory's `.env`)
 and checks them with `verify`. The end-to-end test is skipped if
 `target/release/netwatch` (or `NETWATCH_BIN`) does not exist.
 
+`tests/backup_stack_test.py` runs `scripts/backup_stack.sh` and
+`scripts/restore_stack.sh` with a fake `docker` whose volumes are directories: what
+is backed up comes back, a damaged or encrypted archive is refused before the stack
+is touched, and `--keep` counts both kinds. With a real Docker it is
+`scripts/compose_smoke.sh` that tests them.
+
 ```bash
 python3 -m unittest discover -s tests -p '*_test.py' -v
 ```
@@ -82,9 +88,9 @@ of Objective 16: `scripts/restore_stack.sh` restores into that clean stack what
 an Alertmanager silence must be back) and the script prints the RTO and the age
 of the newest restored Prometheus sample. It always ends with `down -v`. The
 real Telegram API is never called.
-Not in CI (it pulls about 1 GB of images); run it after touching `compose.yaml`,
-`prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh` or
-`scripts/restore_stack.sh`.
+The CI runs it every week and on demand (job `stack`), not for each change: it
+pulls about 1 GB of images. Run it after touching `compose.yaml`, `prometheus/`,
+`grafana/`, `alertmanager/`, `scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
 
 ### Telegram and Alertmanager tests
 

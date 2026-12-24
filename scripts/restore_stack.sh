@@ -10,13 +10,17 @@
 # sea con volúmenes vacíos).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/backup_crypto.sh
+. scripts/backup_crypto.sh
 
 usage() {
   cat <<'EOF'
-Uso: scripts/restore_stack.sh <dir-del-backup> --force [opciones]
+Uso: scripts/restore_stack.sh <stack-UTC | stack-UTC.tar.gpg> --force [opciones]
 
   --project <nombre>  Proyecto de Compose (por defecto $COMPOSE_PROJECT_NAME o "netwatch")
   --force             Obligatorio: sustituye los datos actuales del stack
+  --passphrase-file <ruta>
+                      Frase con la que se cifró un .tar.gpg (por defecto $BACKUP_PASSPHRASE_FILE)
   -h, --help          Esta ayuda
 
 Variables: HELPER_IMAGE (imagen con sh y tar para escribir los volúmenes; alpine:latest).
@@ -27,19 +31,33 @@ EOF
 PROJECT="${COMPOSE_PROJECT_NAME:-netwatch}"
 FROM=""
 FORCE=0
+PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-}"
 HELPER="${HELPER_IMAGE:-alpine:latest}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --project) PROJECT="${2:?falta valor para --project}"; shift 2 ;;
     --force) FORCE=1; shift ;;
+    --passphrase-file) PASSPHRASE_FILE="${2:?falta valor para --passphrase-file}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "Opción desconocida: $1" >&2; usage >&2; exit 2 ;;
     *) [ -z "$FROM" ] || { echo "Solo se admite un backup" >&2; exit 2; }; FROM="$1"; shift ;;
   esac
 done
 [ -n "$FROM" ] || { usage >&2; exit 2; }
-[ -f "$FROM/MANIFEST.json" ] || { echo "No es un backup de stack (falta MANIFEST.json): $FROM" >&2; exit 1; }
 [ "$FORCE" -eq 1 ] || { echo "Sin --force no se sustituye nada" >&2; exit 2; }
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+case "$FROM" in
+  *.gpg)
+    [ -n "$PASSPHRASE_FILE" ] || { echo "El backup está cifrado: falta --passphrase-file" >&2; exit 1; }
+    check_passphrase_file "$PASSPHRASE_FILE"
+    decrypt "$PASSPHRASE_FILE" "$FROM" "$WORK/stack.tar"
+    mkdir "$WORK/stack"
+    tar -xf "$WORK/stack.tar" -C "$WORK/stack" --no-same-owner --strip-components=1
+    rm -f "$WORK/stack.tar"
+    FROM="$WORK/stack" ;;
+esac
+[ -f "$FROM/MANIFEST.json" ] || { echo "No es un backup de stack (falta MANIFEST.json): $FROM" >&2; exit 1; }
 FROM="$(cd "$FROM" && pwd)"
 
 # manifest <componente> <campo>: valor del manifiesto, vacío si no existe
@@ -76,8 +94,6 @@ for name in netwatch prometheus grafana alertmanager; do
   [ "$expected" = "$actual" ] || { echo "sha256 no coincide para $file" >&2; exit 1; }
 done
 echo "ok: sha256 de todos los archivos" >&2
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 nw_file=$(manifest netwatch file)
 [ -n "$nw_file" ] || { echo "El backup no contiene netwatch" >&2; exit 1; }
 scripts/restore.sh "$FROM/$nw_file" --db "$WORK/netwatch.sqlite" --force --no-keep-old >&2

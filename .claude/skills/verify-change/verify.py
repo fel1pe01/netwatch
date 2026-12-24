@@ -43,13 +43,13 @@ CHECKS = [
     ("release", "cargo build --locked --release", CODE),
     ("web", "npm run test:web", r"^web/|^tests/web_ui\.test\.cjs$|^package(-lock)?\.json$"),
     ("scripts", "python3 -m unittest discover -s tests -p '*_test.py' -v",
-     r"^scripts/[^/]+\.py$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"),
+     r"^scripts/([^/]+\.py|((backup|restore)_stack|backup_crypto)\.sh)$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"),
     ("backup", "./scripts/backup_restore_drill.sh",
-     r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_restore_drill)\.sh$"),
+     r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_crypto|backup_restore_drill)\.sh$"),
     ("e2e", "./scripts/e2e_smoke.sh",
      r"^src/(main|api|metrics|state_metrics|topology\w*|monitoring/metrics)\.rs$|^scripts/e2e_smoke\.sh$"),
     ("compose", "./scripts/compose_smoke.sh",
-     r"^compose\.yaml$|^(prometheus|grafana|alertmanager)/|^scripts/((backup|restore)_stack|compose_smoke)\.sh$"
+     r"^compose\.yaml$|^(prometheus|grafana|alertmanager)/|^scripts/((backup|restore)_stack|backup_crypto|compose_smoke)\.sh$"
      r"|^scripts/compose_smoke/"),
     ("deny", "cargo deny check advisories bans licenses sources", DEPENDENCIES),
     ("audit", "cargo audit", DEPENDENCIES),

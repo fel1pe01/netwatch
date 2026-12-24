@@ -170,6 +170,7 @@ Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.ex
 |-------|---------|
 | Backup SQLite (consistente, con manifiesto) | `./scripts/backup.sh --db netwatch.sqlite --out backups --keep 30` |
 | Restaurar (con el servidor parado) | `./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db netwatch.sqlite --force` |
+| Lo mismo, cifrado (GnuPG, AES-256; también los del stack) | `./scripts/backup.sh --db netwatch.sqlite --passphrase-file /root/backup.pass` |
 | Simulacro automático de backup/restore | `./scripts/backup_restore_drill.sh` |
 | Simulacro con el binario (la API sirve lo restaurado; mide el RTO) | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` |
 | Backup del stack de Compose (SQLite, snapshot de Prometheus, Grafana, silencios de Alertmanager) | `./scripts/backup_stack.sh --keep 24` |

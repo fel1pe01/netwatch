@@ -620,7 +620,7 @@ docker compose --profile full up -d                       # new host, or after d
 
 Cron (hourly, 24 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup_stack.sh --keep 24`
 
-**Drill.** `./scripts/compose_smoke.sh` runs it on an isolated copy of the stack (project `nwsmoke`): it writes data in the four components, runs `backup_stack.sh --keep 1` (an older backup must go), `down -v`, `up` (clean slate checked), `restore_stack.sh` into that clean stack, and checks that the silence (SQLite), the samples of the hour before the backup (Prometheus), the folder (Grafana) and the Alertmanager silence are back. Before that it kills Prometheus with `kill -9` and checks that its WAL kept the samples. It is not in CI: the CI does not start the stack.
+**Drill.** `./scripts/compose_smoke.sh` runs it on an isolated copy of the stack (project `nwsmoke`): it writes data in the four components, runs `backup_stack.sh --keep 1` (an older backup must go), `down -v`, `up` (clean slate checked), `restore_stack.sh` into that clean stack, and checks that the silence (SQLite), the samples of the hour before the backup (Prometheus), the folder (Grafana) and the Alertmanager silence are back. Before that it kills Prometheus with `kill -9` and checks that its WAL kept the samples. The CI runs it every week and on demand (job `stack`), not for each change.
 
 **RPO and RTO per component.** Measured on 2026-12-23 with `compose_smoke.sh` in three runs (WSL2, Docker Desktop, the small data of the drill; scrape interval 15 s). `backup_stack.sh` took 4.4 s.
 
@@ -633,14 +633,15 @@ Cron (hourly, 24 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup_stack.sh
 
 The RTO grows with the data: the SQLite verification reads the whole database, and Prometheus and Grafana are extracted from their archives.
 
-**Encryption at rest (optional).** The scripts write plain archives. To encrypt a stack backup with a passphrase file (round trip checked on 2026-12-23 with GnuPG 2.2.27: the decrypted archive had the same sha256 and `restore.sh` accepted it):
+**Encryption (optional).** With `--passphrase-file <file>`, or `BACKUP_PASSPHRASE_FILE` in the environment, `backup.sh` writes `netwatch-<UTC>.tar.gz.gpg` and `backup_stack.sh` a single `stack-<UTC>.tar.gpg`; `restore.sh` and `restore_stack.sh` take the same option. It is GnuPG with AES-256, and the passphrase is the first line of the file, which nobody else may be able to read (`chmod 600`). Nothing is written unencrypted in the output directory; the copy being made is in `$TMPDIR` until the script ends. With another passphrase, or if the archive has changed or is not encrypted, nothing is restored.
 
 ```bash
-tar -C backups -cf - stack-<UTC> | gpg --batch --pinentry-mode loopback \
-  --passphrase-file /root/backup.pass --symmetric --cipher-algo AES256 -o stack-<UTC>.tar.gpg
-gpg --batch --pinentry-mode loopback --passphrase-file /root/backup.pass -d stack-<UTC>.tar.gpg \
-  | tar -C backups -xf -
+(umask 077; openssl rand -base64 32 >/root/backup.pass)
+./scripts/backup_stack.sh --keep 24 --passphrase-file /root/backup.pass
+./scripts/restore_stack.sh backups/stack-<UTC>.tar.gpg --force --passphrase-file /root/backup.pass
 ```
+
+Keep a copy of the passphrase away from the backups and from this host: without it they are useless. Without the scripts, `gpg --decrypt stack-<UTC>.tar.gpg | tar -xf -` opens one. It has to ask for the passphrase: `gpg` also opens, without a word, a file that is not encrypted, which anybody who can write there could leave in its place. The scripts refuse it.
 
 ### Manual SQLite backup (binary install, without the scripts)
 

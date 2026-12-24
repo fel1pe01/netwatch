@@ -11,11 +11,16 @@
 #   alertmanager-silences.json silencios activos o pendientes (API v2)
 #   MANIFEST.json              sha256 de cada archivo y metadatos
 #
+# Con --passphrase-file todo eso va en un solo archivo cifrado, <out>/stack-<UTC>.tar.gpg, y
+# en <out> no se escribe nada sin cifrar. Hasta que está completo se llama <nombre>.part.
+#
 # netwatch y Grafana se pausan unos instantes (docker pause) para copiar sus SQLite
 # sin escrituras a medias; Prometheus no se para (el snapshot es atómico). No copia
 # config.yaml, .env ni los ficheros de provisión (están en el repositorio).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/backup_crypto.sh
+. scripts/backup_crypto.sh
 
 usage() {
   cat <<'EOF'
@@ -24,22 +29,27 @@ Uso: scripts/backup_stack.sh [opciones]
   --project <nombre>  Proyecto de Compose (por defecto $COMPOSE_PROJECT_NAME o "netwatch")
   --out <dir>         Directorio de salida (por defecto backups/)
   --keep <N>          Conserva solo los N backups de stack más recientes (0 = todos; por defecto 0)
+  --passphrase-file <ruta>
+                      Cifra el backup con GnuPG (AES-256) y la frase de la primera línea de
+                      <ruta> (por defecto $BACKUP_PASSPHRASE_FILE; sin ella no se cifra)
   -h, --help          Esta ayuda
 
 Variables: HELPER_IMAGE (imagen con sh y tar para leer los volúmenes; alpine:latest).
-Salida: imprime el directorio creado. Código 0 = todo copiado y verificado.
+Salida: imprime el directorio o el archivo creado. Código 0 = todo copiado y verificado.
 EOF
 }
 
 PROJECT="${COMPOSE_PROJECT_NAME:-netwatch}"
 OUT="backups"
 KEEP=0
+PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-}"
 HELPER="${HELPER_IMAGE:-alpine:latest}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --project) PROJECT="${2:?falta valor para --project}"; shift 2 ;;
     --out) OUT="${2:?falta valor para --out}"; shift 2 ;;
     --keep) KEEP="${2:?falta valor para --keep}"; shift 2 ;;
+    --passphrase-file) PASSPHRASE_FILE="${2:?falta valor para --passphrase-file}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Opción desconocida: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -48,6 +58,7 @@ case "$KEEP" in ''|*[!0-9]*) echo "--keep debe ser un entero >= 0" >&2; exit 2 ;
 for tool in docker python3 sha256sum; do
   command -v "$tool" >/dev/null || { echo "Se requiere $tool" >&2; exit 1; }
 done
+[ -z "$PASSPHRASE_FILE" ] || check_passphrase_file "$PASSPHRASE_FILE"
 
 # container <servicio>: id del contenedor en marcha del servicio, o vacío
 container() {
@@ -69,13 +80,21 @@ NW=$(container netwatch)
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$OUT"
-DEST="$(cd "$OUT" && pwd)/stack-$STAMP"
-mkdir "$DEST"
+OUT="$(cd "$OUT" && pwd)"
+RESULT="$OUT/stack-$STAMP"
 WORK="$(mktemp -d)"
+if [ -n "$PASSPHRASE_FILE" ]; then
+  DEST="$WORK/stack-$STAMP"
+  RESULT="$RESULT.tar.gpg"
+else
+  DEST="$RESULT.part"
+fi
+# Los archivos los escribe un contenedor, que no hereda la umask
+mkdir -m 700 "$DEST"
 PAUSED=""
 cleanup() {
   [ -n "$PAUSED" ] && docker unpause "$PAUSED" >/dev/null 2>&1 || true
-  rm -rf "$WORK"
+  rm -rf "$WORK" "$RESULT.part"
 }
 trap cleanup EXIT
 OWNER="$(id -u):$(id -g)"
@@ -96,7 +115,7 @@ docker run --rm -v "$vol:/vol:ro" -v "$WORK:/out" "$HELPER" sh -c "
   chown $OWNER /out/netwatch.sqlite*"
 docker unpause "$NW" >/dev/null
 PAUSED=""
-archive=$(scripts/backup.sh --db "$WORK/netwatch.sqlite" --out "$DEST" | tail -n1)
+archive=$(BACKUP_PASSPHRASE_FILE="" scripts/backup.sh --db "$WORK/netwatch.sqlite" --out "$DEST" | tail -n1)
 META[netwatch]=$(basename "$archive")
 echo "ok: netwatch -> ${META[netwatch]}" >&2
 
@@ -178,9 +197,16 @@ with open(os.path.join(dest, "MANIFEST.json"), "w") as f:
     json.dump(manifest, f, indent=2)
 PY
 
+if [ -n "$PASSPHRASE_FILE" ]; then
+  (umask 077; tar -C "$WORK" -cf - "stack-$STAMP" | encrypt "$PASSPHRASE_FILE" >"$RESULT.part")
+  echo "ok: cifrado -> $(basename "$RESULT")" >&2
+fi
+mv -- "$RESULT.part" "$RESULT"
+
 if [ "$KEEP" -gt 0 ]; then
-  ls -1d "$OUT"/stack-*/ 2>/dev/null | sort -r | tail -n +"$((KEEP + 1))" | while read -r old; do
-    rm -rf "$old"
+  find "$OUT" -maxdepth 1 \( -type d -name 'stack-*Z' -o -type f -name 'stack-*Z.tar.gpg' \) \
+    | sort -r | tail -n +"$((KEEP + 1))" | while IFS= read -r old; do
+    rm -rf -- "$old"
   done
 fi
-echo "$DEST"
+echo "$RESULT"

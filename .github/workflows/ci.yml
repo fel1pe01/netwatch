@@ -6,8 +6,9 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Semanal: detecta advisories nuevos aunque no haya cambios de código.
+    # Semanal: detecta advisories nuevos aunque no haya cambios de código, y prueba el stack.
     - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -63,7 +64,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config iputils-ping
+          sudo apt-get install -y libsqlite3-dev pkg-config iputils-ping gnupg
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -135,7 +136,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config iproute2 iputils-ping jq curl python3
+          sudo apt-get install -y libsqlite3-dev pkg-config iproute2 iputils-ping jq curl python3 gnupg
 
       - name: Build release
         run: cargo build --locked --release
@@ -171,3 +172,17 @@ jobs:
       # alert rule unit tests and Alertmanager config (same script as check.sh).
       - name: Validate Prometheus rules and Alertmanager config
         run: ./scripts/check_observability.sh
+
+  # El stack de compose.yaml entero, con su simulacro de backup y restauración. Descarga cerca
+  # de 1 GB de imágenes: una vez a la semana y a mano, no en cada cambio.
+  stack:
+    name: Compose stack and restore drill
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run the compose smoke test
+        run: ./scripts/compose_smoke.sh

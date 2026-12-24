@@ -99,7 +99,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 17 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |
 | Grafana y Prometheus integrados en la interfaz web (dirección automática, estado y detección de marco bloqueado, `/api/v1/observability`) | ✅ |
-| Backup/restore de SQLite con verificación + simulacro en CI, también con el binario (la API sirve lo restaurado; RTO medido ≈ 10 s con 342 MB); backup/restore del stack de Compose (`scripts/backup_stack.sh`, `scripts/restore_stack.sh`: snapshot de Prometheus, Grafana, silencios de Alertmanager) con simulacro en `compose_smoke.sh` (RTO 9,2-11,8 s; fuera de la CI) | ✅ |
+| Backup/restore de SQLite con verificación + simulacro en CI, también con el binario (la API sirve lo restaurado; RTO medido ≈ 10 s con 342 MB); backup/restore del stack de Compose (`scripts/backup_stack.sh`, `scripts/restore_stack.sh`: snapshot de Prometheus, Grafana, silencios de Alertmanager) con simulacro en `compose_smoke.sh` (RTO 9,2-11,8 s; en la CI, cada semana); cifrado opcional de ambos con GnuPG (`--passphrase-file`) | ✅ |
 | Prueba de carga (`scripts/load_test.sh`: 1000 checks y 16 clientes de la API; p99 17.5 ms y RSS máximo 39.3 MB el 2026-12-22) | ✅ |
 | Métricas Prometheus (cardinalidad acotada) | ✅ |
 | Topología incremental (reconciliación sin duplicados, bajas de lo desaparecido, rutas IPv4 e IPv6, pasarelas de la ruta por defecto vigiladas con ping, dispositivos SNMP y sus enlaces LLDP, vecinos del host por ARP y NDP, dependencias de servicios, estados derivados, `topology_changed` en el historial y en los informes de incidente), comparación entre versiones (`/api/v1/topology/diff`), exportación a Mermaid, DOT y JSON (`netwatch topology export`) y `/api/v1/subnets`, `/api/v1/gateways` | ✅ (LLDP, probado con un agente SNMP simulado, no con un switch real) |
@@ -161,7 +161,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 13 | Monitorización sintética | Implementado (HTTP, DNS con DNSSEC, TCP, TLS con STARTTLS e ICMP; latencia por fase medida). Sin OCSP ni política de cifrados, con el motivo en [docs/CONFIGURATION.md](docs/CONFIGURATION.md) |
 | 14 | Planificación de capacidad | Implementado: crecimiento con intervalo de confianza, sin confundirlo con un salto de nivel ni con el ritmo de la semana, de las interfaces, la CPU y la memoria de los equipos SNMP (un incidente avisa con días de antelación), y tendencia de las latencias en un informe |
 | 15 | Informes de incidentes reproducibles | Implementado (`netwatch incident report`) |
-| 16 | Recuperación ante desastres verificada | Parcial (SQLite verificado; sin restauración de stack completo ni RPO/RTO medidos) |
+| 16 | Recuperación ante desastres verificada | Implementado: SQLite y el stack completo, con RPO y RTO medidos, y cifrado opcional |
 
 Detalle y criterios de aceptación: [docs/ROADMAP.md](docs/ROADMAP.md) · evidencia por objetivo: [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
