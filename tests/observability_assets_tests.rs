@@ -343,7 +343,7 @@ fn dashboards_and_rules_only_use_exported_metrics() {
 #[test]
 fn state_gauges_use_only_enumeration_labels() {
     state_metrics::init();
-    let allowed = ["state", "severity", "oper_status", "status"];
+    let allowed = ["state", "severity", "oper_status", "status", "kind"];
     let families = [
         "netwatch_incidents",
         "netwatch_incidents_open",
@@ -353,6 +353,7 @@ fn state_gauges_use_only_enumeration_labels() {
         "netwatch_snmp_targets",
         "netwatch_snmp_interfaces",
         "netwatch_slo_objectives",
+        "netwatch_inventory_differences",
     ];
     let gathered = prometheus::gather();
     for name in families {

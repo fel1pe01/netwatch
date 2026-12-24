@@ -85,8 +85,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 | Área | Estado |
 |------|--------|
-| CLI (`monitor ping/tcp`, `discover local`, `topology export`, `capacity report`, `incident report`, `capture`) | ✅ |
-| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `topology/snapshots`, `topology/diff`, `neighbors`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/neighbors`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses` (causas probables: listar y confirmar), `incidents/<id>/report`, `timeline`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
+| CLI (`monitor ping/tcp`, `discover local`, `topology export`, `inventory drift/export`, `capacity report`, `incident report`, `capture`) | ✅ |
+| API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `topology/snapshots`, `topology/diff`, `neighbors`, `inventory/drift`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/neighbors`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses` (causas probables: listar y confirmar), `incidents/<id>/report`, `timeline`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección a la que conectan, también tras una redirección. DNS: 10 tipos de registro, respuestas esperadas, servidor propio y DNSSEC; TCP: saludo del servidor; TLS: caducidad, cadena y STARTTLS (SMTP, IMAP, POP3 y FTP) | ✅ |
 | Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) y de CPU/memoria por dispositivo SNMP con histórico (`/api/v1/capacity/devices`, umbrales 80 % y 85 %) | ✅ |
@@ -156,7 +156,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
 | 9 | Multi-sitio | Planificado |
 | 10 | Análisis de causa raíz | Implementado |
-| 11 | Auditoría de cambios / drift | Implementado (los cambios de topología aparecen en la línea temporal del incidente como «T-5min») |
+| 11 | Auditoría de cambios / drift | Implementado: inventario esperado en la configuración frente a lo descubierto (`inventory`), con informe en JSON o Markdown, aviso e incidente de lo que dura; los cambios aparecen en la cronología de cada incidente |
 | 12 | Mantenimiento y silencios | Implementado (puntuales y recurrentes con zona horaria; por entidad, tipo, subred o etiqueta) |
 | 13 | Monitorización sintética | Implementado (HTTP, DNS con DNSSEC, TCP, TLS con STARTTLS e ICMP; latencia por fase medida). Sin OCSP ni política de cifrados, con el motivo en [docs/CONFIGURATION.md](docs/CONFIGURATION.md) |
 | 14 | Planificación de capacidad | Implementado |

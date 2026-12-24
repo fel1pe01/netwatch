@@ -11,6 +11,7 @@ use netwatch::config::Config;
 use netwatch::discovery::interfaces::discover_interfaces;
 use netwatch::discovery::neighbors::discover_neighbors;
 use netwatch::discovery::routing::discover_routes;
+use netwatch::discovery::source::SystemDiscoverySource;
 use netwatch::events::EventBus;
 use netwatch::incidents::{IncidentEngine, IncidentStore};
 use netwatch::logging::init_logging;
@@ -73,6 +74,11 @@ enum NetwatchCommand {
     Topology {
         #[clap(subcommand)]
         kind: TopologyKind,
+    },
+    #[command(name = "inventory")]
+    Inventory {
+        #[clap(subcommand)]
+        kind: InventoryKind,
     },
     /// Capture packets into a file with tcpdump, only their headers unless --payload is given.
     /// Needs the privileges tcpdump needs (root or CAP_NET_RAW); Ctrl+C ends it early
@@ -148,6 +154,20 @@ enum TopologyKind {
         #[arg(long, default_value = "mermaid")]
         format: String,
     },
+}
+#[derive(Subcommand)]
+enum InventoryKind {
+    /// Compare the `inventory` section of the configuration with what there is
+    Drift {
+        /// markdown or json
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Exit with 1 when something differs
+        #[arg(long)]
+        exit_code: bool,
+    },
+    /// Print what there is now as the `inventory` section of a configuration
+    Export,
 }
 #[derive(Subcommand)]
 enum CapacityKind {
@@ -375,6 +395,33 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         },
+        Some(NetwatchCommand::Inventory { kind }) => {
+            config
+                .inventory
+                .validate(&config)
+                .map_err(anyhow::Error::msg)?;
+            let pool = existing_database(&config).await?.pool;
+            match kind {
+                InventoryKind::Drift { format, exit_code } => {
+                    let now = Utc::now();
+                    let source = &SystemDiscoverySource;
+                    let report = netwatch::drift::report(&pool, source, &config, now).await?;
+                    match format.as_str() {
+                        "markdown" => print!("{}", report.to_markdown()),
+                        "json" => println!("{}", serde_json::to_string_pretty(&report)?),
+                        _ => anyhow::bail!("--format must be 'markdown' or 'json'"),
+                    }
+                    if exit_code && report.differs() {
+                        std::process::exit(1);
+                    }
+                }
+                InventoryKind::Export => {
+                    let export = netwatch::drift::export(&pool, &SystemDiscoverySource, &config);
+                    print!("{}", export.await?);
+                }
+            }
+            return Ok(());
+        }
         Some(NetwatchCommand::Capture(args)) => {
             return run_capture(args, &config.capture.tcpdump_path).await;
         }
@@ -632,6 +679,24 @@ async fn main() -> Result<()> {
             },
         };
         scheduler.add_job(job);
+    }
+
+    // Expected inventory. Turned off, it still ends what it left announced
+    if config.inventory.enabled || netwatch::drift::pending(&storage.pool).await? {
+        let watcher = Arc::new(netwatch::drift::DriftWatcher::new(
+            storage.pool.clone(),
+            Arc::new(SystemDiscoverySource),
+            Arc::new(config.clone()),
+            event_bus.clone(),
+        ));
+        scheduler.add_job(netwatch::scheduler::Job {
+            name: "inventory_drift".to_string(),
+            interval: Duration::from_secs(config.inventory.interval),
+            task: Arc::new(move || {
+                let watcher = watcher.clone();
+                Box::pin(async move { watcher.run(Utc::now()).await })
+            }),
+        });
     }
 
     // Gauges derived from persisted state (incidents, silences, SNMP, latest checks)

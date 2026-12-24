@@ -424,6 +424,32 @@ ssrf:
   allowed_ports: []
   blocked_ports: []
 
+# What there should be in the network: what differs is announced once it lasts.
+# `netwatch inventory export` writes this section from what there is now.
+inventory:
+  enabled: false
+  interval: 300
+  confirm_after_seconds: 600
+  severity: "warning"               # of the incidents: info, warning, critical
+  report_unexpected: []             # also what is not listed: device, interface, route, subnet
+  devices: []
+  # devices:
+  #   - id: "printer"
+  #     address: "192.0.2.20"
+  #     mac: "00:00:5e:00:53:20"
+  #   - id: "core-sw-1"             # one of snmp.targets: also what SNMP says
+  #     model: "C9300-24T"
+  #     serial_number: "FOC1234X0AB"
+  #     software_version: "17.9.4"
+  interfaces: []
+  # interfaces:
+  #   - { name: "eth0", address: "192.0.2.5", mtu: 1500, state: "up" }
+  #   - { device: "core-sw-1", name: "Gi1/0/24", state: "up", speed_mbps: 1000, vlan: 10 }
+  routes: []
+  # routes:
+  #   - { destination: "default", gateway: "192.0.2.1", interface: "eth0" }
+  subnets: []                       # e.g. ["192.0.2.0/24"]
+
 # Grafana / Prometheus in the web UI (docs/WEB.md). url: what the browser opens
 # ("" = same host as the UI, ports 3000 / 9090). internal_url: what Netwatch
 # probes for health ("" = url, else 127.0.0.1); compose.yaml sets

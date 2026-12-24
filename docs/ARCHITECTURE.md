@@ -8,7 +8,7 @@ This document describes the **current architecture** (as implemented) and the **
 
 Checked against the code on 2026-12-22. One binary: without a subcommand it runs the
 server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
-`monitor ping|tcp`, `topology export`, `capacity report`, `incident report`, `capture`).
+`monitor ping|tcp`, `topology export`, `inventory drift|export`, `capacity report`, `incident report`, `capture`).
 
 ### Module Map
 
@@ -64,6 +64,7 @@ next run that works: the incident engine opens and resolves an incident of the j
 | `health_check_icmp` (legacy ping to 127.0.0.1) | no synthetic checks **and** the SSRF policy allows loopback | `health.interval` |
 | `gateway_checks` (ping of the default-route gateways, entity `gateway-<ip>`) | `discovery.enabled` and `discovery.monitor_gateways` | `discovery.gateway_check_interval` (≥ 5 s) |
 | `discovery_persist` (interfaces, routes, devices) | `discovery.enabled` and `discovery.interval > 0` | `discovery.interval` |
+| `inventory_drift` (`inventory.enabled`; announces what lasts, once) | `inventory.interval` |
 | `topology_discovery` (reads the neighbours of the host with `discovery.neighbors`; incremental reconcile; `topology_changed` only on change, and a snapshot unless only neighbours changed) | same | `discovery.interval` |
 | `snmp_poll_<target id>` | `snmp.enabled`, one per target | `snmp.interval` |
 | `alert_evaluation` | `alert.enabled` | `alert.interval` |
@@ -152,7 +153,7 @@ graph LR
 `build.rs` recompiles when the folder changes). A fresh database
 has these tables (listed on 2026-12-24): `agent_topology`, `agents`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
-`incident_causes`, `incidents`, `interfaces`, `neighbors`, `networks`,
+`incident_causes`, `incidents`, `interfaces`, `inventory_findings`, `neighbors`, `networks`,
 `observations`, `remote_check_results`, `remote_events`, `routes`, `silences`,
 `sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
 `snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
@@ -178,6 +179,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_incidents` / `netwatch_incidents_open` | gauge | `state` / `severity` |
 | `netwatch_monitored_checks` | gauge | `state` |
 | `netwatch_silences_active`, `netwatch_silences_stale` | gauge | — |
+| `netwatch_inventory_differences` | gauge | `kind` |
 | `netwatch_slo_objectives` | gauge | `status` |
 | `netwatch_snmp_targets` / `netwatch_snmp_interfaces` | gauge | `state` / `oper_status` |
 | `netwatch_snmp_traps_total` | counter | `result` |

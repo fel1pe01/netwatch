@@ -57,6 +57,10 @@ pub fn gateway_node_id(ip: &str) -> String {
     format!("gateway-{ip}")
 }
 
+pub(crate) fn subnet_node_id(cidr: &str) -> String {
+    format!("subnet-{}", cidr.replace(['.', ':', '/'], "-"))
+}
+
 /// The routes, without those of the default gateways that exceed [`MAX_GATEWAYS`]. The ones of
 /// IPv4 come first, and then the ones that have been answering for longest: an invented one has
 /// no past.
@@ -385,7 +389,11 @@ pub(crate) fn route_for(routes: &[RouteEntry], ip: IpAddr) -> Option<&RouteEntry
 
 /// The network an interface is in: the one of its connected route, or the usual size with less
 /// confidence. Link-local addresses are on every link: they put it in none.
-fn subnet_of(ip: IpAddr, interface: &str, routes: &[RouteEntry]) -> Option<(IpNet, f64)> {
+pub(crate) fn subnet_of(
+    ip: IpAddr,
+    interface: &str,
+    routes: &[RouteEntry],
+) -> Option<(IpNet, f64)> {
     if ip.is_loopback() && ip.is_ipv6() || matches!(ip, IpAddr::V6(ip) if is_link_local(&ip)) {
         return None;
     }
@@ -651,7 +659,7 @@ fn add_interface(
             continue;
         };
         let cidr = network.to_string();
-        let subnet_id = format!("subnet-{}", cidr.replace(['.', ':', '/'], "-"));
+        let subnet_id = subnet_node_id(&cidr);
         let evidence = match confidence {
             1.0 => "routing_table",
             _ => "assumed_prefix",

@@ -828,6 +828,52 @@ capture:
 | `allow_payload` | `false` | Let a request ask for the content of the packets (`payload: true`), not only their headers |
 | `tcpdump_path` | `/usr/bin/tcpdump` | Absolute path |
 
+### Expected inventory (`inventory`, since 2026-12-24)
+
+What there should be in the network. The `inventory_drift` job compares it with what this host
+discovers, what the SNMP devices answer and what the checks see, and announces what differs with an
+event and an incident. `netwatch inventory drift` and `GET /api/v1/inventory/drift` compare at once,
+also with `enabled: false`. `netwatch inventory export` prints this section from what there is now.
+
+```yaml
+inventory:
+  enabled: true
+  report_unexpected: [route]
+  devices:
+    - { id: "printer", address: "192.0.2.20", mac: "00:00:5e:00:53:20" }
+    - { id: "core-sw-1", model: "C9300-24T", software_version: "17.9.4" }
+  interfaces:
+    - { name: "eth0", address: "192.0.2.5", mtu: 1500, state: "up" }
+    - { device: "core-sw-1", name: "Gi1/0/24", state: "up", speed_mbps: 1000, vlan: 10 }
+  routes:
+    - { destination: "default", gateway: "192.0.2.1", interface: "eth0" }
+  subnets: ["192.0.2.0/24"]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `false` | Announce the differences. Turning it off ends what was announced |
+| `interval` | u64 | `300` | Seconds between comparisons (10-86400) |
+| `confirm_after_seconds` | u64 | `600` | A difference is announced once it has lasted this long (at most 604800) |
+| `severity` | string | `warning` | Of the incidents: `info`, `warning` or `critical` |
+| `report_unexpected` | list | `[]` | Also tell what there is and is not listed, of these types: `device` (needs `discovery.neighbors`), `interface` and `subnet` (of this host), `route` (through a gateway) |
+| `devices[]` | list | `[]` | `id` and at least one of `address`, `mac` or being the `id` of one of `snmp.targets`. Only for these: `sys_name`, `vendor`, `model`, `serial_number`, `software_version`, `location` |
+| `interfaces[]` | list | `[]` | `name`, and `state` (`up`/`down`) and `mtu`. Without `device` it is of this host: also `address` and `mac`. With the id of an SNMP target: also `speed_mbps` and `vlan` (PVID) |
+| `routes[]` | list | `[]` | Of this host: `destination` (CIDR or `default`), `gateway`, `interface` |
+| `subnets` | list | `[]` | Networks this host is in |
+
+- Only what is listed is compared, and only the fields that are given. Case does not matter.
+- Netwatch does not go looking for the devices. One is `missing` when its checks, SNMP and the
+  neighbour table have not seen it for 24 hours; if nothing has ever looked at it, it is
+  `unverified`, which announces nothing: give it a check.
+- What cannot be read (a device that does not answer SNMP) is `unverified` too, and what had been
+  announced about it stays.
+- An interface of this host without any address counts as missing.
+- At most 1000 entries of each type. At most 20 unexpected devices, interfaces, routes and subnets
+  have an open incident at a time; the report has up to 100 of each type. Each comparison announces
+  100 changes at most, and the next ones continue.
+- An address of IPv6 is not taken for a change of the expected IPv4 one: a card has several at once.
+
 ### Authentication Configuration
 
 ```yaml

@@ -609,6 +609,30 @@ test_http_placeholder_endpoints() {
         fi
     done
 
+    # What there is, exported as the expected inventory, differs in nothing
+    local inventory="${WORK_DIR}/inventory.yaml" drift
+    if NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin inventory export > "${inventory}" 2>> "${LOG_FILE}" \
+        && drift=$(cd "${WORK_DIR}" && python3 - "${PROJECT_ROOT}/config.example.yaml" "${inventory}" <<'PY'
+import re, sys
+example = open(sys.argv[1]).read()
+section = re.compile(r"(?ms)^inventory:\n.*?(?=^\S)")
+sys.stdout.write(section.sub(lambda _: open(sys.argv[2]).read(), example, count=1))
+PY
+        ) && printf '%s\n' "${drift}" > "${WORK_DIR}/with_inventory.yaml" \
+        && drift=$(NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin --config "${WORK_DIR}/with_inventory.yaml" \
+            inventory drift --format json --exit-code 2>> "${LOG_FILE}") \
+        && jq -e '.listed > 0 and .summary.missing == 0 and .summary.different == 0' >/dev/null <<< "${drift}"; then
+        pass "CLI: inventory export and drift"
+    else
+        fail "CLI: inventory export and drift: ${drift:-no output}"
+    fi
+    resp=$(curl -s "${BASE_URL}/api/v1/inventory/drift" 2>/dev/null)
+    if jq -e '.listed == 0 and (.items | type == "array")' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP /api/v1/inventory/drift: nothing is expected without an inventory"
+    else
+        fail "HTTP /api/v1/inventory/drift: unexpected answer: ${resp}"
+    fi
+
     # The drawing of the API and that of the CLI, from the database of the server
     resp=$(curl -s "${BASE_URL}/api/v1/topology?format=mermaid" 2>/dev/null)
     local exported

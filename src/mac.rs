@@ -3,7 +3,9 @@
 //! or an IPv6 address made from one.
 
 use crate::auth::Role;
+use regex::Regex;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
 
 pub(crate) fn visible_to(role: Role) -> bool {
     matches!(role, Role::Administrator | Role::Operator)
@@ -27,9 +29,16 @@ pub(crate) fn reveals_mac(text: &str) -> bool {
             match address {
                 Ok(IpAddr::V6(address)) => address.octets()[11..13] == [0xff, 0xfe],
                 Ok(IpAddr::V4(_)) => false,
-                Err(_) => groups.map(str::len).sum::<usize>() >= 12,
+                Err(_) => groups.map(str::len).sum::<usize>() >= 12 && !is_time(word),
             }
         })
+}
+
+/// `10:11:12.123456789` has as many digits as a MAC address, and is only a time.
+fn is_time(word: &str) -> bool {
+    static TIME: OnceLock<Option<Regex>> = OnceLock::new();
+    let time = TIME.get_or_init(|| Regex::new(r"^\d\d:\d\d:\d\d\.\d+(-\d\d:?\d\d)?$").ok());
+    time.as_ref().is_some_and(|time| time.is_match(word))
 }
 
 /// Removes the texts that have a MAC address.
@@ -58,6 +67,7 @@ mod tests {
             "fe80::a8bb:ccff:fedd:eeff",
             "gateway-fe80::a8bb:ccff:fedd:eeff%eth0",
             "2001:db8::a8bb:ccff:fedd:eeff/64",
+            "2026-12-24T10:11:12.123456789Z aabbccddeeff",
         ] {
             assert!(reveals_mac(text), "{text}");
         }
@@ -72,6 +82,8 @@ mod tests {
             "2001:db8::aabb:ccdd:1",
             "host-2001:db8::aabb:ccdd:1",
             "Linux 6.18.58 #1 SMP 2026-12-24 10:11:12 x86_64",
+            "2026-12-24T10:11:12.123456789+00:00",
+            "since 2026-12-24T10:11:12.123456-05:00",
         ] {
             assert!(!reveals_mac(text), "{text}");
         }

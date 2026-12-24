@@ -1147,7 +1147,8 @@ impl IncidentEngine {
             EventType::CheckFailed
             | EventType::ThresholdBreached
             | EventType::AnomalyDetected
-            | EventType::CollectorError => {
+            | EventType::CollectorError
+            | EventType::InventoryDrift => {
                 let current = match situation.take() {
                     Some(known) => known,
                     None => self.situation().await?,
@@ -1157,7 +1158,8 @@ impl IncidentEngine {
             }
             EventType::CheckCompleted
             | EventType::ThresholdRecovered
-            | EventType::CollectorRecovered => {
+            | EventType::CollectorRecovered
+            | EventType::InventoryRestored => {
                 self.handle_recovery_event(event).await?;
             }
             _ => return Ok(()),
@@ -1308,6 +1310,10 @@ impl IncidentEngine {
                 }
             }
             EventType::CollectorError => format!("Job failing: {}", event.entity_id),
+            EventType::InventoryDrift => {
+                let subject = event.metadata.get("subject").and_then(|s| s.as_str());
+                format!("Inventory drift: {}", subject.unwrap_or(&event.entity_id))
+            }
             _ => format!("Event: {}", event.entity_id),
         };
 

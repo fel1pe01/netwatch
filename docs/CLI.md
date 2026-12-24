@@ -210,6 +210,24 @@ Mermaid y DOT llevan los nombres y los estados. El JSON lleva también las propi
 
 ---
 
+### `netwatch inventory`
+
+#### `netwatch inventory drift [--format markdown|json] [--exit-code]`
+
+Compara la sección `inventory` de la configuración con lo que hay ahora: las interfaces y rutas del
+host, y lo que el servidor guardó de los equipos SNMP, los vecinos y los checks. Con `--exit-code`
+termina con 1 si algo difiere (lo que no se puede comprobar no cuenta). Muestra las MAC.
+
+#### `netwatch inventory export`
+
+Imprime lo que hay ahora como sección `inventory`, para revisarla y pegarla en la configuración. No
+incluye los puertos de los equipos SNMP: los que interese vigilar se añaden a mano.
+
+```bash
+netwatch --config config.yaml inventory export > inventario.yaml
+netwatch --config config.yaml inventory drift --exit-code
+```
+
 ### `netwatch capture`
 
 Captura paquetes en un fichero con `tcpdump`, solo las cabeceras salvo que se pida el contenido. No necesita el servidor ni `capture.enabled`, pero sí los privilegios de `tcpdump`: root o `CAP_NET_RAW` ([OPERATIONS.md](OPERATIONS.md#packet-captures)). Con `--config` se usa su `capture.tcpdump_path`.

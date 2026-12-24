@@ -332,6 +332,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 | `netwatch_snmp_targets` | `state` (`up`/`down`/`unknown`) | SNMP targets by last poll outcome | `NetwatchSnmpTargetDown` |
 | `netwatch_snmp_interfaces` | `oper_status` (`up`/`down`/`other`) | Interfaces reported by SNMP targets | Operations dashboard |
 | `netwatch_slo_objectives` | `status` (`ok`/`slow_burn`/`fast_burn`/`no_data`) | `slo.objectives` by burn status | `NetwatchSloFastBurn`, `NetwatchSloNoData` |
+| `netwatch_inventory_differences` | `kind` (`missing`/`different`/`unexpected`) | Differences with the expected inventory, also the ones not announced yet | - |
 | `netwatch_collector_agents` | `status` (`online`/`stale`) | Agents registered with this collector (multi-site) | `NetwatchAgentStale` |
 
 SNMP polls also count in `netwatch_health_checks_total{protocol="snmp"}` and the latency histogram. The trap receiver counts notifications in `netwatch_snmp_traps_total{result}`: `accepted`, or why they were refused ([list](CONFIGURATION.md#snmp-traps-and-informs-snmptraps-since-2026-12-23)). Per-interface traffic is deliberately not a metric: use `GET /api/v1/snmp/interfaces`. Multi-site counters: see [Multi-site Deployment](#multi-site-deployment). Flow records: see [Flow Records](#flow-records-netflow-and-ipfix). Captures: see [Packet Captures](#packet-captures).

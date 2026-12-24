@@ -31,6 +31,8 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON |
 | `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON |
 | `netwatch discover local` | Interfaces, rutas y vecinos del host (Linux) |
+| `netwatch inventory drift [--format markdown\|json] [--exit-code]` | Lo que no es como dice la sección `inventory` |
+| `netwatch inventory export` | Lo que hay ahora, como sección `inventory` |
 | `netwatch topology export [--format mermaid\|dot\|json]` | El grafo descubierto por el servidor, para dibujarlo o guardarlo |
 | `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
 | `netwatch incident report <ID> [--format markdown\|json]` | Informe reproducible de un incidente (ver [CLI.md](CLI.md)) |
@@ -94,6 +96,7 @@ B=http://127.0.0.1:8080
 | Eventos | `curl -H "$H" "$B/api/v1/events?limit=10&event_type=check_completed"` |
 | Topología (nodos y aristas) / dibujada | `curl -H "$H" $B/api/v1/topology` · `curl -H "$H" "$B/api/v1/topology?format=mermaid"` |
 | Versiones de la topología / qué ha cambiado desde una | `curl -H "$H" $B/api/v1/topology/snapshots` · `curl -H "$H" "$B/api/v1/topology/diff?from=<ID>"` |
+| Diferencias con el inventario esperado | `curl -H "$H" "$B/api/v1/inventory/drift"` |
 | Equipos vistos en las redes del host (ARP y NDP) | `curl -H "$H" "$B/api/v1/neighbors?present=true"` |
 | Qué hay conectado a cada puerto de los equipos SNMP (LLDP) | `curl -H "$H" "$B/api/v1/snmp/neighbors?target_id=core-sw-1"` |
 | Incidentes (filtra con `?state=open`) | `curl -H "$H" "$B/api/v1/incidents?state=open"` |

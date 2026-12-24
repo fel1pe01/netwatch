@@ -80,7 +80,7 @@ fn evidence(success: bool) -> CheckEvidence {
 
 fn other_event(entity: &str) -> Event {
     Event::new(
-        EventType::ConfigChanged,
+        EventType::RouteChanged,
         entity.to_string(),
         EntityType::System,
         Severity::Info,

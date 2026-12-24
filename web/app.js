@@ -14,6 +14,7 @@ const categories = [
     ["Gateways", "/api/v1/gateways", "", ["ip", "interface", "default", "state", "latency_ms", "packet_loss_pct", "checked_at", "serves", "dependents", "observed_at"], gatewayRows],
     ["VLAN", "/api/v1/vlans", "", ["vlan_id", "name", "seen_on", "untagged_if_indexes", "egress_if_indexes", "pvid_if_indexes", "observed_at"], vlanRows],
     ["Vecinos", "/api/v1/neighbors", "limit=50&offset=0", ["address", "interface", "mac", "previous_mac", "mac_changed_at", "router", "present", "reachable", "first_seen", "last_seen"]],
+    ["Diferencias con lo esperado", "/api/v1/inventory/drift", "", ["kind", "entity_type", "name", "field", "expected", "actual", "detail", "since", "confirmed"]],
     ["Versiones de la topología", "/api/v1/topology/snapshots", "limit=50&offset=0", ["timestamp", "nodes", "edges", "id"]]
   ] },
   { id: "monitoring", name: "Monitorización", description: "Resultados de checks y eventos persistidos.", resources: [

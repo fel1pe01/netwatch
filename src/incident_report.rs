@@ -433,7 +433,7 @@ fn fmt_phase(v: &Value) -> String {
 
 /// Text that is only that wherever it goes in the Markdown: what a device answers to a check, or
 /// the name it gives itself, must not become a link, an image or a table cell.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

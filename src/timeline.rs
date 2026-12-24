@@ -14,14 +14,13 @@ use sqlx::SqlitePool;
 
 /// Event types that describe a change of the network or of what is expected from it. They
 /// matter whatever entity they are about.
-const CHANGES: [&str; 6] = [
+const CHANGES: [&str; 4] = [
     "topology_changed",
-    "config_changed",
-    "interface_changed",
     "route_changed",
-    "device_discovered",
-    "device_lost",
+    "inventory_drift",
+    RESTORED,
 ];
+const RESTORED: &str = "inventory_restored";
 /// The state changes of the checks are read from the results: they say more than their events.
 const STATE_CHANGES: [&str; 2] = ["check_failed", "check_completed"];
 
@@ -346,13 +345,14 @@ pub(crate) async fn changes_between(
         .map(|(id, event_type, entity_id, at, evidence, metadata)| {
             let said = parse(&metadata);
             let is = |key: &str| said[key].as_bool() == Some(true);
+            let restored = event_type == RESTORED;
             Ok(Change {
                 event_id: id,
                 event_type,
                 entity_id,
                 at: at.parse()?,
                 detail: describe_change(&evidence, &metadata),
-                minor: is("initial") || is(crate::topology_builder::ONLY_NEIGHBORS),
+                minor: restored || is("initial") || is(crate::topology_builder::ONLY_NEIGHBORS),
                 // The id of an edge has the names of both ends: `...:web->gateway-10.0.0.1`
                 text: format!("{evidence} {metadata}").replace("->", " "),
             })
@@ -383,6 +383,7 @@ pub(crate) fn describe_change(evidence: &str, metadata: &str) -> String {
     let metadata = parse(metadata);
     let mut parts: Vec<String> = metadata
         .get("summary")
+        .or_else(|| metadata.get("message"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .into_iter()

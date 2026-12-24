@@ -2,7 +2,7 @@
 
 Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL. Un solo binario
 hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
-funciona como CLI: `discover local`, `monitor ping|tcp`, `topology export`, `capacity report`,
+funciona como CLI: `discover local`, `monitor ping|tcp`, `topology export`, `inventory drift|export`, `capacity report`,
 `incident report` y `capture`.
 
 Este archivo sustituye a `AGENTS.md` para Claude Code. Si se cargan los dos y no coinciden, manda
@@ -130,7 +130,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y
   comparación de sitios. Los resultados remotos no abren incidentes en el central.
 - **Red:** `discovery/` (lee `/sys/class/net`, `/proc/net/route` y `/proc/net/ipv6_route`; las VLAN y
-  los vecinos, por netlink), `drift.rs` y `ssrf.rs`. El grafo está en `topology*.rs`: `topology.rs` (modelo,
+  los vecinos, por netlink), `inventory.rs` (sección `inventory`: lo que debería haber), `drift.rs` (lo compara con lo que hay,
+  avisa de lo que dura y nunca pone una MAC en un evento) y `ssrf.rs`. El grafo está en `topology*.rs`: `topology.rs` (modelo,
   exportación a Mermaid, DOT o JSON y `Dependencies`), `topology_builder.rs` (lo de este host y la
   reconciliación), `topology_neighbors.rs` (lo que aportan otros: dispositivos SNMP, enlaces LLDP y
   vecinos), `topology_store.rs` y `topology_api.rs`. `neighbor_store.rs` guarda los vecinos ARP y NDP.

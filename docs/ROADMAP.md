@@ -392,12 +392,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Acceptance Criteria
 - [x] Discovery runs record every interface/route/device with timestamp
 - [x] Diff between two discovery snapshots shows all changes
-- [x] Drift detection: expected inventory (from config) vs. discovered → report
-- [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`/`config_changed`/`route_changed`... events of the window, any entity; `timeline_includes_configuration_changes_before_the_incident`)
+- [x] Drift detection: expected inventory (from config) vs. discovered → report (`inventory`, `src/drift.rs`, `GET /api/v1/inventory/drift`, `netwatch inventory drift`; `tests/drift_tests.rs`). Until 2026-12-24 the comparison existed but nothing used it
+- [x] What differs and lasts opens an incident, and it is a possible cause of the others (`inventory_drift`, `inventory_restored`)
+- [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`, `route_changed` and `inventory_drift` events; `timeline_includes_configuration_changes_before_the_incident`)
 - [x] Export produces valid JSON + human-readable Markdown
 
 ### Risks
-- Churn: frequent DHCP changes create noise; filter by confidence/persistence
+- Churn: frequent DHCP changes create noise: only what lasts `inventory.confirm_after_seconds` is announced
 
 ---
 

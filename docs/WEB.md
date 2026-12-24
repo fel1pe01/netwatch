@@ -217,7 +217,7 @@ de operador o administrador, y cada envío pide confirmación.
 
 La interfaz no configura trabajos, reglas, destinos, Telegram ni el agente:
 estas opciones siguen estando en YAML/variables de entorno o en el CLI. No
-hay una API de consulta específica para drift, anomalías o reglas de alertas:
+hay una API de consulta específica para anomalías o reglas de alertas:
 pueden observarse sus eventos/incidentes y métricas cuando corresponda. Las
 páginas aparecen con cualquier token: si su rol no alcanza, un aviso muestra el
 error 403.

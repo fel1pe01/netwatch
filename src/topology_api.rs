@@ -5,6 +5,8 @@
 
 use crate::api::{api_error, page, storage_failure, ApiError, AppState};
 use crate::auth::{AuthUser, Role};
+use crate::discovery::source::SystemDiscoverySource;
+use crate::drift;
 use crate::mac;
 use crate::neighbor_store::{self, NeighborFilter};
 use crate::topology::{TopologyGraph, TopologyNode, TopologyNodeType, TopologySnapshot};
@@ -76,6 +78,31 @@ pub async fn topology_handler(
     let graph = TopologyGraph::from_parts(nodes, edges).map_err(failure)?;
     let plain_text = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
     Ok((plain_text, draw(&graph)).into_response())
+}
+
+/// GET /api/v1/inventory/drift - what differs from the expected inventory now, as JSON or
+/// Markdown (Viewer)
+pub async fn inventory_drift_handler(
+    State(state): State<AppState>,
+    user: User,
+    Query(params): Query<TopologyParams>,
+) -> Result<Response, ApiError> {
+    let markdown = match params.format.as_deref() {
+        None | Some("json") => false,
+        Some("markdown") => true,
+        Some(_) => return Err(bad_request("format must be one of: json, markdown")),
+    };
+    let pool = &state.storage.pool;
+    let report = drift::report(pool, &SystemDiscoverySource, &state.config, Utc::now()).await;
+    let mut report = report.map_err(|e| storage_failure("Failed to compare the inventory", e))?;
+    if !sees_macs(&user) {
+        report = report.without_macs();
+    }
+    if markdown {
+        let kind = [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")];
+        return Ok((kind, report.to_markdown()).into_response());
+    }
+    Ok(Json(report).into_response())
 }
 
 #[derive(Deserialize)]

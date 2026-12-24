@@ -1084,6 +1084,39 @@ Viewer role. The versions of the graph, newest first: one per change of the stru
 
 Viewer role. What changed from the snapshot `from` to the snapshot `to` or, without `to`, to the current graph: `{ "from": { "id", "timestamp" }, "to": { "id", "timestamp" }, "diff": { "added_nodes", "removed_nodes", "changed_nodes", "added_edges", "removed_edges", "changed_edges" } }`. What changed is a pair, before and after. States and dates do not count as changes, and neither do MAC addresses for a viewer, who does not get them. `404` for an unknown snapshot, `400` without `from`.
 
+#### GET /api/v1/inventory/drift
+
+What differs now from the [expected inventory](CONFIGURATION.md#expected-inventory-inventory-since-2026-12-24).
+Viewer role. `format` is `json` (default) or `markdown`. Values with a MAC address are `null` for
+viewers.
+
+```json
+{
+  "compared_at": "2026-12-24T10:00:00Z", "enabled": true, "listed": 7, "as_expected": 6,
+  "summary": { "different": 1, "missing": 0, "unexpected": 0, "unverified": 0 },
+  "items": [
+    {
+      "kind": "different", "entity_type": "interface", "name": "eth0", "entity_id": "iface-eth0",
+      "field": "mtu", "expected": "1500", "actual": "1400", "detail": null,
+      "since": "2026-12-24T09:40:00Z", "confirmed": true
+    }
+  ],
+  "truncated": false, "failures": []
+}
+```
+
+`kind` is `missing`, `different`, `unexpected` or `unverified` (nobody can tell: `detail` says why).
+`field` is `null` when it is about the entity itself. `since` is when the job first noticed it, and
+`confirmed`, whether it lasted long enough to be announced. `failures` has what could not be read.
+An unexpected machine is called `host-n<id>` (an `id` of `GET /api/v1/neighbors`) whatever address it
+is using; `entity_id` is its node in the topology, and `detail` has the address.
+
+What is confirmed is announced with an `inventory_drift` event (`metadata.message` says what
+differs, never with MAC addresses; `event_ts` is when it was first noticed) that opens an incident,
+and `inventory_restored` resolves it when nothing announced differs any more. An entity has one
+incident at a time: what else differs while it is open is added to its evidence. Both events are in
+the timeline as changes.
+
 #### GET /api/v1/neighbors
 
 Viewer role. The machines this host has exchanged packets with in its own networks, as its kernel knows them through ARP (IPv4) and neighbour discovery (IPv6), the last ones seen first. They are read every `discovery.interval` and kept `scheduler.inventory_retention_days` since they were last seen, 10,000 at most. In a container they are those of the container, unless it uses the network of the host.
