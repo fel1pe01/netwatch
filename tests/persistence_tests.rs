@@ -1264,3 +1264,66 @@ async fn the_decisions_about_incidents_survive_the_migration_that_keeps_their_ca
     assert_eq!(decided, [(incident, cause, None, true, by)]);
     assert!(store.decisions("i1").await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn the_migration_takes_the_variables_of_the_traps_out_of_the_events() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261224000006").await;
+    let trap = r#"{"raw":{"trap_name":"linkDown","varbinds":[{"oid":"1.3","value":"aa:bb"}]}}"#;
+    for (id, event_type, evidence) in [
+        ("trap", "snmp_trap", trap),
+        ("other", "check_failed", trap),
+        ("broken", "snmp_trap", "not json"),
+    ] {
+        let evidence_in_queue =
+            serde_json::from_str(evidence).unwrap_or_else(|_| serde_json::json!(evidence));
+        let queued = serde_json::json!({"event_type": event_type, "evidence": evidence_in_queue});
+        for insert in [
+            "INSERT INTO events_v2 (id, event_type, event_ts, observed_ts, entity_id, \
+             entity_type, severity, state, source, dedup_key, evidence) \
+             VALUES (?1, ?2, '', '', 'sw', 'device', 'info', 'open', 'test', ?1, ?3)",
+            "INSERT INTO remote_events (agent_id, event_id, site_id, schema_version, event_type, \
+             event_ts, entity_id, entity_type, severity, state, source, dedup_key, evidence, \
+             metadata, received_at) VALUES ('a', ?1, 's', 1, ?2, '', 'sw', 'device', 'info', \
+             'open', 'test', ?1, ?3, '{}', '')",
+        ] {
+            let row = sqlx::query(insert).bind(id).bind(event_type).bind(evidence);
+            row.execute(&old).await.unwrap();
+        }
+        sqlx::query("INSERT INTO upstream_outbox (kind, payload, created_at) VALUES (?, ?, '')")
+            .bind("event")
+            .bind(queued.to_string())
+            .execute(&old)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO upstream_outbox (kind, payload, created_at) VALUES ('event', '{', '')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let left = r#"{"raw":{"trap_name":"linkDown"}}"#;
+    for query in [
+        "SELECT evidence FROM events_v2 ORDER BY rowid",
+        "SELECT evidence FROM remote_events ORDER BY rowid",
+    ] {
+        let evidence: Vec<String> = sqlx::query_scalar(query)
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(evidence, [left, trap, "not json"], "{query}");
+    }
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT payload FROM upstream_outbox ORDER BY seq")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    assert!(!queued[0].contains("varbinds") && queued[0].contains("linkDown"));
+    assert!(queued[1].contains("varbinds"));
+    assert_eq!(queued[3], "{");
+}

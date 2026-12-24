@@ -12,14 +12,20 @@ pub(crate) fn visible_to(role: Role) -> bool {
 }
 
 /// Whether a text is a MAC address or has one, however it is written: `aa:bb:cc:dd:ee:ff`,
-/// `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff`, `aabbccddeeff`, or as the IPv6 address that a card
-/// makes from it, `fe80::a8bb:ccff:fedd:eeff`.
+/// `aa-bb-cc-dd-ee-ff`, `a:b:c:d:e:f` (without the zeros on the left), `aabb.ccdd.eeff`,
+/// `aabbccddeeff`, or as the IPv6 address that a card makes from it, `fe80::a8bb:ccff:fedd:eeff`.
 pub(crate) fn reveals_mac(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, ':' | '-' | '.')))
         .any(|word| {
             let word = word.trim_matches(['-', '.']);
             let groups = word.split([':', '-', '.']);
-            if groups.clone().count() >= 6 && groups.clone().all(|group| group.len() == 2) {
+            let count = groups.clone().count();
+            if count >= 6 && groups.clone().all(|group| group.len() == 2) {
+                return true;
+            }
+            // With dots it is the beginning of an OID
+            let short = |group: &str| matches!(group.len(), 1 | 2);
+            if count == 6 && !word.contains('.') && groups.clone().all(short) {
                 return true;
             }
             let address = word.parse().or_else(|_| {
@@ -58,6 +64,7 @@ mod tests {
             "aa:bb:cc:dd:ee:ff",
             "AA-BB-CC-DD-EE-FF",
             "aabb.ccdd.eeff",
+            "0:1b:21:c:4d:5e",
             "aabb-ccdd-eeff",
             "aabbccddeeff",
             "aa:bb:cc:ff:fe:dd:ee:ff",
@@ -81,6 +88,9 @@ mod tests {
             "fe80::1%eth0",
             "2001:db8::aabb:ccdd:1",
             "host-2001:db8::aabb:ccdd:1",
+            "2001:db8:1:2:3:4:5:6",
+            "1:2:3:4:5:6:7:8",
+            "1.3.6.1.4.1",
             "Linux 6.18.58 #1 SMP 2026-12-24 10:11:12 x86_64",
             "2026-12-24T10:11:12.123456789+00:00",
             "since 2026-12-24T10:11:12.123456-05:00",

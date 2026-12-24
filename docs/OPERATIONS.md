@@ -742,6 +742,16 @@ gateway-10.9.0.1 is down`). If the link of the host itself goes down, its routes
 it: the last default gateway stays in the topology, and is still checked, until there is another
 default route or it has not been checked for an hour.
 
+### Events of SNMP Notifications (2026-12-24)
+
+The `snmp_trap` events no longer have the variables of the notification (`varbinds`), because
+viewers read them and any variable can have a MAC address. The migration `20261224000006` takes
+them out of the events that were already stored or waiting to be sent to the central. The
+notifications themselves (`GET /api/v1/snmp/traps`) keep them, for operators and for
+`snmp.traps.retention_days` (7 by default): of an older event they are lost, so make a backup
+first (`./scripts/backup.sh`) if you need them. Upgrade the agents of a multi-site deployment too:
+an older one still sends them.
+
 ### Neighbours, IPv6 Routes and Route Ids (2026-12-24)
 
 - Run `./scripts/backup.sh` before the upgrade. The previous version does not start with a

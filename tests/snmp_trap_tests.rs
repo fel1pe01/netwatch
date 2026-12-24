@@ -153,12 +153,10 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
     assert_eq!(down.trap_oid, "1.3.6.1.6.3.1.1.5.3");
     assert_eq!(down.if_index, Some(3));
     assert_eq!(down.uptime_ticks, 12_345);
-    assert_eq!(down.source, "127.0.0.1");
+    assert_eq!(down.source.as_deref(), Some("127.0.0.1"));
     assert_eq!(down.target_id.as_deref(), Some("sw1"));
-    assert!(down
-        .varbinds
-        .iter()
-        .any(|v| v.value == "GigabitEthernet0/3"));
+    let varbinds = down.varbinds.as_ref().unwrap();
+    assert!(varbinds.iter().any(|v| v.value == "GigabitEthernet0/3"));
 
     // A link change of a known target asks for an immediate poll
     let polled = tokio::time::timeout(Duration::from_secs(2), r.links.recv())
@@ -174,10 +172,10 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
     assert_eq!(event.event_type, EventType::SnmpTrap);
     assert_eq!(event.entity_id, "sw1");
     assert_eq!(event.severity, Severity::Warning);
-    assert_eq!(
-        event.evidence.raw.as_ref().unwrap()["trap_name"],
-        "linkDown"
-    );
+    let raw = event.evidence.raw.unwrap();
+    assert_eq!(raw["trap_name"], "linkDown");
+    // Viewers read it, and any variable can have a MAC address
+    assert_eq!(raw["varbinds"], serde_json::Value::Null);
 
     // Informs are acknowledged (send_inform waits for the response)
     v2c.send_inform(
@@ -202,7 +200,8 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
     assert_eq!(inform.trap_name, None);
     assert_eq!(inform.trap_oid, "1.3.6.1.4.1.99999.0.1");
     // Binary octet strings are rendered as hex
-    assert_eq!(inform.varbinds[0].value, "00:1b:21:ff");
+    let varbinds = inform.varbinds.as_ref().unwrap();
+    assert_eq!(varbinds[0].value, "00:1b:21:ff");
     let cold = items.iter().find(|i| i.version == "v1").unwrap();
     assert_eq!(cold.trap_name.as_deref(), Some("coldStart"));
 
@@ -503,12 +502,11 @@ async fn rate_and_size_limits_hold() {
         .await
         .unwrap();
     let items = stored(&r, 1).await;
-    assert_eq!(items[0].varbinds.len(), snmp_traps::MAX_VARBINDS);
+    let varbinds = items[0].varbinds.as_ref().unwrap();
+    assert_eq!(varbinds.len(), snmp_traps::MAX_VARBINDS);
     assert!(items[0].varbinds_truncated);
-    assert_eq!(
-        items[0].varbinds[0].value.chars().count(),
-        snmp_traps::MAX_VALUE_CHARS
-    );
+    let longest = varbinds[0].value.chars().count();
+    assert_eq!(longest, snmp_traps::MAX_VALUE_CHARS);
     r.stop.cancel();
 }
 
@@ -535,7 +533,7 @@ async fn old_notifications_are_pruned() {
 #[tokio::test]
 async fn the_api_lists_notifications_and_validates_its_parameters() {
     use netwatch::api::{router, AppState};
-    use netwatch::auth::{AuthConfig, AuthState};
+    use netwatch::auth::{AuthConfig, AuthState, AuthUser, Role};
     use netwatch::config::Config;
     use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
     use netwatch::ssrf::{SsrfConfig, SsrfState};
@@ -558,7 +556,10 @@ async fn the_api_lists_notifications_and_validates_its_parameters() {
         r.storage.clone(),
         Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
         Arc::new(AuthState::new(AuthConfig {
-            enabled: false,
+            enabled: true,
+            tokens: [("viewer", Role::Viewer), ("operator", Role::Operator)]
+                .map(|(name, role)| (name.to_string(), AuthUser::new(name.to_string(), role)))
+                .into(),
             ..AuthConfig::default()
         })),
         Arc::new(RateLimiter::new(RateLimitConfig::default())),
@@ -570,7 +571,11 @@ async fn the_api_lists_notifications_and_validates_its_parameters() {
             .await
             .unwrap();
     });
-    let get = |query: &str| reqwest::get(format!("{base}/api/v1/snmp/traps{query}"));
+    let get_as = |role: &str, query: &str| {
+        let url = format!("{base}/api/v1/snmp/traps{query}");
+        reqwest::Client::new().get(url).bearer_auth(role).send()
+    };
+    let get = |query: &str| get_as("viewer", query);
 
     let body = get("?target_id=sw1").await.unwrap().text().await.unwrap();
     assert!(!body.contains(COMMUNITY));
@@ -578,6 +583,22 @@ async fn the_api_lists_notifications_and_validates_its_parameters() {
     assert_eq!(v["total"], 1);
     assert_eq!(v["items"][0]["trap_name"], "linkDown");
     assert_eq!(v["items"][0]["if_index"], 9);
+    // Any variable can have a MAC address, and so can the address of who sends it
+    assert_eq!(v["items"][0]["varbinds"], serde_json::Value::Null);
+    assert_eq!(v["items"][0]["source"], "127.0.0.1");
+    sqlx::query("UPDATE snmp_traps SET source = 'fe80::a8bb:ccff:fedd:eeff'")
+        .execute(&r.storage.pool)
+        .await
+        .unwrap();
+    for (role, source, varbinds) in [
+        ("viewer", None, None),
+        ("operator", Some("fe80::a8bb:ccff:fedd:eeff"), Some("9")),
+    ] {
+        let v: serde_json::Value = get_as(role, "").await.unwrap().json().await.unwrap();
+        let item = &v["items"][0];
+        assert_eq!(item["source"].as_str(), source, "{role}");
+        assert_eq!(item["varbinds"][0]["value"].as_str(), varbinds, "{role}");
+    }
     let v: serde_json::Value = get("?source=10.1.1.1").await.unwrap().json().await.unwrap();
     assert_eq!(v["total"], 0);
     for bad in [

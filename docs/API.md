@@ -44,7 +44,8 @@ Only Administrator and Operator get them. For a Viewer:
 
 - `mac` and `previous_mac` are omitted or `null`.
 - A name or a description that has one (`SEP001122334455`) is `null`; in the topology, the label of the node is then its id.
-- So is an IPv6 address made from one (EUI-64, like `fe80::5eff:fe00:5301`) in the neighbours and in the topology.
+- So is an IPv6 address made from one (EUI-64, like `fe80::5eff:fe00:5301`) in the neighbours, in the topology and as the `source` of an SNMP notification.
+- The `varbinds` of the [SNMP notifications](#get-apiv1snmptraps) are `null`: any of them can have one, in its value or in its index.
 
 Two names are always shown, because checks, incidents and events are called by them: the address of an IPv6 gateway and the name of a network interface (`if_name`, `if_descr`). If one of them is made from a MAC address (a router with an EUI-64 address, an interface called `enx…`), a Viewer can work it out.
 
@@ -674,7 +675,7 @@ Viewer role. What each device says it has at the other end of its ports, read fr
 
 #### GET /api/v1/snmp/traps
 
-Viewer role (since 2026-12-23). SNMP traps and informs accepted by the receiver (`snmp.traps`), newest first. Query: `target_id`, `source` (IP), `trap_oid` (dotted), `since` (RFC 3339), `limit` (1-500, default 50), `offset`; invalid values give 400. Returns `{ items, total, limit, offset }`:
+Viewer role (since 2026-12-23), which does not get the `varbinds` ([why](#mac-addresses)); neither does the `snmp_trap` event have them. SNMP traps and informs accepted by the receiver (`snmp.traps`), newest first. Query: `target_id`, `source` (IP), `trap_oid` (dotted), `since` (RFC 3339), `limit` (1-500, default 50), `offset`; invalid values give 400. Returns `{ items, total, limit, offset }`:
 
 ```json
 {
@@ -698,7 +699,7 @@ Viewer role (since 2026-12-23). SNMP traps and informs accepted by the receiver 
 }
 ```
 
-`target_id` is the `snmp.targets` entry whose address sent it (`null` for other allowed sources); `trap_name` is set for the generic traps (coldStart, warmStart, linkDown, linkUp, authenticationFailure, egpNeighborLoss); `kind` is `trap` or `inform`; `version` is `v1`, `v2c` or `v3`, and only `v3` authenticates the sender. Communities and users are never returned.
+`target_id` is the `snmp.targets` entry whose address sent it (`null` for other allowed sources, whose event has the `entity_id` `snmp:<source>`); `trap_name` is set for the generic traps (coldStart, warmStart, linkDown, linkUp, authenticationFailure, egpNeighborLoss); `kind` is `trap` or `inform`; `version` is `v1`, `v2c` or `v3`, and only `v3` authenticates the sender. Communities and users are never returned.
 
 #### GET /api/v1/snmp/interfaces/history
 

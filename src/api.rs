@@ -1540,6 +1540,7 @@ pub struct SnmpTrapParams {
 /// GET /api/v1/snmp/traps - SNMP traps and informs received, newest first (Viewer)
 pub async fn snmp_traps_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<SnmpTrapParams>,
 ) -> Result<Json<Value>, ApiError> {
     let (limit, offset) = page(params.limit, params.offset)?;
@@ -1570,9 +1571,14 @@ pub async fn snmp_traps_handler(
         since: params.since,
     };
     match crate::snmp_traps::list(&state.storage.pool, &filter, limit, offset).await {
-        Ok((items, total)) => Ok(Json(
-            json!({"items": items, "total": total, "limit": limit, "offset": offset}),
-        )),
+        Ok((mut items, total)) => {
+            if !topology_api::sees_macs(&user) {
+                items = items.into_iter().map(|item| item.without_macs()).collect();
+            }
+            Ok(Json(
+                json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+            ))
+        }
         Err(e) => {
             tracing::error!("Failed to list SNMP notifications: {}", e);
             Err(api_error(

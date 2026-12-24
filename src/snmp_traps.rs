@@ -8,6 +8,7 @@
 //! `snmp_traps` and days of retention.
 
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
+use crate::mac::reveals_mac;
 use crate::snmp::{auth_protocol, priv_protocol, SnmpSecurityLevel};
 use anyhow::{anyhow, bail, Context, Result};
 use async_snmp::notification::{
@@ -409,7 +410,7 @@ pub struct TrapRecord {
     pub id: String,
     pub received_at: String,
     /// Datagram source address (not authenticated by SNMP)
-    pub source: String,
+    pub source: Option<String>,
     /// The `snmp.targets` entry with that address, if any
     pub target_id: Option<String>,
     /// `v1`, `v2c` or `v3`. Only in `v3` is the sender authenticated
@@ -424,9 +425,19 @@ pub struct TrapRecord {
     pub if_index: Option<i64>,
     /// sysUpTime of the sender, in hundredths of a second
     pub uptime_ticks: i64,
-    pub varbinds: Vec<TrapVarbind>,
+    pub varbinds: Option<Vec<TrapVarbind>>,
     /// More than [`MAX_VARBINDS`] varbinds arrived
     pub varbinds_truncated: bool,
+}
+
+impl TrapRecord {
+    /// What viewers get, and the events, which they read. Any variable can have a MAC address, in
+    /// its value or in its index, and each vendor writes them its own way: none is shown.
+    pub fn without_macs(mut self) -> Self {
+        self.varbinds = None;
+        self.source = self.source.filter(|source| !reveals_mac(source));
+        self
+    }
 }
 
 fn generic_trap_name(oid: &Oid) -> Option<&'static str> {
@@ -495,7 +506,7 @@ pub fn record_of(
     TrapRecord {
         id: uuid::Uuid::new_v4().to_string(),
         received_at: ts(received_at),
-        source: canonical(source).to_string(),
+        source: Some(canonical(source).to_string()),
         target_id,
         version: match notification.version() {
             async_snmp::Version::V1 => "v1",
@@ -513,7 +524,7 @@ pub fn record_of(
         trap_name: trap_name.map(str::to_string),
         if_index,
         uptime_ticks: i64::from(notification.uptime()),
-        varbinds,
+        varbinds: Some(varbinds),
         varbinds_truncated: all.len() > MAX_VARBINDS,
     }
 }
@@ -626,7 +637,7 @@ pub async fn list(
             varbinds: serde_json::from_str(&r.varbinds).unwrap_or_default(),
             id: r.id,
             received_at: r.received_at,
-            source: r.source,
+            source: Some(r.source),
             target_id: r.target_id,
             version: r.version,
             kind: r.kind,
@@ -810,7 +821,7 @@ impl TrapReceiver {
             "SNMP {} {} from {} ({})",
             record.kind,
             record.trap_name.as_deref().unwrap_or(&record.trap_oid),
-            record.source,
+            source,
             record.target_id.as_deref().unwrap_or("unknown target")
         );
         if let Err(e) = store(&self.pool, &record).await {
@@ -828,10 +839,11 @@ impl TrapReceiver {
             Some("linkDown" | "authenticationFailure") => Severity::Warning,
             _ => Severity::Info,
         };
-        let entity_id = record
-            .target_id
-            .clone()
-            .unwrap_or_else(|| format!("snmp:{}", record.source));
+        let told = record.without_macs();
+        let entity_id = told.target_id.clone().unwrap_or_else(|| {
+            let source = told.source.as_deref().unwrap_or("unknown");
+            format!("snmp:{source}")
+        });
         let event = Event::new(
             EventType::SnmpTrap,
             entity_id,
@@ -839,7 +851,7 @@ impl TrapReceiver {
             severity,
             "snmp_trap_receiver".to_string(),
             EventEvidence {
-                raw: serde_json::to_value(&record).ok(),
+                raw: serde_json::to_value(&told).ok(),
                 ..EventEvidence::default()
             },
         );
