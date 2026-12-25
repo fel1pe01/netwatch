@@ -452,6 +452,8 @@ cargo build --workspace --release
 
 ## M. Estado verificado a 2026-12-23
 
+> El estado posterior está en la sección N.
+
 Rama `feat/roadmap-completion` (WSL2, `rustc` 1.100.1, el mismo que fija la CI). Las cifras
 salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB y
 `compose_smoke.sh`, que son del 2026-12-22. Lo que no se pudo ejecutar está en M.3.
@@ -520,6 +522,45 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 | CODE-015 | **Checks TCP, DNS e ICMP.** Cualquier fallo salía como `SSRF validation failed`, también los de la red. El de ICMP pedía permiso para el puerto 0: con `ssrf.allowed_ports`, todos los pings se rechazaban. El de DNS resolvía antes el nombre con el sistema (fallaba si no tenía registro A o si la respuesta era privada, y la latencia era la de una caché recién llenada), pedía registros A cuando no conocía el tipo, y la comprobación de las direcciones esperadas que ROADMAP daba por hecha no se podía configurar | 2026-12-23: los tres usan la misma apertura de conexión que HTTP y TLS (`src/monitoring/connect.rs`) y se retira `validation.rs`. DNS: 10 tipos, `expected_answers`, `dns_server` y `dnssec`. TCP: saludo del servidor. TLS: `starttls`. Opciones validadas al arrancar. `tests/monitoring_tests.rs`, `tests/tls_check_tests.rs` y tests de `src/monitoring/`; comprobado también con servidores públicos. `dnssec` añade tres dependencias pequeñas (`lru-cache`, `linked-hash-map` y `untrusted` 0.7); `cargo deny` no tiene avisos |
 | CODE-016 | **Un job que dejaba de funcionar no avisaba a nadie.** Los de topología, anomalías, SLO, capacidad, métricas de estado, limpieza e inventario registraban el error y devolvían `Ok`: ni la métrica `netwatch_scheduler_errors_total` lo contaba. `CollectorError` existía, pero nadie lo emitía, y un pánico fuera del futuro del job paraba el planificador entero. Faltaban además las reglas de pérdida de paquetes y de cambio de topología que ROADMAP pide en el objetivo 3 | 2026-12-23: los jobs devuelven sus errores; tras `scheduler.consecutive_failures_threshold` fallos seguidos (o pánicos) se abre un incidente del job, que se resuelve cuando vuelve a funcionar, también después de un reinicio. Condiciones `packet_loss` y `topology_change`. `tests/alert_rule_tests.rs`, `tests/event_pipeline_tests.rs`, `tests/discovery_persist_tests.rs` y tests de `src/scheduler.rs` |
 | SEC-014 | `POST /api/v1/monitor/ping` y `/monitor/tcp` aceptaban cualquier `timeout_ms`: un `viewer` podía dejar procesos `ping` y conexiones abiertas durante el tiempo que quisiera | 2026-12-23: de 1 a 60000 ms; fuera de ahí, `400` |
+
+---
+
+## N. Estado verificado a 2026-12-25
+
+Rama `feat/pending-phases` (WSL2, sin Docker). Sustituye a M.1 y M.3.
+
+### N.1 Comprobaciones
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 675 pasan, 0 fallan, 0 ignorados |
+| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings`, `cargo build --locked --release` | correctos |
+| `npm run test:web` | 31 pasan |
+| Tests de scripts Python | 42 pasan |
+| `./scripts/e2e_smoke.sh` | 87 pasan, 0 fallan, 0 sin implementar |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; los mismos 2 avisos de crates sin mantenimiento |
+
+### N.2 Hallazgos nuevos, corregidos en esta rama
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-015 | Un `viewer` leía direcciones MAC en las variables de los traps SNMP | `0fde7f0`: un `viewer` no recibe variables, y el evento no las lleva para nadie |
+| SEC-016 | En la interfaz web, al conectar con otro token seguía en la página lo mostrado con el anterior: MAC de un nodo, filtro y motivo de una captura | 2026-12-25: se borra; `tests/web_ui.test.cjs` |
+| CODE-017 | El filtro `success` de `/api/v1/checks` no encontraba nunca nada (los «checks fallidos» de la web eran siempre cero), un `since` o `until` incorrecto se ignoraba y un recuento fallido daba un total de 0 | `7df99c0` |
+| CODE-018 | Un incidente abierto absorbía lo que empeoraba (de aviso a crítico) sin avisar, y el motor y la API podían pisarse los cambios, por ejemplo un reconocimiento | `b24f730` |
+| CODE-019 | El límite de envíos a Telegram usaba el reloj de pared: si la hora retrocedía, las notificaciones esperaban hasta alcanzarla | `20e4aae` |
+| CODE-020 | `grep -q` con `pipefail` podía dar por fallida una comprobación correcta en los scripts | `313905a` |
+| OBS-006 | Las gráficas de latencia de la web contaban la de un check fallido en la línea, el máximo y la media, y no mostraban los fallidos sin latencia | 2026-12-25: marca aparte, fuera del máximo y de la media; `tests/web_ui.test.cjs` |
+| DOC-004 | `docs/IMPLEMENTATION_STATUS.md`, `docs/PROJECT_STRUCTURE.md` y parte de `docs/ARCHITECTURE.md` describían un proyecto que no es este (módulos inexistentes, objetivos hechos como pendientes) | 2026-12-25: reescritos, sin totales que caduquen |
+
+### N.3 Pendiente
+
+- **Sin verificar, porque aquí no hay Docker, GitHub ni equipos reales:**
+  - `scripts/compose_smoke.sh` desde el cifrado de los backups y los cambios de los scripts del stack, y la construcción de la imagen con el `Dockerfile` actual. En la CI, el job `stack` (semanal y a mano) y el de Docker.
+  - El workflow de release: el repositorio no tiene ninguna etiqueta. Antes de la primera hay que crear en GitHub la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»).
+  - La API real de Telegram y LLDP o SNMP con equipos reales.
+- **Siguen abiertos:** DOC-001 y DOC-002, en documentos históricos.
 
 ---
 

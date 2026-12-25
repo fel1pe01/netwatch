@@ -2,113 +2,16 @@
 
 ## Project structure
 
-```
-netwatch/
-├── Cargo.toml
-├── README.md
-├── compose.yaml
-├── Dockerfile
-├── config.example.yaml
-├── src/
-│   ├── main.rs
-│   ├── lib.rs
-│   ├── config.rs
-│   ├── logging.rs
-│   ├── storage.rs
-│   ├── api.rs
-│   ├── metrics.rs
-│   ├── scheduler.rs
-│   ├── events.rs
-│   ├── incidents.rs
-│   ├── drift.rs
-│   ├── topology.rs
-│   ├── topology_builder.rs
-│   ├── topology_store.rs
-│   ├── snmp.rs
-│   ├── config_file_test.rs
-│   ├── metrics_handler_test.rs
-│   ├── monitoring/
-│   │   ├── mod.rs
-│   │   ├── icmp.rs
-│   │   ├── tcp.rs
-│   │   ├── dns.rs
-│   │   ├── http.rs
-│   │   ├── tls.rs
-│   │   └── metrics.rs
-│   ├── discovery/
-│   │   ├── mod.rs
-│   │   ├── interfaces.rs
-│   │   └── routing.rs
-│   └── topology/
-│       ├── mod.rs
-│       ├── builder.rs
-│       └── store.rs
-├── migrations/
-│   ├── 20231006000000_initial.sql
-│   └── 20241009000000_topology.sql
-├── tests/
-│   ├── integration_test.rs
-│   ├── cli_tests.rs
-│   ├── discovery_tests.rs
-│   ├── monitoring_tests.rs
-│   ├── http_integration_tests.rs
-│   ├── metrics_cardinality_test.rs
-│   ├── config_file_test.rs
-│   └── drift_tests.rs
-├── scripts/
-│   └── e2e_smoke.sh
-├── docs/
-│   ├── ROADMAP.md
-│   ├── ARCHITECTURE.md
-│   ├── IMPLEMENTATION_STATUS.md
-│   ├── ARCHITECTURE_AND_FUNCTIONAL_TESTS.md
-│   ├── CHANGES_MADE.md
-│   └── DEVELOPMENT.md
-├── prometheus/
-│   └── prometheus.yml
-├── grafana/
-│   ├── provisioning/
-│   │   ├── datasources.yml
-│   │   └── dashboards.yml
-│   └── dashboards/
-│       └── netwatch-overview.json
-├── alertmanager/
-│   └── alertmanager.yml
-├── compose.yaml
-└── Dockerfile
-```
+[PROJECT_STRUCTURE.md](PROJECT_STRUCTURE.md) says where each thing is, and [ARCHITECTURE.md](ARCHITECTURE.md)
+how the parts work together.
 
-All core functionality is split into small, single‑purpose modules.
-
-## Running unit tests
+## Running the tests
 
 ```bash
-cargo test
+cargo test --locked --all-targets --all-features --no-fail-fast
 ```
 
-The tests include (93 tests passing in last verified run):
-- Configuration parsing (5 tests).
-- SQLite migration and basic queries (2 tests).
-- Scheduler behaviour (job scheduling, timeout, concurrency) — in integration_test.rs.
-- Discovery (interfaces, routes) (2 tests).
-- Monitoring (ICMP ping, TCP checks) (3 tests).
-- HTTP integration tests (13 tests).
-- Metrics cardinality enforcement (9 tests).
-- Config file loading (5 tests).
-- CLI integration tests (6 tests).
-- Metrics handler (1 test).
-- Drift detection (5 tests).
-- Anomaly detection (13 tests).
-- Capacity planning (11 tests).
-- Incident management (12 tests).
-- Root cause analysis (8 tests).
-- Notifications (2 tests).
-
-**Note on test counts:** The "93 tests" above includes all unit and integration tests across all test files (8 base lib tests + 13 anomaly + 11 capacity + 12 incident + 8 root_cause + 1 metrics_handler + 5 config + 13 http + 9 metrics_cardinality + 2 discovery + 5 drift + 3 monitoring + 6 cli + 2 integration = ~93). Other documents may reference "46 unit/integration tests" as the core suite excluding the newer P4 test modules (anomaly, capacity, incident, root_cause). Both counts are correct for different categorizations.
-
-**Test verification status:** Tests were last fully verified on 2026-10-19. All tests pass locally and in CI (GitHub Actions, Ubuntu/MSVC). Run `./scripts/check.sh --skip-docker` for full validation, or `./scripts/check.sh --skip-audit --skip-docker --skip-e2e` for fmt/check/test/clippy only.
-
-Total: 93 unit/integration tests + 42 E2E smoke test checks.
+The other suites (web UI, scripts, E2E, stack) and how to measure the totals: [TESTING.md](TESTING.md).
 
 ## Building for release
 
@@ -137,7 +40,8 @@ cargo audit
 cargo deny check advisories bans licenses sources
 ```
 
-Both commands pass. One advisory (RUSTSEC-2023-0071) is documented as an exception — see [CHANGES_MADE.md](CHANGES_MADE.md) for justification.
+`.cargo/audit.toml` ignores nothing. `.cargo/deny.toml` ignores two crates without maintenance (`chrono` and
+`rustls-pemfile`), with a comment; `cargo audit` warns about them without failing.
 
 ## E2E Smoke Test
 
@@ -145,7 +49,7 @@ Both commands pass. One advisory (RUSTSEC-2023-0071) is documented as an excepti
 ./scripts/e2e_smoke.sh
 ```
 
-Runs 42 checks against the release binary (5 CLI, 12 HTTP, 10 metrics, 4 drift, 11 topology).
+Checks the CLI, the HTTP API, the metrics and the topology against the release binary. It needs port 8080 free.
 
 ## Pre-push Validation (Local CI Replica)
 
@@ -197,54 +101,11 @@ See `./scripts/check.sh --help` for all options.
 
 ## Configuration
 
-Create a `config.yaml` based on `config.example.yaml`:
-
-```yaml
-agent:
-  name: "netwatch"
-  listen: "0.0.0.0:8080"
-
-storage:
-  path: "netwatch.sqlite"
-
-api:
-  enabled: true
-
-logging:
-  level: "info"
-
-discovery:
-  enabled: true
-  interval: 300
-
-health:
-  interval: 15
-
-snmp:
-  # NOT IMPLEMENTED — placeholder only; enabling has no effect
-  enabled: false
-  interval: 60
-
-scheduler:
-  concurrency: 10
-
-capacity:
-  enabled: true
-  interval: 3600
-
-anomaly:
-  enabled: true
-  interval: 300
-  min_samples: 10
-  lookback_window_seconds: 3600
-  sensitivity: 1.0
-  min_z_score: 3.0
-  enable_spike_detection: true
-  enable_drift_detection: true
-  enable_pattern_break_detection: false
-  anomaly_cooldown_seconds: 300
-  min_absolute_change: 10.0
+```bash
+cp config.example.yaml config.yaml
 ```
+
+`config.example.yaml` has every option with a comment, and [CONFIGURATION.md](CONFIGURATION.md) explains them.
 
 Run with config:
 ```bash
@@ -255,8 +116,3 @@ Or use environment variables:
 ```bash
 NETWATCH_STORAGE_PATH=/data/netwatch.sqlite NETWATCH_LOG_LEVEL=debug ./target/release/netwatch
 ```
-
-**Note:** The following config sections from earlier versions are no longer used and have been removed:
-- `metrics.path` — Prometheus metrics use in-memory registry, not SQLite
-- `ports` — Port scanning not yet implemented (Obj 6)
-- `scheduler.rate_limit` — Only `concurrency` is used for job limiting

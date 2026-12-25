@@ -1,6 +1,6 @@
 # CLI Reference — All Available Commands
 
-> **Estado** (2026-12-18): sintaxis y `--help` verificados contra el binario release; los ejemplos de salida provienen del código y **no se han re-ejecutado** en esta revisión. Resumen rápido de comandos: [COMMANDS.md](COMMANDS.md).
+> `tests/cli_tests.rs` y `./scripts/e2e_smoke.sh` ejecutan los subcomandos con el binario. Resumen rápido: [COMMANDS.md](COMMANDS.md).
 
 ---
 
@@ -14,7 +14,7 @@ netwatch [OPCIONES] [SUBCOMANDO]
 
 | Flag | Descripción |
 |------|-------------|
-| `--config <PATH>` | Ruta a archivo de configuración YAML (default: `$XDG_CONFIG_HOME/netwatch/netwatch.yaml` o `config.yaml` en cwd) |
+| `--config <PATH>` | Ruta a archivo de configuración YAML. Sin ella no se lee ninguno: se usan los valores por defecto y las variables de entorno |
 | `--help` | Ayuda general |
 | `--version` | Versión del binario |
 
@@ -48,8 +48,6 @@ Discovered K neighbors:
   - address: 192.168.1.1, mac: 02:00:5e:00:53:01, dev: eth0, seen: 4 s ago
   ...
 ```
-
-**Estado**: ✅ Implementado (`main.rs:288-316`), ✅ `--help` verificado.
 
 **Código**: `discovery::interfaces::discover_interfaces()`, `discovery::routing::discover_routes()`, `discovery::neighbors::discover_neighbors()`.
 
@@ -243,14 +241,12 @@ netwatch [--config <PATH>]
 
 Inicia el servidor HTTP API + scheduler + background jobs.
 
-- Lee config de `--config` o default.
+- Lee la configuración de `--config`; sin ella, usa los valores por defecto.
 - Migraciones SQL embebidas en el binario en compilación (`storage::MIGRATOR`, `sqlx::migrate!`); no dependen del directorio actual.
 - Carga `.env` al inicio (`config::load_env_file()`).
 - Bind por defecto: `127.0.0.1:8080` (config `agent.listen`).
 - Logs via `tracing` (nivel en `logging.level` o `NETWATCH_LOG_LEVEL`).
 - Graceful shutdown en SIGINT/SIGTERM (drena writer actor, cierra pool SQLite, aborta scheduler).
-
-**Estado**: ✅ Implementado (`main.rs:206-693`), ✅ `--help` verificado.
 
 ---
 
@@ -270,20 +266,9 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 
 | Código | Significado |
 |--------|-------------|
-| 0 | Éxito |
-| 1 | Error genérico (config, BD, red, etc.) |
-| 130 | SIGINT (Ctrl+C) |
-| 143 | SIGTERM |
-
----
-
-## Verificaciones
-
-| Test | Estado |
-|------|--------|
-| `cargo test` (incluye `cli_tests.rs`) | ✅ 228 passed, 0 failed (2026-12-18) |
-| `./scripts/e2e_smoke.sh` (5 CLI tests: version, help, monitor ping, monitor tcp, discover local) | ❌ no verificado (requiere binario release) |
-| Ejecución manual de cada subcomando | ❌ no verificado |
+| 0 | Éxito. También, la parada ordenada del servidor con SIGINT (Ctrl+C) o SIGTERM |
+| 1 | Error (configuración, base de datos, red…), o diferencias con `inventory drift --exit-code` |
+| 2 | Argumentos no válidos |
 
 ---
 
@@ -292,6 +277,6 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 1. **No hay subcomando `netwatch config validate`** — validación solo al cargar.
 2. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
 3. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
-4. **No hay output format flag** (JSON only) — salvo `capacity report --format`.
+4. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
 5. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
 6. **Discovery solo Linux** — `/sys/class/net`, `/proc/net/route`; no funciona en macOS/Windows nativo.

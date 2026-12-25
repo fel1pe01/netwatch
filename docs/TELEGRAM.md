@@ -195,13 +195,13 @@ telegram:
 - `TELEGRAM_BOT_TOKEN` (formato `123456789:ABCdefGhIjkLmNoPqRsTuVwXyZ`)
 - `TELEGRAM_CHAT_ID` (formato `-100xxxxxxxxxx` para grupos/canales)
 
-Ver `src/config.rs:82-121` (`TelegramNotifierConfig`), `src/telegram_config.rs:14-30`.
+Ver `src/config.rs` (`TelegramNotifierConfig`), `src/telegram_config.rs`.
 
 ---
 
 ## Inicialización y comportamiento sin credenciales
 
-### Flujo de arranque (`src/main.rs:370-381`)
+### Flujo de arranque (`src/main.rs`)
 
 ```rust
 // 1. Inicializa config centralizada desde env vars
@@ -216,7 +216,7 @@ if config.telegram.enabled {
 }
 ```
 
-### `TelegramConfig::from_env()` (`telegram_config.rs:16-30`)
+### `TelegramConfig::from_env()` (`telegram_config.rs`)
 
 ```rust
 pub fn from_env() -> Option<Self> {

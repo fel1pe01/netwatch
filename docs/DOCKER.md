@@ -1,6 +1,6 @@
 # Docker & Docker Compose — Direct Commands
 
-> **Estado**: Documentación generada desde `Dockerfile`, `compose.yaml`, `config.example.yaml`. **Docker no está disponible en este entorno** — todo marcado ❌ "no verificado". Validación de sintaxis: `docker compose config -q` ❌ no ejecutado.
+> **Estado**: comprobado con Docker el 2026-12-22 ([resumen](#resumen-de-verificaciones)). Los cambios posteriores del `Dockerfile`, de los scripts del stack y del workflow de release no se han vuelto a probar con Docker en local: los comprueba la CI.
 
 ---
 
@@ -193,15 +193,13 @@ deploy:
 
 ---
 
-## Validación de sintaxis (no ejecutado)
+## Validación de sintaxis
 
 ```bash
 # Valida compose.yaml sin interpolar secretos
 docker compose config -q
 # Exit code 0 = OK, >0 = error
 ```
-
-**Estado**: ❌ No verificado (Docker no disponible).
 
 ---
 

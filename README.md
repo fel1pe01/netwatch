@@ -111,7 +111,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-23:** `cargo test --locked --all-targets --all-features --no-fail-fast` → 399 tests pasan, 0 fallan, 0 ignorados; `npm run test:web` → 18 pasan; tests de scripts Python → 9 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 56 passed, 0 failed, 1 not implemented (`/vlans`); `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` OK; `cargo audit` sin vulnerabilidades (2 avisos permitidos: `chrono` y `rustls-pemfile` sin mantenimiento) y `cargo deny` ok; `./scripts/compose_smoke.sh` OK (2026-12-22). Los tests con `sleep` fijo (p. ej. `discovery_persist_*`, `inventory_empty_db_*`) pueden fallar con la máquina cargada: repítelos aislados.
+**Verificado el 2026-12-25** (WSL2, sin Docker): `cargo test --locked --all-targets --all-features --no-fail-fast` → 675 tests pasan, 0 fallan, 0 ignorados; `npm run test:web` → 31 pasan; tests de scripts Python → 42 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 87 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` OK; `cargo audit` sin vulnerabilidades (2 avisos permitidos: `chrono` y `rustls-pemfile` sin mantenimiento) y `cargo deny` ok. Sin verificar desde los últimos cambios: el stack con Docker (la última ejecución local de `compose_smoke.sh` es anterior al cifrado de los backups), el workflow de release en GitHub y la API real de Telegram. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
 
 ## Documentación
 
@@ -149,12 +149,12 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 1 | Monitorización continua y SLA/SLO | Implementado (disponibilidad, percentiles, pérdida/jitter de checks `icmp`, presupuesto, y alertas de burn rate con umbrales por objetivo; test de un día simulado) |
 | 2 | Mapa de topología | Implementado (incremental, pasarelas, dependencias de servicios, vecinos ARP/NDP/LLDP, dispositivos SNMP, comparación de versiones, exports Mermaid/DOT/JSON) |
 | 3 | Motor de eventos e incidentes | Implementado (API HTTP: listar, ver, ack, resolver, cerrar; la gravedad sube si el problema empeora) |
-| 4 | Stack de observabilidad desplegable | Parcial (configs listas, sin validar) |
+| 4 | Stack de observabilidad desplegable | Implementado (validado con `scripts/compose_smoke.sh`; el detalle de cada dispositivo y la topología están en la interfaz web, no en Grafana) |
 | 5 | Inventario y SNMP | Implementado (sondeo, traps e informs v1/v2c/v3) |
 | 6 | Análisis de tráfico | Implementado (ranking de interfaces por SNMP; consumo por host y servicio y detección de escaneos con NetFlow/IPFIX; capturas PCAP bajo demanda; sin sFlow) |
 | 7 | Detección de anomalías | Implementado: picos, desvíos y cambios de patrón en las latencias; reglas por entidad o etiqueta y falsos positivos marcados por un operador (`/api/v1/anomalies`) |
-| 8 | Ingeniería profesional (CI/CD, SBOM) | Parcial |
-| 9 | Multi-sitio | Planificado |
+| 8 | Ingeniería profesional (CI/CD, SBOM) | Implementado, salvo que el workflow de release (imagen, SBOM y firma) no se ha ejecutado nunca en GitHub: necesita una etiqueta |
+| 9 | Multi-sitio | Implementado (agentes con cola local que envían a un central, un token por agente y comparación de sitios) |
 | 10 | Análisis de causa raíz | Implementado |
 | 11 | Auditoría de cambios / drift | Implementado: inventario esperado en la configuración frente a lo descubierto (`inventory`), con informe en JSON o Markdown, aviso e incidente de lo que dura; los cambios aparecen en la cronología de cada incidente |
 | 12 | Mantenimiento y silencios | Implementado (puntuales y recurrentes con zona horaria; por entidad, tipo, subred o etiqueta) |

@@ -12,7 +12,7 @@
 | `ping` (iputils-ping) | cualquiera | ✅ código | Requerido para ICMP; el Dockerfile lo instala |
 | SQLite3 | 3.x | ✅ código | `libsqlite3-0` en runtime |
 | Linux / WSL2 | kernel 5.10+ | ✅ código | Discovery usa `/sys/class/net` y `/proc/net/route` |
-| Docker + Compose | 20.10+ / 2.0+ | ❌ no verificado | Solo para despliegue en contenedor; perfil `core`, `observability`, `messaging`, `full` |
+| Docker + Compose | 20.10+ / 2.0+ | ✅ 2026-12-22 ([DOCKER.md](DOCKER.md#resumen-de-verificaciones)) | Solo para despliegue en contenedor; perfil `core`, `observability`, `messaging`, `full` |
 
 ---
 
@@ -43,8 +43,8 @@ cargo build --locked --release
 | Archivo | Propósito | Estado |
 |---------|-----------|--------|
 | `config.example.yaml` | Plantilla completa con valores por defecto y comentarios | ✅ existe |
-| `netwatch.yaml` (o `netwatch.yaml` en `$XDG_CONFIG_HOME/netwatch/`) | Configuración real usada en runtime | ✅ soportado |
-| `--config <PATH>` | Flag CLI para sobrescribir ruta | ✅ implementado (`main.rs:47-48`) |
+| `config.yaml` | Tu configuración, copia de la plantilla. Está en `.gitignore` y solo se lee si se pasa con `--config` | la creas tú |
+| `--config <PATH>` | Opción con la ruta del archivo; sin ella no se lee ninguno | ✅ implementado |
 
 ### Variables de entorno (`.env`)
 
@@ -68,7 +68,7 @@ cp .env.example .env
 | `NETWATCH_LOG_LEVEL` | Nivel de log (`trace`, `debug`, `info`, `warn`, `error`) | No | `info` |
 | `NETWATCH_LISTEN` | Bind address HTTP (`IP:PORT`) | No | `127.0.0.1:8080` |
 
-> **Seguridad**: Las credenciales **nunca** van en YAML. El código usa `${VAR}` o `${VAR:-default}` en YAML (expandido en `config.rs:391-452`) y lee las variables de entorno directamente (`telegram_config.rs:17-18`).
+> **Seguridad**: Las credenciales **nunca** van en YAML. El código usa `${VAR}` o `${VAR:-default}` en YAML y lee las credenciales de Telegram directamente del entorno.
 
 ### Secciones principales de `config.example.yaml`
 
@@ -90,7 +90,7 @@ discovery:
 health:
   interval: 15                      # Legacy ICMP interval (segundos)
 snmp:
-  enabled: false                    # NOT IMPLEMENTED — placeholder only
+  enabled: false                    # Sondeo de los equipos de snmp.targets
 scheduler:
   concurrency: 10                   # Jobs concurrentes máx.
 telegram:
@@ -200,11 +200,9 @@ y el certificado TLS; lo demás necesita un reinicio
 
 ---
 
-## Resumen de verificaciones (2026-12-18)
+## Comprobar la instalación
 
-| Área | Estado |
-|------|--------|
-| `cargo test --locked --all-targets --all-features --no-fail-fast` | ✅ 228 passed, 0 failed |
-| Servidor + `curl` (`/health`, `/api/v1/*`, `/metrics`) | ✅ verificado con binario release |
-| E2E smoke test (`./scripts/e2e_smoke.sh`) | ❌ no re-ejecutado en esta revisión |
-| Docker build (`docker compose build`) | ❌ no verificado (sin Docker) |
+```bash
+./scripts/e2e_smoke.sh                # con el binario release y el puerto 8080 libre
+./scripts/check.sh --skip-docker      # todo lo que comprueba la CI, sin Docker
+```

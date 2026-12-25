@@ -8,6 +8,7 @@
 > histograms are labelled by `protocol`, not `target`, and the DNS/TCP/TLS/TTFB histograms no longer exist (they were
 > estimates); since 2026-12-23 the measured phases of HTTP checks are exported as
 > `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`. Do not use the metrics catalog below as a reference.
+> Several event types listed below no longer exist either: those that nothing emitted were removed on 2026-12-24.
 
 ---
 

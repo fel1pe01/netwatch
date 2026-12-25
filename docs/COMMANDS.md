@@ -150,7 +150,7 @@ Notas:
 
 Un solo test: `cargo test --test http_integration_tests`. Detalle: [TESTING.md](TESTING.md), [DEVELOPMENT.md](DEVELOPMENT.md).
 
-## 6. Docker Compose (no verificado en esta revisión)
+## 6. Docker Compose
 
 ```bash
 cp .env.example .env

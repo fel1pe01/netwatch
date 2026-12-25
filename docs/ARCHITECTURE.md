@@ -19,7 +19,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
-| Alerts and notifications | `alerts.rs` (6 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
+| Alerts and notifications | `alerts.rs` (8 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
@@ -203,210 +203,25 @@ exists on it) enforce it.
 
 ---
 
-## Target Architecture (Design)
+## Rules of the Design
 
-### High-Level Modules
+**Configuration precedence**
 
-```
-netwatch/
-├── config/              # Typed config, validation, hot-reload, precedence
-├── domain/              # Core models: Device, Service, Check, Incident, Topology, SLO
-├── storage/             # Repositories, migrations, transactions, retention
-├── discovery/           # Incremental discovery, topology builder, diff engine
-├── monitoring/          # Collectors: ICMP, TCP, DNS, HTTP, SNMP, Synthetic
-├── scheduler/           # Cron-like scheduler, jitter, backoff, graceful shutdown
-├── history/             # Aggregations, percentiles, SLO computations, retention
-├── events/              # Typed event contracts, versioning, emission
-├── incidents/           # State machine, deduplication, correlation, ACK, resolve
-├── notifications/       # Adapters: Telegram, Webhook, Alertmanager (pluggable)
-├── api/                 # REST v1, OpenAPI, auth, validation, pagination
-├── metrics/             # Prometheus exporter, cardinality guard, custom registry
-├── topology/            # Graph, dependency analysis, export (Mermaid/DOT/JSON)
-├── security/            # Secrets, RBAC, SSRF protection, rate limits
-├── observability/       # Structured logs, traces, diagnostics, profiling
-└── cli/                 # Admin, one-shot checks, config validate, diag
-```
-
-### Module Boundaries & Interfaces
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        EXTERNAL INTEGRATIONS                     │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐         │
-│  │ Prometheus│  │ Grafana  │  │ Alertmgr │  │ Telegram │         │
-│  └────┬─────┘  └────┬─────┘  └────┬─────┘  └────┬─────┘         │
-└───────┼─────────────┼─────────────┼─────────────┼────────────────┘
-        │             │             │             │
-        ▼             ▼             ▼             ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                         ADAPTER LAYER                            │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐           │
-│  │MetricsExporter│  │DashboardProv │  │AlertRouter   │           │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘           │
-└─────────┼─────────────────┼─────────────────┼────────────────────┘
-          │                 │                 │
-          ▼                 ▼                 ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                         CORE DOMAIN                              │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐           │
-│  │ Scheduler │ │ Monitoring│ │ Discovery │ │ Incidents │           │
-│  └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘           │
-└───────┼─────────────┼─────────────┼─────────────┼────────────────┘
-        │             │             │             │
-        ▼             ▼             ▼             ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                       PERSISTENCE LAYER                          │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐           │
-│  │ SQLite (primary)│  │ Kafka (opt)  │  │ Object Store │          │
-│  └──────────────┘  └──────────────┘  └──────────────┘           │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### Key Interfaces (Traits for Swappable Adapters)
-
-```rust
-// Monitoring collectors
-#[async_trait]
-trait Collector: Send + Sync {
-    type Config;
-    type Result;
-    async fn check(&self, target: &Target, cfg: &Self::Config) -> Result<Self::Result>;
-    fn protocol(&self) -> &'static str;
-}
-
-// Event delivery
-#[async_trait]
-trait EventSink: Send + Sync {
-    async fn emit(&self, event: Event) -> Result<()>;
-    fn name(&self) -> &'static str;
-}
-
-// Notification delivery
-#[async_trait]
-trait Notifier: Send + Sync {
-    async fn notify(&self, incident: &Incident, event: &IncidentEvent) -> Result<()>;
-}
-
-// Topology export
-trait TopologyExporter: Send + Sync {
-    fn export_mermaid(&self, graph: &TopologyGraph) -> String;
-    fn export_dot(&self, graph: &TopologyGraph) -> String;
-    fn export_json(&self, graph: &TopologyGraph) -> serde_json::Value;
-}
-```
-
-### Data Flows (Target)
-
-#### Scheduled Monitoring
-```
-Scheduler (tick)
-  → for each (device, service) in registry:
-      → spawn check task (semaphore-limited)
-      → Collector::check() → CheckResult
-      → HistoryRepository::record(result)
-      → Events::emit(CheckCompleted { result })
-      → if threshold breached: Events::emit(ThresholdBreached { ... })
-```
-
-#### Incident Lifecycle
-```
-ThresholdBreached / CheckFailed / TopologyChange
-  → IncidentEngine::process(event)
-  → silence, or outage of something the entity depends on: keep the alert and look again later
-  → dedup_key + cooldown check
-  → create Incident { state: Open, evidence: [...] }
-  → incidents of its dependents opened just before: mark them as symptoms
-  → Notifier::notify(incident, IncidentEvent::Opened)
-  → ...
-  → CheckRecovered → IncidentEngine::resolve(incident)
-  → Notifier::notify(incident, IncidentEvent::Resolved)
-```
-
-#### Topology Build
-```
-DiscoveryScheduler (interval)
-  → Discovery::run() → DiscoveredData { interfaces, routes, neighbors, snmp }
-  → TopologyBuilder::merge(current, discovered)
-  → for each change: Events::emit(TopologyChanged { diff })
-  → TopologyRepository::persist(graph)
-```
-
-### Persistence Strategy
-
-| Data Type | Primary Store | Retention | Notes |
-|-----------|---------------|-----------|-------|
-| Inventory (devices, interfaces, services) | SQLite | Forever | Source of truth |
-| Check observations (raw) | SQLite | 7d (configurable) | High volume; batch inserts |
-| Aggregated metrics (hourly/daily) | SQLite | 13mo | Materialized views |
-| Events/Incidents | SQLite | 3y | Audit trail |
-| Topology snapshots | SQLite | 90d | Diff baseline |
-| Prometheus metrics | Prometheus TSDB | 30d (config) | Operational dashboards |
-| Kafka events | Kafka | 7d (config) | Audit/stream processing |
-
-**Transactional outbox pattern** for SQLite → Kafka: write event to `outbox` table in same transaction as domain change; Kafka publisher reads outbox.
-
-### Security Model
-
-| Layer | Controls |
-|-------|----------|
-| API | Optional auth (Bearer token / mTLS), rate limiting, body size limits, CORS |
-| Config | Secrets via env/file only; never in YAML; redacted in logs |
-| Collectors | Allowlist targets (from inventory); no arbitrary host/port from API |
-| Containers | Non-root, read-only rootfs, dropped capabilities |
-| Network | Internal Docker network; only API port exposed; Kafka/Prometheus internal |
-| Dependencies | `cargo audit` in CI; `cargo deny` for licenses; pinned versions |
-
-### Configuration Precedence
-
-1. Compile-time defaults (`Config::default()`)
+1. Built-in defaults (`Config::default()`)
 2. Config file (`--config`; no file is looked up without it)
-3. Environment variables (`NETWATCH_*` and `TELEGRAM_*`)
+3. Environment variables: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` and the `TELEGRAM_*`
 
-Applied on `SIGHUP`: log level, tokens, rate limit and TLS certificate. Everything else is wired
+`SIGHUP` applies the log level, the tokens, the rate limit and the TLS certificate. Everything else is wired
 at the start and requires a restart.
 
-### Error Handling Strategy
+**Errors**
 
-- **Expected failures** (target down, timeout): `CheckResult { success: false, error: Some(...) }` — not an `Err`
-- **Infrastructure failures** (DB down): `Result::Err` → logged, metrics incremented, and an incident of the job that keeps failing; the job runs again at its next tick
-- **Config errors**: Fail fast at startup with actionable message
-- **Unknown states**: Modeled explicitly (e.g., `CheckStatus::Unknown`, `DeviceState::Unknown`)
+- A target that is down or slow is a result, not an `Err`: it is stored with `success = 0` and its error.
+- What fails in netwatch itself (the database, a job) is an `Err`: it is logged and counted, and a job that
+  keeps failing opens an incident. The job runs again at its next tick.
+- A wrong configuration stops the start with a message that says what to change.
 
-### Observability Built-In
-
-- **Logs**: Structured JSON (tracing), correlation IDs propagated
-- **Metrics**: Prometheus exposition, cardinality-guarded, exemplars for traces
-- **Traces**: OpenTelemetry-ready (future), span per check/incident
-- **Diagnostics**: `/debug/vars`, `/debug/pprof` (dev only), config dump (sanitized)
-
----
-
-## Evolution Path (Current → Target)
-
-| Step | Action | Unlocks |
-|------|--------|---------|
-| 1 | ~~Wire `Config` to `main.rs` (`--config`, env override)~~ **DONE** | P0 foundation |
-| 2 | ~~Initialize `Storage` at startup, pass to API handlers~~ **DONE** | Persistent inventory |
-| 3 | ~~Instantiate `Scheduler`, register monitoring jobs~~ **DONE** | Periodic checks |
-| 4 | ~~Persist `CheckResult` to `observations` table~~ **DONE** | Historical data |
-| 5 | ~~Implement `EventBus` emitters in monitoring/scheduler~~ **DONE** | Event-driven core |
-| 6 | ~~Build `IncidentEngine` consuming events~~ **DONE** | Alerting |
-| 7 | ~~Add Telegram notifier + Alertmanager integration~~ **DONE** | Notifications |
-| 8 | ~~Dockerfile + compose profiles~~ **DONE** (`scripts/compose_smoke.sh`) | Deployable stack |
-| 9 | ~~Prometheus rules + Grafana dashboards~~ **DONE** (rules unit-tested with promtool) | Observability |
-| 10 | ~~SNMP collector + inventory enrichment~~ **DONE** (traps and informs v1/v2c/v3 since 2026-12-23) | Infrastructure visibility |
-| 11 | ~~Topology graph builder + exports~~ **DONE** | Live map |
-| 12 | ~~SLA/SLO calculator + error budget alerts~~ **DONE** | Objective 1 |
-| 13 | ~~Maintenance/silence engine~~ **DONE** | Objective 12 |
-| 14 | ~~Change audit + drift detection~~ **DONE** | Objective 11 |
-| 15 | ~~Incident report generator~~ **DONE** | Objective 15 |
-| 16 | ~~Backup/restore scripts + CI drill~~ **DONE** (SQLite in CI for each change; the whole stack with `compose_smoke.sh`, every week) | Objective 16 |
-| 17 | ~~Synthetic collectors (HTTP, DNS, TLS)~~ **DONE** | Objective 13 |
-| 18 | ~~Anomaly detectors + baselines~~ **DONE** | Objective 7 |
-| 19 | ~~Root cause hypotheses~~ **DONE** | Objective 10 |
-| 20 | ~~Distributed agent protocol~~ **DONE** (HTTPS push with a local outbox) | Objective 9 |
-| 21 | ~~Traffic analysis (NetFlow/IPFIX)~~ **DONE** (collector in the binary, 2026-12-23) | Objective 6 |
-| 22 | ~~On-demand PCAP capture~~ **DONE** (tcpdump, administrators only, 2026-12-23) | Objective 6 |
+**Security**: the trust model is in [SECURITY.md](../SECURITY.md), the roles in [AUTH.md](AUTH.md).
 
 ---
 
@@ -441,7 +256,7 @@ at the start and requires a restart.
 
 ## References
 
-- [Implementation Status](IMPLEMENTATION_STATUS.md) — Per-objective verification
+- [Implementation Status](IMPLEMENTATION_STATUS.md) — What exists for each objective, and what does not
 - [Roadmap](ROADMAP.md) — Phases, acceptance criteria, risks
-- [Architecture Audit](ARCHITECTURE_AND_FUNCTIONAL_TESTS.md) — Full code-backed audit
+- [Architecture Audit](ARCHITECTURE_AND_FUNCTIONAL_TESTS.md) — Audit of 2026-11-22, historical
 - [Development Guide](DEVELOPMENT.md) — Build/test commands

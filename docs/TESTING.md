@@ -6,13 +6,23 @@ This guide covers the testing framework, how to run tests, and how to write new 
 
 Netwatch uses a multi-layered testing approach:
 
-| Layer | Location | Count | Purpose |
-|-------|----------|-------|---------|
-| Unit tests | `src/*_test.rs`, inline `#[cfg(test)]` | 105 | Module-level logic |
-| Integration tests | `tests/*.rs` (30 files) | 294 | API, database, workflows |
-| E2E smoke tests | `scripts/e2e_smoke.sh` | 57 checks | Full system validation |
+| Layer | Location | Purpose |
+|-------|----------|---------|
+| Unit tests | `#[cfg(test)]` in `src/` | Logic of each module |
+| Integration tests | `tests/*.rs` | API, database, jobs, and the binary itself |
+| Web UI tests | `tests/web_ui.test.cjs` | The pages, in a real browser with a mock API |
+| Script tests | `tests/*_test.py` | `scripts/`, the workflows and what the documentation cites |
+| E2E smoke test | `scripts/e2e_smoke.sh` | The release binary from outside |
+| Compose stack | `scripts/compose_smoke.sh` | The whole stack, with Docker |
 
-**Total: 399 automated Rust tests (measured 2026-12-23, `cargo test --locked --all-targets --all-features --no-fail-fast`: 399 passed, 0 failed, 0 ignored; the unit and integration counts above come from the same run) + 18 web UI tests + 9 Python script tests + 57 E2E checks (56 PASS, 0 FAIL, 1 NOT IMPLEMENTED; 2026-12-23) + `scripts/backup_restore_drill.sh` (also against the API with `NETWATCH_BIN`)**
+### Measuring the totals
+
+Totals written in a document expire. To know how many Rust tests there are:
+
+```bash
+cargo test --locked --all-targets --all-features --no-fail-fast 2>&1 \
+  | grep '^test result:' | awk '{p+=$4; f+=$6; i+=$8} END {print "passed="p, "failed="f, "ignored="i}'
+```
 
 ## Running Tests
 
@@ -226,32 +236,9 @@ Run: `cargo test --lib`
 
 ### Integration Tests (`tests/`)
 
-Each file is a separate crate:
-
-```
-tests/
-├── anomaly_tests.rs              # Anomaly detection
-├── capacity_tests.rs             # Capacity planning
-├── capture_tests.rs              # Packet captures: API, files, expiry, CLI and shutdown (also runs the binary)
-├── cli_tests.rs                  # CLI command tests
-├── config_file_test.rs           # Config parsing
-├── core_wiring_tests.rs          # Core wiring (scheduler, writer, retention)
-├── default_config_tests.rs       # Default config values
-├── discovery_persist_tests.rs    # Discovery persistence (writer actor, absence, pruning)
-├── discovery_tests.rs            # Network discovery
-├── drift_tests.rs                # Drift detection
-├── flow_tests.rs                 # NetFlow/IPFIX: collector, API, findings and incidents (also runs the binary)
-├── http_integration_tests.rs     # HTTP API tests
-├── incident_tests.rs             # Incident management
-├── integration_test.rs           # Core workflow tests
-├── inventory_endpoints_tests.rs  # Inventory endpoints (auth, pagination, filters, MAC visibility)
-├── metrics_cardinality_test.rs   # Metric label validation
-├── monitoring_tests.rs           # Health checks
-├── multisite_tests.rs            # Agents, collector and site comparison (also runs both binaries)
-├── persistence_tests.rs          # Persistence (migrations, restart survival, pruning)
-├── reload_tests.rs               # SIGHUP: tokens, log level, limits and certificate without a restart (runs the binary)
-└── root_cause_tests.rs           # Root cause analysis
-```
+Each file is a separate crate named after what it covers (`ls tests/`). Which of them check each
+objective is in [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). Some also run the binary
+(`cli_tests.rs`, `multisite_tests.rs`, `capture_tests.rs`, `flow_tests.rs`, `reload_tests.rs`).
 
 Run: `cargo test --tests`
 
@@ -265,9 +252,7 @@ Bash script that:
    (counters, histograms, bounded labels)
 3. Cleans up on exit (`E2E_KEEP_LOGS=1` keeps the logs)
 
-Result on 2026-12-22: **57 checks: 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED** (`/api/v1/vlans`,
-which then returned `[]`; it is a real check since 2026-12-23). `/api/v1/events` is not required to be empty: the first
-discovery records a `topology_changed` event.
+`/api/v1/events` is not required to be empty: the first discovery records a `topology_changed` event.
 
 ---
 
@@ -381,7 +366,7 @@ Migrations run automatically via `sqlx::migrate!("./migrations")`.
 ### Config File Tests
 
 ```rust
-// tests/config_file_test.rs
+// src/config_file_test.rs
 #[test]
 fn test_config_from_valid_file() {
     let dir = tempdir().unwrap();
@@ -454,21 +439,9 @@ cargo test --doc
 
 ## Continuous Integration
 
-The project uses GitHub Actions (`.github/workflows/ci.yml`):
-
-```yaml
-# Key steps
-- cargo fmt --all -- --check
-- cargo check --locked --all-targets --all-features
-- cargo test --locked --all-targets --all-features --no-fail-fast
-- cargo test --doc --all-features
-- cargo clippy --locked --all-targets --all-features -- -D warnings
-- cargo build --locked --release
-- cargo audit
-- cargo deny check advisories bans licenses sources
-- ./scripts/e2e_smoke.sh
-- docker build --pull -t netwatch:check .
-```
+The project uses GitHub Actions (`.github/workflows/ci.yml`): format, web tests, clippy, Rust tests, doc tests, release build, script tests and
+backup drill; in other jobs, `cargo audit` and `cargo deny`, the E2E smoke test and the Docker build with the checks
+of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) runs every week and on demand.
 
 ### Local CI Replica
 
