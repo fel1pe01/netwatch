@@ -7,9 +7,7 @@ use netwatch::anomaly::{
 };
 use netwatch::config::{AnomalyConfig, Config};
 use netwatch::events::{Event, EventBus, EventType, Severity};
-use netwatch::incidents::{
-    notification_for, IncidentEngine, IncidentSeverity, IncidentState, IncidentStore,
-};
+use netwatch::incidents::{IncidentEngine, IncidentSeverity, IncidentState, IncidentStore};
 use netwatch::silences::{EntityLabels, NewSilence, SilenceStore};
 use netwatch::storage::Storage;
 use std::sync::Arc;
@@ -364,8 +362,7 @@ async fn an_anomaly_that_becomes_critical_makes_its_incident_critical() {
     assert!(description.contains("400.0 ms"), "{description}");
     let evidence = all[0].evidence.last().unwrap();
     assert_eq!(evidence["anomaly"]["current_value"], 400.0);
-    let told = notification_for(&all[0]);
-    assert_eq!(told.protocol.as_deref(), Some("http"));
+    assert_eq!(all[0].protocol(), Some("http"));
 }
 
 #[tokio::test]

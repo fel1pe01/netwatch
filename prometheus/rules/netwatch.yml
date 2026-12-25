@@ -99,6 +99,17 @@ groups:
           summary: "{{ $labels.channel }} notifications not delivered"
           description: "{{ $labels.channel }} notifications {{ $labels.outcome }} in the last 15 minutes"
 
+      # They wait for a service that cannot be reached, for a day at most. The waits grow up to a
+      # minute, so a hiccup does not repeat this many attempts
+      - alert: NetwatchNotificationsWaiting
+        expr: increase(netwatch_notification_retries_total[15m]) > 10
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.channel }} cannot be reached"
+          description: "{{ $labels.channel }} notifications wait to be delivered, for a day at most (see the netwatch log)"
+
       # Incidents (gauges refreshed every 30s from the incident table)
       - alert: NetwatchOpenIncidents
         expr: sum(netwatch_incidents_open) > 10

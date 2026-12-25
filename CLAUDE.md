@@ -111,9 +111,14 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   `root_cause.rs` deduce las causas probables de los checks guardados y la topología (agrupa lo que
   falla a la vez por lo que tiene en común), `timeline.rs` junta lo ocurrido en una lista e
   `incident_report.rs` genera los informes de incidente; sus rutas están en `incident_api.rs`.
-- **Alertas y avisos:** `alerts.rs` (8 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`,
-  `telegram_bot.rs` y `telegram_config.rs` (credenciales solo por entorno), y `alertmanager.rs`
-  (webhook).
+- **Alertas y avisos:** `alerts.rs` (8 tipos de regla), `silences.rs`, `slo.rs`, `notifications.rs`
+  (cola y reintentos) y `alertmanager.rs` (webhook).
+- **Telegram:** `telegram_config.rs` (credenciales solo por entorno), `telegram_api.rs` (cliente de la
+  Bot API), `telegram_text.rs` (HTML válido que cabe, y horas locales) y `telegram_bot/`: `mod.rs`
+  escucha y decide a quién atiende, `buttons.rs` es lo que pide cada botón (64 bytes), `screens.rs` y
+  `reports.rs` lo que enseña, `actions.rs` lo que hace (`telegram_bot.actions_enabled`) y `digest.rs` lo
+  que cuenta sin que le pregunten. Lo lee todo el chat: solo puede enseñar lo que vería un `viewer`.
+  `overview.rs` dice cómo está todo de un vistazo.
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
   informs v1, v2c y v3), `traffic.rs`,
   `capacity_interfaces.rs` (el modelo: crecimiento semana a semana, saltos), `capacity_devices.rs`,
@@ -151,7 +156,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   reales desde el 2026-12-22.
 
 Los tests de integración están en `tests/*.rs`, la UI se prueba con `tests/web_ui.test.cjs` y los
-scripts con `tests/*_test.py`. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador
+scripts con `tests/*_test.py`. Los tests del bot usan el Telegram simulado de
+`tests/support/telegram.rs`. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador
 externo.
 
 ## Reglas de código

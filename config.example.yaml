@@ -273,15 +273,28 @@ telegram:
   forward_alertmanager: false
   # Bot API base URL (a self-hosted Bot API server); TELEGRAM_API_BASE_URL overrides it.
   api_base_url: "https://api.telegram.org"
+  # Of the times in the messages (IANA, e.g. "Europe/Madrid").
+  timezone: "UTC"
+  # Remind every so many minutes (5-10080) of the incidents that nobody acknowledges. 0: never.
+  reminder_minutes: 0
+  # How everything is, once a day at this time of `timezone`.
+  # daily_summary: "09:00"
+  # What else to tell, that opens no incident:
+  # started, topology_changed, snmp_trap, packet_capture.
+  events: []
 
-# Telegram bot commands (token/chat/allowed users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALLOWED_USER_IDS)
+# The bot answers with buttons how everything is, only in the chat of the notifications and only to
+# some users (token, chat and users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+# TELEGRAM_ALLOWED_USER_IDS). Guide: docs/TELEGRAM.md
 telegram_bot:
   commands_enabled: false
+  # Those users can also acknowledge, resolve and close incidents, and silence alerts.
+  actions_enabled: false
   polling_timeout_seconds: 30
   per_user_rate_limit: 20
   per_chat_rate_limit: 20
   max_rows: 50
-  command_timeout_seconds: 5
+  command_timeout_seconds: 10
   max_concurrent_commands: 3
 
 # API authentication (enabled by default; with no tokens every /api/v1/* call returns 401)

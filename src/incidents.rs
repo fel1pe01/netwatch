@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::events::{CheckEvidence, Event, EventType, Severity};
-use crate::notifications::{IncidentNotification, NotificationManager};
+use crate::notifications::{News, NotificationManager};
 use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
 use crate::topology::Dependencies;
@@ -260,6 +260,13 @@ impl Incident {
             self.state,
             IncidentState::Open | IncidentState::Acknowledged
         )
+    }
+
+    /// That of the check or the anomaly that opened it, if it was one.
+    pub fn protocol(&self) -> Option<&str> {
+        let evidence = self.evidence.first()?;
+        let of = |kind: &str| evidence.get(kind)?.get("protocol")?.as_str();
+        of("check_result").or_else(|| of("anomaly"))
     }
 
     pub fn is_in_cooldown(&self) -> bool {
@@ -636,6 +643,22 @@ impl IncidentStore {
         rows.into_iter().map(|r| r.to_incident()).collect()
     }
 
+    /// Those that are not over: the most serious first and, of those, the ones that nobody has
+    /// acknowledged and the last ones.
+    pub async fn list_active(&self) -> Result<Vec<Incident>, IncidentError> {
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents WHERE state IN ('open', 'acknowledged') \
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let active: Result<Vec<_>, _> = rows.into_iter().map(|r| r.to_incident()).collect();
+        let mut active = active?;
+        let acknowledged = |i: &Incident| i.state == IncidentState::Acknowledged;
+        active.sort_by_key(|i| (std::cmp::Reverse(i.severity), acknowledged(i)));
+        Ok(active)
+    }
+
     /// Paginated listing with optional filters; returns (page, total matching).
     pub async fn list_filtered(
         &self,
@@ -936,30 +959,25 @@ pub fn firing_dedup_key(event: &Event) -> String {
     }
 }
 
-/// Notification payload of an incident (engine transitions and API actions).
-pub fn notification_for(incident: &Incident) -> IncidentNotification {
-    let protocol = incident.evidence.first().and_then(|evidence| {
-        let of = |kind: &str| evidence.get(kind)?.get("protocol")?.as_str();
-        of("check_result").or_else(|| of("anomaly"))
-    });
-    let last = |to: IncidentState| incident.transitions.iter().rfind(|t| t.to == to);
-
-    IncidentNotification {
-        id: incident.id.clone(),
-        title: incident.title.clone(),
-        severity: incident.severity.to_string().to_string(),
-        entity_id: incident.entity_id.clone(),
-        entity_type: incident.entity_type.clone(),
-        protocol: protocol.map(str::to_string),
-        description: incident.description.clone(),
-        timestamp: incident.updated_at,
-        acknowledged_by: incident.acknowledged_by.clone(),
-        acknowledged_reason: last(IncidentState::Acknowledged).and_then(|t| t.reason.clone()),
-        resolved_by: incident.resolved_by.clone(),
-        resolved_reason: last(IncidentState::Resolved).and_then(|t| t.reason.clone()),
-        closed_by: last(IncidentState::Closed).and_then(|t| t.actor.clone()),
-        closed_reason: last(IncidentState::Closed).and_then(|t| t.reason.clone()),
+/// Changes the state of an incident because somebody says so (with the API or with the bot), and
+/// tells it like what the engine does by itself. `None` if there is no such incident.
+pub async fn transition(
+    store: &IncidentStore,
+    notifications: Option<&NotificationManager>,
+    id: &str,
+    to: IncidentState,
+    actor: String,
+    reason: Option<String>,
+) -> Result<Option<Incident>, IncidentError> {
+    let news = News::of(&to);
+    let changed = store.modify(id, |incident| incident.transition(to, Some(actor), reason));
+    let Some((incident, ())) = changed.await? else {
+        return Ok(None);
+    };
+    if let (Some(news), Some(notifications)) = (news, notifications) {
+        notifications.tell(news, &incident);
     }
+    Ok(Some(incident))
 }
 
 /// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
@@ -1341,8 +1359,7 @@ impl IncidentEngine {
             if let Some((incident, Some(tell))) = absorbed.await? {
                 // First of all: nothing would tell it later
                 if let (true, Some(nm)) = (tell, &self.notification_manager) {
-                    nm.notify_incident_worse(&notification_for(&incident))
-                        .await?;
+                    nm.tell(News::Worse, &incident);
                 }
                 return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
             }
@@ -1368,15 +1385,8 @@ impl IncidentEngine {
 
         self.store.create(&incident).await?;
 
-        // Send Telegram notification for incident opened
-        if let Some(ref nm) = self.notification_manager {
-            let notification = self.incident_to_notification(&incident);
-            if let Err(e) = nm.notify_incident_opened(&notification).await {
-                tracing::error!(
-                    "Failed to send Telegram notification for incident opened: {}",
-                    e
-                );
-            }
+        if let Some(nm) = &self.notification_manager {
+            nm.tell(News::Opened, &incident);
         }
 
         self.silences.discard_deferred(&event.dedup_key).await?;
@@ -1416,24 +1426,12 @@ impl IncidentEngine {
             }
             Ok(was_active)
         });
-        // Send Telegram notification for incident resolved
         if let (Some((incident, true)), Some(nm)) =
             (resolved.await?, self.notification_manager.as_ref())
         {
-            let notification = self.incident_to_notification(&incident);
-            if let Err(e) = nm.notify_incident_resolved(&notification).await {
-                tracing::error!(
-                    "Failed to send Telegram notification for incident resolved: {}",
-                    e
-                );
-            }
+            nm.tell(News::Resolved, &incident);
         }
         Ok(())
-    }
-
-    /// Convert an Incident to an IncidentNotification for Telegram
-    fn incident_to_notification(&self, incident: &Incident) -> IncidentNotification {
-        notification_for(incident)
     }
 
     /// What depends on `cause` and alerted just before its outage was confirmed: those

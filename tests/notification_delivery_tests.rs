@@ -13,6 +13,7 @@ use netwatch::notifications::{NotificationManager, TelegramNotifier};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
+use netwatch::telegram_api::Message;
 use netwatch::telegram_config::TelegramConfig;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -38,17 +39,14 @@ enum Reply {
 #[derive(Clone, Default)]
 struct Mock {
     script: Arc<Mutex<VecDeque<Reply>>>,
-    received: Arc<Mutex<Vec<(Instant, String)>>>,
+    received: Arc<Mutex<Vec<(Instant, Value)>>>,
 }
 
 impl Mock {
     fn texts(&self) -> Vec<String> {
-        self.received
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, t)| t.clone())
-            .collect()
+        let received = self.received.lock().unwrap();
+        let texts = received.iter().map(|(_, body)| &body["text"]);
+        texts.map(|t| t.as_str().unwrap().to_string()).collect()
     }
 
     async fn wait_for(&self, count: usize, within: Duration) -> Vec<String> {
@@ -69,14 +67,18 @@ async fn send_message(
 ) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    let text = body["text"].as_str().unwrap_or_default().to_string();
-    mock.received.lock().unwrap().push((Instant::now(), text));
+    let id = {
+        let mut received = mock.received.lock().unwrap();
+        received.push((Instant::now(), body));
+        100 + received.len()
+    };
+    let sent = json!({"ok": true, "result": {"message_id": id}});
     let reply = mock.script.lock().unwrap().pop_front().unwrap_or(Reply::Ok);
     match reply {
-        Reply::Ok => Json(json!({"ok": true, "result": {}})).into_response(),
+        Reply::Ok => Json(sent).into_response(),
         Reply::Slow(delay) => {
             tokio::time::sleep(delay).await;
-            Json(json!({"ok": true, "result": {}})).into_response()
+            Json(sent).into_response()
         }
         Reply::TooManyRequests { retry_after } => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -134,10 +136,14 @@ fn notifier(base: &str, max_retries: u32) -> TelegramNotifier {
     )
 }
 
+fn hello() -> Message {
+    Message::html("hello")
+}
+
 #[tokio::test]
 async fn a_429_is_retried_after_the_requested_delay() {
     let (base, mock) = spawn_mock(vec![Reply::TooManyRequests { retry_after: 1 }]).await;
-    notifier(&base, 3).send_message("hello").await.unwrap();
+    notifier(&base, 3).send(&hello()).await.unwrap();
     let received = mock.received.lock().unwrap().clone();
     assert_eq!(received.len(), 2, "one retry after the 429");
     let waited = received[1].0 - received[0].0;
@@ -150,17 +156,37 @@ async fn a_429_is_retried_after_the_requested_delay() {
 #[tokio::test]
 async fn server_errors_are_retried_and_bad_requests_are_not() {
     let (base, mock) = spawn_mock(vec![Reply::BadGatewayHtml, Reply::BadGatewayHtml]).await;
-    notifier(&base, 3).send_message("hello").await.unwrap();
+    notifier(&base, 3).send(&hello()).await.unwrap();
     assert_eq!(mock.texts().len(), 3, "502 (HTML body) retried until OK");
 
     let (base, mock) = spawn_mock(vec![Reply::BadRequest]).await;
-    let err = notifier(&base, 3).send_message("hello").await.unwrap_err();
+    let err = notifier(&base, 3).send(&hello()).await.unwrap_err();
     assert!(err.to_string().contains("can't parse entities"), "{err}");
     assert_eq!(mock.texts().len(), 1, "a 400 is not retried");
 
     let (base, mock) = spawn_mock(vec![Reply::BadGatewayHtml; 5]).await;
-    assert!(notifier(&base, 2).send_message("hello").await.is_err());
+    assert!(notifier(&base, 2).send(&hello()).await.is_err());
     assert_eq!(mock.texts().len(), 3, "gives up after max_retries");
+}
+
+/// When the network is down is when there is the most to tell.
+#[tokio::test]
+async fn a_telegram_that_cannot_be_reached_is_waited_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sending = tokio::spawn(async move { notifier(&base, 0).send(&hello()).await });
+    // More times than what `max_retries` allows, which is for when it answers
+    for _ in 0..2 {
+        let (connection, _) = listener.accept().await.unwrap();
+        drop(connection);
+    }
+    let mock = Mock::default();
+    let app = Router::new()
+        .route("/:bot/sendMessage", post(send_message))
+        .with_state(mock.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    sending.await.unwrap().unwrap();
+    assert_eq!(mock.texts().len(), 1);
 }
 
 fn failure() -> CheckEvidence {
@@ -208,9 +234,13 @@ async fn a_slow_telegram_does_not_block_the_incident_engine() {
     // Both are delivered later, in order, with the entity id escaped.
     let texts = mock.wait_for(2, Duration::from_secs(10)).await;
     assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(texts[0].contains("<b>Protocol:</b> http\n"), "{}", texts[0]);
-    assert!(texts[0].contains("INCIDENT OPENED"));
-    assert!(texts[0].contains("&lt;web&gt;"), "{}", texts[0]);
+    assert!(texts[0].contains("(servicio · http)\n"), "{}", texts[0]);
+    assert!(texts[0].contains("<b>Incidencia nueva</b>"));
+    assert!(
+        texts[0].contains("<code>&lt;web&gt;</code>"),
+        "{}",
+        texts[0]
+    );
     assert!(!texts[0].contains("<web>"));
     assert!(texts[1].contains("db"));
 }
@@ -261,14 +291,22 @@ async fn an_incident_that_gets_worse_is_told_again() {
 
     let texts = mock.wait_for(2, Duration::from_secs(10)).await;
     assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(texts[0].contains("INCIDENT OPENED") && texts[0].contains("warning"));
     assert!(
-        !texts[0].contains("Protocol"),
-        "nobody knows it: {}",
+        texts[0].contains("🟠 <b>Incidencia nueva</b> · aviso"),
+        "{}",
         texts[0]
     );
-    assert!(texts[1].contains("INCIDENT GOT WORSE"), "{}", texts[1]);
-    assert!(texts[1].contains("critical") && texts[1].contains("20 times"));
+    assert!(
+        texts[0].contains("(servicio)\n"),
+        "nobody knows the protocol: {}",
+        texts[0]
+    );
+    assert!(
+        texts[1].contains("<b>Incidencia peor</b> · ahora 🔴 crítica"),
+        "{}",
+        texts[1]
+    );
+    assert!(texts[1].contains("20 times"), "{}", texts[1]);
 
     // During a silence it waits for its end
     let event = burn("db", Severity::Warning, "6 times too fast");
@@ -299,7 +337,13 @@ async fn an_incident_that_gets_worse_is_told_again() {
     assert_eq!(store.list_open().await.unwrap().len(), 2);
     let texts = mock.wait_for(4, Duration::from_secs(10)).await;
     assert_eq!(texts.len(), 4, "{texts:?}");
-    assert!(texts[3].contains("INCIDENT GOT WORSE"), "{}", texts[3]);
+    assert!(texts[3].contains("<b>Incidencia peor</b>"), "{}", texts[3]);
+    // What happens later to an incident answers to its first message
+    let received = mock.received.lock().unwrap();
+    let answers = received.iter().map(|(_, body)| &body["reply_parameters"]);
+    let answers: Vec<&Value> = answers.collect();
+    let to = |id: u64| json!({"message_id": id, "allow_sending_without_reply": true});
+    assert_eq!(answers, [&Value::Null, &to(101), &Value::Null, &to(103)]);
 }
 
 #[tokio::test]
@@ -376,15 +420,18 @@ async fn api_transitions_are_notified() {
 
     let texts = mock.wait_for(3, Duration::from_secs(10)).await;
     assert_eq!(texts.len(), 3, "{texts:?}");
-    assert!(texts[0].contains("INCIDENT ACKNOWLEDGED"));
-    assert!(texts[0].contains("looking &lt;now&gt;"), "{}", texts[0]);
-    assert!(texts[0].contains("ops"));
-    assert!(texts[1].contains("INCIDENT RESOLVED"));
-    assert!(texts[1].contains("restarted"));
-    assert!(texts[2].contains("INCIDENT CLOSED"));
-    assert!(texts.iter().all(|t| t.contains(&incident.id)));
+    assert!(texts[0].contains("<b>Incidencia reconocida</b>"));
+    assert!(
+        texts[0].contains("Por: ops\nMotivo: looking &lt;now&gt;"),
+        "{}",
+        texts[0]
+    );
+    assert!(texts[1].contains("<b>Incidencia resuelta</b> · duró "));
+    assert!(texts[1].contains("Motivo: restarted"));
+    assert!(texts[2].contains("<b>Incidencia cerrada</b>"));
+    assert!(texts.iter().all(|t| t.contains("Check failed: web")));
     // The time of each one, not that of the start of the incident
-    assert!(texts.iter().all(|t| !t.contains("03:04:05")), "{texts:?}");
+    assert!(texts.iter().all(|t| !t.contains("02/01/2026")), "{texts:?}");
 }
 
 /// `telegram.api_base_url` (a self-hosted Bot API server, or the mock of the Compose
@@ -407,11 +454,8 @@ async fn the_configured_api_base_url_is_used() {
         },
         config,
     );
-    notifier
-        .send_message("via the configured base")
-        .await
-        .unwrap();
-    assert_eq!(mock.texts(), vec!["via the configured base".to_string()]);
+    notifier.send(&hello()).await.unwrap();
+    assert_eq!(mock.texts(), vec!["hello".to_string()]);
 }
 
 #[test]

@@ -116,6 +116,24 @@ tests:
 
   - interval: 30s
     input_series:
+      # It cannot be reached: four attempts in the first minutes, and then one a minute
+      - series: 'netwatch_notification_retries_total{channel="telegram", job="netwatch", instance="i"}'
+        values: '0 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13 14 14 15 15 16 16 17 17 18'
+    alert_rule_test:
+      # So far it could be a hiccup
+      - eval_time: 3m
+        alertname: NetwatchNotificationsWaiting
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: NetwatchNotificationsWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, channel: telegram, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "telegram cannot be reached"
+              description: "telegram notifications wait to be delivered, for a day at most (see the netwatch log)"
+
+  - interval: 30s
+    input_series:
       - series: 'netwatch_slo_objectives{status="fast_burn", job="netwatch", instance="i"}'
         values: '0 0 2 2 2 2 2 2 2 2'
     alert_rule_test:

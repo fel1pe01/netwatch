@@ -28,7 +28,7 @@ confía. Buscas fallos que alguien pueda explotar en este código, no una lista 
 | Respuestas SNMP, DNS, HTTP, TCP y TLS | `snmp.rs`, `src/monitoring/` | El equipo vigilado |
 | Datos de otros sitios | `multisite.rs` | Un token con rol `agent` |
 | Webhook de Alertmanager y API REST | `alertmanager.rs`, `api.rs` | Un token válido, también `viewer` |
-| Órdenes del bot | `telegram_bot.rs` | Un usuario de Telegram |
+| Órdenes y botones del bot | `src/telegram_bot/` | Cualquiera del chat; solo se atiende a los usuarios de la lista |
 
 ## Qué buscar
 
@@ -42,6 +42,8 @@ confía. Buscas fallos que alguien pueda explotar en este código, no una lista 
   sin autenticación.
 - Un `viewer` lee los eventos y los incidentes, y los agentes los reenvían al central. No pueden llevar
   conversaciones, el filtro o el motivo de una captura, ni secretos.
+- El bot de Telegram enseña lo mismo que puede leer un `viewer`: ni MAC, ni conversaciones, ni el filtro
+  de una captura. Solo cambia algo con `telegram_bot.actions_enabled`, y lo firma con el usuario.
 
 **Tráfico saliente (SSRF)**
 
@@ -69,7 +71,7 @@ confía. Buscas fallos que alguien pueda explotar en este código, no una lista 
 
 - Solo por entorno o `.env`. Que no salgan en logs, errores, eventos, informes ni en un `Debug` derivado.
 - El token de Telegram va en la URL y `reqwest::Error` la imprime: esos errores pasan por
-  `sanitize_reqwest_error`.
+  `without_token`.
 
 ## Antes de informar
 

@@ -74,7 +74,7 @@ class Definitions(unittest.TestCase):
 
     def test_cited_functions_exist(self):
         source = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "src").rglob("*.rs"))
-        for name in ("resolve_and_validate", "agent_may_call", "create_private", "sanitize_reqwest_error",
+        for name in ("resolve_and_validate", "agent_may_call", "create_private", "without_token",
                      "authorize", "touch", "connect_with_options"):
             with self.subTest(name=name):
                 self.assertRegex(source, rf"\bfn {name}\b")

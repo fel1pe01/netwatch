@@ -3,8 +3,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, AssertSqlSafe, FromRow, Row,
-    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
+    AssertSqlSafe, FromRow, Row, SqlitePool,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -645,6 +645,77 @@ pub async fn load_last_check_state(
     } else {
         Ok(None)
     }
+}
+
+/// The last result of an entity.
+#[derive(Debug, Clone)]
+pub struct LatestCheck {
+    pub entity_id: String,
+    pub entity_type: String,
+    pub protocol: String,
+    pub target: String,
+    pub success: bool,
+    pub latency_ms: Option<i64>,
+    pub error: Option<String>,
+    pub consecutive_failures: i64,
+    pub observed_at: DateTime<Utc>,
+}
+
+impl LatestCheck {
+    fn read(row: &SqliteRow) -> Result<Self> {
+        let observed_at: String = row.try_get("observed_at")?;
+        Ok(Self {
+            entity_id: row.try_get("entity_id")?,
+            entity_type: row.try_get("entity_type")?,
+            protocol: row.try_get("protocol")?,
+            target: row.try_get("target")?,
+            success: row.try_get("success")?,
+            latency_ms: row.try_get("latency_ms")?,
+            error: row.try_get("error")?,
+            consecutive_failures: row.try_get("consecutive_failures")?,
+            observed_at: observed_at.parse()?,
+        })
+    }
+}
+
+/// The last result of every id that has any. It jumps from one id to the next one in the index: a
+/// `GROUP BY` would read every result there is. An id can be a check and an SNMP device at once:
+/// [`latest_check`] tells them apart.
+pub async fn latest_checks(pool: &SqlitePool) -> Result<Vec<LatestCheck>> {
+    let rows = sqlx::query(
+        "WITH RECURSIVE entities(id) AS ( \
+             SELECT MIN(entity_id) FROM check_results \
+             UNION ALL \
+             SELECT (SELECT MIN(entity_id) FROM check_results WHERE entity_id > entities.id) \
+             FROM entities WHERE id IS NOT NULL) \
+         SELECT c.entity_id, c.entity_type, c.protocol, c.target, c.success, c.latency_ms, \
+                c.error, c.consecutive_failures, c.observed_at \
+         FROM entities JOIN check_results c ON c.rowid = \
+             (SELECT rowid FROM check_results WHERE entity_id = entities.id \
+              ORDER BY observed_at DESC LIMIT 1)",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(LatestCheck::read).collect()
+}
+
+/// The last result of an entity of this type.
+pub async fn latest_check(
+    pool: &SqlitePool,
+    entity_id: &str,
+    entity_type: &str,
+) -> Result<Option<LatestCheck>> {
+    let row = sqlx::query(
+        "SELECT entity_id, entity_type, protocol, target, success, latency_ms, error, \
+                consecutive_failures, observed_at \
+         FROM check_results WHERE entity_id = ? AND entity_type = ? \
+         ORDER BY observed_at DESC LIMIT 1",
+    )
+    .bind(entity_id)
+    .bind(entity_type)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(LatestCheck::read).transpose()
 }
 
 /// Whether the outage of an entity is already known to the incident engine: its incident is

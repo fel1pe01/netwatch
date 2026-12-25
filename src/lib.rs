@@ -67,6 +67,7 @@ pub mod netflow;
 pub mod notifications;
 #[path = "observability.rs"]
 pub mod observability;
+pub mod overview;
 #[path = "rate_limit.rs"]
 pub mod rate_limit;
 #[path = "reload.rs"]
@@ -97,10 +98,11 @@ pub mod state_metrics;
 pub mod state_tracker;
 #[path = "storage.rs"]
 pub mod storage;
-#[path = "telegram_bot.rs"]
+pub mod telegram_api;
 pub mod telegram_bot;
 #[path = "telegram_config.rs"]
 pub mod telegram_config;
+pub mod telegram_text;
 #[path = "timeline.rs"]
 pub mod timeline;
 #[path = "tls.rs"]

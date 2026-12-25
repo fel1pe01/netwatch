@@ -119,6 +119,13 @@ validation, escaping, error mapping without leaking the token, preview,
 forwarding). No real Telegram token or network access is needed;
 `src/alertmanager.rs` holds the formatter's unit tests.
 
+`tests/telegram_bot_tests.rs` (what the bot answers, what it does and to whom) and
+`tests/telegram_digest_tests.rs` (what it tells by itself) share a fake Telegram,
+`tests/support/telegram.rs`. It behaves like the real one: it holds `getUpdates` until
+something happens, forgets what has been confirmed, and each message is refused if its HTML,
+its length or its buttons are not what Telegram accepts. `every_button_leads_somewhere`
+presses every button that can be reached.
+
 ### Unit & Integration Tests
 
 ```bash

@@ -19,7 +19,7 @@ use netwatch::logging::init_logging;
 use netwatch::metrics::AppMetrics;
 use netwatch::monitoring::{run_icmp_check, run_tcp_check, TcpCheck};
 use netwatch::monitoring_jobs::register_monitoring_jobs;
-use netwatch::notifications::NotificationManager;
+use netwatch::notifications::{Buttons, NotificationManager, TelegramNotifier};
 use netwatch::rate_limit::RateLimiter;
 use netwatch::reload::{Hangups, Reloader, Running};
 use netwatch::scheduler::{all_of, Scheduler};
@@ -27,8 +27,8 @@ use netwatch::ssrf::SsrfState;
 use netwatch::storage::{
     prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
 };
-use netwatch::telegram_bot::TelegramBot;
-use netwatch::telegram_config;
+use netwatch::telegram_bot::digest::Digest;
+use netwatch::telegram_config::{get_telegram_config, init_telegram_config};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
 use serde_json::to_string;
@@ -39,7 +39,6 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 /// Netwatch CLI
 #[derive(Parser)]
@@ -435,7 +434,7 @@ async fn main() -> Result<()> {
         init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
     config.validate()?;
     let hangups = Hangups::listen().context("failed to listen for SIGHUP")?;
-    if config.telegram.api_base() != netwatch::telegram_bot::TELEGRAM_API_BASE {
+    if config.telegram.api_base() != netwatch::telegram_api::TELEGRAM_API_BASE {
         tracing::info!(
             "Telegram Bot API base URL: {} (telegram.api_base_url)",
             config.telegram.api_base()
@@ -488,13 +487,16 @@ async fn main() -> Result<()> {
     // Initialize Telegram notifier
     let mut notification_manager = NotificationManager::new();
     // Initialize centralized Telegram config from environment variables
-    let _ = telegram_config::init_telegram_config();
-    // Initialize notifier if configured and enabled in config
+    let _ = init_telegram_config();
     if config.telegram.enabled {
-        notification_manager.init_telegram(
-            telegram_config::get_telegram_config().clone(),
-            config.telegram.clone(),
-        );
+        let central = get_telegram_config().clone();
+        let mut notifier = TelegramNotifier::new(central, config.telegram.clone());
+        if config.telegram_bot.answers() {
+            // Without a bot nobody would answer them
+            let actions = config.telegram_bot.actions_enabled;
+            notifier = notifier.with_buttons(Buttons { actions });
+        }
+        notification_manager.set_telegram(notifier);
     }
     let notification_manager = Arc::new(notification_manager);
 
@@ -504,26 +506,16 @@ async fn main() -> Result<()> {
     // Initialize app_metrics early for Telegram bot
     let app_metrics = Arc::new(AppMetrics::new());
 
-    // Initialize Telegram bot for commands
+    // Initialize Telegram bot for commands and buttons
     let bot_shutdown = CancellationToken::new();
-    let telegram_bot = if config.telegram_bot.commands_enabled
-        && !config.telegram_bot.bot_token.is_empty()
-        && !config.telegram_bot.chat_id.is_empty()
-    {
-        Some(TelegramBot::with_base_url(
-            config.telegram.api_base(),
-            storage.clone(),
-            incident_store.clone(),
-            app_metrics.clone(),
-            config.telegram_bot.clone(),
-            bot_shutdown.clone(),
-        )?)
-    } else {
-        if config.telegram_bot.commands_enabled {
-            warn!("telegram_bot: commands_enabled=true but TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; bot will not start");
-        }
-        None
-    };
+    let telegram_config = Arc::new(config.clone());
+    let telegram_bot = netwatch::telegram_bot::from_config(
+        &telegram_config,
+        &storage,
+        &app_metrics,
+        &notification_manager,
+        &bot_shutdown,
+    )?;
 
     let failures_threshold = netwatch::state_tracker::StateTrackerConfig::from(&config.scheduler)
         .consecutive_failures_threshold;
@@ -866,6 +858,26 @@ async fn main() -> Result<()> {
         });
     }
 
+    // What the chat is told with no incident behind it
+    let digest = Digest::start(
+        &telegram_config,
+        &storage,
+        &app_metrics,
+        &notification_manager,
+        Utc::now(),
+    );
+    if let Some(digest) = digest.await? {
+        let digest = Arc::new(tokio::sync::Mutex::new(digest));
+        scheduler.add_job(netwatch::scheduler::Job {
+            name: "telegram_digest".to_string(),
+            interval: netwatch::telegram_bot::digest::EVERY,
+            task: Arc::new(move || {
+                let digest = digest.clone();
+                Box::pin(async move { digest.lock().await.run(Utc::now()).await })
+            }),
+        });
+    }
+
     // Register alert evaluation job
     if config.alert.enabled.unwrap_or(true) {
         let alert_engine = alert_engine.clone();
@@ -900,16 +912,7 @@ async fn main() -> Result<()> {
     });
 
     // Start Telegram bot in background
-    let telegram_bot_handle = if let Some(mut bot) = telegram_bot {
-        let handle = tokio::spawn(async move {
-            if let Err(e) = bot.run().await {
-                tracing::error!("Telegram bot error: {}", e);
-            }
-        });
-        Some(handle)
-    } else {
-        None
-    };
+    let telegram_bot_handle = telegram_bot.map(|bot| tokio::spawn(bot.run()));
 
     // Initialize auth state
     let auth_state = Arc::new(AuthState::new(config.auth.clone()));

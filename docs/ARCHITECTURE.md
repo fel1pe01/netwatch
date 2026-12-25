@@ -19,7 +19,8 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
-| Alerts and notifications | `alerts.rs` (8 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` (webhook) |
+| Alerts and notifications | `alerts.rs` (8 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `alertmanager.rs` (webhook) |
+| Telegram | `telegram_config.rs` (credentials, only from the environment), `telegram_api.rs` (client of the Bot API), `telegram_text.rs` (valid HTML that fits, local times), `overview.rs` (how everything is, at a glance), `telegram_bot/` (`mod.rs` listens and says who may; `buttons.rs`, what each button asks for; `screens.rs` and `reports.rs`, what it shows; `actions.rs`, what it does; `digest.rs`, what it tells by itself) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
@@ -71,6 +72,7 @@ next run that works: the incident engine opens and resolves an incident of the j
 | `anomaly_detection` | `anomaly.enabled` | `anomaly.interval` |
 | `slo_burn_rate` | `slo.enabled` with objectives | `slo.interval` |
 | `capacity_planning` | `capacity.enabled` and `capacity.warn_within_days` > 0, or something announced | `capacity.interval` |
+| `telegram_digest` (reminder of what nobody attends, daily summary, events) | Telegram is configured and one of the three is on | 60 s |
 | `state_metrics` | always | 30 s |
 | `retention_prune` | always | `scheduler.retention_prune_interval` (3600 s) |
 | `capture_expiry` (deletes old capture files) | `capture.enabled`, or its directory exists | 60 s |

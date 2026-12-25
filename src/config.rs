@@ -8,6 +8,7 @@ use yaml_serde;
 use crate::auth::AuthConfig;
 use crate::rate_limit::RateLimitConfig;
 use crate::ssrf::SsrfConfig;
+use crate::telegram_text::Clock;
 use crate::tls::TlsConfig;
 
 /// The variables that came from the `.env` file when it was loaded. They are in the environment
@@ -219,16 +220,71 @@ pub struct TelegramNotifierConfig {
     /// `TELEGRAM_API_BASE_URL`), so it does not go through `SsrfPolicy`.
     #[serde(default = "default_telegram_api_base")]
     pub api_base_url: String,
+    /// IANA time zone of the times in the messages, e.g. `Europe/Madrid`.
+    #[serde(default = "default_telegram_timezone")]
+    pub timezone: String,
+    /// Remind every so many minutes of the incidents that nobody has acknowledged. 0: never.
+    #[serde(default)]
+    pub reminder_minutes: u32,
+    /// `HH:MM`, in `timezone`: how everything is, once a day.
+    #[serde(default)]
+    pub daily_summary: Option<String>,
+    /// What else to tell, that opens no incident: see [`TOLD_EVENTS`].
+    #[serde(default)]
+    pub events: Vec<String>,
 }
 
+/// What `telegram.events` can have.
+pub const TOLD_EVENTS: [&str; 4] = ["started", "topology_changed", "snmp_trap", "packet_capture"];
+
 fn default_telegram_api_base() -> String {
-    crate::telegram_bot::TELEGRAM_API_BASE.to_string()
+    crate::telegram_api::TELEGRAM_API_BASE.to_string()
+}
+
+fn default_telegram_timezone() -> String {
+    "UTC".to_string()
 }
 
 impl TelegramNotifierConfig {
     /// `api_base_url` must be an http(s) URL with a host and without credentials,
     /// query or fragment (the bot token is appended to its path).
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.parse_mode.eq_ignore_ascii_case("HTML") {
+            return Err(format!(
+                "telegram.parse_mode {:?}: the messages are written in HTML, and Telegram would \
+                 reject them or show their tags. Leave it out, or say HTML",
+                self.parse_mode
+            ));
+        }
+        if !(1..=120).contains(&self.timeout_seconds) {
+            return Err("telegram.timeout_seconds must be between 1 and 120".to_string());
+        }
+        if Clock::new(&self.timezone).is_none() {
+            return Err(format!(
+                "telegram.timezone {:?}: it must be an IANA name such as Europe/Madrid",
+                self.timezone
+            ));
+        }
+        if self.reminder_minutes != 0 && !(5..=10_080).contains(&self.reminder_minutes) {
+            return Err(
+                "telegram.reminder_minutes must be 0 (never) or between 5 and 10080".to_string(),
+            );
+        }
+        if let Some(time) = &self.daily_summary {
+            if crate::telegram_text::time_of_day(time).is_none() {
+                return Err(format!("telegram.daily_summary {time:?}: it must be HH:MM"));
+            }
+        }
+        if let Some(event) = self
+            .events
+            .iter()
+            .find(|e| !TOLD_EVENTS.contains(&e.as_str()))
+        {
+            return Err(format!(
+                "telegram.events {event:?}: it must be one of {}",
+                TOLD_EVENTS.join(", ")
+            ));
+        }
         let raw = self.api_base_url.trim();
         let err = |why: &str| format!("telegram.api_base_url {raw:?}: {why}");
         if raw.len() > 512 {
@@ -248,6 +304,11 @@ impl TelegramNotifierConfig {
             return Err(err("must not have a query or fragment"));
         }
         Ok(())
+    }
+
+    /// The time of who reads the messages. A wrong zone does not get past [`Self::validate`].
+    pub fn clock(&self) -> Clock {
+        Clock::new(&self.timezone).unwrap_or_default()
     }
 
     /// The base URL without the trailing slash.
@@ -282,6 +343,10 @@ impl Default for TelegramNotifierConfig {
             retry_backoff_seconds: 5,
             forward_alertmanager: false,
             api_base_url: default_telegram_api_base(),
+            timezone: default_telegram_timezone(),
+            reminder_minutes: 0,
+            daily_summary: None,
+            events: Vec::new(),
         }
     }
 }
@@ -304,6 +369,10 @@ pub struct TelegramBotConfig {
     pub command_timeout_seconds: u64,
     #[serde(default = "default_max_concurrent_commands")]
     pub max_concurrent_commands: u32,
+    /// Those who may use the bot can also acknowledge, resolve and close incidents, silence
+    /// alerts and mark anomalies as false. Without it, they can only ask.
+    #[serde(default)]
+    pub actions_enabled: bool,
     // Credentials from env
     #[serde(skip)]
     pub bot_token: String,
@@ -330,7 +399,7 @@ fn default_max_rows() -> u32 {
 }
 
 fn default_command_timeout() -> u64 {
-    5
+    10
 }
 
 fn default_max_concurrent_commands() -> u32 {
@@ -345,12 +414,78 @@ impl Default for TelegramBotConfig {
             per_user_rate_limit: 20,
             per_chat_rate_limit: 20,
             max_rows: 50,
-            command_timeout_seconds: 5,
+            command_timeout_seconds: default_command_timeout(),
             max_concurrent_commands: 3,
+            actions_enabled: false,
             bot_token: String::new(),
             chat_id: String::new(),
             allowed_user_ids: None,
         }
+    }
+}
+
+impl TelegramBotConfig {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let within = |name: &str, value: u64, range: std::ops::RangeInclusive<u64>| {
+            if range.contains(&value) {
+                return Ok(());
+            }
+            let (min, max) = range.into_inner();
+            Err(format!(
+                "telegram_bot.{name} must be between {min} and {max}"
+            ))
+        };
+        within(
+            "polling_timeout_seconds",
+            self.polling_timeout_seconds,
+            1..=50,
+        )?;
+        within(
+            "per_user_rate_limit",
+            self.per_user_rate_limit.into(),
+            1..=600,
+        )?;
+        within(
+            "per_chat_rate_limit",
+            self.per_chat_rate_limit.into(),
+            1..=600,
+        )?;
+        within("max_rows", self.max_rows.into(), 1..=500)?;
+        within(
+            "command_timeout_seconds",
+            self.command_timeout_seconds,
+            1..=120,
+        )?;
+        within(
+            "max_concurrent_commands",
+            self.max_concurrent_commands.into(),
+            1..=50,
+        )?;
+        // `@channel` is enough to send, but what comes from a chat has its number
+        let numbered = self.chat_id.is_empty() || self.chat_id.trim().parse::<i64>().is_ok();
+        if self.commands_enabled && !numbered {
+            return Err(
+                "telegram_bot.commands_enabled needs a number in TELEGRAM_CHAT_ID".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Who may use the bot (`TELEGRAM_ALLOWED_USER_IDS`), and how many entries are not a number.
+    pub fn allowed_users(&self) -> (Vec<i64>, usize) {
+        let list = self.allowed_user_ids.as_deref().unwrap_or_default();
+        let entries = list.split(',').map(str::trim).filter(|id| !id.is_empty());
+        let read: Vec<Option<i64>> = entries.map(|id| id.parse().ok()).collect();
+        let wrong = read.iter().filter(|id| id.is_none()).count();
+        (read.into_iter().flatten().collect(), wrong)
+    }
+
+    /// Whether there is a bot that answers somebody.
+    pub fn answers(&self) -> bool {
+        self.commands_enabled
+            && !self.bot_token.is_empty()
+            && !self.chat_id.is_empty()
+            && !self.allowed_users().0.is_empty()
     }
 }
 
@@ -1174,6 +1309,7 @@ impl Config {
         self.snmp.validate()?;
         self.rate_limit.validate()?;
         self.telegram.validate().map_err(Error::msg)?;
+        self.telegram_bot.validate().map_err(Error::msg)?;
         self.upstream.validate().map_err(Error::msg)?;
         self.collector.validate().map_err(Error::msg)?;
         self.flows.validate().map_err(Error::msg)?;

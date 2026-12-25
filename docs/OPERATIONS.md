@@ -214,6 +214,7 @@ docker compose --profile observability up -d
 | `NETWATCH_LOG_LEVEL` | `logging.level` | Log level (trace/debug/info/warn/error) |
 | `NETWATCH_LISTEN` | `agent.listen` | HTTP bind address |
 | `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (self-hosted Bot API server), when not empty |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` | none: they are only read from here | The bot, its chat and who may ask it ([TELEGRAM.md](TELEGRAM.md)) |
 
 ### Secrets Management
 
@@ -231,6 +232,7 @@ telegram:
 # Runtime
 export TELEGRAM_BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 export TELEGRAM_CHAT_ID="-1001234567890"
+export TELEGRAM_ALLOWED_USER_IDS="123456789"   # who may ask the bot
 docker compose up -d
 ```
 

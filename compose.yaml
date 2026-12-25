@@ -25,6 +25,8 @@ services:
       - NETWATCH_LISTEN=0.0.0.0:8080
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      # Who may ask the bot (telegram_bot.commands_enabled): user ids separated by commas
+      - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
       # Self-hosted Bot API server instead of api.telegram.org (empty = default)
       - TELEGRAM_API_BASE_URL=${TELEGRAM_API_BASE_URL:-}
       # Grafana/Prometheus in the web UI (docs/WEB.md). Browser URLs: empty =

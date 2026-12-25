@@ -702,22 +702,54 @@ telegram:
   retry_backoff_seconds: 5
   forward_alertmanager: false
   api_base_url: "https://api.telegram.org"
+  timezone: "Europe/Madrid"
+  reminder_minutes: 60
+  daily_summary: "09:00"
+  events: ["started", "topology_changed"]
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable Telegram: incident notifications and sending from the web UI/API (`/api/v1/telegram/*`) |
-| `parse_mode` | string | `"HTML"` | Message format for incident notifications (UI/API sends always use HTML) |
-| `timeout_seconds` | u64 | `10` | Request timeout |
-| `max_retries` | u32 | `3` | Maximum retry attempts (incident notifications only; UI/API sends make one attempt) |
+| `parse_mode` | string | `"HTML"` | Only `HTML`: the messages are written in it, and any other value stops the start (since 2026-12-25; before, `Markdown` was accepted and the messages showed their tags or were rejected) |
+| `timeout_seconds` | u64 | `10` | Request timeout (1-120) |
+| `max_retries` | u32 | `3` | How many times a notification is sent again after a 429 or a 5xx (UI/API sends make one attempt). Without a connection to Telegram this does not count: it keeps trying for a day (since 2026-12-25) |
 | `retry_backoff_seconds` | u64 | `5` | Base backoff for retries |
 | `forward_alertmanager` | bool | `false` | Forward every notification received on `/api/v1/alerts/webhook` to Telegram (502 on failure so Alertmanager retries) |
 | `api_base_url` | string | `"https://api.telegram.org"` | Bot API base URL for the notifier and the command bot: a [self-hosted Bot API server](https://github.com/tdlib/telegram-bot-api) or a mock. `TELEGRAM_API_BASE_URL` overrides it when not empty. Must be `http`/`https` with a host, without credentials, query or fragment (startup fails otherwise). The bot token is appended to it (`<base>/bot<token>/sendMessage`), so use `https` unless the server is on a trusted network. Operator configuration only, so it does not go through `ssrf` (since 2026-12-23) |
+| `timezone` | string | `"UTC"` | IANA zone of the times in the messages |
+| `reminder_minutes` | u32 | `0` | Remind every so many minutes (5-10080) of the incidents that nobody has acknowledged; `0` is never |
+| `daily_summary` | string | none | `HH:MM` in `timezone`: how everything is and how the last 24 hours went, once a day |
+| `events` | list | `[]` | What else to tell, that opens no incident: `started`, `topology_changed` (not when only neighbours come and go), `snmp_trap`, `packet_capture` |
 
 > **Credentials are not YAML fields**: they are read only from the
 > environment variables `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. Without
 > both, Telegram stays disabled even with `enabled: true`. See
 > [TELEGRAM.md](TELEGRAM.md).
+
+### Telegram Bot
+
+Who answers in the chat of the notifications, with commands and buttons ([TELEGRAM.md](TELEGRAM.md)).
+It works with `telegram.enabled: false` too: then it answers, and tells nothing by itself.
+
+```yaml
+telegram_bot:
+  commands_enabled: true
+  actions_enabled: false
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `commands_enabled` | bool | `false` | Answer the users of `TELEGRAM_ALLOWED_USER_IDS` (numbers, separated by commas), only in `TELEGRAM_CHAT_ID`, which then has to be a number. Without any valid user it answers nobody |
+| `actions_enabled` | bool | `false` | Those users can also acknowledge, resolve and close incidents, silence alerts and mark anomalies as false. Without it they can only ask (since 2026-12-25) |
+| `polling_timeout_seconds` | u64 | `30` | How long each request for news waits in Telegram (1-50) |
+| `per_user_rate_limit` | u32 | `20` | Requests a minute of a user (1-600) |
+| `per_chat_rate_limit` | u32 | `20` | Requests a minute of all of them (1-600) |
+| `max_rows` | u32 | `50` | Rows that a list can have when somebody asks for a number (1-500) |
+| `command_timeout_seconds` | u64 | `10` | How long an answer can take (1-120) |
+| `max_concurrent_commands` | u32 | `3` | Users attended at the same time (1-50) |
+
+A value out of its range stops the start.
 
 ### SLO Burn-Rate Alerts
 
@@ -1119,7 +1151,7 @@ The following environment variables override configuration file values:
 | `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
 | `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (when not empty) |
 
-`NETWATCH_UPSTREAM_TOKEN` (the token of a multi-site agent) has no YAML counterpart: it is only read from the environment or `.env`.
+`NETWATCH_UPSTREAM_TOKEN` (the token of a multi-site agent), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_USER_IDS` have no YAML counterpart: they are only read from the environment or `.env`.
 
 These are applied after YAML parsing, so they take precedence over file values. Without `--config` they apply on top of the built-in defaults (until 2026-12-22 they were ignored in that case).
 
@@ -1259,6 +1291,12 @@ synthetic_checks:
 telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID env vars
   enabled: true
   forward_alertmanager: true   # forward Alertmanager webhook notifications
+  timezone: "Europe/Madrid"
+  reminder_minutes: 60
+  daily_summary: "09:00"
+
+telegram_bot:                # who may ask: TELEGRAM_ALLOWED_USER_IDS env var
+  commands_enabled: true
 ```
 
 ### Development/Test Config

@@ -76,6 +76,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v1/devices
 | `NETWATCH_STORAGE_PATH` | Fichero SQLite |
 | `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Notificaciones/bot de Telegram |
+| `TELEGRAM_ALLOWED_USER_IDS` | Quién puede preguntar al bot (números separados por comas) |
 | `TELEGRAM_API_BASE_URL` | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`) |
 | `NETWATCH_UPSTREAM_TOKEN` | Solo en un agente multi-sitio: su token en el Netwatch central |
 
@@ -94,7 +95,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Tráfico por host, conversación, servicio y protocolo con un colector de NetFlow v5/v9 e IPFIX integrado (`flows`, apagado por defecto; solo rol `operator`), y detectores de escaneos de red y de puertos, picos de conexiones y volumen inusual, con regla, umbral, evidencia e incidente que se resuelve solo; probado con `softflowd`, sin sFlow | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#flow-records-netflow-and-ipfix)) |
 | Capturas de paquetes bajo demanda con `tcpdump` (`capture`, apagado por defecto; `POST /api/v1/captures`, solo rol `administrator`, o `netwatch capture`): duración y tamaño limitados, una a la vez, solo cabeceras salvo permiso expreso, archivos privados que se borran a las 24 h y registro de quién captura y por qué | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#packet-captures)) |
 | Monitorización multi-sitio: agentes que guardan en local y envían resultados, eventos y topología a un Netwatch central por HTTPS (un token por agente, mTLS opcional, sin pérdidas al reiniciar o si el central no responde) y comparación de latencia y disponibilidad por sitio (`/api/v1/sites/compare`, página «Multi-sitio») | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#multi-site-deployment)) |
-| Notificaciones Telegram, envío de mensajes/alertas desde la interfaz web y reenvío opcional del webhook de Alertmanager; URL de la Bot API configurable (`telegram.api_base_url`). El reenvío Alertmanager → Telegram se comprueba en el stack contra un mock de la Bot API; la API real de Telegram no está verificada | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
+| Telegram: avisos de cada incidencia, recordatorio de lo que nadie atiende, resumen diario y otros eventos; bot con botones que dice cómo está cada cosa (incidencias y sus causas, elementos, historial, SLO, anomalías, capacidad, silencios, inventario) y, si se permite, deja reconocer, resolver y silenciar; mensajes desde la web y reenvío opcional del webhook de Alertmanager. Probado contra una Bot API simulada, no contra la real | ✅ ([docs/TELEGRAM.md](docs/TELEGRAM.md)) |
 | Silencios de mantenimiento (puntuales y recurrentes: semanales, mensuales por fecha o por enésimo día de la semana, en cualquier zona horaria IANA; selección por entidad, tipo, subred o etiqueta; alertas aplazadas persistentes, aviso de silencios olvidados) | ✅ |
 | SLO: disponibilidad, presupuesto de error, burn rate y alertas (`slo.objectives`), percentiles p50/p95/p99 y pérdida/jitter de los checks `icmp` programados (`check_type: icmp`, `count`) | ✅ |
 | Métricas de estado (incidentes, silencios, SNMP, SLO) y operativas (reintentos y fallos de escritura, eventos perdidos, notificaciones), 2 dashboards de Grafana y 17 reglas de Prometheus (`promtool check` + tests unitarios de reglas en la CI; cargadas en Prometheus 2.53.0 y Grafana 11.1.0 por `scripts/compose_smoke.sh`) | ✅ |
@@ -125,7 +126,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | [docs/WEB.md](docs/WEB.md) | Interfaz web, operaciones y servicios incrustados |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Todas las opciones de configuración |
 | [docs/DOCKER.md](docs/DOCKER.md) | Imagen y Compose |
-| [docs/TELEGRAM.md](docs/TELEGRAM.md) | Bot y notificaciones |
+| [docs/TELEGRAM.md](docs/TELEGRAM.md) | Avisos y bot con botones |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Despliegue, backup, troubleshooting |
 | [docs/TESTING.md](docs/TESTING.md) · [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) | Tests y contribución |
 | [SECURITY.md](SECURITY.md) | Política de seguridad y modelo de amenazas |

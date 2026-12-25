@@ -7,7 +7,7 @@ Where each thing is. How the parts work together is in [ARCHITECTURE.md](ARCHITE
 | `src/` | The crate: library (`lib.rs`) and binary (`main.rs`) |
 | `migrations/` | SQLite migrations, embedded in the binary. Append-only |
 | `web/` | Web UI (`index.html`, `app.js`, `style.css`), embedded in the binary |
-| `tests/` | Rust integration tests (`*.rs`), browser tests (`web_ui.test.cjs`), script tests (`*_test.py`) and `fixtures/` |
+| `tests/` | Rust integration tests (`*.rs`), browser tests (`web_ui.test.cjs`), script tests (`*_test.py`), what several tests share (`support/`) and `fixtures/` |
 | `scripts/` | Checks (`check.sh`, `e2e_smoke.sh`, `compose_smoke.sh`, `load_test.sh`…), backups, API tokens, demo and release version |
 | `docs/` | Documentation. `audits/`, `checkpoints/`, `CHANGES_MADE.md` and `ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` are historical |
 | `.github/workflows/` | `ci.yml` and `release.yml` |
@@ -25,7 +25,8 @@ Where each thing is. How the parts work together is in [ARCHITECTURE.md](ARCHITE
 | Persistence | `storage.rs` and the `*_store.rs` |
 | Checks | `scheduler.rs`, `monitoring_jobs.rs`, `monitoring/`, `check_recorder.rs`, `state_tracker.rs`, `ssrf.rs` |
 | Events and incidents | `events.rs`, `event_recorder.rs`, `incidents.rs`, `root_cause.rs`, `timeline.rs`, `incident_report.rs` |
-| Alerts | `alerts.rs`, `silences.rs`, `slo.rs`, `notifications.rs`, `telegram_bot.rs`, `telegram_config.rs`, `alertmanager.rs` |
+| Alerts | `alerts.rs`, `silences.rs`, `slo.rs`, `notifications.rs`, `alertmanager.rs` |
+| Telegram | `telegram_config.rs`, `telegram_api.rs`, `telegram_text.rs`, `telegram_bot/`, `overview.rs` |
 | Network | `discovery/`, `topology.rs`, `topology_builder.rs`, `topology_neighbors.rs`, `topology_store.rs`, `neighbor_store.rs`, `inventory.rs`, `drift.rs`, `mac.rs` |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs`, `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs` |
 | Anomalies | `anomaly.rs` |

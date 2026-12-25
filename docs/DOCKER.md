@@ -66,6 +66,7 @@ cp .env.example .env
 | `NETWATCH_LOG_LEVEL` | info | Log level |
 | `TELEGRAM_BOT_TOKEN` | — | **Requerido si `telegram.enabled: true`** |
 | `TELEGRAM_CHAT_ID` | — | **Requerido si `telegram.enabled: true`** |
+| `TELEGRAM_ALLOWED_USER_IDS` | vacía | Quién puede preguntar al bot, con `telegram_bot.commands_enabled: true` |
 | `TELEGRAM_API_BASE_URL` | vacía | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`); `compose_smoke.sh` la apunta a su mock |
 | `PROMETHEUS_PORT` | 9090 | Puerto Prometheus |
 | `GRAFANA_PORT` | 3000 | Puerto Grafana |
@@ -212,7 +213,7 @@ docker compose config -q
 | `Connection refused` a prometheus/grafana | Servicio no levantado | `docker compose ps` ver salud; `depends_on` no garantiza readiness |
 | Grafana en blanco dentro de la interfaz (`no incrustable`) | Contenedor creado antes de `GF_SECURITY_ALLOW_EMBEDDING=true` | `docker compose --profile observability up -d grafana` |
 | Un cambio en la configuración no se aplica | Se lee al arrancar | `docker compose restart netwatch`. Para `auth`, `rate_limit` y el certificado TLS basta `docker compose --profile core kill -s HUP netwatch` ([límites en Compose](OPERATIONS.md#changing-the-configuration-without-a-restart)). Si cambia una variable, `docker compose --profile core up -d netwatch` |
-| Telegram no envía | Vars no inyectadas | Verificar `.env` y `compose.yaml` lines 24-25 |
+| Telegram no envía | Vars no inyectadas | Verificar `.env` y las variables `TELEGRAM_*` del servicio `netwatch` en `compose.yaml`; más en [TELEGRAM.md](TELEGRAM.md#si-algo-no-va) |
 
 ---
 

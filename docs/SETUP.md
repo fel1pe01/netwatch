@@ -61,6 +61,7 @@ cp .env.example .env
 |----------|-------------|-----------|-------------------|
 | `TELEGRAM_BOT_TOKEN` | Token del bot de Telegram (formato `123456789:ABCdefGhI...`) | Solo si `telegram.enabled: true` | — |
 | `TELEGRAM_CHAT_ID` | Chat ID destino (formato `-100xxxxxxxxxx` para grupos/canales) | Solo si `telegram.enabled: true` | — |
+| `TELEGRAM_ALLOWED_USER_IDS` | Quién puede preguntar al bot: números de usuario separados por comas ([TELEGRAM.md](TELEGRAM.md)) | Solo si `telegram_bot.commands_enabled: true` | — |
 | `API_TOKEN` | Token de ejemplo para synthetic checks (headers) | No | — |
 | `SNMP_COMMUNITY`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD` | Credenciales SNMP de los dispositivos, si `snmp.targets` las referencia con `${VAR}` | No | — |
 | `SNMP_TRAP_COMMUNITY`, `SNMP_TRAP_AUTH_PASSWORD`, `SNMP_TRAP_PRIV_PASSWORD` | Credenciales de los traps e informs, si `snmp.traps` las referencia | No | — |
@@ -94,11 +95,10 @@ snmp:
 scheduler:
   concurrency: 10                   # Jobs concurrentes máx.
 telegram:
-  enabled: false                    # Habilita notificaciones Telegram
-  parse_mode: "HTML"
-  timeout_seconds: 10
-  max_retries: 3
-  retry_backoff_seconds: 5
+  enabled: false                    # Avisa de las incidencias en Telegram
+  timezone: "UTC"                   # Zona IANA de las horas de los mensajes
+telegram_bot:
+  commands_enabled: false           # Contesta en el chat, con botones
 # ... (ver config.example.yaml completo para anomaly, alert, synthetic_checks, tls, ssrf, rate_limit)
 ```
 

@@ -106,10 +106,9 @@ fn filter_interface_row(
         present,
     }
 }
-use crate::alertmanager::{
-    format_telegram_message, AlertmanagerPayload, ReceivedAlerts, TELEGRAM_MAX_CHARS,
-};
-use crate::notifications::{SendOptions, TelegramNotifier, TelegramSendError};
+use crate::alertmanager::{format_telegram_message, AlertmanagerPayload, ReceivedAlerts};
+use crate::notifications::TelegramNotifier;
+use crate::telegram_api::{self, Message, MAX_TEXT_UNITS};
 use crate::topology_api;
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
@@ -752,7 +751,7 @@ pub async fn alertmanager_webhook_handler(
             json!({"status": "ok", "id": id, "alerts": alerts, "forwarded": false}),
         ));
     };
-    match telegram.send_once(&text, &SendOptions::default()).await {
+    match telegram.send_once(&Message::html(&text)).await {
         Ok(()) => {
             state.received_alerts.set_forwarded(id, true);
             Ok(Json(
@@ -815,14 +814,14 @@ pub async fn telegram_status_handler(State(state): State<AppState>) -> Json<Valu
         Some(t) => Json(json!({
             "configured": true,
             "chat": t.masked_chat_id(),
-            "parse_mode": t.parse_mode(),
+            "parse_mode": "HTML",
             "forward_alertmanager": t.forwards_alertmanager(),
-            "max_chars": TELEGRAM_MAX_CHARS,
+            "max_chars": MAX_TEXT_UNITS,
         })),
         None => Json(json!({
             "configured": false,
             "forward_alertmanager": false,
-            "max_chars": TELEGRAM_MAX_CHARS,
+            "max_chars": MAX_TEXT_UNITS,
         })),
     }
 }
@@ -856,10 +855,19 @@ fn telegram_for_send(state: &AppState) -> Result<&Arc<TelegramNotifier>, ApiErro
         })
 }
 
-fn telegram_error(e: TelegramSendError) -> ApiError {
+fn telegram_error(e: telegram_api::ApiError) -> ApiError {
+    use telegram_api::ApiError::*;
+    let bad_gateway = |text: String| api_error(StatusCode::BAD_GATEWAY, &text);
     match e {
-        TelegramSendError::Rejected(_) => api_error(StatusCode::BAD_REQUEST, &e.to_string()),
-        _ => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+        // What was sent is wrong
+        Rejected { description, .. } => api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("Telegram rejected the message: {description}"),
+        ),
+        RateLimited { description, .. } | Upstream(description) => {
+            bad_gateway(format!("Telegram API error: {description}"))
+        }
+        Transport(description) => bad_gateway(format!("Telegram unreachable: {description}")),
     }
 }
 
@@ -875,14 +883,14 @@ pub async fn telegram_message_handler(
         return Err(api_error(StatusCode::BAD_REQUEST, "text must not be empty"));
     }
     let chars = raw.chars().count();
-    if chars > TELEGRAM_MAX_CHARS {
+    if chars > MAX_TEXT_UNITS {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "text must be at most 4096 characters",
         ));
     }
     let text = match req.format.as_deref().unwrap_or("text") {
-        "text" => crate::alertmanager::html_escape(raw),
+        "text" => crate::telegram_text::escape(raw),
         "html" => raw.to_string(),
         _ => {
             return Err(api_error(
@@ -892,14 +900,9 @@ pub async fn telegram_message_handler(
         }
     };
     let telegram = telegram_for_send(&state)?;
-    let opts = SendOptions {
-        parse_mode: Some("HTML".to_string()),
-        disable_notification: req.disable_notification,
-    };
-    telegram
-        .send_once(&text, &opts)
-        .await
-        .map_err(telegram_error)?;
+    let mut message = Message::html(text);
+    message.silent = req.disable_notification;
+    telegram.send_once(&message).await.map_err(telegram_error)?;
     tracing::info!(actor = %actor, chars, "Custom Telegram message sent");
     Ok(Json(json!({"status": "sent", "chars": chars})))
 }
@@ -926,14 +929,8 @@ pub async fn telegram_alertmanager_handler(
     }
     let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
     let telegram = telegram_for_send(&state)?;
-    let opts = SendOptions {
-        parse_mode: Some("HTML".to_string()),
-        disable_notification: false,
-    };
-    telegram
-        .send_once(&text, &opts)
-        .await
-        .map_err(telegram_error)?;
+    let message = Message::html(&text);
+    telegram.send_once(&message).await.map_err(telegram_error)?;
     tracing::info!(actor = %actor, alerts = payload.alerts.len(), "Alertmanager message sent to Telegram");
     Ok(Json(json!({"status": "sent", "text": text})))
 }
@@ -1146,44 +1143,24 @@ async fn incident_transition(
         ));
     }
     let store = IncidentStore::new(state.storage.pool.clone());
-    let wanted = to.clone();
-    let changed = store
-        .modify(&incident_id, |incident| {
-            incident.transition(wanted, Some(actor), reason)
-        })
-        .await;
-    let incident = match changed {
-        Ok(Some((incident, ()))) => incident,
-        Ok(None) => return Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
-        Err(IncidentError::InvalidTransition { from, to }) => {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                &format!("invalid state transition: {} -> {}", from, to),
-            ));
-        }
+    let notifications = state.notifications.as_deref();
+    let changed =
+        crate::incidents::transition(&store, notifications, &incident_id, to, actor, reason);
+    match changed.await {
+        Ok(Some(incident)) => Ok(Json(json!(incident))),
+        Ok(None) => Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
+        Err(IncidentError::InvalidTransition { from, to }) => Err(api_error(
+            StatusCode::CONFLICT,
+            &format!("invalid state transition: {} -> {}", from, to),
+        )),
         Err(e) => {
             tracing::error!("Incident transition failed: {}", e);
-            return Err(api_error(
+            Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Internal server error",
-            ));
-        }
-    };
-    // Same notifications as the engine's automatic transitions (queued, never blocks).
-    if let Some(nm) = &state.notifications {
-        use crate::incidents::IncidentState;
-        let notification = crate::incidents::notification_for(&incident);
-        let sent = match to {
-            IncidentState::Acknowledged => nm.notify_incident_acknowledged(&notification).await,
-            IncidentState::Resolved => nm.notify_incident_resolved(&notification).await,
-            IncidentState::Closed => nm.notify_incident_closed(&notification).await,
-            IncidentState::Open => Ok(()),
-        };
-        if let Err(e) = sent {
-            tracing::error!("Failed to queue incident notification: {}", e);
+            ))
         }
     }
-    Ok(Json(json!(incident)))
 }
 
 pub async fn incident_acknowledge_handler(
