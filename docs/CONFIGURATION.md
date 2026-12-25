@@ -578,7 +578,7 @@ synthetic_checks:
 | `id` | string | Yes | Unique check identifier (startup fails if it is empty or repeated) |
 | `name` | string | Yes | Human-readable name |
 | `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls`, `icmp` |
-| `target` | string | Yes | Target hostname/IP |
+| `target` | string | Yes | Target hostname/IP; the URL for `http` and `https`. The results, the events, the incidents and the topology say it without its user, its password and the values of its parameters (since 2026-12-25) |
 | `port` | Option<u16> | No | `tcp` (default 80) and `tls` (default 443, or the usual port of `starttls`) |
 | `expected_status` | Option<u16> | No | Required HTTP status of the final response (after redirects). Unset: any HTTP response counts as up |
 | `expected_body` | Option<string> | No | `http`/`https`: substring the body must contain (searched in its first 1 MiB). `tcp`: text that the server must send on its own when somebody connects, such as `SSH-2.0` (searched in its first 4 KiB) |

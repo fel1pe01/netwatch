@@ -23,6 +23,7 @@ use crate::config::SyntheticCheck;
 use crate::discovery::interfaces::{discover_interfaces, LocalInterface};
 use crate::discovery::routing::{discover_routes, is_link_local, RouteEntry};
 use crate::events::{EntityType, Event, EventEvidence, EventType, Severity, TopologyDiffEvidence};
+use crate::incident_report::redact_str;
 use crate::topology::{
     Dependencies, NodeState, Provenance, TopologyDiff, TopologyEdge, TopologyEdgeType,
     TopologyGraph, TopologyNode, TopologyNodeType, TopologySnapshot,
@@ -126,7 +127,8 @@ impl ServiceSpec {
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default(),
-                target: c.target.clone(),
+                // A `viewer` reads the graph: without the password of a URL or its parameters
+                target: redact_str(&c.target),
                 port: c.port,
                 depends_on: c.depends_on.clone(),
             })

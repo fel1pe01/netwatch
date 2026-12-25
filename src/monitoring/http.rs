@@ -18,6 +18,7 @@
 //! left resolution to reqwest and never checked the addresses (`http://127.0.0.1/`
 //! passed a policy that blocks loopback).
 
+use crate::incident_report::redact_str;
 use crate::monitoring::connect::{self, Failure};
 use crate::monitoring::{trust, CheckPhases, HealthCheckResult};
 use crate::ssrf::SsrfPolicy;
@@ -164,7 +165,9 @@ fn result_of(
         }
     });
     HealthCheckResult::new(
-        check.url.clone(),
+        // A `viewer` reads the results, and the chat the notifications: they get neither the
+        // password of the URL nor its parameters
+        redact_str(&check.url),
         protocol,
         check.timeout_ms,
         "http_probe",
@@ -361,6 +364,21 @@ mod tests {
             .map(|i| (format!("x-h{i}"), "v".to_string()))
             .collect();
         assert!(validate_headers(&many).is_err());
+    }
+
+    #[test]
+    fn a_result_does_not_have_the_secrets_of_the_url() {
+        let check = HttpCheck {
+            url: "https://ana:secret@web.example.com:8443/health?key=abc&deep=1".to_string(),
+            timeout_ms: 1000,
+            ..Default::default()
+        };
+        let outcome = Ok((200, Vec::new()));
+        let result = result_of(&check, "https", &HttpPhaseTimings::default(), outcome);
+        assert_eq!(
+            result.target,
+            "https://[REDACTED]@web.example.com:8443/health?key=[REDACTED]&deep=[REDACTED]"
+        );
     }
 
     #[test]

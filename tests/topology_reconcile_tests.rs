@@ -3,6 +3,7 @@
 //! checks and builds the gateway/service edges the incident correlation uses.
 
 use chrono::Utc;
+use netwatch::config::SyntheticCheck;
 use netwatch::discovery::interfaces::LocalInterface;
 use netwatch::discovery::neighbors::Neighbor;
 use netwatch::discovery::routing::RouteEntry;
@@ -166,6 +167,27 @@ async fn a_second_run_with_the_same_data_changes_nothing() {
         .unwrap()
         .unwrap();
     assert_eq!(again.created_at, gateway.created_at);
+}
+
+#[tokio::test]
+async fn a_service_does_not_show_the_secrets_of_its_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_storage, store, builder) = setup(&dir).await;
+    let checks: Vec<SyntheticCheck> = serde_json::from_value(serde_json::json!([{
+        "id": "web", "name": "web", "check_type": "https", "enabled": true,
+        "target": "https://ana:secret@web.example.com/health?key=abc",
+    }]))
+    .unwrap();
+    let builder = builder.with_services(ServiceSpec::from_checks(&checks));
+    builder
+        .reconcile(&[], &routes("192.168.1.1"))
+        .await
+        .unwrap();
+    let web = store.get_node("web").await.unwrap().unwrap();
+    assert_eq!(
+        web.properties["target"],
+        "https://[REDACTED]@web.example.com/health?key=[REDACTED]"
+    );
 }
 
 #[tokio::test]
