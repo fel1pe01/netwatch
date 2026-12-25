@@ -15,7 +15,8 @@
    origen, y permanece en memoria hasta cerrar o recargar la página. Si marcas
    **Recordar en esta pestaña**, se guarda en `sessionStorage`: sobrevive a las
    recargas de esa pestaña y se borra al cerrarla (o al desmarcar la casilla).
-   No lo actives en equipos compartidos.
+   No lo actives en equipos compartidos. Al conectar con otro token se borra de
+   la página lo que se había mostrado con el anterior.
 3. La actualización automática consulta cada 15 segundos mientras la pestaña
    está visible. Puedes desactivarla o pulsar **Actualizar**. No es streaming:
    los datos dependen también del intervalo de los trabajos configurados. Una
@@ -121,12 +122,28 @@ token nunca forma parte de la URL). La categoría activa se marca con
   **fallidos** (`success=false`), incidentes totales y **abiertos**
   (`state=open`); las tarjetas con valores problemáticos se resaltan. Incluye
   los cinco incidentes más recientes y la latencia de los últimos resultados
-  (los puntos rojos son checks fallidos).
+  (en rojo, los checks fallidos).
 - **Topología**: grafo dirigido del último ciclo persistido. Selecciona un nodo
   con ratón o teclado para ver sus propiedades. Los colores representan el
   estado; las flechas y sus descripciones representan las relaciones. El grafo
   está vacío hasta que se descubre y persiste la topología. Si algún agente
   remoto ha enviado la suya (multi-sitio), **Red descubierta por** permite verla.
+  **Ver el detalle**, junto al nodo elegido, abre todo lo que se sabe de él (no
+  aparece en la topología de un agente remoto: sus ids son de su red).
+- **Detalle** reúne lo que se sabe de una entidad: estado, disponibilidad,
+  latencia, pérdida de paquetes, incidentes y anomalías en curso, una gráfica por
+  protocolo de los 200 últimos checks, la cronología, sus relaciones y sus
+  propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
+  Escribe su id o elígela de la lista. **Periodo** (24 horas, 7 o
+  30 días) cambia la disponibilidad y la cronología. Cada entidad tiene su
+  dirección (`/#detail/web`; los caracteres especiales van codificados,
+  `/#detail/web%2Fshop`), y a ella llevan los `entity_id` y `target_id` de las
+  tablas, salvo en las filas que envía un agente remoto. La disponibilidad se
+  redondea hacia abajo: con un solo fallo nunca pone 100 %.
+- En las gráficas de latencia, un check fallido es una marca roja sobre el eje y
+  corta la línea; no cuenta para el máximo ni la media. Al pasar el ratón, o con
+  las flechas del teclado si la gráfica tiene el foco, aparecen el valor, la
+  fecha y el error de cada punto.
 - **Inventario** (con subredes, gateways, VLAN, los vecinos del host y las
   versiones de la topología), **Monitorización**, **Incidentes**, **SNMP y
   tráfico** (con los traps e informs recibidos y los vecinos LLDP),
@@ -313,7 +330,7 @@ npm run test:web
 ```
 
 Las pruebas abren Chromium en modo headless contra un servidor local con
-respuestas de API simuladas: comprueban autenticación, gráficas, topología,
+respuestas de API simuladas: comprueban autenticación, gráficas, topología, detalle de una entidad,
 navegación por URL, formato/paginación/filtro de tablas, consultas,
 operaciones, capturas (inicio, parada, descarga, borrado y permisos), Grafana/Prometheus (carga sin escribir URL, estados no incrustable y sin conexión, dirección por navegador, tarjetas del resumen) y la página de Telegram (escape del texto plano, vista
 previa HTML segura, confirmación, alertas en formato Alertmanager, reenvío de

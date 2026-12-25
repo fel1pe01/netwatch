@@ -40,7 +40,21 @@
       <div class="card"><div class="section-heading"><div><h2>Mapa de topología</h2><p>Nodos y relaciones del último ciclo de descubrimiento.</p></div><span id="topology-count" class="pill"></span></div>
         <label id="topology-source-label" class="topology-source" hidden>Red descubierta por <select id="topology-source"></select></label>
         <div class="legend" aria-label="Leyenda de estados"><span class="badge ok">online</span><span class="badge warn">degraded</span><span class="badge bad">offline</span><span class="badge">unknown</span></div>
-        <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><pre id="topology-detail">Selecciona un nodo.</pre>
+        <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><p><a id="topology-open" class="button-link" hidden>Ver el detalle</a></p><pre id="topology-detail">Selecciona un nodo.</pre>
+      </div>
+    </section>
+
+    <section id="detail" class="page" hidden>
+      <form id="detail-form" class="card query-form"><label class="grow">Entidad <input id="detail-entity" list="detail-entities" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Vacío, para ver las que hay"></label><datalist id="detail-entities"></datalist><label>Periodo <select id="detail-window"><option value="24h">24 horas</option><option value="7d">7 días</option><option value="30d">30 días</option></select></label><button>Ver</button></form>
+      <article id="detail-list" class="card" hidden><h2>Elige una entidad</h2><p>Las de la topología y las que tienen checks recientes.</p><div id="detail-known" class="table-wrap"></div></article>
+      <div id="detail-body" hidden>
+        <div class="section-heading"><div><h2 id="detail-name"></h2><p id="detail-kind"></p></div></div>
+        <div class="metrics-grid" id="detail-summary"></div>
+        <article class="card"><h3>Últimos checks</h3><p class="hint">Los 200 últimos, sea cual sea el periodo. En rojo, los que fallaron.</p><div id="detail-latency" class="charts"></div><div id="detail-checks" class="table-wrap compact"></div></article>
+        <article id="detail-snmp" class="card" hidden><h3>SNMP</h3><div id="detail-resources" class="charts"></div><div id="detail-interfaces" class="table-wrap compact"></div></article>
+        <article class="card"><h3>Cronología del periodo</h3><p class="hint">Lo ocurrido a la entidad y a aquello de lo que depende.</p><div id="detail-timeline" class="table-wrap compact"></div></article>
+        <div class="two-columns even"><article class="card"><h3>Incidentes</h3><div id="detail-incidents" class="table-wrap compact"></div></article><article class="card"><h3>Anomalías</h3><div id="detail-anomalies" class="table-wrap compact"></div></article></div>
+        <div class="two-columns even"><article class="card"><h3>Relaciones</h3><div id="detail-relations" class="table-wrap compact"></div></article><article class="card"><h3>Propiedades</h3><div id="detail-properties" class="table-wrap compact"></div></article></div>
       </div>
     </section>
 
@@ -49,7 +63,7 @@
         <form id="query-form" class="query-form"><label>Recurso <select id="resource"></select></label><label class="grow">Parámetros de consulta <input id="query" placeholder="limit=50&amp;offset=0"></label><button>Consultar</button></form>
         <div class="toolbar"><p id="data-meta" class="hint"></p><div class="pager"><button id="page-prev" type="button" disabled>‹ Anterior</button><button id="page-next" type="button" disabled>Siguiente ›</button></div><label class="filter">Filtrar filas <input id="table-filter" type="search" placeholder="Texto a buscar" autocomplete="off"></label></div>
         <div id="compare-chart" class="compare-grid"></div>
-        <div id="history-chart" class="two-columns even"></div>
+        <div id="history-chart" class="charts"></div>
         <div id="data-result" class="table-wrap"></div>
       </div>
     </section>

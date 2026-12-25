@@ -1063,6 +1063,7 @@ pub struct IncidentListParams {
     limit: Option<u32>,
     offset: Option<u32>,
     state: Option<String>,
+    entity_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1091,9 +1092,10 @@ pub async fn incidents_list_handler(
             )
         })?),
     };
+    let entity = optional_filter("entity_id", params.entity_id, 256)?;
     let store = IncidentStore::new(state.storage.pool.clone());
     match store
-        .list_filtered(state_filter.as_ref(), limit, offset)
+        .list_filtered(state_filter.as_ref(), entity.as_deref(), limit, offset)
         .await
     {
         Ok((items, total)) => Ok(Json(

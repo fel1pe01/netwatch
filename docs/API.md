@@ -527,7 +527,7 @@ A value that is not valid gives `400`; before 2026-12-24 a wrong date was ignore
 
 List incidents (newest first). Requires authentication (Viewer role minimum).
 
-**Query parameters:** `limit` (1-500, default 50), `offset` (default 0), `state` (`open` | `acknowledged` | `resolved` | `closed`).
+**Query parameters:** `limit` (1-500, default 50), `offset` (default 0), `state` (`open` | `acknowledged` | `resolved` | `closed`), `entity_id` (exact, 256 characters at most).
 
 **Response:** `{ "items": [<incident>], "total": N, "limit": 50, "offset": 0 }`. Each incident includes `id`, `dedup_key`, `entity_id`, `entity_type`, `severity`, `state`, `title`, `description`, `evidence`, `labels`, `created_at`, `updated_at`, `acknowledged_at/by`, `resolved_at/by`, `closed_at`, `transitions` (full history with actor and reason), `cooldown_until`, `silence_until` and what was decided about its [root cause](#root-cause-analysis). Since 2026-12-24, if what opened it gets worse (an SLO that goes from `slow_burn` to `fast_burn`), `severity` goes up with `title` and `description`; it never goes down. A silence, or an outage that explains it, puts that off until its end, as with a new incident.
 

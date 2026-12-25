@@ -68,9 +68,13 @@ async fn spawn(auth_enabled: bool) -> TestServer {
 }
 
 async fn seed_incident(storage: &Storage, key: &str) -> String {
+    seed_incident_of(storage, key, "device-1").await
+}
+
+async fn seed_incident_of(storage: &Storage, key: &str, entity_id: &str) -> String {
     let incident = Incident::new(
         key.to_string(),
-        "device-1".to_string(),
+        entity_id.to_string(),
         "Device".to_string(),
         IncidentSeverity::Critical,
         "ICMP down".to_string(),
@@ -132,6 +136,27 @@ async fn incidents_list_get_and_filter() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.json::<Value>().await.unwrap()["id"], id);
+
+    // Those of one entity, also with a state
+    let of_web = seed_incident_of(&srv.storage, "k3", "web").await;
+    let long = format!("entity_id={}", "x".repeat(257));
+    for (query, expected) in [
+        ("entity_id=device-1", Some(2)),
+        ("entity_id=web&state=open", Some(1)),
+        ("entity_id=web&state=closed", Some(0)),
+        ("entity_id=we", Some(0)),
+        ("entity_id=", Some(3)),
+        (long.as_str(), None),
+    ] {
+        let url = format!("{}/api/v1/incidents?{query}", srv.base_url);
+        let resp = client.get(url).bearer_auth(VIEWER).send().await.unwrap();
+        assert_eq!(resp.status() == 200, expected.is_some(), "{query}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["total"].as_i64(), expected, "{query}: {body}");
+        if query.contains("web&state=open") {
+            assert_eq!(body["items"][0]["id"], of_web);
+        }
+    }
 
     let resp = client
         .get(format!("{}/api/v1/incidents/missing", srv.base_url))

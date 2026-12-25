@@ -636,26 +636,32 @@ impl IncidentStore {
         rows.into_iter().map(|r| r.to_incident()).collect()
     }
 
-    /// Paginated listing with an optional state filter; returns (page, total matching).
+    /// Paginated listing with optional filters; returns (page, total matching).
     pub async fn list_filtered(
         &self,
         state: Option<&IncidentState>,
+        entity_id: Option<&str>,
         limit: u32,
         offset: u32,
     ) -> Result<(Vec<Incident>, i64), IncidentError> {
         let limit = limit.clamp(1, 500) as i64;
         let offset = offset as i64;
         let state = state.map(|s| s.to_string());
-        let total: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM incidents WHERE (?1 IS NULL OR state = ?1)")
-                .bind(&state)
-                .fetch_one(&self.pool)
-                .await?;
-        let rows = sqlx::query_as::<_, IncidentRow>(
-            "SELECT * FROM incidents WHERE (?1 IS NULL OR state = ?1) \
-             ORDER BY created_at DESC LIMIT ?2 OFFSET ?3",
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM incidents \
+             WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR entity_id = ?2)",
         )
         .bind(&state)
+        .bind(entity_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows = sqlx::query_as::<_, IncidentRow>(
+            "SELECT * FROM incidents \
+             WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR entity_id = ?2) \
+             ORDER BY created_at DESC LIMIT ?3 OFFSET ?4",
+        )
+        .bind(&state)
+        .bind(entity_id)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)

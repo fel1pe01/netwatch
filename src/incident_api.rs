@@ -245,7 +245,7 @@ pub async fn anomalies_handler(
         known.ok_or_else(|| bad_request("kind must be one of: spike, drift, pattern_break"))
     });
     let filter = AnomalyFilter {
-        entity_id: optional_filter("entity_id", params.entity_id, 128)?,
+        entity_id: optional_filter("entity_id", params.entity_id, 256)?,
         kind: kind.transpose()?,
         active: params.active,
         false_positive: params.false_positive,

@@ -72,6 +72,35 @@ const nestedFixtures = {
   "/api/v1/snmp/devices/history": { total: 1, limit: 200, items: [{ observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
   "/api/v1/flows/top": { enabled: false, window: "1h", group: "src", by: "bytes", total: { bytes: 2e6, packets: 10, flows: 2 }, other: { bytes: 0, packets: 0, flows: 0 }, items: [{ src: "192.0.2.10", bytes: 1500000, packets: 9, flows: 1, share_pct: 75, avg_bps: 3333, last_seen_at: "2026-01-01T00:00:00Z" }] },
 };
+// What is known of a switch: checks of two protocols, the last ones first, and one of each failed.
+const switchCheck = (minute, protocol, latency_ms, error = null) => ({
+  id: `${protocol}-${minute}`, entity_id: "core-sw-1", entity_type: "Device", target: "192.0.2.10", protocol, success: error === null, latency_ms, error,
+  packet_loss_pct: protocol === "icmp" ? 0 : null, jitter_ms: null, observed_at: `2026-01-01T00:0${minute}:00Z`,
+});
+const detailFixtures = {
+  "/api/v1/topology": {
+    nodes: [
+      { id: "core-sw-1", label: "core", node_type: "device", state: "degraded", properties: { vendor: "<b>Example</b>", tags: ["core", "rack4"], ports: 48 } },
+      { id: "gateway-192.0.2.1", label: "192.0.2.1", node_type: "gateway", state: "online", properties: {} },
+      { id: "web/shop", label: "Shop", node_type: "service", state: "offline", properties: {} },
+    ],
+    edges: [
+      { source: "core-sw-1", target: "gateway-192.0.2.1", edge_type: "depends_on", provenance: "routing_table" },
+      { source: "web/shop", target: "core-sw-1", edge_type: "depends_on", provenance: "config" },
+      { source: "web/shop", target: "gateway-192.0.2.1", edge_type: "depends_on", provenance: "routing_table" },
+    ],
+  },
+  "/api/v1/checks": { total: 9, limit: 200, offset: 0, items: [
+    switchCheck(6, "snmp", 12), switchCheck(5, "snmp", 10), switchCheck(4, "icmp", 1), switchCheck(4, "snmp", null, "timeout <i>after</i> 2 tries"), switchCheck(3, "icmp", 40, "3 of 5 lost"),
+    switchCheck(3, "snmp", 8), switchCheck(2, "icmp", 3), switchCheck(2, "snmp", 10), switchCheck(1, "icmp", 1),
+  ] },
+  "/api/v1/slo": { window: "24h", report: { entity_id: "core-sw-1", total_checks: 100000, successful_checks: 99999, status: "ok", availability: 0.99999, latency_ms: { p50: 9, p95: 12, p99: 48.3 }, packet_loss_pct: 2.5, jitter_ms: 0.2 }, burn: {} },
+  "/api/v1/incidents": { total: 7, limit: 50, offset: 0, items: [{ id: "i-1", title: "Check failed: core", severity: "critical", state: "open", created_at: "2026-01-01T00:04:00Z", resolved_at: null }, { id: "i-2", title: "Old one", severity: "warning", state: "closed", created_at: "2026-01-01T00:00:00Z", resolved_at: "2026-01-01T00:01:00Z" }, { id: "i-3", title: "Seen", severity: "warning", state: "acknowledged", created_at: "2026-01-01T00:00:00Z", resolved_at: null }] },
+  "/api/v1/anomalies": { total: 1, limit: 50, offset: 0, items: [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "core-sw-1", protocol: "icmp", description: "Sudden increase of latency", started_at: "2026-01-01T00:03:00Z", ended_at: "2026-01-01T00:04:00Z" }] },
+  "/api/v1/timeline": { truncated: false, limit: 50, items: [{ timestamp: "2026-01-01T00:04:00Z", kind: "incident", entity_id: "core-sw-1", summary: "Incident opened (critical): Check failed: core" }] },
+  "/api/v1/snmp/devices/history": { total: 2, limit: 200, items: [{ observed_at: "2026-01-01T00:05:00Z", cpu_load_percent: 60, memory_used_bytes: 8e9, memory_total_bytes: 16e9 }, { observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
+  "/api/v1/snmp/interfaces": { items: [{ target_id: "core-sw-1", if_index: 7, if_name: "Gi1/0/7", speed_bps: 1e9, in_bps: 1500000 }] },
+};
 const PCAP = Buffer.from([0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0xff, 0x00]);
 const captureRow = (id, state, more = {}) => ({
   id, state, interface: "eth0", filter: "tcp and port 443", payload: false, duration_seconds: 30, max_bytes: 10485760, reason: `motivo ${id}`, requested_by: "root",
@@ -80,7 +109,7 @@ const captureRow = (id, state, more = {}) => ({
 const capturesView = (items, more = {}) => ({
   enabled: true, interfaces: ["eth0", "any"], max_duration_seconds: 300, max_bytes: 10485760, allow_payload: false, retention_hours: 24, items, total: items.length, limit: 50, offset: 0, ...more,
 });
-const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] } };
+const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [] };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -102,7 +131,7 @@ function reply(res, status, data) {
 }
 
 before(async () => {
-  server = createServer((req, res) => {
+  server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (assets[url.pathname]) {
       const [type, name] = assets[url.pathname];
@@ -120,6 +149,14 @@ before(async () => {
     }
     if (url.pathname === "/health") return reply(res, 200, { status: "ok" });
     if (req.headers.authorization !== `Bearer ${token}`) return reply(res, 401, { error: "Unauthorized" });
+    if (mock.detail) mock.asked.push(url);
+    if (mock.slow && url.pathname === mock.slow.path) await mock.slow.until;
+    if (url.pathname === mock.broken) return reply(res, 503, { error: "Internal server error" });
+    const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
+    if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
+    if (about === "core-sw-2" && mock.second?.[url.pathname]) return reply(res, 200, mock.second[url.pathname]);
+    if (mock.detail && about) return reply(res, 200, { items: [], total: 0, limit: 50, offset: 0 });
+    if (url.pathname === "/api/v1/agents/results") return reply(res, 200, { total: 1, limit: 50, offset: 0, items: [{ agent_id: "agent-madrid", site_id: "madrid", entity_id: "web", success: true }] });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
     if (url.pathname === "/api/v1/agents") return reply(res, 200, mock.agents);
     if (url.pathname === "/api/v1/agents/topology" && url.searchParams.get("agent_id") === "agent-madrid") {
@@ -228,6 +265,9 @@ test("topology renders relationships, keyboard selection and untrusted labels sa
   await page.getByRole("button", { name: "Router (device)" }).focus();
   await page.keyboard.press("Enter");
   assert.match(await page.locator("#topology-detail").textContent(), /"id": "router"/);
+  await page.getByRole("link", { name: "Ver el detalle" }).click();
+  await page.getByText("device · router").waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail/router");
 });
 
 test("the topology of a remote agent can be chosen when there is one", async (t) => {
@@ -245,9 +285,186 @@ test("the topology of a remote agent can be chosen when there is one", async (t)
   await page.locator("#topology-source").selectOption("agent-madrid");
   await page.getByRole("button", { name: "eth-madrid (interface)" }).waitFor();
   assert.equal(await page.locator("#topology-graph g.node").count(), 1);
+  // Its ids are of its network: here they have no detail
+  await page.getByRole("button", { name: "eth-madrid (interface)" }).click();
+  assert.match(await page.locator("#topology-detail").textContent(), /"id": "remote"/);
+  assert.equal(await page.locator("#topology-open").isVisible(), false);
   await page.locator("#refresh").click();
   await page.getByText("Conectado", { exact: true }).waitFor();
   assert.equal(await page.locator("#topology-source").inputValue(), "agent-madrid", "a refresh keeps the choice");
+});
+
+async function openDetail(t, hash) {
+  mock.detail = true;
+  mock.asked = [];
+  t.after(() => { mock.detail = false; mock.broken = null; });
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.goto(`${base}/${hash}`);
+  await connect(page);
+  return page;
+}
+
+const rowTexts = (page, table) => page.locator(`${table} tbody tr`).evaluateAll((all) => all.map((row) => [...row.cells].map((cell) => cell.textContent)));
+
+test("the detail of an entity joins what is known of it", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  assert.equal(await page.locator("#detail-name").textContent(), "core");
+  assert.equal(await page.locator("#detail-kind").textContent(), "device · core-sw-1");
+  assert.equal(await page.title(), "Netwatch | core-sw-1");
+  const cards = await page.locator("#detail-summary .metric").evaluateAll((all) => all.map((card) => [...card.children].map((part) => part.textContent).join(" | ")));
+  assert.deepEqual(cards, [
+    "Estado | degraded | Según la topología",
+    "Disponibilidad | 99.99 % | 99999 de 100000 checks", // one failed: it is not 100 %
+    "Latencia p95 | 12 ms | p50 9 ms · p99 48.3 ms",
+    "Pérdida de paquetes | 2.5 % | Jitter 0.2 ms",
+    "Incidentes en curso | 2 | 7 en total",
+    "Anomalías en curso | 0 | 1 en total",
+  ]);
+  assert.deepEqual(await rowTexts(page, "#detail-relations"), [
+    ["depends_on →", "gateway-192.0.2.1", "192.0.2.1", "online", "routing_table"],
+    ["depends_on ←", "web/shop", "Shop", "offline", "config"],
+  ]);
+  assert.deepEqual(await rowTexts(page, "#detail-properties"), [["vendor", "<b>Example</b>"], ["tags", "core, rack4"], ["ports", "48"]]);
+  assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
+  assert.equal((await rowTexts(page, "#detail-incidents")).length, 3);
+  assert.equal((await rowTexts(page, "#detail-anomalies")).length, 1);
+  assert.match((await rowTexts(page, "#detail-timeline"))[0].join(), /Incident opened \(critical\): Check failed: core$/);
+  // It answers by SNMP: its resources and its ports too
+  await page.locator("#detail-interfaces").getByText("1.5 Mbps").waitFor();
+  assert.deepEqual(await page.locator("#detail-resources svg text").filter({ hasText: "Máx." }).allTextContents(), ["Máx. 60.00 % · media 50.00 % · 2 muestras", "Máx. 50.00 % · media 37.50 % · 2 muestras"]);
+
+  // The period counts for the availability and for what happened
+  const last = (path) => mock.asked.filter((url) => url.pathname === path).at(-1).searchParams;
+  assert.equal(last("/api/v1/slo").get("window"), "24h");
+  mock.asked = [];
+  await page.locator("#detail-window").selectOption("7d");
+  await page.waitForResponse((response) => response.url().includes("/snmp/interfaces"));
+  assert.equal(last("/api/v1/slo").get("window"), "7d");
+  const days = (Date.now() - new Date(last("/api/v1/timeline").get("since"))) / 86400000;
+  assert.ok(Math.abs(days - 7) < 0.01, `${days}`);
+  assert.ok(mock.asked.every((url) => url.pathname === "/api/v1/topology" || ["entity_id", "target_id"].some((key) => url.searchParams.get(key) === "core-sw-1")));
+
+  // From one entity to another, and back
+  await page.locator("#detail-relations a", { hasText: "web/shop" }).click();
+  await page.getByText("service · web/shop").waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail/web%2Fshop");
+  assert.equal(await page.locator("#detail-snmp").isVisible(), false);
+  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  await page.goBack();
+  await page.getByText("device · core-sw-1").waitFor();
+  assert.equal(await page.locator("#detail-entity").inputValue(), "core-sw-1");
+});
+
+test("the checks that failed are seen in the chart, and each point explains itself", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  assert.deepEqual(await page.locator("#detail-latency figcaption").allTextContents(), ["Latencia icmp", "Latencia snmp"]);
+  const chart = (name) => page.getByRole("img", { name: `Latencia ${name} (ms)` });
+  const icmp = page.locator("#detail-latency figure").nth(0), snmp = page.locator("#detail-latency figure").nth(1);
+  assert.match(await snmp.locator("svg text").first().textContent(), /^Máx\. 12\.00 ms · media 10\.00 ms · 5 muestras · 1 con error$/);
+  assert.equal(await snmp.locator("path.failed").count(), 1);
+  assert.equal(await snmp.locator("circle").count(), 4);
+  assert.equal(await snmp.locator("polyline").count(), 2, "the failure breaks the line");
+  // The latency of a check that failed is not one of the service
+  assert.match(await icmp.locator("svg text").first().textContent(), /^Máx\. 3\.00 ms · media 1\.67 ms · 4 muestras · 1 con error$/);
+
+  const tip = snmp.locator(".tip");
+  assert.equal(await tip.isVisible(), false);
+  await chart("snmp").scrollIntoViewIfNeeded();
+  const box = await chart("snmp").boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + 20); // the third of five
+  assert.match(await tip.textContent(), /^Falló.* · timeout <i>after<\/i> 2 tries$/);
+  await page.mouse.move(box.x + box.width - 5, box.y + 20);
+  assert.match(await tip.textContent(), /^12\.00 ms.* · 192\.0\.2\.10$/);
+  const bounds = await tip.boundingBox();
+  assert.ok(bounds.x >= box.x && bounds.x + bounds.width <= box.x + box.width, "the tip does not leave the chart");
+  await page.mouse.move(0, 0);
+  assert.equal(await tip.isVisible(), false);
+  // With the keyboard, from the last one
+  await chart("icmp").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await icmp.locator(".tip").textContent(), /^1\.00 ms/);
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await icmp.locator(".tip").textContent(), /^Falló \(40\.00 ms\).* · 3 of 5 lost$/);
+});
+
+test("an entity is reached from a table or by its name, and without one there is a list", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Multi-sitio", exact: true }).click();
+  await page.locator("#resource").selectOption({ label: "Resultados remotos" });
+  await page.locator("#data-result").getByText("agent-madrid").waitFor();
+  assert.equal(await page.locator("#data-result a").count(), 0, "web is there one of the agent, not ours");
+  await page.getByRole("button", { name: "Monitorización", exact: true }).click();
+  await page.locator("#data-result a", { hasText: "router" }).click();
+  await page.getByText("device · router").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Detalle", exact: true }).getAttribute("aria-current"), "page");
+
+  await page.locator("#detail-entity").fill("");
+  await page.getByRole("button", { name: "Ver", exact: true }).click();
+  await page.getByText("Elige una entidad").waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail");
+  assert.deepEqual(await rowTexts(page, "#detail-known"), [["router", "Router", "device", "online"], ["interface", "<img src=x onerror=alert(1)>", "interface", "offline"]]);
+  assert.deepEqual(await page.locator("#detail-entities option").evaluateAll((all) => all.map((item) => item.value)), ["router", "interface"]);
+  await page.locator("#detail-entity").fill(" nobody/here ");
+  await page.keyboard.press("Enter");
+  await page.getByText("nobody/here", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail/nobody%2Fhere");
+});
+
+test("the detail shows what it could read, and says what it could not", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  mock.broken = "/api/v1/slo";
+  await page.locator("#refresh").click();
+  await page.getByText(/No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
+  assert.equal((await rowTexts(page, "#detail-interfaces")).length, 1);
+});
+
+test("the ports of one device are never shown under the name of another", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  await page.locator("#detail-interfaces").getByText("Gi1/0/7").waitFor();
+  const { nodes } = detailFixtures["/api/v1/topology"];
+  nodes.push({ id: "core-sw-2", label: "second", node_type: "device", state: "online", properties: {} });
+  let answer;
+  mock.second = { "/api/v1/checks": { total: 1, limit: 200, offset: 0, items: [{ ...switchCheck(1, "snmp", 5), entity_id: "core-sw-2" }] } };
+  mock.slow = { path: "/api/v1/snmp/interfaces", until: new Promise((resolve) => { answer = resolve; }) };
+  t.after(() => { answer(); nodes.pop(); mock.slow = null; mock.second = null; });
+  await page.evaluate(() => { location.hash = "#detail/core-sw-2"; });
+  await page.getByText("device · core-sw-2").waitFor();
+  assert.equal(await page.locator("#detail-snmp").isVisible(), true);
+  assert.equal(await page.locator("#detail-interfaces").textContent(), "");
+  assert.equal(await page.locator("#detail-resources").textContent(), "");
+});
+
+test("another token does not see what the previous one left on the screen", async (t) => {
+  const page = await openDetail(t, "#topology");
+  await page.getByRole("button", { name: "core (device)" }).click();
+  assert.match(await page.locator("#topology-detail").textContent(), /rack4/);
+  await page.getByRole("link", { name: "Ver el detalle" }).click();
+  await page.locator("#detail-properties").getByText("rack4").waitFor();
+  await page.locator("#token").fill("of-someone-else");
+  await page.locator("#connect").click();
+  await page.getByText(/HTTP 401/).waitFor();
+  for (const id of ["topology-detail", "topology-graph", "detail-body", "summary"]) {
+    assert.doesNotMatch(await page.locator(`#${id}`).textContent(), /rack4|Example|Gi1/, id);
+  }
+  assert.equal(await page.locator("#topology-open").getAttribute("hidden"), "");
+});
+
+test("an address written by hand does not break the page", async (t) => {
+  for (const [hash, title] of [["#%", "Resumen"], ["#nothing/%E0%A4", "Resumen"], ["#detail/%", "Detalle"], ["#detail/%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E", "Detalle"]]) {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(`${base}/${hash}`);
+    await connect(page);
+    assert.equal(await page.locator("#page-title").textContent(), title, hash);
+    assert.equal(await page.locator("main img").count(), 0, hash);
+    assert.deepEqual(errors, [], hash);
+  }
 });
 
 test("the same target is compared across three sites", async (t) => {
