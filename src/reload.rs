@@ -3,7 +3,7 @@
 //! TLS certificate. The rest was wired at the start, and waits for the next one.
 
 use crate::auth::AuthState;
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::logging::LogLevel;
 use crate::rate_limit::RateLimiter;
 use crate::server::TlsReloader;
@@ -67,7 +67,7 @@ pub struct Reloader {
 
 impl Reloader {
     /// `config` is what netwatch started with, and `file` what the file in `path` had then
-    /// ([`Config::read`]).
+    /// ([`crate::config::ConfigFile::content`]).
     pub fn new(path: PathBuf, file: Value, config: Config, running: Running) -> Self {
         Self {
             path,
@@ -79,7 +79,18 @@ impl Reloader {
 
     /// Takes what can change from the file. If anything in it is wrong, nothing changes.
     pub async fn reload(&mut self) -> Result<Outcome> {
-        let (new, file) = Config::read(&self.path)?;
+        let read = Config::read(&self.path)?;
+        let warnings = read.warnings();
+        let outcome = self.take(read).await;
+        // After it, for the level of the log is one of the things that change
+        for warning in warnings {
+            tracing::warn!("Configuration: {warning}");
+        }
+        outcome
+    }
+
+    async fn take(&mut self, read: ConfigFile) -> Result<Outcome> {
+        let (new, file) = (read.config, read.content);
         // Nor would netwatch start with it
         new.validate()?;
         let certificate_changes = new.tls.enabled == self.config.tls.enabled;

@@ -147,6 +147,27 @@ fn cli_version() {
         .stdout(predicates::str::contains("netwatch"));
 }
 
+/// An option that does not exist may be why another one is missing.
+#[test]
+fn cli_serve_tells_what_it_ignores_even_if_it_does_not_start() {
+    let work = tempfile::tempdir().unwrap();
+    let config = config_with_storage(work.path(), &work.path().join("db.sqlite"));
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let upstream = "upstream:\n  enabled: false\n";
+    assert_eq!(yaml.matches(upstream).count(), 1);
+    let wrong = "upstream:\n  agnet_id: \"madrid-1\"\n  enabled: true\n";
+    std::fs::write(&config, yaml.replace(upstream, wrong)).unwrap();
+    let ignored = "upstream.agnet_id: there is no such option";
+    netwatch_bin()
+        .arg("--config")
+        .arg(&config)
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stdout(predicates::str::contains(ignored))
+        .stderr(predicates::str::contains("upstream.agent_id"));
+}
+
 /// `TELEGRAM_API_BASE_URL` overrides `telegram.api_base_url` and is validated at
 /// startup like the YAML value.
 #[test]
@@ -453,6 +474,87 @@ fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path
     let config = dir.join("netwatch.yaml");
     std::fs::write(&config, yaml).unwrap();
     config
+}
+
+/// What the server would refuse to start with, without starting it, and what it would ignore.
+#[test]
+fn cli_config_validate() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let path = config_with_storage(work.path(), &db);
+    let example = std::fs::read_to_string(&path).unwrap();
+    let validate = |changes: &[(&str, &str)]| {
+        let mut yaml = example.clone();
+        for (from, to) in changes {
+            assert_eq!(yaml.matches(from).count(), 1, "{from}");
+            yaml = yaml.replace(from, to);
+        }
+        std::fs::write(&path, yaml).unwrap();
+        let mut cmd = netwatch_bin();
+        cmd.args(["config", "validate", "--config"])
+            .arg(&path)
+            .current_dir(work.path())
+            .assert()
+    };
+    let valid = format!("{}: valid\n", path.display());
+    validate(&[]).success().stdout(valid.clone()).stderr("");
+    // With its certificate, which the server loads too
+    write_example_config_with_tls(work.path(), "server.pem");
+    let mut with_tls = netwatch_bin();
+    with_tls.arg("--config").arg(&path);
+    with_tls
+        .args(["config", "validate"])
+        .current_dir(work.path());
+    with_tls.assert().success().stdout(valid.clone()).stderr("");
+
+    validate(&[
+        ("api:\n", "api:\n  prot: 80\n"),
+        ("level: \"info\"", "level: \"loud\""),
+        ("telegram:\n  enabled: false", "telegram:\n  enabled: true"),
+    ])
+    .success()
+    .stdout(valid)
+    .stderr(
+        "warning: api.prot: there is no such option, and it is ignored\n\
+         warning: logging.level: \"loud\" is not trace, debug, info, warn or error: using info\n\
+         warning: telegram.enabled: nothing is sent without TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID\n",
+    );
+
+    let tls = "tls:\n  enabled: false";
+    let upstream = "upstream:\n  enabled: false\n  url: \"\"";
+    let central = "upstream:\n  enabled: true\n  url: \"https://central.example.com\"";
+    let agent = [
+        (upstream, central),
+        ("agent_id: \"\"", "agent_id: \"madrid-1\""),
+        ("site_id: \"\"", "site_id: \"madrid\""),
+    ];
+    for (changes, reason) in [
+        (
+            &[("concurrency: 10", "concurrency: many")][..],
+            "scheduler.concurrency",
+        ),
+        (
+            &[("listen: \"127.0.0.1:8080\"", "listen: \"8080\"")],
+            "agent.listen \"8080\"",
+        ),
+        // The files and the secrets that the server only needs once it starts
+        (
+            &[(tls, "tls:\n  enabled: true")],
+            "Failed to load TLS configuration",
+        ),
+        (&agent, "set NETWATCH_UPSTREAM_TOKEN"),
+    ] {
+        let refused = validate(changes).failure().stdout("");
+        refused.stderr(predicate::str::contains(reason));
+    }
+
+    let mut without = netwatch_bin();
+    without
+        .args(["config", "validate"])
+        .current_dir(work.path());
+    let refused = without.assert().failure().stdout("");
+    refused.stderr(predicate::str::contains("say which file with --config"));
+    assert!(!db.exists(), "nothing was started");
 }
 
 #[test]

@@ -205,7 +205,8 @@ impl UpstreamConfig {
             return Err("upstream.site_id must be 1-64 characters out of A-Z a-z 0-9 . _ -".into());
         }
         let raw = self.url.trim();
-        let err = |why: &str| format!("upstream.url {raw:?}: {why}");
+        // Without the URL, which may have a password
+        let err = |why: &str| format!("upstream.url: {why}");
         if raw.is_empty() {
             return Err("upstream.url is required when upstream.enabled is true".into());
         }
@@ -499,6 +500,49 @@ pub struct Forwarder {
     heartbeat_every: Duration,
 }
 
+/// What an agent talks to its central with: a client with the certificates of the configuration, and
+/// its token. An error is a reason not to start.
+pub fn credentials(
+    config: &UpstreamConfig,
+    token: &str,
+) -> Result<(reqwest::Client, String), UpstreamError> {
+    config.validate().map_err(UpstreamError::Config)?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(UpstreamError::Config(format!(
+            "the agent token is empty: set {TOKEN_ENV}"
+        )));
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(config.timeout_seconds))
+        .connect_timeout(Duration::from_secs(config.timeout_seconds))
+        .https_only(!config.allow_http)
+        // A redirect would carry the token to another address
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("netwatch-agent/", env!("CARGO_PKG_VERSION")));
+    if let Some(path) = file(&config.ca_file) {
+        let certs =
+            reqwest::Certificate::from_pem_bundle(&read(path)?).map_err(UpstreamError::Tls)?;
+        if certs.is_empty() {
+            return Err(UpstreamError::Config(format!(
+                "upstream.ca_file {path}: no certificate"
+            )));
+        }
+        builder = builder.tls_certs_only(certs);
+    }
+    if let (Some(cert), Some(key)) = (
+        file(&config.client_cert_file),
+        file(&config.client_key_file),
+    ) {
+        let mut pem = read(cert)?;
+        pem.push(b'\n');
+        pem.extend(read(key)?);
+        builder = builder.identity(reqwest::Identity::from_pem(&pem).map_err(UpstreamError::Tls)?);
+    }
+    let client = builder.build().map_err(UpstreamError::Tls)?;
+    Ok((client, token))
+}
+
 impl Forwarder {
     pub fn new(
         config: &UpstreamConfig,
@@ -506,41 +550,7 @@ impl Forwarder {
         pool: SqlitePool,
         config_hash: watch::Receiver<String>,
     ) -> Result<Self, UpstreamError> {
-        config.validate().map_err(UpstreamError::Config)?;
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            return Err(UpstreamError::Config(format!(
-                "the agent token is empty: set {TOKEN_ENV}"
-            )));
-        }
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_seconds))
-            .connect_timeout(Duration::from_secs(config.timeout_seconds))
-            .https_only(!config.allow_http)
-            // A redirect would carry the token to another address
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("netwatch-agent/", env!("CARGO_PKG_VERSION")));
-        if let Some(path) = file(&config.ca_file) {
-            let certs =
-                reqwest::Certificate::from_pem_bundle(&read(path)?).map_err(UpstreamError::Tls)?;
-            if certs.is_empty() {
-                return Err(UpstreamError::Config(format!(
-                    "upstream.ca_file {path}: no certificate"
-                )));
-            }
-            builder = builder.tls_certs_only(certs);
-        }
-        if let (Some(cert), Some(key)) = (
-            file(&config.client_cert_file),
-            file(&config.client_key_file),
-        ) {
-            let mut pem = read(cert)?;
-            pem.push(b'\n');
-            pem.extend(read(key)?);
-            builder =
-                builder.identity(reqwest::Identity::from_pem(&pem).map_err(UpstreamError::Tls)?);
-        }
-        let client = builder.build().map_err(UpstreamError::Tls)?;
+        let (client, token) = credentials(config, &token)?;
         Ok(Self {
             client,
             base: config.base(),

@@ -24,7 +24,6 @@ No file is looked up automatically: without `--config` no YAML is read and the b
 | File | Description |
 |------|-------------|
 | `config.example.yaml` | Full example with all options documented |
-| `test-config.yaml` | Minimal config for testing (discovery disabled) |
 
 ## Configuration Structure
 
@@ -383,10 +382,10 @@ scheduler:
 | `concurrency` | usize | `10` | Maximum concurrent scheduled jobs |
 | `consecutive_failures_threshold` | u32 | `3` | Number of consecutive failures before emitting a down event/opening incident. It also applies to the jobs of Netwatch itself |
 | `consecutive_successes_threshold` | u32 | `1` | Number of consecutive successes before emitting an up event/resolving incident (from confirmed down) |
-| `check_results_retention_days` | u32 | `30` | Retention period for check_results in days. The check that confirmed an outage that still lasts is kept until it ends |
-| `events_retention_days` | u32 | `90` | Retention period for events in days |
-| `inventory_retention_days` | u32 | `30` | Retention period for absent inventory (interfaces/routes) in days |
-| `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds |
+| `check_results_retention_days` | u32 | `30` | Retention period for check_results in days, 1 to 1000000. The check that confirmed an outage that still lasts is kept until it ends |
+| `events_retention_days` | u32 | `90` | Retention period for events in days, 1 to 1000000 |
+| `inventory_retention_days` | u32 | `30` | Retention period for absent inventory (interfaces/routes) in days, 1 to 1000000 |
+| `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds, more than 0 |
 
 ### Capacity Planning Configuration
 
@@ -1392,22 +1391,36 @@ telegram:
 
 ## Validation
 
-The configuration is validated at startup:
+The configuration is validated at startup, and again on `SIGHUP`. If something in it is wrong (a field that is
+missing, a value of another type or out of its limits, two sections that contradict each other), Netwatch says
+what and does not start.
 
-- Required fields must be present
-- Types must match (string, integer, boolean)
-- Enum values must be valid
-- File paths must be accessible (for storage)
+To know it before restarting it:
 
-Invalid configuration will cause the application to exit with an error message.
+```bash
+netwatch config validate --config config.yaml
+```
+
+It reads the file with the same `.env` and environment as the server, and also loads the certificates of `tls`
+and `upstream`. It ends with 1 and the reason if the server would not start. It does not look at what depends
+on the moment: whether the port is free, the database can be written, `tcpdump` is there or a target answers.
+
+What is valid and yet not what somebody wants does not stop anything. `config validate` shows it as a
+`warning:`, and the server writes it in its log when it starts: an option that does not exist, such as a
+misspelled one, which is ignored; a log level that does not exist; Telegram turned on without its credentials;
+an SLO whose alerts could never fire; the API turned off, and the web page with it.
+
+Neither the errors nor the warnings quote the file, which may have secrets in it: they say which option, in which
+line and what it should be.
 
 ## Troubleshooting
 
 | Issue | Solution |
 |-------|----------|
 | "Could not read config" | Check file path and permissions |
-| "Failed to parse YAML" | Validate YAML syntax with `yamllint` |
-| "missing field" | Add required field or check spelling |
+| "Failed to parse YAML", "expected …" | What is in that line is not what it says that should be there. The lines are those of the file once its variables are expanded, which only differ if the value of one has several |
+| "missing field" | Add the option, or check its spelling. The line is that of the section it is missing from |
+| "there is no such option, and it is ignored" | Check its spelling and its indentation: the name is the whole path, such as `snmp.targets[0].tag` for `tags`. What does not look like the name of an option is shown as `…`, in case it is a token |
 | Environment var not working | Ensure variable is exported before running |
 | Database permission denied | Ensure `/data` is writable by container user |
 

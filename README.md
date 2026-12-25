@@ -39,6 +39,7 @@ demo paso a paso en [docs/WEB.md](docs/WEB.md)).
 | Quiero… | Comando |
 |---------|---------|
 | Arrancar el servidor | `./target/release/netwatch --config config.yaml` |
+| Comprobar la configuración | `./target/release/netwatch config validate --config config.yaml` |
 | Ping ad-hoc | `./target/release/netwatch monitor ping 1.1.1.1` |
 | Probar un puerto TCP | `./target/release/netwatch monitor tcp example.com 443` |
 | Ver interfaces y rutas locales | `./target/release/netwatch discover local` |

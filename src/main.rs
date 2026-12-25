@@ -8,7 +8,7 @@ use netwatch::assistant::Assistant;
 use netwatch::auth::AuthState;
 use netwatch::capacity_planning::CapacityPlanner;
 use netwatch::capacity_watch::CapacityWatch;
-use netwatch::config::Config;
+use netwatch::config::{Config, ConfigFile};
 use netwatch::discovery::interfaces::discover_interfaces;
 use netwatch::discovery::neighbors::discover_neighbors;
 use netwatch::discovery::routing::discover_routes;
@@ -32,7 +32,6 @@ use netwatch::telegram_config::{get_telegram_config, init_telegram_config};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
 use serde_json::to_string;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,7 +43,12 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(name = "netwatch", version, about = "Netwatch network monitoring tool")]
 struct Cli {
-    #[arg(long, value_name = "PATH", help = "Path to configuration file")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Path to configuration file"
+    )]
     config: Option<PathBuf>,
     #[clap(subcommand)]
     command: Option<NetwatchCommand>,
@@ -79,6 +83,12 @@ enum NetwatchCommand {
     Inventory {
         #[clap(subcommand)]
         kind: InventoryKind,
+    },
+    /// Check a configuration without starting the server
+    #[command(name = "config")]
+    Config {
+        #[clap(subcommand)]
+        kind: ConfigKind,
     },
     /// Capture packets into a file with tcpdump, only their headers unless --payload is given.
     /// Needs the privileges tcpdump needs (root or CAP_NET_RAW); Ctrl+C ends it early
@@ -131,6 +141,11 @@ enum MonitorKind {
     },
 }
 #[derive(Subcommand)]
+enum ConfigKind {
+    /// Tell whether the server would start with the file of --config, and what in it does nothing
+    Validate,
+}
+#[derive(Subcommand)]
 enum IncidentKind {
     /// Build a reproducible incident report (markdown or json) from persisted data
     Report {
@@ -176,6 +191,26 @@ enum CapacityKind {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+}
+
+/// Says what the server would refuse to start with, without starting it.
+fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
+    for warning in file.warnings() {
+        eprintln!("warning: {warning}");
+    }
+    let config = &file.config;
+    config.validate()?;
+    config
+        .tls
+        .load_server_config()
+        .context("Failed to load TLS configuration")?;
+    if config.upstream.enabled {
+        let token = std::env::var(netwatch::upstream::TOKEN_ENV).unwrap_or_default();
+        netwatch::upstream::credentials(&config.upstream, &token)
+            .context("Failed to set up the multi-site agent (upstream)")?;
+    }
+    println!("{}: valid", path.display());
+    Ok(())
 }
 
 /// The database of the server with this configuration. A report never creates an empty one.
@@ -233,12 +268,22 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Load configuration
-    let (mut config, config_file) = if let Some(config_path) = &cli.config {
-        Config::read(config_path)?
-    } else {
+    let file = match &cli.config {
+        Some(path) => Config::read(path)?,
         // No YAML is read without --config; the NETWATCH_* overrides still apply.
-        (Config::from_env_defaults(), yaml_serde::Value::Null)
+        None => ConfigFile {
+            config: Config::from_env_defaults(),
+            content: yaml_serde::Value::Null,
+            unknown: Vec::new(),
+        },
     };
+    if let Some(NetwatchCommand::Config { kind }) = &cli.command {
+        let ConfigKind::Validate = kind;
+        let path = cli.config.as_deref();
+        return validate_config(path.context("say which file with --config")?, &file);
+    }
+    let warnings = file.warnings();
+    let (mut config, config_file) = (file.config, file.content);
     config.observability.validate()?;
     config.auth.validate().map_err(anyhow::Error::msg)?;
     config
@@ -425,14 +470,17 @@ async fn main() -> Result<()> {
         Some(NetwatchCommand::Capture(args)) => {
             return run_capture(args, &config.capture.tcpdump_path).await;
         }
-        None => {
-            // Server mode handled below
-        }
+        // The first has already returned, and without a command it is the server, below
+        Some(NetwatchCommand::Config { .. }) | None => {}
     }
 
     // Initialize logging from config
     let log =
         init_logging(&config.logging.level).context("failed to install the tracing subscriber")?;
+    // They may be why it is not valid
+    for warning in warnings {
+        tracing::warn!("Configuration: {warning}");
+    }
     config.validate()?;
     let hangups = Hangups::listen().context("failed to listen for SIGHUP")?;
     if config.telegram.api_base() != netwatch::telegram_api::TELEGRAM_API_BASE {
@@ -480,8 +528,6 @@ async fn main() -> Result<()> {
             .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
     );
 
-    // Initialize SNMP collector
-
     // Initialize event bus
     let event_bus = Arc::new(EventBus::new());
 
@@ -489,13 +535,8 @@ async fn main() -> Result<()> {
     let assistant = match (config.assistant.enabled, config.telegram_bot.answers()) {
         (false, _) => None,
         (true, true) => Assistant::from_env(&config.assistant).await?.map(Arc::new),
-        (true, false) => {
-            tracing::warn!(
-                "assistant: enabled, but it answers in the Telegram bot, which answers nobody \
-                 (telegram_bot.commands_enabled, TELEGRAM_ALLOWED_USER_IDS)"
-            );
-            None
-        }
+        // The warnings of the configuration have told it
+        (true, false) => None,
     };
 
     // Initialize Telegram notifier
@@ -829,9 +870,6 @@ async fn main() -> Result<()> {
 
     // Register SLO burn-rate job
     if config.slo.enabled && !config.slo.objectives.is_empty() {
-        for warning in config.slo.unreachable() {
-            tracing::warn!("{warning}");
-        }
         let monitor = Arc::new(tokio::sync::Mutex::new(
             netwatch::slo::SloMonitor::new(storage.pool.clone(), event_bus.clone())
                 .with_thresholds(config.slo.thresholds())
@@ -855,9 +893,6 @@ async fn main() -> Result<()> {
 
     // What is running out. Turned off, it still ends what it left announced
     if config.capacity.warns() || netwatch::capacity_watch::pending(&storage.pool).await? {
-        if let Some(warning) = config.capacity.too_short() {
-            tracing::warn!("{warning}");
-        }
         let (pool, bus) = (storage.pool.clone(), event_bus.clone());
         let watch = Arc::new(tokio::sync::Mutex::new(CapacityWatch::default()));
         let capacity = Arc::new(config.capacity.clone());
@@ -956,7 +991,7 @@ async fn main() -> Result<()> {
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
 
     // Start HTTP server
-    let addr: SocketAddr = config.agent.listen.parse()?;
+    let addr = config.agent.address()?;
 
     let app_state = AppState::new(
         storage.clone(),

@@ -26,7 +26,6 @@ pub fn init_logging(level: &str) -> Result<LogLevel, tracing_subscriber::util::T
         .with(filter)
         .with(output)
         .try_init()?;
-    warn_if_unknown(level);
     Ok(LogLevel(handle))
 }
 
@@ -37,16 +36,15 @@ impl LogLevel {
         if let Err(e) = self.0.reload(known) {
             tracing::error!("The level of the log stays as it was: {e}");
         }
-        warn_if_unknown(level);
     }
 }
 
-fn warn_if_unknown(level: &str) {
-    if parse_level(level).is_none() {
-        tracing::warn!(
-            "logging.level: {level:?} is not trace, debug, info, warn or error: using info"
-        );
-    }
+/// What to tell of a level that does not exist.
+pub fn unknown_level(level: &str) -> Option<String> {
+    let known = parse_level(level).is_some();
+    (!known).then(|| {
+        format!("logging.level: {level:?} is not trace, debug, info, warn or error: using info")
+    })
 }
 
 fn parse_level(level: &str) -> Option<LevelFilter> {
@@ -153,13 +151,12 @@ mod tests {
             write("after");
             level.set("error");
             write("quiet");
-            level.set("loud"); // does not exist: info, and it says so
+            level.set("loud"); // does not exist: info
             write("again");
         });
         let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("before") && !log.contains("quiet"), "{log}");
         assert!(log.contains("after") && log.contains("again"), "{log}");
-        assert!(log.contains("\"loud\" is not trace"), "{log}");
     }
 
     #[test]
@@ -168,6 +165,9 @@ mod tests {
         assert_eq!(parse_level("WARN"), Some(LevelFilter::WARN));
         assert_eq!(parse_level("verbose"), None);
         assert_eq!(parse_level(""), None);
+        assert_eq!(unknown_level("Info"), None);
+        let told = unknown_level("loud").unwrap();
+        assert!(told.contains("\"loud\" is not trace"), "{told}");
     }
 
     #[test]

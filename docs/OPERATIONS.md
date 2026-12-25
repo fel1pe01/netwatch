@@ -346,8 +346,7 @@ docker compose --profile observability up -d
 | File | Purpose | Versioned |
 |------|---------|-----------|
 | `config.example.yaml` | Full example with all options | Yes |
-| `test-config.yaml` | Minimal test config | No (local) |
-| `netwatch.yaml` | Local development config | No (gitignored) |
+| `config.yaml` | Yours, a copy of the example | No (gitignored) |
 
 ### Environment Variables
 
@@ -382,11 +381,16 @@ docker compose up -d
 
 ### Configuration Validation
 
-The application validates config at startup:
-- Required fields present
-- Correct types
-- Valid enum values
-- Accessible file paths
+Netwatch checks its configuration when it starts, and does not start if something in it is wrong. To know it
+before stopping the one that runs:
+
+```bash
+netwatch config validate --config config.yaml
+docker compose run --rm netwatch config validate --config /data/netwatch.yaml
+```
+
+It also warns of what would be ignored, such as a misspelled option. What it looks at and what it does not:
+[CONFIGURATION.md](CONFIGURATION.md#validation).
 
 ### Changing the Configuration Without a Restart
 
@@ -518,7 +522,7 @@ Provisioned from `grafana/dashboards/` (folder "Netwatch"):
 | Netwatch Overview (`netwatch-overview`) | Service status, uptime, check rate/failure rate, latency percentiles by protocol, active alerts |
 | Netwatch Operations (`netwatch-operations`) | Open/critical incidents, silences, monitored checks up/down, SLO burn status, SNMP targets and interfaces, synthetic check durations (total and per phase), scheduler runs and errors |
 
-`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export. The dashboards and rules have not been loaded into a running Grafana/Prometheus in this environment.
+`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export. `scripts/compose_smoke.sh` loads both into a real Grafana and a real Prometheus.
 
 ### Prometheus Integration
 

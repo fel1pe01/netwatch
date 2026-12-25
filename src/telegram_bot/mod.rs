@@ -950,14 +950,8 @@ pub fn from_config(
     shutdown: &CancellationToken,
 ) -> Result<Option<TelegramBot>> {
     let bot = &config.telegram_bot;
-    if !bot.commands_enabled {
-        return Ok(None);
-    }
-    if bot.bot_token.is_empty() || bot.chat_id.is_empty() {
-        warn!(
-            "telegram_bot: commands_enabled=true but TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not \
-             set; bot will not start"
-        );
+    // `Config::warnings` tells of a bot without credentials
+    if !bot.commands_enabled || bot.bot_token.is_empty() || bot.chat_id.is_empty() {
         return Ok(None);
     }
     let bot = TelegramBot::new(

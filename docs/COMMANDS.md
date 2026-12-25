@@ -28,8 +28,9 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch` | Arranca servidor HTTP + scheduler |
 | `netwatch --config <PATH>` | Igual, con fichero de configuración |
 | `netwatch --version` / `--help` | Versión / ayuda |
-| `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON |
-| `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON |
+| `netwatch config validate --config <PATH>` | Dice si arrancaría con ese fichero y qué opciones no existen |
+| `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON. |
+| `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON. |
 | `netwatch discover local` | Interfaces, rutas y vecinos del host |
 | `netwatch inventory drift [--format markdown\|json] [--exit-code]` | Lo que no es como dice la sección `inventory` |
 | `netwatch inventory export` | Lo que hay ahora, como sección `inventory` |
@@ -41,6 +42,7 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 Ejemplos:
 
 ```bash
+./target/release/netwatch config validate --config config.yaml
 ./target/release/netwatch monitor ping 1.1.1.1
 ./target/release/netwatch monitor tcp example.com 443
 ./target/release/netwatch discover local
@@ -193,7 +195,7 @@ Los ficheros `netwatch.sqlite-wal` y `-shm` son normales (modo WAL); no se versi
 | `attempt to write a readonly database` al arrancar | `storage.path` apunta a un fichero o carpeta que tu usuario no puede escribir, típicamente `/data/netwatch.sqlite` de root (configs copiadas de `config.example.yaml` antes del 2026-12-22). Usa `path: "netwatch.sqlite"` o `NETWATCH_STORAGE_PATH=./netwatch.sqlite` |
 | `missing field …` al cargar YAML | Config antigua: faltan secciones; parte de `config.example.yaml` |
 | Contenedor `netwatch` reiniciando con `no such table: check_results` | Imagen anterior a las migraciones embebidas, que leía un `/data/migrations` viejo del volumen. Reconstruye: `docker compose --profile core build netwatch && docker compose --profile core up -d netwatch` (los datos se conservan) |
-| `unknown variant 'Administrator'` / `missing field permissions` | `role` en minúsculas y añade `permissions` |
+| ``auth.tokens.…: expected one of `administrator`, …`` / ``missing field `permissions` `` | `role` en minúsculas y añade `permissions`. El token no se escribe: está en la línea que dice |
 | `401 Unauthorized` | Sin token en `auth.tokens` o cabecera `Authorization: Bearer …` ausente |
 | `SSRF validation failed` | Destino privado/loopback bloqueado; ajusta `ssrf.*` |
 | Puerto 8080 ocupado (E2E) | Para el otro netwatch |

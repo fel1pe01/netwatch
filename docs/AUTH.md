@@ -352,7 +352,7 @@ demás.
 | `403 Forbidden` | El rol no basta para la operación (ver tabla) |
 | No arranca: `Required environment variable '…' not set` | La variable no está ni en el entorno ni en el `.env` que encuentra Netwatch (el del directorio de trabajo o uno superior). `./scripts/api_token.py list` lo marca como `FALTA` |
 | No arranca: `auth.tokens contains an empty token` | Un `"${VAR}"` de `auth.tokens` tiene la variable definida pero vacía (por ejemplo `NETWATCH_WEB_TOKEN=` en `.env`, o Compose pasando `${X:-}`). Un token vacío nunca autentica; dale valor (`./scripts/api_token.py rotate NOMBRE`) o quita la entrada |
-| No arranca al leer `auth` | Falta `permissions` o `role` no está en minúsculas |
+| No arranca: `auth.tokens.…: missing field` o `expected one of` | Falta `permissions` o `role` no está en minúsculas. El mensaje dice la línea, y no el token |
 | El token cambió en `.env` pero sigue valiendo el viejo | Netwatch no lo ha leído: `pkill -HUP -x netwatch`. Si después lo sigue rechazando, mira en el log si la configuración tiene un error, y si en el entorno con el que arrancó hay una variable con el mismo nombre: tiene prioridad sobre el `.env` |
 | No arranca por una variable que solo aparece en un comentario | `${VAR}` se expande en todo el texto del YAML, **comentarios incluidos**: borra el comentario o usa `${VAR:-}` en él |
 

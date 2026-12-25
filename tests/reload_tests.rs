@@ -235,6 +235,19 @@ async fn a_configuration_that_is_not_valid_changes_nothing() {
     assert_eq!(setup.status("second").await, 200);
 }
 
+/// With the level that comes, not with the one there was, which could hide it.
+#[tokio::test]
+async fn what_is_odd_in_a_new_configuration_is_told() {
+    let mut setup = Setup::new(&[]);
+    setup.config.logging.level = "error".into();
+    let process = setup.start(&[]).await;
+    setup.config.logging.level = "warnn".into();
+    setup.save();
+    setup
+        .reload(&process, "Configuration: logging.level: \"warnn\" is not")
+        .await;
+}
+
 #[tokio::test]
 async fn a_renewed_certificate_is_served_without_a_restart() {
     let mut setup = Setup::new(&[]);

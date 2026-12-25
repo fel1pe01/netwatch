@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::OnceLock;
 use yaml_serde;
@@ -72,6 +73,18 @@ impl Variables {
 pub struct AgentConfig {
     pub name: String,
     pub listen: String,
+}
+
+impl AgentConfig {
+    /// Where the server listens.
+    pub fn address(&self) -> Result<SocketAddr> {
+        self.listen.parse().with_context(|| {
+            format!(
+                "agent.listen {:?}: it must be an address and a port, such as 127.0.0.1:8080",
+                self.listen
+            )
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -286,7 +299,8 @@ impl TelegramNotifierConfig {
             ));
         }
         let raw = self.api_base_url.trim();
-        let err = |why: &str| format!("telegram.api_base_url {raw:?}: {why}");
+        // Without the URL, which may have a password
+        let err = |why: &str| format!("telegram.api_base_url: {why}");
         if raw.len() > 512 {
             return Err(err("longer than 512 characters"));
         }
@@ -502,6 +516,9 @@ impl SyntheticChecksConfig {
     /// most 32; `ca_file` must hold at least one certificate; the options of a DNS or TLS check
     /// must make sense, and be in a check that uses them.
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.enabled.unwrap_or(true) && self.interval == Some(0) {
+            return Err("synthetic_checks.interval must be greater than 0".to_string());
+        }
         let mut ids = HashSet::new();
         for check in &self.checks {
             if check.id.trim().is_empty() || !ids.insert(&check.id) {
@@ -638,6 +655,28 @@ pub struct SchedulerConfig {
     pub inventory_retention_days: Option<u32>,
     /// Interval for retention pruning job in seconds (default: 3600)
     pub retention_prune_interval: Option<u64>,
+}
+
+impl SchedulerConfig {
+    /// With 0 days everything is deleted each time, which is hardly what somebody means. The other
+    /// limit is there for the dates: whoever wants to keep everything can write 99999.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for (name, days) in [
+            ("check_results", self.check_results_retention_days),
+            ("events", self.events_retention_days),
+            ("inventory", self.inventory_retention_days),
+        ] {
+            if days.is_some_and(|days| !(1..=1_000_000).contains(&days)) {
+                return Err(format!(
+                    "scheduler.{name}_retention_days must be between 1 and 1000000"
+                ));
+            }
+        }
+        if self.retention_prune_interval == Some(0) {
+            return Err("scheduler.retention_prune_interval must be greater than 0".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl Default for SchedulerConfig {
@@ -1238,27 +1277,151 @@ impl Default for Config {
     }
 }
 
-impl Config {
-    pub fn from_path(path: &Path) -> Result<Self> {
-        Ok(Self::read(path)?.0)
+/// A configuration file, once read.
+pub struct ConfigFile {
+    pub config: Config,
+    /// The file itself, with its variables expanded
+    pub content: yaml_serde::Value,
+    /// Options of the file that do not exist, such as a misspelled one
+    pub unknown: Vec<String>,
+}
+
+impl ConfigFile {
+    /// What is valid and yet not what somebody wants.
+    pub fn warnings(&self) -> Vec<String> {
+        let unknown = self.unknown.iter();
+        let mut warnings: Vec<String> = unknown
+            .map(|name| format!("{name}: there is no such option, and it is ignored"))
+            .collect();
+        warnings.extend(self.config.warnings());
+        warnings
+    }
+}
+
+/// Finds the options of a file that do not exist: those that are not in what was read from it.
+struct Unknown<'a> {
+    /// The file as it was written, before its variables were expanded
+    written: &'a str,
+    names: Vec<String>,
+}
+
+impl Unknown<'_> {
+    fn find(&mut self, section: &str, file: &yaml_serde::Value, read: &yaml_serde::Value) {
+        use yaml_serde::Value;
+        match (file, read) {
+            (Value::Mapping(file), Value::Mapping(read)) => {
+                for (key, value) in file {
+                    let option = key.as_str().unwrap_or("…");
+                    let name = self.shown(section, option);
+                    let name = match section {
+                        "" => name.to_string(),
+                        _ => format!("{section}.{name}"),
+                    };
+                    match read.get(key) {
+                        Some(read) => self.find(&name, value, read),
+                        None if value.is_null() || is_kept_out(section, option) => {}
+                        None => self.names.push(name),
+                    }
+                }
+            }
+            (Value::Sequence(file), Value::Sequence(read)) => {
+                for (at, (file, read)) in file.iter().zip(read).enumerate() {
+                    self.find(&format!("{section}[{at}]"), file, read);
+                }
+            }
+            _ => {}
+        }
     }
 
-    /// The configuration in a file, and the file itself with its variables expanded.
-    pub fn read(path: &Path) -> Result<(Self, yaml_serde::Value)> {
+    /// The names go to the log, and one may be a secret: the tokens of the API are names, and any
+    /// other can end up where an option goes. What does not look like one stays out.
+    fn shown<'n>(&self, section: &str, option: &'n str) -> &'n str {
+        let letters = |b: u8| b.is_ascii_lowercase() || b == b'_';
+        let looks_like_one = option.len() <= 35 && option.bytes().all(letters);
+        // What is not in the file as it was written comes from a variable
+        match section != "auth.tokens" && looks_like_one && self.written.contains(option) {
+            true => option,
+            false => "…",
+        }
+    }
+}
+
+/// The secrets that are read from the file and never written, so they are not in what was read.
+fn is_kept_out(section: &str, option: &str) -> bool {
+    match section {
+        "snmp.traps" => option == "communities",
+        _ if section.starts_with("snmp.") && section.ends_with(']') => {
+            matches!(option, "community" | "auth_password" | "priv_password")
+        }
+        _ => false,
+    }
+}
+
+/// What is wrong with a file that cannot be read, and where. The library quotes what it finds, which
+/// may be a token or a community: this says what should be there instead.
+fn misread(error: &yaml_serde::Error) -> String {
+    // auth.tokens.<token>.role: unknown variant `Admin`, expected one of `viewer`, … at line 3 …
+    let told = error.to_string();
+    let (option, what) = told.split_once(": ").unwrap_or(("", &told));
+    let option = match option {
+        token if token.starts_with("auth.tokens.") => "auth.tokens.…: ".to_string(),
+        "" => String::new(),
+        // Not an option, but the beginning of what is wrong
+        words if words.contains(' ') => String::new(),
+        option => format!("{option}: "),
+    };
+    if let Some(at) = what.rfind(", expected ") {
+        return format!("{option}{}", &what[at + 2..]);
+    }
+    if let Some(at) = what.rfind("missing field ") {
+        return format!("{option}{}", &what[at..]);
+    }
+    if !what.contains(['"', '`']) {
+        return format!("{option}{what}");
+    }
+    let place = error.location().map_or(String::new(), |at| {
+        format!(" at line {} column {}", at.line(), at.column())
+    });
+    match what.contains("duplicate ") {
+        true => format!("{option}the same name twice{place}"),
+        false => format!("{option}not valid{place}"),
+    }
+}
+
+impl Config {
+    pub fn from_path(path: &Path) -> Result<Self> {
+        Ok(Self::read(path)?.config)
+    }
+
+    pub fn read(path: &Path) -> Result<ConfigFile> {
         load_env_file();
         let variables = Variables::now();
 
-        let content = std::fs::read_to_string(path)
+        let written = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read config at {}", path.display()))?;
-
         // Expand environment variables in the format ${VAR} or ${VAR:-default}
-        let expanded_content = expand_env_vars(&content, &variables)?;
+        let expanded = expand_env_vars(&written, &variables)?;
 
-        let failed = || format!("Failed to parse YAML at {}", path.display());
-        let mut cfg: Config = yaml_serde::from_str(&expanded_content).with_context(failed)?;
-        let file = yaml_serde::from_str(&expanded_content).with_context(failed)?;
-        cfg.apply_env_overrides(&variables);
-        Ok((cfg, file))
+        let failed = |e: yaml_serde::Error| {
+            anyhow::anyhow!(
+                "Failed to parse YAML at {}: {}",
+                path.display(),
+                misread(&e)
+            )
+        };
+        let mut config: Config = yaml_serde::from_str(&expanded).map_err(failed)?;
+        let content = yaml_serde::from_str(&expanded).map_err(failed)?;
+        let mut unknown = Unknown {
+            written: &written,
+            names: Vec::new(),
+        };
+        unknown.find("", &content, &yaml_serde::to_value(&config)?);
+        config.apply_env_overrides(&variables);
+        Ok(ConfigFile {
+            config,
+            content,
+            unknown: unknown.names,
+        })
     }
 
     /// Built-in defaults plus the environment overrides: what runs without `--config`.
@@ -1303,6 +1466,9 @@ impl Config {
     /// Everything the server checks before it starts, and before it takes a new configuration.
     pub fn validate(&self) -> Result<()> {
         use anyhow::Error;
+        self.agent.address()?;
+        crate::ssrf::SsrfPolicy::new(self.ssrf.clone()).context("ssrf")?;
+        self.scheduler.validate().map_err(Error::msg)?;
         self.observability.clone().validate()?; // which also tidies the URLs up
         self.auth.validate().map_err(Error::msg)?;
         self.synthetic_checks.validate().map_err(Error::msg)?;
@@ -1328,7 +1494,49 @@ impl Config {
                 "collector.enabled requires auth.enabled: agents are identified by their token"
             );
         }
+        if self.collector.enabled && !self.api.enabled {
+            anyhow::bail!("collector.enabled requires api.enabled: that is where agents send");
+        }
         Ok(())
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        warnings.extend(crate::logging::unknown_level(&self.logging.level));
+        if self.slo.enabled {
+            warnings.extend(self.slo.unreachable());
+        }
+        warnings.extend(self.capacity.too_short());
+        if !self.api.enabled {
+            warnings.push(
+                "api.enabled: false, so there is no API, web page or webhook of Alertmanager"
+                    .to_string(),
+            );
+        }
+        let bot = &self.telegram_bot;
+        if bot.bot_token.is_empty() || bot.chat_id.is_empty() {
+            for (enabled, what) in [
+                (self.telegram.enabled, "telegram.enabled: nothing is sent"),
+                (
+                    bot.commands_enabled,
+                    "telegram_bot.commands_enabled: the bot does not start",
+                ),
+            ] {
+                if enabled {
+                    warnings.push(format!(
+                        "{what} without TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+                    ));
+                }
+            }
+        }
+        if self.assistant.enabled && !self.telegram_bot.answers() {
+            warnings.push(
+                "assistant: enabled, but it answers in the Telegram bot, which answers nobody \
+                 (telegram_bot.commands_enabled, TELEGRAM_ALLOWED_USER_IDS)"
+                    .to_string(),
+            );
+        }
+        warnings
     }
 }
 

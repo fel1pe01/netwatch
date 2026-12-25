@@ -2,8 +2,8 @@
 
 Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL, Windows y macOS (en
 este, aún sin ejecutar: solo se ha compilado). Un solo binario hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
-funciona como CLI: `discover local`, `monitor ping|tcp`, `topology export`, `inventory drift|export`, `capacity report`,
-`incident report` y `capture`.
+funciona como CLI: `config validate`, `discover local`, `monitor ping|tcp`, `topology export`,
+`inventory drift|export`, `capacity report`, `incident report` y `capture`.
 
 Este archivo sustituye a `AGENTS.md` para Claude Code. Si se cargan los dos y no coinciden, manda
 este: los datos de abajo se comprobaron contra el código el 2026-12-22.
@@ -198,7 +198,9 @@ externo.
   directorio de trabajo hacia arriba). Si una variable ya está en el entorno del proceso, gana esa.
 - SIGHUP vuelve a leer el YAML y el `.env`, y aplica `logging`, `auth`, `rate_limit` y el certificado de
   `tls` (`src/reload.rs`). Lo demás necesita reiniciar. Toda validación de arranque va en
-  `Config::validate`, que también usa la recarga: si algo falla, no cambia nada.
+  `Config::validate`, que también usan `netwatch config validate` y la recarga: si algo falla, no cambia
+  nada. Lo que vale pero seguramente no es lo que se quería (una opción que no existe, por ejemplo) solo
+  avisa: va en `ConfigFile::warnings`.
 - `${VAR}` y `${VAR:-default}` se expanden en todo el texto del YAML, comentarios incluidos: un
   `"${X}"` comentado y sin valor por defecto hace fallar el arranque si `X` no existe.
 - El bind por defecto es `127.0.0.1:8080`. Dentro del contenedor, `compose.yaml` lo cambia a

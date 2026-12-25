@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BINARY="${NETWATCH_BIN:-${CARGO_TARGET_DIR:-${PROJECT_ROOT}/target}/release/netwatch}"
 
-# Puerto por defecto del servidor (el binario escucha en 0.0.0.0:8080).
+# El de `agent.listen` en la configuración de abajo.
 PORT=8080
 BASE_URL="http://127.0.0.1:${PORT}"
 
@@ -43,17 +43,16 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/netwatch-e2e.XXXXXX")"
 LOG_FILE="${WORK_DIR}/e2e.log"
 SERVER_LOG="${WORK_DIR}/server.log"
 
-# El binario lee $HOME/.config/netwatch/netwatch.yaml: se aísla para que la
-# configuración local del usuario no influya (la CI usa los valores por defecto).
+# Nada de lo que el usuario tenga en su carpeta debe influir.
 export HOME="${WORK_DIR}/home"
-export XDG_CONFIG_HOME="${HOME}/.config"
-mkdir -p "${XDG_CONFIG_HOME}"
+mkdir -p "${HOME}"
 
-# Create test config with auth disabled for E2E tests
-cat > "${XDG_CONFIG_HOME}/netwatch.yaml" <<'EOF'
+# La configuración de la prueba: sin tokens, y por eso solo se llega a ella desde este equipo.
+CONFIG="${WORK_DIR}/netwatch.yaml"
+cat > "${CONFIG}" <<'EOF'
 agent:
   name: "netwatch"
-  listen: "0.0.0.0:8080"
+  listen: "127.0.0.1:8080"
 storage:
   path: "/data/netwatch.sqlite"
 metrics:
@@ -97,8 +96,6 @@ synthetic_checks:
   checks: []
 telegram:
   enabled: false
-  bot_token: ""
-  chat_id: ""
   parse_mode: "HTML"
   timeout_seconds: 10
   max_retries: 3
@@ -230,7 +227,7 @@ start_server() {
 
     # Use a temporary database file for each test run
     SERVER_DB="${WORK_DIR}/netwatch_${RANDOM}.sqlite"
-    local config_file="${1:-${XDG_CONFIG_HOME}/netwatch.yaml}"
+    local config_file="${1:-${CONFIG}}"
     NETWATCH_STORAGE_PATH="${SERVER_DB}" "${BINARY}" --config "${config_file}" >>"${SERVER_LOG}" 2>&1 &
     SERVER_PID=$!
 
@@ -391,6 +388,25 @@ test_cli_help() {
         pass "CLI --help"
     else
         fail "CLI --help: unexpected output"
+    fi
+}
+
+test_cli_config_validate() {
+    local output wrong="${WORK_DIR}/wrong.yaml"
+    # Sin avisos: ni una opción de la configuración de esta prueba está de más
+    output=$(run_bin config validate --config "${CONFIG}" 2>&1)
+    if [[ "${output}" == "${CONFIG}: valid" ]]; then
+        pass "CLI config validate"
+    else
+        fail "CLI config validate: unexpected output: ${output}"
+    fi
+    sed 's/^  listen: .*/  listen: "8080"/' "${CONFIG}" >"${wrong}"
+    if output=$(run_bin config validate --config "${wrong}" 2>&1); then
+        fail "CLI config validate: accepted an address without its host: ${output}"
+    elif grep -q "agent.listen" <<< "${output}"; then
+        pass "CLI config validate says why the server would not start"
+    else
+        fail "CLI config validate: unexpected reason: ${output}"
     fi
 }
 
@@ -879,7 +895,7 @@ test_failing_check_opens_and_resolves_an_incident() {
     stop_listener
 
     local config="${WORK_DIR}/checks.yaml"
-    sed '/^synthetic_checks:/,/^  checks: \[\]/d' "${XDG_CONFIG_HOME}/netwatch.yaml" >"${config}"
+    sed '/^synthetic_checks:/,/^  checks: \[\]/d' "${CONFIG}" >"${config}"
     cat >>"${config}" <<EOF
 synthetic_checks:
   enabled: true
@@ -924,6 +940,7 @@ main() {
     log "=== CLI Tests ==="
     test_cli_version
     test_cli_help
+    test_cli_config_validate
     test_cli_monitor_ping
     test_cli_monitor_tcp_failure
     test_cli_discover_local

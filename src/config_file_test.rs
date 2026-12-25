@@ -1,6 +1,7 @@
-use crate::config::{expand_env_vars, Config, Variables};
+use crate::config::{expand_env_vars, Config, ConfigFile, Variables};
 use std::fs;
 use tempfile::tempdir;
+use yaml_serde::{Mapping, Value};
 
 #[test]
 fn test_config_from_valid_file() {
@@ -215,4 +216,265 @@ fn test_expand_env_vars_default_does_not_swallow_following_text() {
         "a: ${NETWATCH_TEST_UNSET_VAR:-}\nb: {inline}\nc: ${NETWATCH_TEST_UNSET_VAR:-dflt} end}\n";
     let result = expand_env_vars(input, &Variables::now()).unwrap();
     assert_eq!(result, "a: \nb: {inline}\nc: dflt end}\n");
+}
+
+/// The configuration of that text.
+fn read(yaml: &str) -> anyhow::Result<ConfigFile> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("netwatch.yaml");
+    fs::write(&path, yaml).unwrap();
+    Config::read(&path)
+}
+
+/// `config.example.yaml` with something changed.
+fn example(changes: &[(&str, &str)]) -> String {
+    let mut yaml = include_str!("../config.example.yaml").to_string();
+    for (from, to) in changes {
+        assert_eq!(yaml.matches(from).count(), 1, "{from}");
+        yaml = yaml.replace(from, to);
+    }
+    yaml
+}
+
+#[test]
+fn an_option_that_does_not_exist_is_told() {
+    let file = read(&example(&[])).unwrap();
+    assert_eq!(file.unknown, Vec::<String>::new());
+    file.config.validate().unwrap();
+
+    let file = read(&example(&[
+        ("agent:\n", "agnet: {}\nagent:\n  lisen: \"0.0.0.0:80\"\n"),
+        (
+            "    # Example synthetic checks:\n",
+            "    - {id: ssh, name: SSH, check_type: tcp, target: \"10.0.0.1\", prot: 22, enabled: true}\n",
+        ),
+        // The credentials are read and never written, and that they exist must be known
+        (
+            "    communities: []                 #",
+            "    communities: [\"c\"]\n    comunities: [\"c\"] #",
+        ),
+        (
+            "  targets: []\n",
+            "  targets:\n\
+             \x20   - {id: a, address: 192.0.2.1, version: v2c, community: c, tag: [core], site: ~}\n\
+             \x20   - {id: b, address: 192.0.2.2, version: v3, security_level: auth_priv,\n\
+             \x20      username: u, auth_protocol: SHA256, auth_password: password-1,\n\
+             \x20      priv_protocol: AES128, priv_password: password-2, timeout: 5}\n",
+        ),
+        (
+            "    # Example alert rules:\n",
+            "    - {id: d, name: D, enabled: true, entity_type: service, severity: critical,\n\
+             \x20      cooldown_seconds: 60, condition: {type: down, window: 60}, labels: {team: x}}\n",
+        ),
+    ]))
+    .unwrap();
+    assert_eq!(
+        file.unknown,
+        [
+            "agnet",
+            "agent.lisen",
+            "snmp.traps.comunities",
+            "snmp.targets[0].tag",
+            "snmp.targets[1].timeout",
+            "alert.rules[0].condition.window",
+            "synthetic_checks.checks[0].prot",
+        ]
+    );
+    file.config.validate().unwrap();
+    let told = file.warnings();
+    assert_eq!(
+        told[1],
+        "agent.lisen: there is no such option, and it is ignored"
+    );
+}
+
+/// The tokens of the API are names too, and the name of what is ignored goes to the log.
+#[test]
+fn a_secret_that_is_out_of_place_is_not_told() {
+    std::env::set_var("NW_TEST_MISPLACED", "s3cret");
+    // As `scripts/api_token.py` makes them
+    let token = "nw_q7Zt0cM1vX9aLr3KdW5yBn8HsPf2EjGuR4oTbY6iUe";
+    let user = "{username: x, role: viewer, permissions: [Read], rol: y}";
+    let file = read(&example(&[(
+        "  tokens: {}\n",
+        &format!(
+            "  {token}: 1\n  my-2nd-password: 1\n  \"${{NW_TEST_MISPLACED}}\": 1\n\
+             \x20 tokens: {{abc: {user}}}\n"
+        ),
+    )]))
+    .unwrap();
+    std::env::remove_var("NW_TEST_MISPLACED");
+    assert_eq!(
+        file.unknown,
+        ["auth.…", "auth.…", "auth.…", "auth.tokens.….rol"]
+    );
+}
+
+/// Nor is it in what is said of a file that cannot be read, which quotes what it finds in it.
+#[test]
+fn an_error_does_not_quote_the_file() {
+    let token = "nw_q7Zt0cM1vX9aLr3KdW5yBn8HsPf2EjGuR4oTbY6iUe";
+    let user = "username: x, role: viewer, permissions: [Read]";
+    let target = "id: sw, address: 192.0.2.1, version: v2c";
+    let tokens = "  tokens: {}\n";
+    let targets = "  targets: []\n";
+    let users = "    users: []                       # SNMPv3, authenticated and encrypted\n";
+    let cases = [
+        (
+            tokens,
+            format!("  tokens: {{{token}: {{username: x, role: Admin, permissions: [Read]}}}}\n"),
+            "auth.tokens.…: expected one of `administrator`, `operator`, `viewer`, `agent` at line",
+        ),
+        (
+            tokens,
+            format!("  tokens: {{{token}: {{username: x, role: viewer}}}}\n"),
+            "auth.tokens.…: missing field `permissions` at line",
+        ),
+        (
+            tokens,
+            format!("  tokens: {{{token}: {{{user}}}, {token}: {{{user}}}}}\n"),
+            "auth.tokens: the same name twice at line",
+        ),
+        (
+            tokens,
+            format!("  tokens: {token}\n"),
+            "auth.tokens: expected a map at line",
+        ),
+        (
+            targets,
+            format!("  targets: [{{{target}, community: 90210}}]\n"),
+            "snmp.targets[0]: expected a string at line",
+        ),
+        (
+            users,
+            format!("    users: [{{username: u, auth_password:{token}}}]\n"),
+            "snmp.traps.users[0]: expected one of `username`, ",
+        ),
+        // What has nothing of the file is told as it is
+        (
+            targets,
+            "  targets: [{id: sw, address: 192.0.2.300, version: v2c}]\n".into(),
+            "snmp.targets[0].address: invalid IP address syntax at line",
+        ),
+        (
+            targets,
+            "\ttargets: []\n".into(),
+            "found a tab character that violates indentation at line",
+        ),
+    ];
+    for (from, to, told) in cases {
+        let error = format!("{:#}", read(&example(&[(from, &to)])).err().unwrap());
+        assert!(error.contains(&format!(": {told}")), "{told}: {error}");
+        for secret in ["q7Zt0c", "90210", "Admin"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+}
+
+/// What is left out of the file is worth the same as in a netwatch without one, which is what the
+/// documentation gives as the default.
+#[test]
+fn an_option_that_is_left_out_has_its_default() {
+    fn without_each(value: &Mapping, path: &str, all: &mut Vec<(String, Mapping)>) {
+        for (key, inner) in value {
+            let name = format!("{path}{}", key.as_str().unwrap());
+            let mut rest = value.clone();
+            rest.remove(key);
+            all.push((name.clone(), rest));
+            if let Value::Mapping(inner) = inner {
+                let mut inside = Vec::new();
+                without_each(inner, &format!("{name}."), &mut inside);
+                all.extend(inside.into_iter().map(|(name, inner)| {
+                    let mut changed = value.clone();
+                    changed.insert(key.clone(), Value::Mapping(inner));
+                    (name, changed)
+                }));
+            }
+        }
+    }
+    let Value::Mapping(default) = yaml_serde::to_value(Config::default()).unwrap() else {
+        unreachable!("a configuration is a mapping");
+    };
+    let mut all = Vec::new();
+    without_each(&default, "", &mut all);
+    let mut differ = Vec::new();
+    let mut optional = 0;
+    for (name, yaml) in all {
+        // An error is an option that has to be there
+        let Ok(config) = yaml_serde::from_value::<Config>(Value::Mapping(yaml)) else {
+            continue;
+        };
+        optional += 1;
+        let read = yaml_serde::to_value(config).unwrap();
+        let value = name.split('.').fold(&read, |value, key| &value[key]);
+        // With nothing in it, the default is where the option is used
+        if !value.is_null() && read != Value::Mapping(default.clone()) {
+            differ.push(name);
+        }
+    }
+    assert!(optional > 100, "{optional}");
+    assert_eq!(differ, Vec::<String>::new());
+}
+
+#[test]
+fn values_that_leave_the_server_without_work_are_refused() {
+    Config::default().validate().unwrap();
+    type Change = fn(&mut Config);
+    let cases: [(&str, Change); 8] = [
+        ("agent.listen", |c| c.agent.listen = "localhost".into()),
+        ("Invalid blocked CIDR", |c| {
+            c.ssrf.blocked_cidrs = vec!["10.0.0.0/99".into()]
+        }),
+        ("scheduler.events_retention_days", |c| {
+            c.scheduler.events_retention_days = Some(0)
+        }),
+        ("scheduler.check_results_retention_days", |c| {
+            c.scheduler.check_results_retention_days = Some(u32::MAX)
+        }),
+        ("scheduler.inventory_retention_days", |c| {
+            c.scheduler.inventory_retention_days = Some(1_000_001)
+        }),
+        ("scheduler.retention_prune_interval", |c| {
+            c.scheduler.retention_prune_interval = Some(0)
+        }),
+        ("synthetic_checks.interval", |c| {
+            c.synthetic_checks.interval = Some(0)
+        }),
+        ("requires api.enabled", |c| {
+            c.collector.enabled = true;
+            c.api.enabled = false;
+        }),
+    ];
+    for (told, change) in cases {
+        let mut config = Config::default();
+        change(&mut config);
+        let refused = format!("{:#}", config.validate().unwrap_err());
+        assert!(refused.contains(told), "{told}: {refused}");
+    }
+
+    // The interval of what is turned off says nothing
+    let mut config = Config::default();
+    config.synthetic_checks.interval = Some(0);
+    config.synthetic_checks.enabled = Some(false);
+    config.validate().unwrap();
+}
+
+#[test]
+fn an_address_with_a_password_is_refused_without_it() {
+    let url = "https://netwatch:s3cret@central.example";
+    let mut config = Config::default();
+    config.telegram.api_base_url = url.into();
+    let telegram = format!("{:#}", config.validate().unwrap_err());
+    let mut config = Config::default();
+    config.upstream.enabled = true;
+    config.upstream.agent_id = "a".into();
+    config.upstream.site_id = "s".into();
+    config.upstream.url = url.into();
+    let upstream = format!("{:#}", config.validate().unwrap_err());
+    for (told, option) in [
+        (telegram, "telegram.api_base_url"),
+        (upstream, "upstream.url"),
+    ] {
+        assert_eq!(told, format!("{option}: must not contain credentials"));
+    }
 }

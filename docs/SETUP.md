@@ -93,6 +93,7 @@ health:
   interval: 15                      # Legacy ICMP interval (segundos)
 snmp:
   enabled: false                    # Sondeo de los equipos de snmp.targets
+  interval: 60                      # Segundos entre sondeos
 scheduler:
   concurrency: 10                   # Jobs concurrentes máx.
 telegram:
@@ -136,7 +137,8 @@ auth:
       permissions: ["Read", "Write", "Configure", "Admin"]   # obligatorio
 ```
 
-4. Arranca Netwatch o, si ya estaba en marcha, `pkill -HUP -x netwatch` (en Windows, reinícialo). Envía
+4. Mira que esté bien escrito: `./target/release/netwatch config validate --config config.yaml`.
+5. Arranca Netwatch o, si ya estaba en marcha, `pkill -HUP -x netwatch` (en Windows, reinícialo). Envía
    `Authorization: Bearer <token>`:
 
 ```bash

@@ -22,6 +22,27 @@ netwatch [OPCIONES] [SUBCOMANDO]
 
 ## Subcomandos
 
+### `netwatch config`
+
+#### `netwatch config validate --config <PATH>`
+
+Dice si el servidor arrancaría con ese archivo, sin arrancarlo. Lo lee igual que él, con el `.env` y las
+variables de entorno, y carga también los certificados de `tls` y `upstream`.
+
+```bash
+netwatch config validate --config config.yaml
+```
+
+- **stdout**: `config.yaml: valid`.
+- **stderr**: una línea `warning: …` por cada cosa que vale pero seguramente no es lo que se quería, como una
+  opción mal escrita, que se ignora; o el motivo por el que no arrancaría, y sale con 1.
+
+Ejecútalo en el directorio en el que arranca el servidor: el `.env` y las rutas relativas se buscan desde ahí.
+No mira lo que depende del momento: si el puerto está libre, si se puede escribir en la base de datos, si está
+`tcpdump` o si un destino contesta ([CONFIGURATION.md](CONFIGURATION.md#validation)).
+
+---
+
 ### `netwatch discover`
 
 Descubrimiento pasivo de red local.
@@ -276,9 +297,8 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 
 ## Notas y limitaciones conocidas
 
-1. **No hay subcomando `netwatch config validate`** — validación solo al cargar.
-2. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
-3. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
-4. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
-5. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
-6. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).
+1. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
+2. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
+3. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
+4. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
+5. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).

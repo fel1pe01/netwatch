@@ -101,8 +101,8 @@ config = {
             for i in range(int(checks))
         ],
     },
-    "telegram": {"enabled": False, "bot_token": "", "chat_id": "", "parse_mode": "HTML",
-                 "timeout_seconds": 10, "max_retries": 3, "retry_backoff_seconds": 5},
+    "telegram": {"enabled": False, "parse_mode": "HTML", "timeout_seconds": 10,
+                 "max_retries": 3, "retry_backoff_seconds": 5},
     "telegram_bot": {"commands_enabled": False, "polling_timeout_seconds": 30,
                      "per_user_rate_limit": 20, "per_chat_rate_limit": 20, "max_rows": 50,
                      "command_timeout_seconds": 5, "max_concurrent_commands": 3},
