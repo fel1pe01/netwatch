@@ -55,30 +55,36 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum NetwatchCommand {
+    /// Look at the interfaces, the routes and the neighbours of this machine
     Discover {
         #[clap(subcommand)]
         kind: DiscoverKind,
     },
+    /// Check a target once
     #[command(name = "monitor")]
     Monitor {
         #[clap(subcommand)]
         kind: MonitorKind,
     },
+    /// See where the stored latencies are heading
     #[command(name = "capacity")]
     Capacity {
         #[clap(subcommand)]
         kind: CapacityKind,
     },
+    /// Report on an incident
     #[command(name = "incident")]
     Incident {
         #[clap(subcommand)]
         kind: IncidentKind,
     },
+    /// Export the graph that the server has discovered
     #[command(name = "topology")]
     Topology {
         #[clap(subcommand)]
         kind: TopologyKind,
     },
+    /// Compare what the network should have with what it has
     #[command(name = "inventory")]
     Inventory {
         #[clap(subcommand)]
@@ -129,16 +135,28 @@ enum DiscoverKind {
 }
 #[derive(Subcommand)]
 enum MonitorKind {
+    /// Send it an ICMP echo request
     Ping {
         target: String,
         /// Send 2-20 echo requests and report packet loss and jitter
         #[arg(long)]
         count: Option<u32>,
+        #[command(flatten)]
+        wait: Wait,
     },
+    /// Connect to one of its ports
     Tcp {
         host: String,
         port: u16,
+        #[command(flatten)]
+        wait: Wait,
     },
+}
+#[derive(clap::Args)]
+struct Wait {
+    /// How long to wait for an answer, 1-60000
+    #[arg(long, default_value_t = 2000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+    timeout_ms: u64,
 }
 #[derive(Subcommand)]
 enum ConfigKind {
@@ -294,23 +312,27 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(NetwatchCommand::Monitor { kind }) => {
             match kind {
-                MonitorKind::Ping { target, count } => {
+                MonitorKind::Ping {
+                    target,
+                    count,
+                    wait,
+                } => {
                     if count.is_some_and(|c| !(2..=20).contains(&c)) {
                         anyhow::bail!("--count must be between 2 and 20");
                     }
                     let (res, quality) =
-                        run_icmp_check(None, &target, count.unwrap_or(1), 2000).await;
+                        run_icmp_check(None, &target, count.unwrap_or(1), wait.timeout_ms).await;
                     let mut body = serde_json::to_value(&res)?;
                     if let (Some(quality), Some(_)) = (quality, count) {
                         body["quality"] = serde_json::to_value(quality)?;
                     }
                     println!("{}", to_string(&body)?);
                 }
-                MonitorKind::Tcp { host, port } => {
+                MonitorKind::Tcp { host, port, wait } => {
                     let check = TcpCheck {
                         host,
                         port,
-                        timeout_ms: 2000,
+                        timeout_ms: wait.timeout_ms,
                         expected_banner: None,
                     };
                     let (res, _) = run_tcp_check(None, &check).await;

@@ -557,6 +557,27 @@ fn cli_config_validate() {
     assert!(!db.exists(), "nothing was started");
 }
 
+/// `--timeout-ms` is what the check waits.
+#[test]
+fn cli_monitor_waits_as_long_as_it_is_told() {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let ping = ["monitor", "ping", "127.0.0.1", "--timeout-ms", "1500"];
+    let tcp = ["monitor", "tcp", "127.0.0.1", &port, "--timeout-ms", "1500"];
+    for args in [&ping[..], &tcp[..]] {
+        let output = netwatch_bin().args(args).output().unwrap();
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["timeout_ms"], 1500, "{args:?}");
+    }
+    for wrong in ["0", "60001", "soon"] {
+        let mut cmd = netwatch_bin();
+        cmd.args(["monitor", "tcp", "127.0.0.1", "1", "--timeout-ms", wrong]);
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains("--timeout-ms"));
+    }
+}
+
 #[test]
 fn cli_capacity_report_reads_the_database_of_the_config() {
     let work = tempfile::tempdir().unwrap();

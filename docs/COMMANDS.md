@@ -29,8 +29,8 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch --config <PATH>` | Igual, con fichero de configuración |
 | `netwatch --version` / `--help` | Versión / ayuda |
 | `netwatch config validate --config <PATH>` | Dice si arrancaría con ese fichero y qué opciones no existen |
-| `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON. |
-| `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON. |
+| `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON. Espera 2 s, o `--timeout-ms` |
+| `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON. Espera 2 s, o `--timeout-ms` |
 | `netwatch discover local` | Interfaces, rutas y vecinos del host |
 | `netwatch inventory drift [--format markdown\|json] [--exit-code]` | Lo que no es como dice la sección `inventory` |
 | `netwatch inventory export` | Lo que hay ahora, como sección `inventory` |

@@ -87,6 +87,7 @@ ICMP echo request (requiere binario `ping` en PATH).
 ```bash
 netwatch monitor ping 1.2.3.4
 netwatch monitor ping 1.2.3.4 --count 10   # adds "quality": packet loss and jitter (verified on loopback)
+netwatch monitor ping 1.2.3.4 --timeout-ms 5000
 ```
 
 `--count` (2-20) envía una ráfaga y añade `quality` con `packet_loss_percent`, `rtt_*_ms` y `jitter_ms` (desviación típica del RTT). El comando no guarda nada; para tener el histórico, usa un check `icmp` en `synthetic_checks`.
@@ -109,7 +110,7 @@ netwatch monitor ping 1.2.3.4 --count 10   # adds "quality": packet loss and jit
 }
 ```
 
-**Timeout**: 2000 ms, fijo en la CLI. La política SSRF no se aplica: el destino lo escribe el operador.
+**Timeout**: `--timeout-ms`, de 1 a 60000 (por defecto, 2000). La política SSRF no se aplica: el destino lo escribe el operador.
 
 **Estado**: ✅ Implementado, ✅ `--help` verificado.
 
@@ -121,6 +122,7 @@ TCP connection check.
 
 ```bash
 netwatch monitor tcp example.com 443
+netwatch monitor tcp example.com 443 --timeout-ms 5000
 ```
 
 **Argumentos**:
@@ -142,7 +144,7 @@ netwatch monitor tcp example.com 443
 }
 ```
 
-**Timeout**: 2000 ms, fijo en la CLI. Hasta el 2026-12-23 `HOST` solo podía ser una IP.
+**Timeout**: `--timeout-ms`, de 1 a 60000 (por defecto, 2000). Un puerto cerrado de Windows tarda unos dos segundos en decirlo: con más tiempo, el error es «refused» y no «timeout». Hasta el 2026-12-23 `HOST` solo podía ser una IP.
 
 **Estado**: ✅ Implementado, ✅ `--help` verificado.
 
@@ -298,7 +300,6 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 ## Notas y limitaciones conocidas
 
 1. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
-2. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
-3. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
-4. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
-5. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).
+2. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
+3. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
+4. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).
