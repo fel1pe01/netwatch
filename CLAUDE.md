@@ -221,6 +221,10 @@ externo.
   `scripts/known-failures.txt` solo etiqueta los fallos; los tests siguen ejecutándose.
 - Para ver Grafana embebido en la UI hace falta `GF_SECURITY_ALLOW_EMBEDDING=true`. Un contenedor
   creado antes de ese ajuste mantiene `X-Frame-Options: deny` hasta que se recrea.
+- El SDK `anthropic` activa `preserve_order` en `serde_json` para todo el binario: un `Value` conserva el
+  orden en que llegan las claves, y las de un `HashMap` llegan en uno distinto cada vez. Un campo `HashMap`
+  que se serializa lleva `serialize_with = "crate::json::sorted"`, y un hash de JSON sale de
+  `json::sha256`.
 - El modo WAL de SQLite genera `netwatch.sqlite-wal` y `-shm`.
 
 ## Archivos que no debes tomar como referencia

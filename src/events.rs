@@ -29,6 +29,7 @@ pub struct Event {
     pub dedup_key: String,
     pub correlation_id: Option<String>,
     pub trace_id: Option<String>,
+    #[serde(serialize_with = "crate::json::sorted")]
     pub metadata: HashMap<String, serde_json::Value>,
 }
 
@@ -186,7 +187,9 @@ impl Event {
         self
     }
 
-    pub fn with_metadata(mut self, key: String, value: serde_json::Value) -> Self {
+    pub fn with_metadata(mut self, key: String, mut value: serde_json::Value) -> Self {
+        // It can come from a `HashMap`, as the labels of an alert: in another order each time
+        value.sort_all_objects();
         self.metadata.insert(key, value);
         self
     }
@@ -308,5 +311,35 @@ impl EventBus {
 impl Default for EventBus {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The labels of an alert, for example: a history that is compared does not change by itself.
+    #[test]
+    fn the_metadata_is_written_the_same_each_time() {
+        let text = r#"{"labels":{"a":0,"b":1,"c":2,"d":3,"e":{"x":1,"y":2}},"message":"m"}"#;
+        for _ in 0..10 {
+            let mut labels: HashMap<String, serde_json::Value> = ('a'..='d')
+                .zip(0..)
+                .map(|(key, n)| (key.to_string(), serde_json::json!(n)))
+                .collect();
+            labels.insert("e".to_string(), serde_json::json!({"y": 2, "x": 1}));
+            let event = Event::new(
+                EventType::ThresholdBreached,
+                "web".to_string(),
+                EntityType::Service,
+                Severity::Warning,
+                "test".to_string(),
+                EventEvidence::default(),
+            )
+            .with_metadata("message".to_string(), "m".into())
+            .with_metadata("labels".to_string(), serde_json::json!(labels));
+            let event = serde_json::to_value(&event).unwrap();
+            assert_eq!(event["metadata"].to_string(), text);
+        }
     }
 }

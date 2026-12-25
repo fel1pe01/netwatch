@@ -14,7 +14,6 @@ use crate::topology::{TopologyEdge, TopologyNode};
 use crate::topology_store::TopologyStore;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -249,15 +248,7 @@ pub fn config_hash(config: &crate::config::Config) -> String {
     if let Some(auth) = value.get_mut("auth").and_then(|a| a.as_object_mut()) {
         auth.remove("tokens");
     }
-    // serde_json maps are ordered by key, so the bytes do not depend on HashMap order
-    hex_sha256(value.to_string().as_bytes())
-}
-
-fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::json::sha256(value)
 }
 
 /// What a row of the outbox holds.
@@ -372,11 +363,7 @@ pub async fn trim(pool: &SqlitePool, max: u64) -> Result<u64, sqlx::Error> {
 fn topology_hash(nodes: &[TopologyNode], edges: &[TopologyEdge]) -> String {
     let nodes: Vec<_> = nodes
         .iter()
-        .map(|n| {
-            // Through a Value: the keys of a HashMap have no order of their own
-            let properties = serde_json::json!(n.properties);
-            serde_json::json!([n.id, n.node_type, n.label, n.state, properties])
-        })
+        .map(|n| serde_json::json!([n.id, n.node_type, n.label, n.state, n.properties]))
         .collect();
     let edges: Vec<_> = edges
         .iter()
@@ -391,7 +378,7 @@ fn topology_hash(nodes: &[TopologyNode], edges: &[TopologyEdge]) -> String {
             ])
         })
         .collect();
-    hex_sha256(serde_json::json!([nodes, edges]).to_string().as_bytes())
+    crate::json::sha256(serde_json::json!([nodes, edges]))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -870,6 +857,30 @@ mod tests {
             site_id: "site-a".into(),
             ..UpstreamConfig::default()
         }
+    }
+
+    #[test]
+    fn the_same_configuration_has_the_same_hash() {
+        // Each time, the labels are in another HashMap, that is, in another order
+        let configured = || {
+            let labels = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|label| (label, "1"));
+            let labels: std::collections::BTreeMap<_, _> = labels.into();
+            let mut config = crate::config::Config::default();
+            config.alert.rules = serde_json::from_value(serde_json::json!([{
+                "id": "down", "name": "Down", "enabled": true, "entity_type": "service",
+                "condition": { "type": "down" }, "severity": "critical", "cooldown_seconds": 60,
+                "labels": labels,
+            }]))
+            .unwrap();
+            config
+        };
+        let first = config_hash(&configured());
+        for _ in 0..10 {
+            assert_eq!(config_hash(&configured()), first);
+        }
+        let mut other = configured();
+        other.alert.rules[0].labels.remove("h");
+        assert_ne!(config_hash(&other), first);
     }
 
     #[test]

@@ -145,6 +145,7 @@ pub struct Incident {
     pub title: String,
     pub description: Option<String>,
     pub evidence: Vec<serde_json::Value>,
+    #[serde(serialize_with = "crate::json::sorted")]
     pub labels: HashMap<String, String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

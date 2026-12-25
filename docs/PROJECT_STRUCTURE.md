@@ -22,7 +22,7 @@ Where each thing is. How the parts work together is in [ARCHITECTURE.md](ARCHITE
 |------|---------|
 | Entry and configuration | `main.rs` (CLI, server, jobs, shutdown), `lib.rs`, `config.rs`, `logging.rs`, `reload.rs` (SIGHUP) |
 | API | `api.rs`, `incident_api.rs`, `topology_api.rs`, `server.rs` and `tls.rs` (HTTPS), `auth.rs`, `rate_limit.rs` |
-| Persistence | `storage.rs` and the `*_store.rs` |
+| Persistence | `storage.rs`, the `*_store.rs` and `json.rs` (JSON that is the same each time) |
 | Checks | `scheduler.rs`, `monitoring_jobs.rs`, `monitoring/`, `check_recorder.rs`, `state_tracker.rs`, `ssrf.rs` |
 | Events and incidents | `events.rs`, `event_recorder.rs`, `incidents.rs`, `root_cause.rs`, `timeline.rs`, `incident_report.rs` |
 | Alerts | `alerts.rs`, `silences.rs`, `slo.rs`, `notifications.rs`, `alertmanager.rs` |

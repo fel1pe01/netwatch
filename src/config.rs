@@ -841,7 +841,7 @@ pub struct AlertRule {
     pub condition: AlertCondition,
     pub severity: AlertSeverity,
     pub cooldown_seconds: u64,
-    #[serde(default)]
+    #[serde(default, serialize_with = "crate::json::sorted")]
     pub labels: std::collections::HashMap<String, String>,
 }
 

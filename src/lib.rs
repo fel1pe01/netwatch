@@ -46,6 +46,7 @@ pub mod incident_report;
 #[path = "incidents.rs"]
 pub mod incidents;
 pub mod inventory;
+pub mod json;
 #[path = "logging.rs"]
 pub mod logging;
 #[path = "mac.rs"]

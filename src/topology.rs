@@ -130,6 +130,7 @@ pub struct TopologyNode {
     pub id: String,
     pub node_type: TopologyNodeType,
     pub label: String,
+    #[serde(serialize_with = "crate::json::sorted")]
     pub properties: HashMap<String, serde_json::Value>,
     pub state: NodeState,
     pub observed_at: DateTime<Utc>,
