@@ -670,10 +670,19 @@ impl Screens {
 
     // --- Netwatch itself ---
 
+    /// Its version, and its name if somebody has given it one: a chat may have several.
+    pub(super) fn itself(&self) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        match self.config.agent.name.trim() {
+            "" | "netwatch" => format!("Netwatch {version}"),
+            name => format!("Netwatch {version} «{}»", field(name, 60)),
+        }
+    }
+
     pub(super) async fn netwatch(&self) -> Result<Reply> {
         let (pool, now) = (self.pool(), Utc::now());
         let running = Duration::from_std(self.metrics.start_time.elapsed());
-        let mut page = Page::new(format!("⚙️ <b>Netwatch {}</b>", env!("CARGO_PKG_VERSION")));
+        let mut page = Page::new(format!("⚙️ <b>{}</b>", self.itself()));
         page.line(format!(
             "En marcha desde hace {}",
             lasted(running.unwrap_or_default())

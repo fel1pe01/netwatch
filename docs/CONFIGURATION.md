@@ -152,14 +152,14 @@ rate_limit:
 
 ```yaml
 agent:
-  name: "netwatch"           # Instance identifier
+  name: "netwatch"           # Its name in Telegram
   listen: "127.0.0.1:8080"   # HTTP server bind address (secure by default)
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `name` | string | `"netwatch"` | Instance name for identification |
-| `listen` | string | `"127.0.0.1:8080"` | Bind address for HTTP server |
+| `name` | string | `"netwatch"` | What this Netwatch is called in Telegram, when it starts and in **⚙️ Netwatch**, to tell it from another one that writes in the same chat. `netwatch` is not shown |
+| `listen` | string | `"127.0.0.1:8080"` | Bind address for HTTP server: an address and a port |
 
 **Environment override**: `NETWATCH_LISTEN`
 

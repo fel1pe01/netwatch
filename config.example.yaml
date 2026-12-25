@@ -5,7 +5,7 @@
 # rate_limit and the certificate of tls. The other sections need a restart.
 
 agent:
-  name: "netwatch"
+  name: "netwatch"                  # another name is shown in Telegram
   listen: "127.0.0.1:8080"
 
 storage:

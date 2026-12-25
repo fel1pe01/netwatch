@@ -119,10 +119,7 @@ impl Digest {
             return Ok(());
         }
         let overview = self.screens.overview(now).await?;
-        let mut page = Page::new(format!(
-            "▶️ <b>Netwatch {} en marcha</b>",
-            env!("CARGO_PKG_VERSION")
-        ));
+        let mut page = Page::new(format!("▶️ <b>{} en marcha</b>", self.screens.itself()));
         let watched = count(overview.entities.len(), "elemento", "elementos");
         page.line(format!("Vigila {watched}."));
         for fact in self.screens.facts(&overview) {

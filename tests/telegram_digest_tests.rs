@@ -380,6 +380,7 @@ fn network_changed(added: &[&str], removed: &[&str]) -> ReconcileOutcome {
 fn telling(config: &mut Config) {
     let all = ["started", "topology_changed", "snmp_trap", "packet_capture"];
     config.telegram.events = all.map(str::to_string).to_vec();
+    config.agent.name = "oficina <1>".to_string();
 }
 
 #[tokio::test]
@@ -391,7 +392,7 @@ async fn the_events_of_the_list_are_told_once_and_together() {
     let mut digest = lab.digest(now).await;
     let start = lab.look(&mut digest, now).await.expect("the start");
     let started = format!(
-        "▶️ <b>Netwatch {} en marcha</b>\nVigila 0 elementos.",
+        "▶️ <b>Netwatch {} «oficina &lt;1&gt;» en marcha</b>\nVigila 0 elementos.",
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(start.text, started);
