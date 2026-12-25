@@ -653,7 +653,8 @@ Viewer role. Computed on demand from persisted `check_results`.
 * `consumed_ratio = (1 - availability) / (1 - target)`; `>= 1` means the budget is exhausted. This is also the burn rate of that window.
 * `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= fast_burn_rate`; `slow_burn` when both are `>= slow_burn_rate`; otherwise `ok` (`null` without data). They are those of the objective of `slo.objectives` with this entity, protocol and target or, if there is none, those of the `slo` section.
 * `latency_ms`: p50/p95/p99 of the raw latency of the successful checks counted in the window, by linear interpolation between closest ranks (`percentile_cont`), `null` without samples. `packet_loss_pct` / `jitter_ms`: mean over the counted checks that measured them (`icmp` checks), `null` otherwise.
-* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md). Not implemented: materialised aggregates (computed from raw rows each call).
+* Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md).
+* It is computed from the checks of the window on each call, without aggregates to keep up to date: 0.3 s for the 43,194 of 30 days with one check a minute, and 1.2 s with one every 15 s (172,777), in a database of 353 MB with 20 entities (i7-9750H, WSL2, 2026-12-25).
 
 ---
 

@@ -14,6 +14,7 @@ use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Sever
 use crate::silences::SilenceStore;
 use crate::storage::alert_announced;
 use chrono::{DateTime, Duration, Utc};
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -200,8 +201,16 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
     error_budget(q.target, 1.0)?;
     let start = q.now - q.window;
 
-    // Coarse date-prefix filter in SQL; exact filtering happens below on parsed timestamps.
-    let day_floor = (start - Duration::days(1)).format("%Y-%m-%d").to_string();
+    let windows = if q.exclude_maintenance {
+        SilenceStore::new(pool.clone())
+            .list_overlapping(start, q.now)
+            .await?
+    } else {
+        Vec::new()
+    };
+
+    // The dates are text in UTC, which sorts like the times up to the second; the rest is below
+    let first = start.format("%Y-%m-%dT%H:%M:%S").to_string();
     type Row = (
         String,
         String,
@@ -211,26 +220,19 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         Option<f64>,
         Option<f64>,
     );
-    let rows: Vec<Row> = sqlx::query_as(
+    // One by one: a month can have a lot of them
+    let mut rows = sqlx::query_as::<_, Row>(
         "SELECT entity_type, observed_at, success, protocol, latency_ms, packet_loss_pct, \
          jitter_ms FROM check_results WHERE entity_id = ? AND observed_at >= ?",
     )
     .bind(q.entity_id)
-    .bind(&day_floor)
-    .fetch_all(pool)
-    .await?;
-
-    let windows = if q.exclude_maintenance {
-        SilenceStore::new(pool.clone())
-            .list_overlapping(start, q.now)
-            .await?
-    } else {
-        Vec::new()
-    };
+    .bind(&first)
+    .fetch(pool);
 
     let (mut total, mut ok, mut excluded) = (0u64, 0u64, 0u64);
     let (mut latencies, mut losses, mut jitters) = (Vec::new(), Vec::new(), Vec::new());
-    for (entity_type, observed_at, success, protocol, latency_ms, loss, jitter) in rows {
+    while let Some(row) = rows.try_next().await? {
+        let (entity_type, observed_at, success, protocol, latency_ms, loss, jitter) = row;
         if q.protocol.is_some_and(|p| p != protocol) {
             continue;
         }

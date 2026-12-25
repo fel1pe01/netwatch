@@ -18,8 +18,12 @@ async fn storage(dir: &TempDir) -> Arc<Storage> {
 }
 
 async fn insert_check(st: &Storage, entity: &str, protocol: &str, success: bool, minutes_ago: i64) {
-    let at =
-        (Utc::now() - Duration::minutes(minutes_ago)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let at = Utc::now() - Duration::minutes(minutes_ago);
+    let at = at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    insert_check_at(st, entity, protocol, success, &at).await;
+}
+
+async fn insert_check_at(st: &Storage, entity: &str, protocol: &str, success: bool, at: &str) {
     sqlx::query(
         "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, observed_at) \
          VALUES (?, ?, 'Device', '10.0.0.1', ?, ?, ?)",
@@ -119,6 +123,29 @@ async fn window_limits_observations() {
     let r = compute_slo(&st.pool, q).await.unwrap();
     // minutes 0..=29 ago: 30 checks, 10 of them failed
     assert_eq!((r.total_checks, r.successful_checks), (30, 20));
+}
+
+/// The dates are text, with a fraction or without it.
+#[tokio::test]
+async fn the_window_begins_and_ends_when_it_says() {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    for (at, inside) in [
+        ("2026-12-24T23:59:59.499+00:00", false),
+        ("2026-12-24T23:59:59.500+00:00", true),
+        ("2026-12-24T23:59:59.501Z", true),
+        ("2026-12-25T00:00:00+00:00", true),
+        ("2026-12-25T00:59:59Z", true),
+        ("2026-12-25T00:59:59.500+00:00", true),
+        ("2026-12-25T00:59:59.501+00:00", false),
+    ] {
+        insert_check_at(&st, "device-1", "icmp", inside, at).await;
+    }
+    let mut q = query("device-1", true);
+    q.window = Duration::hours(1);
+    q.now = "2026-12-25T00:59:59.500Z".parse().unwrap();
+    let r = compute_slo(&st.pool, q).await.unwrap();
+    assert_eq!((r.total_checks, r.successful_checks), (5, 5));
 }
 
 #[tokio::test]
