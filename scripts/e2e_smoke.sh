@@ -241,7 +241,8 @@ start_server() {
             SERVER_PID=""
             exit 1
         fi
-        if curl -s -f "${BASE_URL}/health" >/dev/null 2>&1; then
+        # Tiene el puerto antes de poder contestar
+        if curl -s -f --max-time 1 "${BASE_URL}/health" >/dev/null 2>&1; then
             log "Server started on ${BASE_URL} (PID: ${SERVER_PID})"
             return 0
         fi

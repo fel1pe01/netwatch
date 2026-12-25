@@ -228,6 +228,8 @@ Después, abre `http://127.0.0.1:8080/` y entra con el token, que está en `.env
   demás; una nueva en `C:\`, sí. `icacls .env` dice quién puede leerlo.
 - **Rutas en `config.yaml`:** escríbelas con `/` (`"C:/netwatch/netwatch.sqlite"`). Entre comillas dobles, YAML
   toma `\` por el principio de un carácter especial y Netwatch no arranca.
+- **El puerto 8080** lo usan muchos programas. Si está ocupado, Netwatch no arranca y lo dice: pon otro en
+  `agent.listen` (`"127.0.0.1:8090"`).
 - **Cortafuegos:** no pregunta nada mientras Netwatch solo escuche en `127.0.0.1`. Para entrar desde otro equipo,
   o recibir traps o NetFlow, hay que permitir el puerto (como administrador):
   `New-NetFirewallRule -DisplayName Netwatch -Direction Inbound -Protocol UDP -LocalPort 2055 -Action Allow`.

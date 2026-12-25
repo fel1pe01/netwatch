@@ -34,6 +34,8 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 main()
   → Config: --config <yaml> (no file is looked up without it) or the built-in
     defaults, plus .env and the NETWATCH_* / TELEGRAM_* overrides; validated
+  → The port of the API (agent.listen): if another program has it, netwatch ends here, with
+    its database untouched. Clients wait until the server below
   → Storage::connect → embedded migrations (migrations/, append-only)
   → CheckResultWriter task (the single SQLite writer) and event_recorder task
   → Scheduler with the jobs below; IncidentEngine task; Telegram bot task (if enabled)

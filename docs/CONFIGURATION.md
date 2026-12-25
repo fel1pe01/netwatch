@@ -158,7 +158,7 @@ agent:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `name` | string | `"netwatch"` | What this Netwatch is called in Telegram, when it starts and in **⚙️ Netwatch**, to tell it from another one that writes in the same chat. `netwatch` is not shown |
-| `listen` | string | `"127.0.0.1:8080"` | Bind address for HTTP server: an address and a port |
+| `listen` | string | `"127.0.0.1:8080"` | Bind address for HTTP server: an address and a port. If another program is already listening there, netwatch does not start, and has not touched its database |
 
 **Environment override**: `NETWATCH_LISTEN`
 

@@ -187,6 +187,36 @@ fn cli_serve_refuses_an_invalid_telegram_api_base_url() {
         .stderr(predicates::str::contains("telegram.api_base_url"));
 }
 
+/// The program that has the port may be another netwatch with the same configuration, and a newer
+/// version would change its database.
+#[test]
+fn cli_serve_leaves_the_database_alone_when_its_port_is_taken() {
+    let taken = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let config = config_with_storage(work.path(), &db);
+    // Windows and macOS can let it start beside the other if one of them has every address
+    let refusal = if cfg!(target_os = "linux") {
+        "cannot listen there"
+    } else {
+        "another program is already listening there"
+    };
+    for listen in [format!("127.0.0.1:{port}"), format!("0.0.0.0:{port}")] {
+        let refusal = format!("agent.listen {listen}: {refusal}");
+        netwatch_bin()
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", &listen)
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(refusal));
+        assert!(!db.exists(), "{listen}");
+    }
+}
+
 /// A trap listener that cannot bind stops the startup instead of running without it.
 #[test]
 fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
@@ -389,6 +419,10 @@ fn cli_serve_works_without_migrations_dir_in_cwd() {
             panic!("netwatch exited early with {status}");
         }
         if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            // It has the port before it can answer
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             stream
                 .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -689,6 +723,10 @@ fn cli_serve_exits_cleanly_when_it_is_stopped() {
             panic!("netwatch exited early with {status}");
         }
         if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            // It has the port before it can answer
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let _ = stream
                 .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let mut body = String::new();

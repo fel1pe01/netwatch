@@ -238,8 +238,9 @@ externo.
   (`capture_tests.rs` y `reload_tests.rs` son de Unix). Un `clippy` en Linux no ve el código de los otros:
   cómo comprobarlo desde aquí, en `docs/TESTING.md`; en la CI lo hace el job `systems`. En Windows, un
   puerto cerrado tarda unos dos segundos en rechazar la conexión, y dentro de unas comillas dobles de YAML
-  las rutas van con `/`. Los scripts tienen que valer para el bash 3.2 y las herramientas BSD de macOS (sin
-  `mapfile`, `timeout`, `realpath` ni `stat -c`).
+  las rutas van con `/`. En los dos, que un programa escuche en todas las direcciones no impide que otro tome
+  el mismo puerto en una sola y se lleve sus conexiones: por eso existe `server::bind`. Los scripts tienen que
+  valer para el bash 3.2 y las herramientas BSD de macOS (sin `mapfile`, `timeout`, `realpath` ni `stat -c`).
 
 ## Archivos que no debes tomar como referencia
 

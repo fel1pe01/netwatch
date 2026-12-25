@@ -35,7 +35,6 @@ use serde_json::to_string;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::signal;
 use tokio_util::sync::CancellationToken;
 
@@ -505,6 +504,9 @@ async fn main() -> Result<()> {
     }
     config.validate()?;
     let hangups = Hangups::listen().context("failed to listen for SIGHUP")?;
+    // Before the database, which may be that of a netwatch already running: this version could change it
+    let addr = config.agent.address()?;
+    let listener = netwatch::server::bind(addr).await?;
     if config.telegram.api_base() != netwatch::telegram_api::TELEGRAM_API_BASE {
         tracing::info!(
             "Telegram Bot API base URL: {} (telegram.api_base_url)",
@@ -1013,8 +1015,6 @@ async fn main() -> Result<()> {
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
 
     // Start HTTP server
-    let addr = config.agent.address()?;
-
     let app_state = AppState::new(
         storage.clone(),
         ssrf_state.clone(),
@@ -1048,7 +1048,6 @@ async fn main() -> Result<()> {
         .config
         .map(|path| Reloader::new(path, config_file, config.clone(), running));
 
-    let listener = TcpListener::bind(addr).await?;
     println!(
         "Running netwatch on {}://{}",
         if tls.is_some() { "https" } else { "http" },
