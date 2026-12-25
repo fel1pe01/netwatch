@@ -41,7 +41,7 @@ contradicted the code and were removed; they are in the git history.
 | What | What there is instead |
 |------|-----------------------|
 | A release on GitHub (image, SBOM, signature) | `release_test.py`, `actionlint`, and the steps of the `Dockerfile` run on the real base images without Docker (2026-12-24) |
-| The compose stack since the backups are encrypted and the stack scripts changed (2026-12-24) | `backup_stack_test.py`, with a fake Docker. The last run of `scripts/compose_smoke.sh` with a real one is earlier; the CI job `stack` runs it every week once the branch is on GitHub |
+| The image that the `Dockerfile` builds since 2026-12-24 | `scripts/compose_smoke.sh`, with the binary of 2026-12-25 in the image of 2026-12-23: the whole stack, its backup and its restore work with a real Docker. That of the CI is built with the `Dockerfile`, every week, once the branch is on GitHub |
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |

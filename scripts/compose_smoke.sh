@@ -12,7 +12,8 @@
 # /api/v1/alerts/webhook and netwatch forwards it to Telegram, here a mock of
 # the Bot API (scripts/compose_smoke/telegram_mock.sh on alpine's busybox nc,
 # reached through telegram.api_base_url; the token is fake and nothing goes to
-# the real Telegram); data (SQLite, Prometheus, Grafana) survives stop/start and
+# the real Telegram); with netwatch stopped, Alertmanager tells the same mock on its
+# own that it is down; data (SQLite, Prometheus, Grafana) survives stop/start and
 # Prometheus keeps its samples after a kill -9 (WAL replay);
 # `down -v` + `up` starts from a clean slate; scripts/restore_stack.sh brings back
 # into that clean stack what scripts/backup_stack.sh saved before (SQLite,
@@ -167,6 +168,26 @@ if docker logs "${PROJECT}-netwatch-1" 2>&1 | grep "Telegram Bot API base URL: h
 else
   fail "netwatch does not use the Telegram mock (telegram.api_base_url)"
 fi
+
+echo "== netwatch down"
+compose stop netwatch >/dev/null 2>&1
+# What Prometheus sends after a minute without an answer (prometheus/tests/ checks that it does)
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -sf -X POST "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"NetwatchDown\",\"severity\":\"critical\",\"job\":\"netwatch\",\"instance\":\"netwatch:8080\"},\"startsAt\":\"$now\"}]" >/dev/null
+told=0
+for _ in $(seq 1 15); do
+  told=$(compose exec -T telegram-mock grep -c 'Netwatch no responde' /tmp/messages.jsonl 2>/dev/null || true)
+  [ "${told:-0}" -ge 1 ] && break
+  sleep 2
+done
+[ "${told:-0}" -ge 1 ] && pass "Alertmanager tells Telegram that netwatch is down" \
+  || fail "nobody told Telegram that netwatch is down"
+# start.sh takes the token out of the log, line by line: nothing may stay behind in the filter
+docker logs "${PROJECT}-alertmanager-1" 2>&1 | grep "Listening on" >/dev/null \
+  && pass "Alertmanager writes its log" || fail "the log of Alertmanager is empty"
+compose start netwatch >/dev/null 2>&1
+wait_healthy || fail "netwatch not healthy after being stopped"
 
 sid=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"entity_type":"device","reason":"compose smoke","duration_minutes":120}' \

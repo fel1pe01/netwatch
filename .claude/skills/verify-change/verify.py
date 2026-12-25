@@ -44,7 +44,7 @@ CHECKS = [
     ("web", "npm run test:web", r"^web/|^tests/web_ui\.test\.cjs$|^package(-lock)?\.json$"),
     ("scripts", "python3 -m unittest discover -s tests -p '*_test.py' -v",
      r"^scripts/([^/]+\.py|((backup|restore)_stack|backup_crypto)\.sh)$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"
-     r"|^\.github/workflows/|^Dockerfile$|^scripts/release_version\.sh$|^docs/ROADMAP\.md$"),
+     r"|^\.github/workflows/|^Dockerfile$|^scripts/release_version\.sh$|^docs/ROADMAP\.md$|^alertmanager/"),
     ("backup", "./scripts/backup_restore_drill.sh",
      r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_crypto|backup_restore_drill)\.sh$"),
     ("e2e", "./scripts/e2e_smoke.sh",

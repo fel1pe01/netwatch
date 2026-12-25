@@ -129,12 +129,25 @@ services:
       - observability
       - full
     ports:
-      - "${ALERTMANAGER_PORT:-9093}:9093"
+      # Only from this machine: it has no password, and whoever reaches it can make the bot
+      # say that netwatch is down, or silence it. ALERTMANAGER_BIND=0.0.0.0 opens it
+      - "${ALERTMANAGER_BIND:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
     volumes:
       - alertmanager-data:/alertmanager
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/start.sh:/etc/alertmanager/start.sh:ro
+    # start.sh writes the token of the bot here, which must not reach the disk
+    tmpfs:
+      - /tmp
+    environment:
+      # With these, Alertmanager tells by Telegram that netwatch itself is down
+      # (NETWATCH_DOWN_TELEGRAM=false: it does not)
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_API_BASE_URL=${TELEGRAM_API_BASE_URL:-}
+      - NETWATCH_DOWN_TELEGRAM=${NETWATCH_DOWN_TELEGRAM:-true}
+    entrypoint: ["/bin/sh", "/etc/alertmanager/start.sh"]
     command:
-      - '--config.file=/etc/alertmanager/alertmanager.yml'
       - '--storage.path=/alertmanager'
       - '--data.retention=120h'
     deploy:

@@ -68,6 +68,7 @@ cp .env.example .env
 | `TELEGRAM_CHAT_ID` | — | **Requerido si `telegram.enabled: true`** |
 | `TELEGRAM_ALLOWED_USER_IDS` | vacía | Quién puede preguntar al bot, con `telegram_bot.commands_enabled: true` |
 | `TELEGRAM_API_BASE_URL` | vacía | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`); `compose_smoke.sh` la apunta a su mock |
+| `NETWATCH_DOWN_TELEGRAM` | true | Con las credenciales de Telegram, Alertmanager avisa en ese chat de que Netwatch está caído; `false` lo apaga ([detalles](OPERATIONS.md#alertmanager)) |
 | `ANTHROPIC_API_KEY` | vacía | Clave de la API de Claude, con `assistant.enabled: true` |
 | `ANTHROPIC_BASE_URL` | vacía | Opcional: otro sitio al que mandar las preguntas, como un proxy |
 | `PROMETHEUS_PORT` | 9090 | Puerto Prometheus |
@@ -77,10 +78,11 @@ cp .env.example .env
 | `GRAFANA_ANONYMOUS_ENABLED` | true | Acceso anónimo de solo lectura (rol Viewer) para ver los dashboards en la interfaz sin login; `false` exige iniciar sesión (dentro del marco) |
 | `NETWATCH_GRAFANA_URL` / `NETWATCH_PROMETHEUS_URL` | vacío | URL que abre el navegador; vacío = mismo host que la interfaz, puertos 3000/9090. Defínelas si cambias `GRAFANA_PORT`/`PROMETHEUS_PORT` |
 | `ALERTMANAGER_PORT` | 9093 | Puerto Alertmanager |
+| `ALERTMANAGER_BIND` | 127.0.0.1 | Desde dónde se llega a él: solo desde este equipo, porque no pide contraseña y quien entra puede hacer que el bot escriba o silenciar el aviso de que Netwatch está caído. `0.0.0.0` lo abre a la red |
 | `KAFKA_PORT` | 9092 | Puerto Kafka |
 | `KAFKA_UI_PORT` | 8081 | Puerto Kafka UI |
 
-> **Seguridad**: El `compose.yaml` usa `${VAR}` para inyectar secretos (no valores hardcodeados). Ver líneas 16, 22-25, 48, 78, 84-87, 108, 134, 170.
+> **Seguridad**: El `compose.yaml` usa `${VAR}` para inyectar secretos (no valores hardcodeados).
 
 ### Volúmenes y persistencia
 

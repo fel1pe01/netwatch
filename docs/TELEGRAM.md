@@ -269,13 +269,25 @@ sin repetir lo que es igual:
 ### Alertmanager
 
 Con `telegram.forward_alertmanager: true`, cada `POST /api/v1/alerts/webhook` se formatea y se
-envía. Si Telegram falla, el webhook responde `502` para que Alertmanager reintente. No configures
-además `telegram_configs` en `alertmanager.yml`, o cada alerta llegará dos veces. Con
+envía. Si Telegram falla, el webhook responde `502` para que Alertmanager reintente. No añadas
+otros `telegram_configs` a `alertmanager.yml`, o cada alerta llegará dos veces. Con
 `auth.enabled: true` el webhook necesita un token de Netwatch en
 `http_config.authorization.credentials` (o `credentials_file`).
 
 El mensaje lleva `🔥`, `⚠️` o `🔔` según la gravedad, o `✅ [RESOLVED]`; hasta 10 alertas, y cada valor
 recortado a 300 caracteres. Se admiten hasta 200 alertas por petición.
+
+### Cuando el que falla es Netwatch
+
+Si se para o se cuelga, no puede avisar ni contestar en el bot. En Docker Compose, con el perfil
+`observability` o `full`, lo cuenta Alertmanager por su cuenta, con el mismo bot y en el mismo chat: un
+minuto después de que Prometheus deje de recibir respuesta («🔴 Netwatch no responde»), cada 4 horas
+mientras siga así, y al volver. Basta con que `.env` tenga `TELEGRAM_BOT_TOKEN` y el número del chat en
+`TELEGRAM_CHAT_ID`, también con `telegram.enabled: false`; para que no lo haga,
+`NETWATCH_DOWN_TELEGRAM=false` ([detalles](OPERATIONS.md#alertmanager)).
+
+Fuera de Compose no hay quien lo mire. Con varios sitios, el central avisa del agente que deja de dar
+señales ([multi-sitio](OPERATIONS.md#multi-site-deployment)).
 
 ## Enviar desde la web o la API
 
@@ -344,4 +356,5 @@ confirmado y rechaza el HTML que no vale), y el modelo contra una API de Claude 
 | `tests/telegram_digest_tests.rs` | Recordatorio, resumen diario y eventos |
 | `tests/notification_delivery_tests.rs` | Reintentos, orden y un Telegram lento |
 | `tests/telegram_api_tests.rs` | Las rutas de la API y el webhook |
-| `scripts/compose_smoke.sh` | Alertmanager → Netwatch → Telegram simulado, en el stack de Compose |
+| `scripts/compose_smoke.sh` | Alertmanager → Netwatch → Telegram simulado, en el stack de Compose, y el aviso de Alertmanager con Netwatch parado |
+| `tests/alertmanager_start_test.py` | Cuándo se encarga Alertmanager de ese aviso, y que no enseña el token |

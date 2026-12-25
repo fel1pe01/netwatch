@@ -54,7 +54,11 @@ is touched, and `--keep` counts both kinds. With a real Docker it is
 the version and `latest` that `scripts/release_version.sh` gives to a tag, that
 nothing is published without the checks or without a tag, that the jobs that publish
 use their actions by commit, and that the workflows, the `Dockerfile` and the scripts
-agree with each other. `tests/roadmap_test.py` fails if `docs/ROADMAP.md` cites a test
+agree with each other. `tests/alertmanager_start_test.py` (only on Linux) runs
+`alertmanager/start.sh` with a fake Alertmanager: when it is told to send to Telegram
+that netwatch is down, and that the token stays in a file that nobody else reads and out
+of its log.
+`tests/roadmap_test.py` fails if `docs/ROADMAP.md` cites a test
 that no longer exists, or if an objective has none. `tests/claude_config_test.py` does
 the same with what `.claude/` cites.
 
@@ -82,7 +86,8 @@ is in `tests/web_ui.test.cjs`.
 `promtool check config` (Prometheus config and the rule files it loads),
 `promtool test rules prometheus/tests/netwatch_rules_test.yml` (alert unit
 tests: each alert fires with the expected labels and annotations, and not
-before its `for`) and `amtool check-config`. The CI docker job and
+before its `for`) and `amtool check-config`, also of what `alertmanager/start.sh`
+makes of the configuration when there is a bot. The CI docker job and
 `scripts/check.sh` (step `promtool`) run it. They also run
 `./scripts/check_workflows.sh`, which passes `actionlint` to `.github/workflows/`.
 
@@ -99,7 +104,8 @@ fake token. It checks that the seven services run and netwatch is healthy, that
 Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
 dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
 to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to
-the mock Bot API (`telegram.forward_alertmanager`), that SQLite, Prometheus and
+the mock Bot API (`telegram.forward_alertmanager`), that Alertmanager tells the mock
+on its own that netwatch is down when it is, that SQLite, Prometheus and
 Grafana data survive `stop`/`start`, that Prometheus keeps its samples after a
 `kill -9` (WAL), and that `down -v` + `up` starts clean. Then the stack drill
 of Objective 16: `scripts/restore_stack.sh` restores into that clean stack what

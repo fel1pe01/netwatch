@@ -315,7 +315,7 @@ docker compose --profile observability up -d \
 | Netwatch | 8080 | 8085 | HTTP API & metrics |
 | Prometheus | 9090 | 9090 | Metrics UI |
 | Grafana | 3000 | 3000 | Dashboards |
-| Alertmanager | 9093 | 9093 | Alert UI |
+| Alertmanager | 9093 | 9093, only from this machine | Alert UI |
 | Kafka | 9092 | 9092 | Message broker |
 | Kafka UI | 8080 | 8081 | Kafka UI |
 
@@ -550,12 +550,31 @@ Panels:
 
 ### Alertmanager
 
-Access Alertmanager at `http://localhost:9093`
+Access Alertmanager at `http://localhost:9093`, from the machine that runs it: it asks for no password,
+and whoever reaches it can silence every alert, make up one, or have the bot write in the chat. From
+another machine use a tunnel (`ssh -L 9093:localhost:9093 HOST`), or open it with `ALERTMANAGER_BIND=0.0.0.0`
+in `.env` if the network is to be trusted. Prometheus reaches it through the network of Compose.
 
 Default routes:
 - **Critical**: Immediate, repeat 1h
 - **Warning**: 30s wait, repeat 4h
 - **Info**: 24h repeat
+
+**That Netwatch is down** is the one thing it cannot tell. In Docker Compose, Alertmanager sends it to
+Telegram on its own: a message when Prometheus has gone a minute without an answer, again every 4 hours,
+and another when it is back. It takes `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from `.env`, and the
+second has to be the number of the chat, not its name. `NETWATCH_DOWN_TELEGRAM=false` turns it off, for
+example if you do not want Telegram at all but the `.env` has the credentials. `alertmanager/start.sh`
+decides it when the container starts, and says in its log why not:
+
+```bash
+docker compose --profile observability up -d alertmanager     # after a change in .env
+docker compose logs alertmanager | grep Telegram
+```
+
+The text and the route are the lines with `#telegram#` in `alertmanager/alertmanager.yml`. If the computer
+that runs all of this stops, nobody tells: for that, let another Netwatch in another place watch it, as the
+central of a [multi-site deployment](#multi-site-deployment) does with its agents.
 
 Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`. Like every
 `/api/v1/*` path it needs a token when `auth.enabled: true`: put a Netwatch token

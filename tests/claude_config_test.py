@@ -122,7 +122,7 @@ class Plan(unittest.TestCase):
             "scripts/restore.sh": {"backup"},
             "compose.yaml": {"test", "compose"},
             "grafana/dashboards/x.json": {"test", "compose"},
-            "alertmanager/alertmanager.yml": {"compose"},
+            "alertmanager/start.sh": {"scripts", "compose"},
             "scripts/backup_stack.sh": {"scripts", "compose"},
             "scripts/backup_crypto.sh": {"scripts", "backup", "compose"},
             "scripts/release_version.sh": {"scripts"},

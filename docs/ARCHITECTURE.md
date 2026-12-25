@@ -93,6 +93,7 @@ graph LR
     WRITER --> DB[("SQLite")]
     STORE --> DB
     AM["Alertmanager"] -->|"POST /api/v1/alerts/webhook"| API["API"] --> TG
+    AM -->|"only that netwatch is down"| TG
 ```
 
 On a multi-site agent the writer also queues each result and event in `upstream_outbox`, in
