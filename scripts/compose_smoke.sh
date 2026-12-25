@@ -127,6 +127,11 @@ wait_healthy && pass "netwatch healthy" || fail "netwatch not healthy"
 running=$(compose ps --format '{{.State}}' | grep -c running || true)
 [ "$running" -eq 7 ] && pass "7/7 services running (6 + Telegram mock)" || fail "$running/7 services running"
 
+compose exec -T netwatch netwatch monitor ping 127.0.0.1 | grep '"success":true' >/dev/null \
+  && pass "ICMP works in the container" || fail "ICMP does not work in the container"
+compose exec -T netwatch netwatch config validate --config /data/netwatch.yaml >/dev/null 2>&1 \
+  && pass "netwatch config validate" || fail "netwatch config validate"
+
 wait_scraped && pass "Prometheus scrapes netwatch" || fail "netwatch target not up"
 rules=$(curl -sf "http://127.0.0.1:$PROMETHEUS_PORT/api/v1/rules" | j 'sum(len(g["rules"]) for g in d["data"]["groups"])' || echo 0)
 [ "$rules" -gt 0 ] && pass "Prometheus loaded $rules rules" || fail "no rules loaded"

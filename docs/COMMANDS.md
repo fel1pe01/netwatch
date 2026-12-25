@@ -1,6 +1,6 @@
 # Comandos de Netwatch — guía rápida
 
-Todo lo que necesitas copiar y pegar. Los comandos de la sección CLI/API se han comprobado contra el binario release (2026-12-18); los de Docker **no** (no hay Docker en el entorno de revisión).
+Todo lo que necesitas copiar y pegar. Los comandos de la sección CLI/API se comprueban contra el binario release con `./scripts/e2e_smoke.sh`; el stack de Docker, con `./scripts/compose_smoke.sh`.
 
 > Las migraciones van embebidas en el binario, así que `netwatch` arranca desde cualquier directorio. Ejecútalo desde la raíz del repo si quieres que cargue su `.env`.
 

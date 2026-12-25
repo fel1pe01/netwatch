@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile
     container_name: netwatch
     restart: unless-stopped
-    # ICMP checks use the system ping binary, which needs raw sockets
+    # For the ping binary of the ICMP checks. Docker gives it by default, but a host may not
     cap_add:
       - NET_RAW
     profiles:
