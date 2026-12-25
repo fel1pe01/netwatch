@@ -84,9 +84,10 @@ class Workflows(unittest.TestCase):
     def test_nothing_is_published_without_the_checks_nor_without_a_tag(self):
         self.assertIn("\n  workflow_call:\n", read(".github/workflows/ci.yml"))
         release = jobs("release.yml")
-        self.assertEqual(list(release), ["checks", "version", "image", "release"])
+        self.assertEqual(list(release), ["checks", "version", "binaries", "image", "release"])
         self.assertIn("uses: ./.github/workflows/ci.yml", release["checks"])
-        self.assertIn("needs: [checks, version]", release["image"])
+        self.assertIn("needs: [checks, version]", release["binaries"])
+        self.assertIn("needs: [checks, version, binaries]", release["image"])
         self.assertIn("needs: [image]", release["release"])
         self.assertIn(f"    {ONLY_ON_A_TAG}\n", release["release"])
         publishers = ("login-action", "cosign sign")
@@ -96,16 +97,18 @@ class Workflows(unittest.TestCase):
             self.assertIn(ONLY_ON_A_TAG, step)
         self.assertEqual(re.findall(r"push: (.*)", release["image"]), ["${{ github.event_name == 'push' }}"])
 
-    def test_the_jobs_that_publish_only_run_what_was_reviewed(self):
+    def test_what_is_published_only_runs_what_was_reviewed(self):
         """Tags can be moved, and the caches are written by other workflows."""
         for name, job in jobs("release.yml").items():
-            if ": write" not in job:
+            # The job of the image signs what `binaries` leaves
+            if ": write" not in job and name != "binaries":
                 continue
             uses = re.findall(r"uses: (.*)", job)
             self.assertTrue(uses, name)
             for action in uses:
                 self.assertRegex(action, r"^[\w-]+/[\w-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$", name)
             self.assertNotIn("type=gha", job)
+            self.assertNotIn("cache", job.replace("cache-image: false", "").replace("cache-binary: false", ""))
         # The images that these actions run, which have the same power
         job = jobs("release.yml")["image"]
         images = re.findall(r"^ +(?:image: |driver-opts: image=|SBOM_SCANNER: )(.*)", job, re.M)
@@ -129,6 +132,24 @@ class Workflows(unittest.TestCase):
             self.assertIn("fetch-depth: 0", job)
             self.assertIn("${{ steps.version.outputs.latest }}", job)
             self.assertNotIn("needs.version.outputs", job)
+
+    def test_the_binaries_of_every_system_are_built_alike_and_signed(self):
+        release = jobs("release.yml")
+        built = re.findall(r"^          - system: (.*)$", release["binaries"], re.M)
+        self.assertEqual(built, ["windows-x86_64.exe", "macos-aarch64", "macos-x86_64"])
+        # The job that signs takes these by their name, and no other that a job may have left
+        taken = re.findall(r"uses: actions/download-artifact@.*\n        with:\n          (.*)", release["image"])
+        self.assertEqual(taken, [f"name: binary-{system}" for system in built])
+        self.assertIn(f"for system in linux-x86_64 linux-aarch64 {' '.join(built)}; do", release["image"])
+        auditable = r"cargo install --locked --version ([\d.]+) cargo-auditable"
+        versions = [re.search(auditable, text)[1] for text in (release["binaries"], read("Dockerfile"))]
+        self.assertEqual(versions[0], versions[1])
+        # The command that finds the version of the compiler in the CI
+        expression = re.search(r"sed -n '(.*)' \.github/workflows/ci\.yml", release["binaries"])[1]
+        toolchain = subprocess.run(
+            ["sed", "-n", expression, ".github/workflows/ci.yml"], cwd=ROOT, capture_output=True, text=True, check=True
+        )
+        self.assertRegex(toolchain.stdout, r"^\d+\.\d+\.\d+\n$")
 
     def test_the_binaries_come_from_a_stage_that_is_not_the_image(self):
         self.assertIn("target: binary\n", jobs("release.yml")["image"])

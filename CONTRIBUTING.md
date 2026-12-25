@@ -55,15 +55,15 @@ tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restric
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
    to `main`.
 2. Try it without publishing: Actions → Release → Run workflow. It passes every check of the CI and
-   builds the image and the binaries for amd64 and arm64.
+   builds the image for amd64 and arm64, and the binaries of Linux, Windows and macOS.
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
 
 It has never run on GitHub. Expect to have to fix something in step 2, such as a permission.
 
-The jobs that can publish name each action by its commit, with the version in a comment, and each
-image that builds by its digest (`release.yml` and the `builder` of the `Dockerfile`). Nothing updates
+The jobs that can publish, and the one whose binaries they sign, name each action by its commit, with
+the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the `Dockerfile`). Nothing updates
 them: look at them before a release. To change one, change both parts:
 
 ```bash

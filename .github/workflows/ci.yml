@@ -92,6 +92,58 @@ jobs:
       - name: Backup/restore drill
         run: ./scripts/backup_restore_drill.sh
 
+  # Lo que cambia con el sistema: cómo lee la red, el ping, cómo se le para, los scripts con las
+  # herramientas de macOS. Lo demás es igual en todos, y ya lo comprueba `check`.
+  systems:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            python: python
+            binary: target/debug/netwatch.exe
+          - os: macos-15
+            python: python3
+            binary: target/debug/netwatch
+    defaults:
+      run:
+        shell: bash
+    env:
+      NETWATCH_BIN: ${{ matrix.binary }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --all-targets --all-features --no-fail-fast
+
+      # Crea un token y entra con él en el binario que han compilado los tests
+      - name: Test the token manager
+        run: ${{ matrix.python }} -m unittest discover -s tests -p 'api_token_test.py' -v
+
+      - name: Backup/restore drill against the API
+        if: runner.os == 'macOS'
+        run: ./scripts/backup_restore_drill.sh
+
+      - name: Run E2E smoke test
+        if: runner.os == 'macOS'
+        run: ./scripts/e2e_smoke.sh
+
   security:
     name: Security audit
     runs-on: ubuntu-24.04

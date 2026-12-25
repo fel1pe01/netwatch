@@ -2,9 +2,9 @@
 # arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the binaries.
 # By hand ("Run workflow") it checks and builds the same, and publishes nothing: to try it.
 #
-# The jobs that can publish name by commit or digest the actions and the images that build:
-# whoever takes over one of them can move its tags, and would sign as this workflow. They do not
-# read the caches of the CI either, which other workflows write.
+# The jobs that can publish, and the one whose binaries they sign, name by commit or digest the
+# actions and the images that build: whoever takes over one of them can move its tags, and would
+# sign as this workflow. They do not read the caches of the CI either, which other workflows write.
 #
 # NOT VERIFIED on GitHub: it has never run there. What can be checked without it: actionlint,
 # tests/release_test.py, and the steps of the Dockerfile for both architectures.
@@ -35,9 +35,69 @@ jobs:
       - name: Compare the tag with Cargo.toml
         run: ./scripts/release_version.sh
 
+  # Those of Linux are built with the image, and signed with these
+  binaries:
+    name: Binary (${{ matrix.system }})
+    needs: [checks, version]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - system: windows-x86_64.exe
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            file: netwatch.exe
+          - system: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            file: netwatch
+          - system: macos-x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            file: netwatch
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # The C library inside: not every Windows has that of Visual Studio
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of the CI
+        run: |
+          toolchain="$(sed -n 's/^  RUST_TOOLCHAIN: "\(.*\)"$/\1/p' .github/workflows/ci.yml)"
+          rustup toolchain install "$toolchain" --profile minimal --target "$TARGET"
+          rustup default "$toolchain"
+      # With the list of its crates, like those of Linux
+      - name: Build
+        run: |
+          cargo install --locked --version 0.7.8 cargo-auditable
+          cargo auditable build --locked --release --target "$TARGET"
+      - name: Name it
+        env:
+          SYSTEM: ${{ matrix.system }}
+          FILE: ${{ matrix.file }}
+        run: |
+          version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          mkdir dist
+          cp "target/$TARGET/release/$FILE" "dist/netwatch-v$version-$SYSTEM"
+          # A Mac with Apple silicon may not run what is for Intel
+          if [ "$SYSTEM" != macos-x86_64 ]; then
+            "dist/netwatch-v$version-$SYSTEM" --version | tr -d '\r' | grep -x "netwatch $version"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.system }}
+          path: dist/
+          if-no-files-found: error
+
   image:
     name: Build, push, sign
-    needs: [checks, version]
+    needs: [checks, version, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -77,11 +137,23 @@ jobs:
           outputs: type=local,dest=binaries
           sbom: generator=${{ env.SBOM_SCANNER }}
           provenance: false
+      # One by one: any job of this run could leave another artifact, and this one signs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-windows-x86_64.exe
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-macos-aarch64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-macos-x86_64
+          path: dist
       - name: Name the binaries
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          mkdir dist
           for arch in amd64:x86_64 arm64:aarch64; do
             name="dist/netwatch-v$VERSION-linux-${arch#*:}"
             install -m 755 "binaries/linux_${arch%:*}/netwatch" "$name"
@@ -91,6 +163,11 @@ jobs:
           done
           "dist/netwatch-v$VERSION-linux-x86_64" --version | grep -x "netwatch $VERSION"
           cd dist
+          # All of them and nothing else: the SBOM is that of the two of Linux
+          for system in linux-x86_64 linux-aarch64 windows-x86_64.exe macos-aarch64 macos-x86_64; do
+            [ -s "netwatch-v$VERSION-$system" ]
+          done
+          [ "$(find . -type f | wc -l)" -eq 7 ]
           sha256sum -- * > SHA256SUMS
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0

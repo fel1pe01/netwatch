@@ -452,6 +452,32 @@ The project uses GitHub Actions (`.github/workflows/ci.yml`): format, web tests,
 backup drill; in other jobs, `cargo audit` and `cargo deny`, the E2E smoke test and the Docker build with the checks
 of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) runs every week and on demand.
 
+The job `systems` runs clippy, the Rust tests and those of the token manager on Windows and on macOS, and there also
+the backup drill and the E2E. What only one system has is only tested on it: packet captures and `SIGHUP`, for
+example, have no tests on Windows.
+
+### Checking Windows and macOS from Linux
+
+What each system prints is parsed by code that every system compiles, so its tests run everywhere. The rest can be
+seen without leaving Linux:
+
+```bash
+# Windows: MinGW compiles everything, tests included
+sudo apt install gcc-mingw-w64-x86-64 && rustup target add x86_64-pc-windows-gnu
+cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
+cargo test --locked --target x86_64-pc-windows-gnu --all-targets --all-features --no-run   # says where each .exe is
+
+# macOS: only the check. For the C of the dependencies, two scripts: `zig ar "$@"`, and `zig cc -target
+# aarch64-macos` without the options of Apple's (-arch, -isysroot, --target, -mmacosx-version-min, -gdwarf-*)
+rustup target add aarch64-apple-darwin
+SDKROOT=/tmp CC_aarch64_apple_darwin=/path/mac-cc AR_aarch64_apple_darwin=/path/mac-ar \
+  cargo clippy --locked --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
+```
+
+Under WSL, copy the `.exe` files to a folder of Windows and run them from the repository, where they look for
+`config.example.yaml` and the fixtures. `cli_tests` also needs to know where `netwatch.exe` is: set
+`CARGO_BIN_EXE_netwatch`, and `WSLENV=CARGO_BIN_EXE_netwatch` so that it gets there.
+
 ### Local CI Replica
 
 ```bash

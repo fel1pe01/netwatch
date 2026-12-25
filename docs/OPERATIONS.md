@@ -63,10 +63,17 @@ runs on this one and cross-compiles, and only the packages of the image are inst
 ### Releases
 
 A tag `vX.Y.Z` publishes them ([how](../CONTRIBUTING.md#releases)); there is none yet (2026-12-24).
-Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and arm64, the binaries of both
-(`netwatch-vX.Y.Z-linux-x86_64` and `-aarch64`, for glibc 2.34 or later: Debian 12, Ubuntu 22.04) and
-`SHA256SUMS`. The release workflow signs them. This checks that it did, for that tag (cosign 3 or
-later), so it is worth as much as the rule of who may push a tag `v*` to this repository:
+Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and arm64, `SHA256SUMS` and the
+binaries:
+
+| `netwatch-vX.Y.Z-…` | For |
+|---|---|
+| `linux-x86_64`, `linux-aarch64` | glibc 2.34 or later: Debian 12, Ubuntu 22.04 |
+| `windows-x86_64.exe` | Windows 10 or later, with nothing else to install |
+| `macos-aarch64`, `macos-x86_64` | Apple silicon and Intel |
+
+The release workflow signs them. This checks that it did, for that tag (cosign 3 or later), so it is
+worth as much as the rule of who may push a tag `v*` to this repository:
 
 ```bash
 WORKFLOW=(--certificate-oidc-issuer https://token.actions.githubusercontent.com
@@ -78,8 +85,13 @@ cosign verify-blob "${WORKFLOW[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-What they are made of (SBOM, in SPDX) is in the image, for each architecture, and beside each
-binary (`.spdx.json`). The binaries also have the list of their crates inside:
+That signature is not the one that Windows and macOS look for, which takes a paid certificate of
+theirs: SmartScreen warns before the first run ("More info", "Run anyway"), and macOS refuses what a
+browser downloaded until `xattr -d com.apple.quarantine netwatch-vX.Y.Z-macos-aarch64`. Check the
+signature above before either.
+
+What they are made of (SBOM, in SPDX) is in the image, for each architecture, and beside each binary
+of Linux (`.spdx.json`). All the binaries have the list of their crates inside:
 
 ```bash
 docker buildx imagetools inspect ghcr.io/fel1pe01/netwatch:X.Y.Z \
