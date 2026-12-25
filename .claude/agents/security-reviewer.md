@@ -44,12 +44,15 @@ confía. Buscas fallos que alguien pueda explotar en este código, no una lista 
   conversaciones, el filtro o el motivo de una captura, ni secretos.
 - El bot de Telegram enseña lo mismo que puede leer un `viewer`: ni MAC, ni conversaciones, ni el filtro
   de una captura. Solo cambia algo con `telegram_bot.actions_enabled`, y lo firma con el usuario.
+- Lo que se le cuenta al modelo (`briefing.rs`) sale de la red: lo de un `viewer`, sin nombres de personas
+  y solo cuando alguien pregunta. Lleva textos de otras máquinas, así que lo que contesta no es de fiar:
+  se enseña escapado, sin vista previa de enlaces, y no hace nada.
 
 **Tráfico saliente (SSRF)**
 
 - Todo destino pasa por `SsrfPolicy`. Hay que conectar a las direcciones que devuelve
-  `resolve_and_validate`, sin volver a resolver el nombre, y validar cada redirección. La excepción es la
-  API de Telegram, cuya URL fija el operador.
+  `resolve_and_validate`, sin volver a resolver el nombre, y validar cada redirección. Las excepciones son
+  la API de Telegram y la de Claude, cuyas URL fija el operador.
 
 **Datos de la red**
 

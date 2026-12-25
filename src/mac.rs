@@ -47,6 +47,17 @@ fn is_time(word: &str) -> bool {
     time.as_ref().is_some_and(|time| time.is_match(word))
 }
 
+/// The same text with `hidden` in the place of each word that has a MAC address.
+pub(crate) fn without_macs(text: &str, hidden: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        out.push_str(if reveals_mac(word) { hidden } else { word });
+        out.push_str(&piece[word.len()..]);
+    }
+    out
+}
+
 /// Removes the texts that have a MAC address.
 pub(crate) fn hide_in<const N: usize>(texts: [&mut Option<String>; N]) {
     for text in texts {
@@ -56,7 +67,22 @@ pub(crate) fn hide_in<const N: usize>(texts: [&mut Option<String>; N]) {
 
 #[cfg(test)]
 mod tests {
-    use super::reveals_mac;
+    use super::{reveals_mac, without_macs};
+
+    #[test]
+    fn only_the_words_with_a_mac_address_are_hidden() {
+        let text =
+            "- 🔴 sw1 enx001122334455: caída\n  por fe80::a8bb:ccff:fedd:eeff%eth0 a las 10:11\n\n";
+        assert_eq!(
+            without_macs(text, "***"),
+            "- 🔴 sw1 *** caída\n  por *** a las 10:11\n\n"
+        );
+        assert_eq!(without_macs("", "***"), "");
+        assert_eq!(
+            without_macs(" eth0  de 10.0.0.1", "***"),
+            " eth0  de 10.0.0.1"
+        );
+    }
 
     #[test]
     fn a_mac_address_is_recognised_however_it_is_written() {

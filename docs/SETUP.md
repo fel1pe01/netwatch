@@ -62,6 +62,7 @@ cp .env.example .env
 | `TELEGRAM_BOT_TOKEN` | Token del bot de Telegram (formato `123456789:ABCdefGhI...`) | Solo si `telegram.enabled: true` | — |
 | `TELEGRAM_CHAT_ID` | Chat ID destino (formato `-100xxxxxxxxxx` para grupos/canales) | Solo si `telegram.enabled: true` | — |
 | `TELEGRAM_ALLOWED_USER_IDS` | Quién puede preguntar al bot: números de usuario separados por comas ([TELEGRAM.md](TELEGRAM.md)) | Solo si `telegram_bot.commands_enabled: true` | — |
+| `ANTHROPIC_API_KEY` | Clave de la API de Claude, para el modelo que contesta en el bot ([TELEGRAM.md](TELEGRAM.md#activarlo)) | Solo si `assistant.enabled: true` y no hay sesión de `ant auth login` | — |
 | `API_TOKEN` | Token de ejemplo para synthetic checks (headers) | No | — |
 | `SNMP_COMMUNITY`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD` | Credenciales SNMP de los dispositivos, si `snmp.targets` las referencia con `${VAR}` | No | — |
 | `SNMP_TRAP_COMMUNITY`, `SNMP_TRAP_AUTH_PASSWORD`, `SNMP_TRAP_PRIV_PASSWORD` | Credenciales de los traps e informs, si `snmp.traps` las referencia | No | — |

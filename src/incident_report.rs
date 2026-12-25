@@ -332,11 +332,12 @@ pub async fn build_report(
             except_incident: Some(&incident.id),
             began: Some(start),
             limit: MAX_ROWS,
+            names: true,
         },
     )
     .await?;
     truncated.extend(told.truncated);
-    let mut timeline = timeline::told_incident(&incident);
+    let mut timeline = timeline::told_incident(&incident, true);
     timeline.extend(told.entries);
     timeline.sort_by_key(|entry| entry.timestamp);
 

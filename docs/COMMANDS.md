@@ -60,6 +60,7 @@ Detalle: [CLI.md](CLI.md).
 | `NETWATCH_STORAGE_PATH` | Sobrescribe `storage.path` (fichero SQLite) |
 | `NETWATCH_LOG_LEVEL` | `trace` · `debug` · `info` · `warn` · `error` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` | Telegram ([TELEGRAM.md](TELEGRAM.md)) |
+| `ANTHROPIC_API_KEY` | El modelo que contesta en el bot, con `assistant.enabled` |
 | `NETWATCH_UPSTREAM_TOKEN` | Token de este agente en el Netwatch central (multi-sitio, `upstream.enabled`) |
 | `SNMP_COMMUNITY`, `SNMP_AUTH_PASSWORD`, `SNMP_PRIV_PASSWORD`, `API_TOKEN` | Se referencian como `${VAR:-}` en el ejemplo (opcionales). Con `${VAR}` sin valor por defecto la variable es obligatoria |
 

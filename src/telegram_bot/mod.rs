@@ -3,27 +3,32 @@
 //!
 //! It only listens to the chat of the notifications (`TELEGRAM_CHAT_ID`) and, in it, to the users
 //! of `TELEGRAM_ALLOWED_USER_IDS`. What it shows is what a `viewer` may read: neither MAC
-//! addresses, nor conversations of the network, nor why a capture was made.
+//! addresses, nor conversations of the network, nor why a capture was made. With `assistant.enabled`
+//! a model answers what is not a name nor a command (`briefing.rs` is what it is told).
 
 mod actions;
+mod briefing;
 pub mod buttons;
 pub mod digest;
 mod reports;
 mod screens;
 
+use crate::assistant::{Answer, Assistant, AssistantError};
 use crate::config::Config;
 use crate::metrics::AppMetrics;
 use crate::notifications::NotificationManager;
 use crate::storage::Storage;
 use crate::telegram_api::{ApiError, BotApi, Bucket, Message};
-use crate::telegram_text::escape;
+use crate::telegram_text::{clip, escape, pieces, Page};
 use anyhow::{Context, Result};
+use briefing::{Brief, Wanted};
 use buttons::{pressed, Ask, Table};
 use once_cell::sync::Lazy;
-use screens::{Reply, Screens};
+use screens::{Reader, Reply, Screens};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
@@ -58,6 +63,13 @@ const API_TIMEOUT: Duration = Duration::from_secs(10);
 /// not change by itself.
 const LONG_PAUSE: Duration = Duration::from_secs(60);
 
+/// The chat shows for five seconds that somebody is writing: it is said again before.
+const TYPING: Duration = Duration::from_secs(4);
+/// What a question waits for the one before it to end, if it is ending.
+const ENDING: Duration = Duration::from_secs(1);
+/// The command that asks the model.
+const QUESTION: &str = "preguntar";
+
 /// A command, with its other names. Telegram suggests those that have a description.
 struct Command {
     name: &'static str,
@@ -77,7 +89,7 @@ const fn command(
     }
 }
 
-const COMMANDS: [Command; 19] = [
+const COMMANDS: [Command; 20] = [
     command(
         "estado",
         &["start", "menu", "status", "resumen"],
@@ -114,6 +126,11 @@ const COMMANDS: [Command; 19] = [
         Some("Lo que no es como debería"),
     ),
     command("netwatch", &[], Some("El propio Netwatch")),
+    command(
+        QUESTION,
+        &["ask", "ia"],
+        Some("Pregunta con tus palabras y contesta un modelo de IA"),
+    ),
     command("ayuda", &["help"], Some("Todo lo que entiendo")),
     command("hosts", &[], None),
     command("interfaces", &[], None),
@@ -122,6 +139,13 @@ const COMMANDS: [Command; 19] = [
     command("eventos", &["events"], None),
     command("metricas", &["metrics"], None),
 ];
+
+/// Those that Telegram suggests. Without a model, not the one that asks it.
+fn suggested(explains: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let commands = COMMANDS.iter();
+    let commands = commands.filter(move |command| explains || command.name != QUESTION);
+    commands.filter_map(|command| Some((command.name, command.description?)))
+}
 
 fn command_called(name: &str) -> Option<&'static Command> {
     let called = |command: &&Command| command.name == name || command.aliases.contains(&name);
@@ -215,6 +239,8 @@ struct Update {
 #[derive(Debug)]
 struct Request {
     user: User,
+    /// What they wrote, or what the button is under
+    message_id: i64,
     what: What,
 }
 
@@ -228,11 +254,12 @@ enum What {
     Text(String),
     Button {
         press_id: String,
-        message_id: i64,
         data: String,
     },
     /// A button pressed by somebody who may not
-    Refused { press_id: String },
+    Refused {
+        press_id: String,
+    },
 }
 
 /// Who the bot is, as Telegram tells it.
@@ -286,6 +313,7 @@ struct Desk {
     allowed: Vec<i64>,
     timeout: Duration,
     screens: Screens,
+    model: Option<Model>,
     /// Requests of different users that are attended at the same time
     slots: Semaphore,
     limits: Mutex<Limits>,
@@ -294,12 +322,20 @@ struct Desk {
     strangers: Mutex<HashSet<i64>>,
 }
 
+/// Who answers what is not a button nor a command.
+struct Model {
+    assistant: Arc<Assistant>,
+    /// What it is told
+    screens: Screens,
+}
+
 impl TelegramBot {
     pub fn new(
         config: Arc<Config>,
         storage: Arc<Storage>,
         metrics: Arc<AppMetrics>,
         notifications: Arc<NotificationManager>,
+        assistant: Option<Arc<Assistant>>,
         shutdown: CancellationToken,
     ) -> Result<Self> {
         let bot = &config.telegram_bot;
@@ -311,6 +347,14 @@ impl TelegramBot {
             warn!("telegram: discarded {wrong} invalid user_id entries from TELEGRAM_ALLOWED_USER_IDS");
         }
         Lazy::force(&AUTH_DENIED);
+        let asks = assistant.is_some();
+        let screens = Screens::new(
+            config.clone(),
+            storage,
+            metrics,
+            notifications,
+            Reader::Chat { asks },
+        );
         let desk = Desk {
             api: BotApi::new(&config.telegram.api_base(), &bot.bot_token, API_TIMEOUT),
             chat_id,
@@ -323,7 +367,11 @@ impl TelegramBot {
             )),
             me: OnceLock::new(),
             strangers: Mutex::default(),
-            screens: Screens::new(config.clone(), storage, metrics, notifications),
+            model: assistant.map(|assistant| Model {
+                assistant,
+                screens: screens.read_by(Reader::Model),
+            }),
+            screens,
         };
         Ok(Self {
             desk: Arc::new(desk),
@@ -448,10 +496,9 @@ fn pause_after(error: &ApiError, failures: u32) -> Duration {
 impl Desk {
     /// The list that Telegram shows when somebody writes `/`, only in this chat.
     async fn suggest_commands(&self) {
-        let suggested = COMMANDS.iter().filter_map(|command| {
-            let description = command.description?;
-            Some(json!({ "command": command.name, "description": description }))
-        });
+        let suggested = suggested(self.model.is_some());
+        let suggested = suggested
+            .map(|(name, description)| json!({ "command": name, "description": description }));
         let body = json!({
             "commands": suggested.collect::<Vec<_>>(),
             "scope": { "type": "chat", "chat_id": self.chat_id },
@@ -466,7 +513,7 @@ impl Desk {
         let update: Update = serde_json::from_value(update)
             .inspect_err(|e| debug!("telegram: an update that is not understood: {e}"))
             .ok()?;
-        let (user, chat, what) = match update {
+        let (user, chat, message_id, what) = match update {
             Update {
                 callback_query: Some(press),
                 ..
@@ -474,17 +521,16 @@ impl Desk {
                 let message = press.message?;
                 let what = What::Button {
                     press_id: press.id,
-                    message_id: message.message_id,
                     data: press.data?,
                 };
-                (press.from, message.chat, what)
+                (press.from, message.chat, message.message_id, what)
             }
             Update {
                 message: Some(message),
                 ..
             } if message.sender_chat.is_none() => {
                 let what = self.meant(&message)?;
-                (message.from?, message.chat, what)
+                (message.from?, message.chat, message.message_id, what)
             }
             _ => return None,
         };
@@ -493,7 +539,11 @@ impl Desk {
             return None;
         }
         if self.allowed.contains(&user.id) {
-            return Some(Request { user, what });
+            return Some(Request {
+                user,
+                message_id,
+                what,
+            });
         }
         AUTH_DENIED.inc();
         let mut strangers = self
@@ -512,7 +562,11 @@ impl Desk {
         match what {
             What::Button { press_id, .. } => {
                 let what = What::Refused { press_id };
-                Some(Request { user, what })
+                Some(Request {
+                    user,
+                    message_id,
+                    what,
+                })
             }
             _ => None,
         }
@@ -548,7 +602,14 @@ impl Desk {
 
     /// Attends what a user asks for, in order.
     async fn attend(self: Arc<Self>, mut requests: mpsc::Receiver<Request>) {
-        while let Some(Request { user, what }) = requests.recv().await {
+        // The question that the model is thinking of: it ends with this
+        let mut thinking = JoinSet::new();
+        while let Some(request) = requests.recv().await {
+            let Request {
+                user,
+                message_id,
+                what,
+            } = request;
             if let What::Refused { press_id } = what {
                 let notice = "No tienes permiso para usar este bot";
                 self.answer_press(&press_id, Some(notice)).await;
@@ -562,36 +623,143 @@ impl Desk {
                 limits.admit(user.id, Instant::now())
             };
             match what {
-                What::Button {
-                    press_id,
-                    message_id,
-                    data,
-                } => {
+                What::Button { press_id, data } => {
                     COMMANDS_TOTAL.with_label_values(&["button"]).inc();
-                    let notice = match admitted {
-                        true => self.press(&data, message_id, &user).await,
-                        false => Some("Vas muy deprisa: espera unos segundos".to_string()),
+                    let notice = match (admitted, pressed(&data)) {
+                        (false, _) => Some("Vas muy deprisa: espera unos segundos".to_string()),
+                        (true, Some((Ask::Explain(about), _))) => {
+                            let wanted = Wanted::Explanation(about);
+                            let refused = self.consult(&mut thinking, user.id, None, wanted);
+                            Some(refused.await.unwrap_or("🤖 Lo estoy pensando…").to_string())
+                        }
+                        (true, wanted) => self.press(wanted, message_id, &user).await,
                     };
                     self.answer_press(&press_id, notice.as_deref()).await;
                 }
                 _ if !admitted => debug!("telegram: rate limit exceeded for user {}", user.id),
                 What::Command { name, arguments } => {
+                    let asks = command_called(&name).is_some_and(|c| c.name == QUESTION);
+                    if asks && !arguments.is_empty() && self.model.is_some() {
+                        COMMANDS_TOTAL.with_label_values(&[QUESTION]).inc();
+                        let question = arguments.join(" ");
+                        self.question(&mut thinking, user.id, message_id, question)
+                            .await;
+                        continue;
+                    }
                     let reply = self.obey(&name, &arguments, &user).await;
                     self.write(reply).await;
                 }
                 What::Text(text) => {
                     COMMANDS_TOTAL.with_label_values(&["text"]).inc();
-                    let reply = self.reply(self.screens.find(&text)).await;
-                    self.write(reply).await;
+                    let screens = &self.screens;
+                    let named = async {
+                        match self.model {
+                            // What is the name of something is shown, which costs nothing
+                            Some(_) => screens.named(&text).await,
+                            None => screens.find(&text).await.map(Some),
+                        }
+                    };
+                    match self.within(named).await {
+                        Ok(Some(reply)) => self.write(reply).await,
+                        Err(reply) => self.write(reply).await,
+                        Ok(None) => {
+                            self.question(&mut thinking, user.id, message_id, text)
+                                .await
+                        }
+                    }
                 }
                 What::Refused { .. } => {}
             }
         }
     }
 
+    /// Puts the model to think of what somebody has written.
+    async fn question(
+        self: &Arc<Self>,
+        thinking: &mut JoinSet<()>,
+        who: i64,
+        message_id: i64,
+        text: String,
+    ) {
+        let wanted = Wanted::Question(text);
+        let refused = self.consult(thinking, who, Some(message_id), wanted);
+        if let Some(refused) = refused.await {
+            self.write(Reply::notice(refused)).await;
+        }
+    }
+
+    /// Puts the model to think of something, apart: it can take a minute, and what else its user
+    /// asks does not wait. Returns why not, if it does not.
+    async fn consult(
+        self: &Arc<Self>,
+        thinking: &mut JoinSet<()>,
+        who: i64,
+        reply_to: Option<i64>,
+        wanted: Wanted,
+    ) -> Option<&'static str> {
+        if self.model.is_none() {
+            return Some(NO_MODEL);
+        }
+        // Somebody can read an answer, and ask again, before Telegram says that it is there
+        let ended = tokio::time::timeout(ENDING, thinking.join_next()).await;
+        if ended.is_err() {
+            return Some("🤖 Todavía estoy con lo que me has preguntado antes");
+        }
+        let desk = self.clone();
+        thinking.spawn(async move {
+            let typing = async {
+                let chat = desk.chat_id.to_string();
+                loop {
+                    if let Err(e) = desk.api.typing(&chat).await {
+                        debug!("telegram: the chat does not show that it is thinking: {e}");
+                    }
+                    tokio::time::sleep(TYPING).await;
+                }
+            };
+            let Some(model) = &desk.model else {
+                return;
+            };
+            let mut message = tokio::select! {
+                message = desk.think(model, who, wanted) => message,
+                () = typing => return,
+            };
+            message.reply_to = reply_to;
+            desk.show(message, None).await;
+        });
+        None
+    }
+
+    /// What the model says of something, with what netwatch knows of it.
+    async fn think(&self, model: &Model, who: i64, wanted: Wanted) -> Message {
+        let Model { assistant, screens } = model;
+        let brief = {
+            let _slot = self.slots.acquire().await;
+            let before = assistant.questions(who);
+            self.within(screens.brief(&wanted, &before)).await
+        };
+        let brief = match brief {
+            Ok(Some(brief)) => brief,
+            Ok(None) => return Message::html("Eso ya no existe"),
+            Err(reply) => return Message::html(escape(&reply.notice.unwrap_or_default())),
+        };
+        match assistant.ask(who, &brief.question, &brief.known).await {
+            Ok(answer) => told_answer(&answer, brief),
+            Err(e) => {
+                warn!("telegram: a question was not answered: {e}");
+                let menu = vec![vec![Ask::Summary.button_apart("📟 Cómo está todo")]];
+                Message::html(escape(&unanswered(&e))).with_keyboard(menu)
+            }
+        }
+    }
+
     /// Shows what a button asks for, and returns what to say over the chat.
-    async fn press(&self, data: &str, message_id: i64, user: &User) -> Option<String> {
-        let Some((ask, apart)) = pressed(data) else {
+    async fn press(
+        &self,
+        wanted: Option<(Ask, bool)>,
+        message_id: i64,
+        user: &User,
+    ) -> Option<String> {
+        let Some((ask, apart)) = wanted else {
             return Some("Ese botón ya no vale: pide /estado".to_string());
         };
         // What is being done is not left halfway because it takes long
@@ -639,45 +807,59 @@ impl Desk {
         let rows = numbers.next();
         let screens = &self.screens;
         let table = |table| self.reply(screens.table(table, 0, rows));
-        let ask = match name {
-            "estado" => Ask::Summary,
-            "incidencias" => Ask::Incidents { all, page: 0 },
-            "elementos" => Ask::Elements { all, page: 0 },
-            "historial" => Ask::History(None, 0),
-            "slo" => Ask::Slo(0),
-            "anomalias" => Ask::Anomalies(0),
-            "capacidad" => Ask::Capacity,
-            "silencios" => Ask::Silences(0),
-            "sitios" => Ask::Sites,
-            "inventario" => Ask::Inventory(0),
-            "netwatch" => Ask::Netwatch,
-            "buscar" => return self.reply(screens.find(&arguments.join(" "))).await,
-            "hosts" => return table(Table::Hosts).await,
-            "interfaces" => return table(Table::Interfaces).await,
-            "rutas" => return table(Table::Routes).await,
-            "eventos" => return table(Table::Events).await,
-            "checks" => {
-                let checks = match (has(&["up", "bien"]), has(&["down", "mal"])) {
-                    (true, false) => Table::Passed,
-                    (false, true) => Table::Failed,
-                    _ => Table::Checks,
-                };
-                return table(checks).await;
-            }
-            "metricas" => return self.reply(async { screens.metrics() }).await,
-            "ayuda" => return screens.help(None),
-            _ => return screens.help(Some(written)),
-        };
+        let ask =
+            match name {
+                "estado" => Ask::Summary,
+                "incidencias" => Ask::Incidents { all, page: 0 },
+                "elementos" => Ask::Elements { all, page: 0 },
+                "historial" => Ask::History(None, 0),
+                "slo" => Ask::Slo(0),
+                "anomalias" => Ask::Anomalies(0),
+                "capacidad" => Ask::Capacity,
+                "silencios" => Ask::Silences(0),
+                "sitios" => Ask::Sites,
+                "inventario" => Ask::Inventory(0),
+                "netwatch" => Ask::Netwatch,
+                "buscar" => return self.reply(screens.find(&arguments.join(" "))).await,
+                "hosts" => return table(Table::Hosts).await,
+                "interfaces" => return table(Table::Interfaces).await,
+                "rutas" => return table(Table::Routes).await,
+                "eventos" => return table(Table::Events).await,
+                "checks" => {
+                    let checks = match (has(&["up", "bien"]), has(&["down", "mal"])) {
+                        (true, false) => Table::Passed,
+                        (false, true) => Table::Failed,
+                        _ => Table::Checks,
+                    };
+                    return table(checks).await;
+                }
+                "metricas" => return self.reply(async { screens.metrics() }).await,
+                "ayuda" => return screens.help(None),
+                QUESTION => return Reply::notice(match self.model {
+                    Some(_) => {
+                        "🤖 Dime qué quieres saber, por ejemplo: /preguntar ¿qué ha fallado hoy?"
+                    }
+                    None => NO_MODEL,
+                }),
+                _ => return screens.help(Some(written)),
+            };
         self.reply(screens.answer(ask, &user.actor())).await
     }
 
-    /// The answer, or what went wrong. Nobody waits for ever.
-    async fn reply(&self, answer: impl std::future::Future<Output = Result<Reply>>) -> Reply {
+    /// The answer, or what went wrong.
+    async fn reply(&self, answer: impl Future<Output = Result<Reply>>) -> Reply {
+        self.within(answer).await.unwrap_or_else(|reply| reply)
+    }
+
+    /// Nobody waits for ever: the result of something or, if it fails or takes too long, what to
+    /// say of it.
+    async fn within<T>(&self, answer: impl Future<Output = Result<T>>) -> Result<T, Reply> {
         match tokio::time::timeout(self.timeout, answer).await {
-            Ok(answer) => answer.unwrap_or_else(failed),
+            Ok(answer) => answer.map_err(failed),
             Err(_) => {
                 error!("telegram: an answer took more than {:?}", self.timeout);
-                Reply::notice("⏱️ Está tardando demasiado. Prueba otra vez dentro de un rato.")
+                let late = "⏱️ Está tardando demasiado. Prueba otra vez dentro de un rato.";
+                Err(Reply::notice(late))
             }
         }
     }
@@ -701,6 +883,57 @@ impl Desk {
     }
 }
 
+/// What to say when somebody asks the model and there is none.
+const NO_MODEL: &str =
+    "🤖 No hay ningún modelo al que preguntar. Se activa con assistant.enabled, en la configuración.";
+
+/// What the model says, how everything is according to netwatch, whatever the model says, and
+/// where to see it.
+fn told_answer(answer: &Answer, brief: Brief) -> Message {
+    let last = format!(
+        "<i>Netwatch dice: {}\nContesta {}, que puede equivocarse.</i>",
+        brief.headline,
+        escape(&clip(&answer.model, 60))
+    );
+    let mut page = Page::before(&last);
+    // It writes for Markdown now and then, in spite of being asked not to
+    let text = format!("🤖 {}", answer.text.replace("**", ""));
+    // What does not fit is left out in whole lines, and a paragraph is only one
+    for piece in text.lines().flat_map(|line| pieces(line, 500)) {
+        page.line(escape(piece));
+    }
+    if answer.cut {
+        page.line("<i>… (se ha quedado a medias)</i>");
+    }
+    let menu = vec![Ask::Summary.button_apart("📟 Cómo está todo")];
+    let rows = screens::in_pairs(brief.links).into_iter().chain([menu]);
+    Message::html(page.finish_with(&last)).with_keyboard(rows.collect())
+}
+
+/// Why the model has not answered, for who asked.
+fn unanswered(error: &AssistantError) -> String {
+    match error {
+        AssistantError::Limited(limit) => format!(
+            "🤖 Hoy ya se han hecho las {limit} preguntas que permite \
+             assistant.max_questions_per_day. Los botones siguen contestando."
+        ),
+        AssistantError::Declined => {
+            "🤖 El modelo no ha querido contestar a eso. Pregúntalo de otra forma, o mira los \
+             botones."
+                .to_string()
+        }
+        AssistantError::Refused(_) => {
+            "🤖 Claude no ha aceptado la petición: puede ser la credencial (ANTHROPIC_API_KEY), el \
+             saldo o el modelo. El registro de Netwatch dice qué ha sido."
+                .to_string()
+        }
+        AssistantError::Empty | AssistantError::Unavailable(_) => {
+            "🤖 Claude no ha contestado. Prueba dentro de un rato; los botones siguen contestando."
+                .to_string()
+        }
+    }
+}
+
 /// What to say when an answer could not be given.
 fn failed(e: anyhow::Error) -> Reply {
     error!("telegram: an answer failed: {e:#}");
@@ -713,6 +946,7 @@ pub fn from_config(
     storage: &Arc<Storage>,
     metrics: &Arc<AppMetrics>,
     notifications: &Arc<NotificationManager>,
+    assistant: Option<Arc<Assistant>>,
     shutdown: &CancellationToken,
 ) -> Result<Option<TelegramBot>> {
     let bot = &config.telegram_bot;
@@ -731,6 +965,7 @@ pub fn from_config(
         storage.clone(),
         metrics.clone(),
         notifications.clone(),
+        assistant,
         shutdown.clone(),
     )?;
     Ok(Some(bot))

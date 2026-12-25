@@ -48,6 +48,8 @@ pub struct Period<'a> {
     pub began: Option<DateTime<Utc>>,
     /// Entries of each origin at most: the last ones
     pub limit: i64,
+    /// Say who did each thing, or only that somebody did it
+    pub names: bool,
 }
 
 #[derive(Debug)]
@@ -108,7 +110,7 @@ pub async fn read(pool: &SqlitePool, period: &Period<'_>) -> Result<Timeline> {
     timeline.extend("incidents", incidents, period, |incident| {
         match Some(incident.id.as_str()) == period.except_incident {
             true => Vec::new(),
-            false => told_incident(&incident),
+            false => told_incident(&incident, period.names),
         }
     });
     for silence in SilenceStore::new(pool.clone())
@@ -117,7 +119,7 @@ pub async fn read(pool: &SqlitePool, period: &Period<'_>) -> Result<Timeline> {
     {
         let matches = |target: &SilenceTarget| silence.matches_target(target);
         if period.about.is_none_or(|about| about.iter().any(matches)) {
-            timeline.entries.extend(told_silence(silence));
+            timeline.entries.extend(told_silence(silence, period.names));
         }
     }
     let inside = period.from..=period.to;
@@ -207,7 +209,8 @@ async fn events(
         .await?;
     rows.into_iter()
         .map(|(at, event_type, entity_id, evidence, metadata)| {
-            let (kind, summary) = told_event(&event_type, &parse(&evidence), &parse(&metadata));
+            let (evidence, metadata) = (parse(&evidence), parse(&metadata));
+            let (kind, summary) = told_event(&event_type, &evidence, &metadata, period.names);
             Ok(TimelineEntry {
                 timestamp: at.parse()?,
                 kind,
@@ -222,8 +225,14 @@ fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap_or(Value::Null)
 }
 
-/// What an event says, without what only operators may read (the values of a trap).
-fn told_event(event_type: &str, evidence: &Value, metadata: &Value) -> (&'static str, String) {
+/// What an event says, without what only operators may read (the values of a trap), and with who
+/// was behind it if their `names` are wanted.
+fn told_event(
+    event_type: &str,
+    evidence: &Value,
+    metadata: &Value,
+    names: bool,
+) -> (&'static str, String) {
     let text = |value: &Value| {
         let text = value.as_str().filter(|text| !text.is_empty());
         text.map(str::to_string)
@@ -270,6 +279,7 @@ fn told_event(event_type: &str, evidence: &Value, metadata: &Value) -> (&'static
         }
         "packet_capture" => {
             let by = text(&evidence["raw"]["requested_by"]).unwrap_or_default();
+            let by = told_who(&by, names);
             ("event", format!("Packet capture started by {by}"))
         }
         _ => ("event", message.unwrap_or_else(|| event_type.to_string())),
@@ -422,8 +432,17 @@ pub(crate) fn describe_change(evidence: &str, metadata: &str) -> String {
     parts.join("; ")
 }
 
-/// When an incident was opened and every step it has gone through since.
-pub(crate) fn told_incident(incident: &Incident) -> Vec<TimelineEntry> {
+/// Who did something, or only that somebody did. What netwatch does by itself (`auto`) nobody did.
+fn told_who(who: &str, names: bool) -> &str {
+    match names || who == "auto" {
+        true => who,
+        false => "somebody",
+    }
+}
+
+/// When an incident was opened and every step it has gone through since, with who made each one if
+/// their `names` are wanted.
+pub(crate) fn told_incident(incident: &Incident, names: bool) -> Vec<TimelineEntry> {
     let entry = |timestamp, kind, summary: String| TimelineEntry {
         timestamp,
         kind,
@@ -439,7 +458,7 @@ pub(crate) fn told_incident(incident: &Incident) -> Vec<TimelineEntry> {
         ),
     )];
     entries.extend(incident.transitions.iter().map(|t| {
-        let by = t.actor.as_deref().unwrap_or("unknown");
+        let by = told_who(t.actor.as_deref().unwrap_or("unknown"), names);
         let reason = t.reason.as_ref().map(|reason| format!(" ({reason})"));
         let reason = reason.unwrap_or_default();
         entry(
@@ -452,7 +471,7 @@ pub(crate) fn told_incident(incident: &Incident) -> Vec<TimelineEntry> {
 }
 
 /// When a silence began, and when it ended if it was cancelled or is over.
-fn told_silence(silence: Silence) -> Vec<TimelineEntry> {
+fn told_silence(silence: Silence, names: bool) -> Vec<TimelineEntry> {
     let entry = |timestamp, summary: String| TimelineEntry {
         timestamp,
         kind: "silence",
@@ -460,7 +479,11 @@ fn told_silence(silence: Silence) -> Vec<TimelineEntry> {
         summary: redact_str(&summary),
     };
     let ended = match &silence.cancelled_by {
-        Some(by) => format!("Maintenance silence cancelled by {by}: {}", silence.reason),
+        Some(by) => format!(
+            "Maintenance silence cancelled by {}: {}",
+            told_who(by, names),
+            silence.reason
+        ),
         None => format!("Maintenance silence over: {}", silence.reason),
     };
     vec![
@@ -468,7 +491,8 @@ fn told_silence(silence: Silence) -> Vec<TimelineEntry> {
             silence.starts_at,
             format!(
                 "Maintenance silence started by {}: {}",
-                silence.created_by, silence.reason
+                told_who(&silence.created_by, names),
+                silence.reason
             ),
         ),
         entry(silence.effective_end(), ended),
@@ -478,7 +502,9 @@ fn told_silence(silence: Silence) -> Vec<TimelineEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incidents::IncidentSeverity;
     use serde_json::json;
+    use std::collections::HashMap;
 
     fn change(evidence: Value) -> Change {
         Change {
@@ -525,7 +551,7 @@ mod tests {
             "trap_name": "linkDown", "trap_oid": "1.3.6", "source": "10.0.0.2",
             "varbinds": [{"oid": "1.3.6.1", "value": "00:11:22:33:44:55"}],
         }});
-        let (kind, told) = told_event("snmp_trap", &trap, &Value::Null);
+        let (kind, told) = told_event("snmp_trap", &trap, &Value::Null, true);
         assert_eq!(
             (kind, told.as_str()),
             ("event", "SNMP notification linkDown from 10.0.0.2")
@@ -534,7 +560,7 @@ mod tests {
 
     #[test]
     fn what_an_event_lacks_is_not_invented() {
-        let told = |event_type| told_event(event_type, &Value::Null, &Value::Null);
+        let told = |event_type| told_event(event_type, &Value::Null, &Value::Null, true);
         assert_eq!(told("anomaly_detected").1, "Anomaly: found");
         assert_eq!(told("threshold_breached").1, "Alert: ");
         assert_eq!(
@@ -542,7 +568,43 @@ mod tests {
             ("event", "something_new".to_string())
         );
         let evidence = json!({"threshold": {"metric": "latency", "value": 12.345}});
-        let (_, told) = told_event("threshold_recovered", &evidence, &Value::Null);
+        let (_, told) = told_event("threshold_recovered", &evidence, &Value::Null, true);
         assert_eq!(told, "Alert cleared: latency is 12.35");
+    }
+
+    #[test]
+    fn who_did_something_is_only_told_to_who_wants_to_know() {
+        let capture = json!({"raw": {"requested_by": "ana"}});
+        let started = |names| told_event("packet_capture", &capture, &Value::Null, names).1;
+        assert_eq!(started(true), "Packet capture started by ana");
+        assert_eq!(started(false), "Packet capture started by somebody");
+
+        let mut incident = Incident::new(
+            "web".to_string(),
+            "web".to_string(),
+            "service".to_string(),
+            IncidentSeverity::Critical,
+            "Check failed".to_string(),
+            None,
+            Vec::new(),
+            HashMap::new(),
+            None,
+        );
+        incident.acknowledge("ana".to_string(), None).unwrap();
+        incident.resolve("auto".to_string(), None).unwrap();
+        let told = |names| -> Vec<String> {
+            let entries = told_incident(&incident, names).into_iter();
+            entries.skip(1).map(|entry| entry.summary).collect()
+        };
+        assert!(told(true)[0].ends_with(" by ana"), "{:?}", told(true));
+        assert!(
+            told(false)[0].ends_with(" by somebody"),
+            "{:?}",
+            told(false)
+        );
+        // That nobody did it says something
+        for names in [true, false] {
+            assert!(told(names)[1].ends_with(" by auto"), "{:?}", told(names));
+        }
     }
 }

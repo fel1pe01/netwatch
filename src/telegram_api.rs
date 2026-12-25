@@ -290,6 +290,12 @@ impl BotApi {
         }
     }
 
+    /// Shows for some seconds that somebody is writing an answer.
+    pub async fn typing(&self, chat_id: &str) -> Result<(), ApiError> {
+        let body = json!({ "chat_id": chat_id, "action": "typing" });
+        self.call("sendChatAction", &body).await.map(drop)
+    }
+
     /// Ends the wait of a pressed button, with a notice if there is something to say.
     pub async fn answer_callback(&self, id: &str, notice: Option<&str>) -> Result<(), ApiError> {
         let mut body = json!({ "callback_query_id": id });

@@ -117,6 +117,8 @@ pub enum Ask {
     /// How Netwatch itself is
     Netwatch,
     Table(Table, u16),
+    /// That a model explains it, or how everything is (`assistant`)
+    Explain(Option<About>),
     Do(Action),
 }
 
@@ -162,6 +164,8 @@ impl Ask {
                 let known = Table::ALL.iter().find(|(t, _)| t == table);
                 format!("t:{}:{page}", known.map_or("", |(_, code)| code))
             }
+            Ask::Explain(None) => "x".to_string(),
+            Ask::Explain(Some(about)) => format!("x:{}", about.code()),
             Ask::Do(action) => match action {
                 Action::Acknowledge(id) => format!("ka:{}", id.simple()),
                 Action::Resolve(id, sure) => format!("kr:{}:{}", id.simple(), flag(sure)),
@@ -202,6 +206,8 @@ impl Ask {
                 let (table, _) = Table::ALL.into_iter().find(|(_, code)| code == table)?;
                 Ask::Table(table, page_of(page)?)
             }
+            ["x"] => Ask::Explain(None),
+            ["x", about] => Ask::Explain(Some(About::parse(about)?)),
             ["ka", id] => Ask::Do(Action::Acknowledge(id_of(id)?)),
             ["kr", id, sure] => Ask::Do(Action::Resolve(id_of(id)?, flag_of(sure)?)),
             ["kc", id, sure] => Ask::Do(Action::Close(id_of(id)?, flag_of(sure)?)),
@@ -269,6 +275,7 @@ mod tests {
             Ask::Sites,
             Ask::Inventory(page),
             Ask::Netwatch,
+            Ask::Explain(None),
             Ask::Do(Action::Acknowledge(id)),
             Ask::Do(Action::Resolve(id, false)),
             Ask::Do(Action::Close(id, true)),
@@ -278,6 +285,7 @@ mod tests {
         all.extend(Table::ALL.map(|(table, _)| Ask::Table(table, page)));
         for about in about {
             all.push(Ask::History(Some(about.clone()), page));
+            all.push(Ask::Explain(Some(about.clone())));
             all.push(Ask::Do(Action::Silence(about.clone(), None)));
             all.push(Ask::Do(Action::Silence(about, Some(u8::MAX))));
         }
@@ -323,6 +331,8 @@ mod tests {
             "t:x:0",
             "h:0:",
             "h:0:é",
+            "x:",
+            "x:q123",
             "ks:q123",
             &format!("ks:i{id}:256"),
             &format!("kr:{id}"),

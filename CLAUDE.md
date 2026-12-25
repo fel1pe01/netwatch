@@ -118,7 +118,9 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   escucha y decide a quién atiende, `buttons.rs` es lo que pide cada botón (64 bytes), `screens.rs` y
   `reports.rs` lo que enseña, `actions.rs` lo que hace (`telegram_bot.actions_enabled`) y `digest.rs` lo
   que cuenta sin que le pregunten. Lo lee todo el chat: solo puede enseñar lo que vería un `viewer`.
-  `overview.rs` dice cómo está todo de un vistazo.
+  `overview.rs` dice cómo está todo de un vistazo. `assistant.rs` (`assistant.enabled`) le pregunta a un
+  modelo de Claude, con el SDK `anthropic`, lo que alguien escribe con sus palabras; `briefing.rs` es lo
+  que se le cuenta: lo de las pantallas, sin nombres de personas. El modelo no tiene herramientas.
 - **SNMP y capacidad:** `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` (receptor de traps e
   informs v1, v2c y v3), `traffic.rs`,
   `capacity_interfaces.rs` (el modelo: crecimiento semana a semana, saltos), `capacity_devices.rs`,
@@ -158,7 +160,7 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
 
 Los tests de integración están en `tests/*.rs`, la UI se prueba con `tests/web_ui.test.cjs` y los
 scripts con `tests/*_test.py`. Los tests del bot usan el Telegram simulado de
-`tests/support/telegram.rs`. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador
+`tests/support/telegram.rs`, y la API de Claude simulada de su SDK. SNMP se prueba contra un agente `async-snmp` en proceso, sin simulador
 externo.
 
 ## Reglas de código
@@ -205,7 +207,8 @@ externo.
   sin vuelta a HTTP). La PKI de tests está en `tests/fixtures/tls/`.
 - Las migraciones van embebidas en el binario: `build.rs` recompila cuando cambia `migrations/`. El
   binario funciona desde cualquier directorio.
-- Los secretos se pasan solo por entorno o `.env`. Las credenciales de Telegram nunca salen del YAML.
+- Los secretos se pasan solo por entorno o `.env`. Las credenciales de Telegram y la de la API de Claude
+  (`ANTHROPIC_API_KEY`) nunca salen del YAML.
   Los tokens de API se gestionan con `./scripts/api_token.py` (ver `docs/AUTH.md`).
 
 ## Trampas conocidas

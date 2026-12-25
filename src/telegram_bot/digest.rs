@@ -3,7 +3,7 @@
 //! `telegram_digest` job looks at it every minute.
 
 use super::buttons::{Action, Ask};
-use super::screens::Screens;
+use super::screens::{Reader, Screens};
 use crate::config::Config;
 use crate::incidents::{Incident, IncidentState};
 use crate::metrics::AppMetrics;
@@ -75,6 +75,7 @@ impl Digest {
             storage.clone(),
             metrics.clone(),
             notifications.clone(),
+            Reader::Chat { asks: false },
         );
         Ok(Some(Self {
             remind_every,
@@ -423,9 +424,10 @@ impl Screens {
             ));
         }
 
-        let (_, running_out) = self.running_out(now).await?;
+        let capacity = self.read_capacity().await?;
         // What takes months to run out can wait for somebody to ask
-        let soon = running_out.iter().filter(|r| r.trend.urgency() <= 30.0);
+        let running_out = capacity.running_out.iter();
+        let soon = running_out.filter(|r| r.trend.urgency() <= 30.0);
         for resource in soon.take(NAMES) {
             page.line(resource.told());
         }

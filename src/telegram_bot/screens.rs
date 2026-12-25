@@ -2,6 +2,7 @@
 //! The other lists are in `reports.rs`, and what it does in `actions.rs`.
 
 use super::buttons::{About, Action, Ask, Key};
+use super::reports::LastCapacity;
 use crate::config::Config;
 use crate::incidents::{Incident, IncidentState, IncidentStore};
 use crate::mac::reveals_mac;
@@ -146,7 +147,7 @@ pub(super) fn health_icon(health: Health) -> &'static str {
     }
 }
 
-fn health_name(health: Health) -> &'static str {
+pub(super) fn health_name(health: Health) -> &'static str {
     match health {
         Health::Down => "caído",
         Health::Failing => "está fallando",
@@ -222,35 +223,46 @@ impl Scene {
     }
 }
 
-/// What a text is about: what is called like that, or else what has it in its name or in its
-/// address, or else what the text names.
-pub(super) fn find<'a>(subjects: &'a [Subject], text: &str) -> Vec<&'a Subject> {
+/// The names of something, in lower case.
+fn known_as(subject: &Subject) -> Vec<String> {
+    let names = [Some(&subject.id), subject.name.as_ref()];
+    let names = names.into_iter().flatten();
+    names.map(|name| name.to_lowercase()).collect()
+}
+
+/// What is called like a text, or else what has it in its name or in its address.
+fn called_like<'a>(subjects: &'a [Subject], text: &str) -> Vec<&'a Subject> {
     let text = text.trim().to_lowercase();
     if text.is_empty() {
         return Vec::new();
     }
-    let known_as = |subject: &Subject| {
-        let names = [Some(&subject.id), subject.name.as_ref()];
-        let names = names.into_iter().flatten().map(|name| name.to_lowercase());
-        names.collect::<Vec<_>>()
-    };
-    let matching = |matches: &dyn Fn(&Subject) -> bool| {
-        let found = subjects.iter().filter(|subject| matches(subject));
-        found.collect::<Vec<_>>()
-    };
-    let equal = matching(&|s| known_as(s).contains(&text));
+    let equal = subjects.iter().filter(|s| known_as(s).contains(&text));
+    let equal: Vec<&Subject> = equal.collect();
     if !equal.is_empty() {
         return equal;
     }
-    let inside = matching(&|s| {
+    let inside = subjects.iter().filter(|s| {
         let target = s.target.as_ref().map(|target| target.to_lowercase());
         let mut known = known_as(s).into_iter().chain(target);
         known.any(|name| name.contains(&text))
     });
-    if !inside.is_empty() {
-        return inside;
+    inside.collect()
+}
+
+/// What a sentence names.
+pub(super) fn mentioned<'a>(subjects: &'a [Subject], text: &str) -> Vec<&'a Subject> {
+    let text = text.to_lowercase();
+    let named = |s: &&Subject| known_as(s).iter().any(|name| names(&text, name));
+    subjects.iter().filter(named).collect()
+}
+
+/// What a text is about: what is called like it, or else what it names.
+fn find<'a>(subjects: &'a [Subject], text: &str) -> Vec<&'a Subject> {
+    let called = called_like(subjects, text);
+    match called.is_empty() {
+        true => mentioned(subjects, text),
+        false => called,
     }
-    matching(&|s| known_as(s).iter().any(|name| names(&text, name)))
 }
 
 /// Whether a sentence has a name as a word of its own.
@@ -265,6 +277,15 @@ fn names(sentence: &str, name: &str) -> bool {
         })
 }
 
+/// Who reads what the screens say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// The chat, which can have a model to ask (`assistant`)
+    Chat { asks: bool },
+    /// The model: what somebody did matters, and not who
+    Model,
+}
+
 pub(super) struct Screens {
     pub(super) config: Arc<Config>,
     pub(super) storage: Arc<Storage>,
@@ -274,6 +295,9 @@ pub(super) struct Screens {
     pub(super) labels: EntityLabels,
     /// Held while something is silenced, not to do it twice
     pub(super) silencing: Mutex<()>,
+    /// The same one for all who read the same database
+    pub(super) last_capacity: LastCapacity,
+    pub(super) reader: Reader,
 }
 
 impl Screens {
@@ -282,15 +306,33 @@ impl Screens {
         storage: Arc<Storage>,
         metrics: Arc<AppMetrics>,
         notifications: Arc<NotificationManager>,
+        reader: Reader,
     ) -> Self {
         Self {
+            reader,
             clock: config.telegram.clock(),
             labels: EntityLabels::from_config(&config),
             silencing: Mutex::default(),
+            last_capacity: LastCapacity::default(),
             config,
             storage,
             metrics,
             notifications,
+        }
+    }
+
+    /// The same screens for another reader.
+    pub(super) fn read_by(&self, reader: Reader) -> Self {
+        let other = Self::new(
+            self.config.clone(),
+            self.storage.clone(),
+            self.metrics.clone(),
+            self.notifications.clone(),
+            reader,
+        );
+        Self {
+            last_capacity: self.last_capacity.clone(),
+            ..other
         }
     }
 
@@ -320,6 +362,8 @@ impl Screens {
             Ask::Inventory(page) => self.inventory(page).await,
             Ask::Netwatch => self.netwatch().await,
             Ask::Table(table, page) => self.table(table, page, None).await,
+            // It is not a screen: `Desk::consult` attends it
+            Ask::Explain(_) => Ok(Reply::default()),
             Ask::Do(action) => self.act(action, actor).await,
         }
     }
@@ -397,8 +441,16 @@ impl Screens {
             Ask::Element(Key::of(&entity.id)).button(text)
         });
         let mut rows = in_pairs(troubled.collect());
+        rows.push(self.explain(None));
         rows.extend(self.menu(&overview));
         Ok(self.screen(page, rows, Ask::Summary))
+    }
+
+    /// The button to the model, if there is one.
+    fn explain(&self, about: Option<About>) -> Vec<Button> {
+        let explain = |about| Ask::Explain(about).button_apart("🤖 Explícamelo");
+        let asks = self.reader == Reader::Chat { asks: true };
+        asks.then(|| explain(about)).into_iter().collect()
     }
 
     /// How everything is, what has problems and what else there is to know.
@@ -648,7 +700,7 @@ impl Screens {
         }
         let probable = causes.hypotheses.iter().find(|h| !is_rejected(h));
         if let Some(cause) = probable {
-            page.line(told_cause(cause));
+            page.line(self.told_cause(cause));
         }
         let dependents = Dependencies::new(scene.graph.1.iter().cloned());
         let dependents = dependents.downstream(&incident.entity_id);
@@ -667,7 +719,7 @@ impl Screens {
             let matters = active == (did == "La atiende");
             if let (Some(who), Some(at), true) = (who, at, matters) {
                 let at = self.clock.at(at, now);
-                page.line(format!("{did} {}, {at}", actor_name(who)));
+                page.line(format!("{did} {}, {at}", self.who(who)));
             }
         }
         let silence = self.silence_of(&scene.overview, &incident.entity_id, &incident.entity_type);
@@ -676,6 +728,7 @@ impl Screens {
         }
 
         let about = About::Incident(id);
+        let explain = self.explain(Some(about.clone()));
         let mut looks = vec![Ask::History(Some(about.clone()), 0).button("🕓 Cronología")];
         if !causes.hypotheses.is_empty() {
             looks.push(Ask::Causes(id).button("🧭 Causas"));
@@ -706,6 +759,7 @@ impl Screens {
             }
         }
         let mut rows = in_pairs(looks);
+        rows.push(explain);
         rows.extend(in_pairs(actions));
         let list = Ask::Incidents {
             all: !active,
@@ -715,7 +769,32 @@ impl Screens {
         Ok(self.screen(page, rows, Ask::Incident(id)))
     }
 
-    async fn causes(&self, id: Uuid) -> Result<Reply> {
+    /// Who did something, for who reads it.
+    pub(super) fn who(&self, actor: &str) -> String {
+        match self.reader {
+            Reader::Model if actor != "auto" => "alguien".to_string(),
+            _ => actor_name(actor),
+        }
+    }
+
+    pub(super) fn told_cause(&self, cause: &Hypothesis) -> String {
+        let sure = match (&cause.confirmed_by, cause.confirmed) {
+            (Some(by), true) => format!("✔️ Causa confirmada por {}", self.who(by)),
+            (Some(by), false) => format!("✖️ Descartada por {}", self.who(by)),
+            (None, _) => {
+                let basis = match cause.basis {
+                    Basis::Observed => "se vio fallar",
+                    Basis::Correlated => "por lo que tienen en común",
+                    Basis::Change => "por un cambio cercano",
+                };
+                let confidence = number(cause.confidence * 100.0, 0);
+                format!("Causa probable ({confidence} %, {basis})")
+            }
+        };
+        format!("{sure}: {}", field(&cause.summary, 400))
+    }
+
+    pub(super) async fn causes(&self, id: Uuid) -> Result<Reply> {
         let Some(incident) = self.read_incident(id).await? else {
             return Ok(Reply::notice("Esa incidencia ya no existe"));
         };
@@ -729,7 +808,7 @@ impl Screens {
         }
         for hypothesis in &causes.hypotheses {
             page.blank();
-            page.line(told_cause(hypothesis));
+            page.line(self.told_cause(hypothesis));
             for evidence in hypothesis.evidence.iter().take(4) {
                 let at = self.clock.at(evidence.timestamp, now);
                 page.line(format!("   • {at} {}", field(&evidence.detail, 200)));
@@ -817,7 +896,7 @@ impl Screens {
     }
 
     /// All that is known of something.
-    async fn about(&self, scene: &Scene, subject: &Subject) -> Result<Reply> {
+    pub(super) async fn about(&self, scene: &Scene, subject: &Subject) -> Result<Reply> {
         let now = scene.overview.now;
         let id = subject.id.as_str();
         let entity = scene.overview.entity(id);
@@ -880,12 +959,14 @@ impl Screens {
         }
 
         let about = About::Element(Key::of(id));
+        let explain = self.explain(Some(about.clone()));
         let mut looks = vec![Ask::History(Some(about.clone()), 0).button("🕓 Historial")];
         if self.can_act() {
             looks.push(Ask::Do(Action::Silence(about, None)).button("🔕 Silenciar"));
         }
         let mut rows = in_pairs(buttons);
         rows.push(looks);
+        rows.push(explain);
         rows.push(vec![
             Ask::Elements { all: true, page: 0 }.button("🖥️ Todos los elementos")
         ]);
@@ -1048,7 +1129,7 @@ impl Screens {
         Ok(self.screen(text, rows, Ask::History(about.clone(), page)))
     }
 
-    async fn timeline(
+    pub(super) async fn timeline(
         &self,
         whose: Option<(&Graph, &str, &str)>,
         from: DateTime<Utc>,
@@ -1064,11 +1145,12 @@ impl Screens {
             except_incident: None,
             began: None,
             limit: HISTORY_LIMIT,
+            names: self.reader != Reader::Model,
         };
         timeline::read(self.pool(), &period).await
     }
 
-    fn told_entry(&self, entry: &TimelineEntry, now: DateTime<Utc>) -> String {
+    pub(super) fn told_entry(&self, entry: &TimelineEntry, now: DateTime<Utc>) -> String {
         let icon = match entry.kind {
             "check_state_change" => "🔁",
             "anomaly" => "📈",
@@ -1098,8 +1180,23 @@ impl Screens {
         let scene = self.scene().await?;
         let subjects = scene.subjects();
         let found = find(&subjects, text);
+        self.choose(&scene, text, found).await
+    }
+
+    /// The same, or `None` if the text is not what something is called: it asks something else.
+    pub(super) async fn named(&self, text: &str) -> Result<Option<Reply>> {
+        let scene = self.scene().await?;
+        let subjects = scene.subjects();
+        let found = called_like(&subjects, text);
+        if found.is_empty() {
+            return Ok(None);
+        }
+        self.choose(&scene, text, found).await.map(Some)
+    }
+
+    async fn choose(&self, scene: &Scene, text: &str, found: Vec<&Subject>) -> Result<Reply> {
         if let [only] = found.as_slice() {
-            return self.about(&scene, only).await;
+            return self.about(scene, only).await;
         }
         let (page, found) = match (found.is_empty(), text.trim()) {
             (true, "") => (
@@ -1135,7 +1232,7 @@ impl Screens {
 }
 
 /// How everything is, in a line, and what is watched in the next one.
-fn headline(overview: &Overview) -> String {
+pub(super) fn headline(overview: &Overview) -> String {
     let total = overview.entities.len();
     let elements = count(total, "elemento", "elementos");
     let (down, unknown) = (
@@ -1177,25 +1274,8 @@ fn headline(overview: &Overview) -> String {
 }
 
 /// An operator said that it was not the cause.
-fn is_rejected(cause: &Hypothesis) -> bool {
+pub(super) fn is_rejected(cause: &Hypothesis) -> bool {
     cause.confirmed_by.is_some() && !cause.confirmed
-}
-
-fn told_cause(cause: &Hypothesis) -> String {
-    let sure = match (&cause.confirmed_by, cause.confirmed) {
-        (Some(by), true) => format!("✔️ Causa confirmada por {}", actor_name(by)),
-        (Some(by), false) => format!("✖️ Descartada por {}", actor_name(by)),
-        (None, _) => {
-            let basis = match cause.basis {
-                Basis::Observed => "se vio fallar",
-                Basis::Correlated => "por lo que tienen en común",
-                Basis::Change => "por un cambio cercano",
-            };
-            let confidence = number(cause.confidence * 100.0, 0);
-            format!("Causa probable ({confidence} %, {basis})")
-        }
-    };
-    format!("{sure}: {}", field(&cause.summary, 400))
 }
 
 #[cfg(test)]

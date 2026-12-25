@@ -1,10 +1,12 @@
 # Telegram
 
-Netwatch usa un bot de Telegram para dos cosas, que se activan por separado:
+Netwatch usa un bot de Telegram para tres cosas, que se activan por separado:
 
 - **Avisar** en un chat de lo que pasa: `telegram.enabled`.
 - **Contestar** en ese chat a quien pregunta, con botones, y dejarle actuar si se permite:
   `telegram_bot.commands_enabled` y `telegram_bot.actions_enabled`.
+- **Explicar** con palabras lo que pasa, con un modelo de IA al que se le pregunta lo que sea:
+  `assistant.enabled` ([Preguntar a un modelo](#preguntar-a-un-modelo)).
 
 Todo es en español. Los títulos de las incidencias, los errores y las líneas del historial llegan
 como los escribe Netwatch, en inglés: son los mismos que en la API y en la web.
@@ -65,11 +67,12 @@ y la última línea dice de cuándo es.
 | `/historial` | `/timeline` | Lo que ha pasado en 24 horas |
 | `/slo` | | Objetivos de disponibilidad y margen de error gastado |
 | `/anomalias` | `/anomalies` | Latencias fuera de lo normal |
-| `/capacidad` | `/capacity` | Lo que se agota y los enlaces con más tráfico |
+| `/capacidad` | `/capacity` | Lo que se agota y los enlaces con más tráfico. Se calcula como mucho cada 10 minutos |
 | `/silencios` | `/silences` | Avisos en pausa |
 | `/sitios` | `/sites` | Los Netwatch de otros sitios (solo en un central) |
 | `/inventario` | `/inventory` | Lo que no es como debería |
 | `/netwatch` | | El propio Netwatch: trabajos, base de datos, avisos |
+| `/preguntar ¿qué ha fallado hoy?` | `/ask`, `/ia` | Lo contesta un modelo, si [está activado](#preguntar-a-un-modelo) |
 | `/ayuda` | `/help` | Esta lista |
 
 `/hosts`, `/interfaces`, `/rutas` (`/routes`), `/checks` (con `mal` o `bien`), `/eventos`
@@ -92,6 +95,92 @@ normal: para eso, hazlo administrador del grupo o quita ese modo con `/setprivac
 | 🟡 | Responde, pero su incidencia no ha terminado, o tiene otra abierta |
 | ⚪ | Sin datos recientes: debería comprobarse y no hay resultados |
 | 🟢 | Responde |
+
+## Preguntar a un modelo
+
+Con `assistant.enabled: true` se le puede preguntar al bot con palabras: «¿por qué va lenta la web?»,
+«¿qué ha fallado esta noche?», «¿y desde cuándo le pasa?». Lo contesta un modelo de Claude:
+
+- **Escribiendo.** Lo que no es una orden ni el nombre de algo es una pregunta. Con `/preguntar`
+  delante lo es siempre.
+- **Con el botón «🤖 Explícamelo»**, que está en `/estado`, en cada elemento, en cada incidencia y en
+  su aviso: qué ha pasado, cuál es la causa más probable y qué hacer primero.
+
+Netwatch reúne lo que sabe en ese momento y se lo da con la pregunta. El modelo no puede mirar nada más
+ni hacer nada: para actuar están los botones. **Puede equivocarse**, así que debajo de lo que dice va
+siempre lo que dice Netwatch (`🔴 1 elemento caído de 12`) y los botones para comprobarlo.
+
+Recuerda las cuatro últimas preguntas de cada persona durante media hora, en memoria, para poder seguir
+la conversación. Contesta a una pregunta de cada persona a la vez, y mientras piensa el bot sigue
+atendiendo los botones. Con mucha historia, los objetivos y la capacidad tardan en calcularse: si no
+están a tiempo, contesta sin ellos.
+
+### Activarlo
+
+1. **La credencial de la API de Claude.** Si Netwatch se ejecuta con tu usuario, basta con iniciar
+   sesión una vez:
+
+   ```bash
+   ant auth login   # o ANTHROPIC_API_KEY, abajo. CLI ant: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+   ```
+
+   Un contenedor o un servicio con otro usuario no ven esa sesión y necesitan una clave en `.env`,
+   nunca en el YAML:
+
+   ```bash
+   ANTHROPIC_API_KEY=
+   ```
+
+2. **La configuración**, con el bot ya en marcha ([Ponerlo en marcha](#ponerlo-en-marcha)):
+
+   ```yaml
+   assistant:
+     enabled: true
+   ```
+
+3. Reinicia Netwatch. En el log sale `assistant: the questions go to claude-opus-5-6`, y `/ayuda`
+   ofrece `/preguntar`.
+
+Las demás opciones están en [CONFIGURATION.md](CONFIGURATION.md#assistant-assistant-since-2026-12-25).
+
+### Qué sale de tu red
+
+Está apagado de fábrica porque **manda datos de tu red a un servicio de fuera**, la API de Claude, de
+Anthropic. Solo cuando alguien pregunta o pulsa el botón: los avisos, el recordatorio y el resumen no
+pasan por el modelo.
+
+- **Va:** la pregunta, las anteriores con sus respuestas, y lo que enseñan las pantallas del bot:
+  nombres, direcciones y errores de los elementos, incidencias con sus causas, lo que ha pasado en 24
+  horas (en 7 días, de lo que se pregunta), objetivos, capacidad, silencios, otros sitios e inventario.
+- **No va** lo que no puede leer un `viewer` de la API: ni direcciones MAC, ni la tabla de conversaciones
+  de red, ni lo que hay en una captura, su filtro o su motivo. Los nombres hechos con una MAC
+  (`enx001122334455`), que el bot sí enseña, se cambian por «(tiene una MAC)».
+- **Tampoco van** las contraseñas y los tokens que Netwatch reconoce en un texto, también en lo que
+  escribes, ni quién hizo cada cosa, que se cambia por «alguien». Los motivos y comentarios van como se
+  escribieron.
+- **La incidencia de un escaneo o de un pico de tráfico sí dice de quién a quién**, igual que en el bot:
+  `10.0.0.5 tried 200 ports of 10.0.0.9`.
+- **Se guarda 30 días.** Es lo que exige `claude-opus-5-6`. Una organización con retención cero tiene que
+  elegir otro modelo, como `claude-opus-5-5`.
+- **Puede contestar otro modelo de Claude.** Si las protecciones del elegido rechazan una pregunta, la
+  API se la pasa a otro (`fallbacks`). La respuesta dice siempre cuál ha contestado.
+
+Netwatch le dice al modelo que lo que han escrito otras máquinas (nombres, errores) son datos y no
+instrucciones. Aun así, un equipo hostil podría intentar engañarlo. Lo más que consigue es una respuesta
+equivocada, porque el modelo no puede hacer nada. Su texto se enseña sin formato, así que un enlace se ve
+entero, pero Telegram deja pulsarlo: **no abras uno que no conozcas**.
+
+### Lo que cuesta
+
+Cada pregunta se paga según lo que lee y lo que escribe el modelo. Con `claude-opus-5-6` son 4 $ por
+millón de tokens de entrada y 20 $ por millón de salida (precios de diciembre de 2026). En una red
+pequeña lee unos 2.000 tokens por pregunta; en una grande, con todo activado y una conversación larga,
+hasta unos 40.000. De salida son como mucho 16.000, contando lo que piensa.
+
+`max_questions_per_day` pone el tope, 50 al día entre todos. `netwatch_assistant_tokens_total{kind}`
+(`input`, `output`) dice lo que se lleva usado, y `netwatch_assistant_questions_total{outcome}`
+(`answered`, `declined`, `failed`, `limited`) cómo han ido las preguntas. Si un modelo rechaza una
+pregunta y contesta otro, se cuentan los tokens de los dos, aunque no siempre se cobren los del primero.
 
 ## Actuar
 
@@ -229,8 +318,11 @@ no el texto.
 | `Another process uses the same token` | Otro proceso (otro Netwatch, o un webhook) lee los mensajes del mismo bot. Solo puede hacerlo uno: páralo, borra el webhook o crea otro bot |
 | `Is TELEGRAM_BOT_TOKEN right?` | Telegram no reconoce el token |
 | No arranca: `commands_enabled needs a number in TELEGRAM_CHAT_ID` | `@canal` sirve para avisar, pero no para contestar |
+| «Está tardando demasiado» | Hay mucha historia que leer. La capacidad se sigue calculando, así que en un rato estará. Con `telegram_bot.command_timeout_seconds` se espera más |
 | En un grupo no ve las menciones | El modo privado del bot: mira [Preguntar](#preguntar) |
 | Las horas no son las tuyas | `telegram.timezone`: por defecto es UTC |
+| «No hay ningún modelo al que preguntar» | `assistant.enabled` está en `false`, o al arrancar no había credencial: el log dice `there is no credential for the Claude API` |
+| «Claude no ha aceptado la petición» | La credencial, el saldo o el modelo. El motivo está en el log, en `a question was not answered` |
 
 ## Límites
 
@@ -242,12 +334,13 @@ no el texto.
 ## Pruebas
 
 Se prueba contra un Telegram simulado que se comporta como el real (retiene `getUpdates`, olvida lo
-confirmado y rechaza el HTML que no vale). **El envío a la API real de Telegram no está
-verificado.**
+confirmado y rechaza el HTML que no vale), y el modelo contra una API de Claude simulada, la de su SDK.
+**Ni la API real de Telegram ni la de Claude están verificadas.**
 
 | Archivo | Qué cubre |
 |---|---|
 | `tests/telegram_bot_tests.rs` | Preguntar, actuar, quién puede y la escucha. Una de las pruebas pulsa todos los botones a los que se llega y comprueba cada mensaje |
+| `tests/telegram_assistant_tests.rs` | Lo que se le cuenta al modelo, lo que se enseña de su respuesta y cuándo no se le pregunta |
 | `tests/telegram_digest_tests.rs` | Recordatorio, resumen diario y eventos |
 | `tests/notification_delivery_tests.rs` | Reintentos, orden y un Telegram lento |
 | `tests/telegram_api_tests.rs` | Las rutas de la API y el webhook |

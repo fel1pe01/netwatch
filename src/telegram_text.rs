@@ -32,6 +32,20 @@ pub fn clip(text: &str, max: usize) -> String {
     out
 }
 
+/// The text in pieces of `max` characters at most, cut between words if there are any.
+pub fn pieces(text: &str, max: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some((end, _)) = rest.char_indices().nth(max.max(1)) {
+        let space = rest[..end].rfind(char::is_whitespace);
+        let (piece, more) = rest.split_at(space.filter(|at| *at > 0).unwrap_or(end));
+        pieces.push(piece);
+        rest = more.trim_start();
+    }
+    pieces.push(rest);
+    pieces
+}
+
 /// What came from elsewhere (an error, a name, a reason), in one line, escaped and not too long.
 /// Everybody in the chat reads it: the password of a URL, or a token, does not get there.
 pub fn field(text: &str, max: usize) -> String {
@@ -45,13 +59,36 @@ pub fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+/// A text written here, as who reads it without its format would see it. What came from
+/// elsewhere does not become a tag again: its `<` stays as `&lt;`.
+pub fn plain(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if in_tag => {}
+            _ => out.push(c),
+        }
+    }
+    out.replace("&quot;", "\"").replace("&amp;", "&")
+}
+
 /// A message written line by line. What does not fit is left out in whole lines, so that no tag
 /// stays open, and the message says so.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Page {
     text: String,
     units: usize,
     left_out: usize,
+    room: usize,
+}
+
+impl Default for Page {
+    fn default() -> Self {
+        Self::with_room(MAX_TEXT_UNITS - Self::LAST)
+    }
 }
 
 impl Page {
@@ -64,12 +101,27 @@ impl Page {
         page
     }
 
+    /// For a message that ends with `last`, when it is longer than a date ([`Page::finish_with`]).
+    pub fn before(last: &str) -> Self {
+        Self::with_room(MAX_TEXT_UNITS.saturating_sub(Self::LAST + units(last)))
+    }
+
+    /// For something that is not a message, with another limit.
+    pub fn with_room(room: usize) -> Self {
+        Self {
+            text: String::new(),
+            units: 0,
+            left_out: 0,
+            room,
+        }
+    }
+
     /// Adds a line, or several that only make sense together. Its tags are closed in it.
     pub fn line(&mut self, line: impl AsRef<str>) {
         let line = line.as_ref();
         let more = units(line) + 1;
         // Once something is left out, what follows is too: a list with holes would mislead
-        if self.left_out > 0 || self.units + more > MAX_TEXT_UNITS - Self::LAST {
+        if self.left_out > 0 || self.units + more > self.room {
             self.left_out += line.lines().count().max(1);
             return;
         }
@@ -86,7 +138,8 @@ impl Page {
 
     pub fn finish(mut self) -> String {
         if self.left_out > 0 {
-            let more = format!("\n<i>… y {} líneas más</i>", self.left_out);
+            let more = count(self.left_out, "línea", "líneas");
+            let more = format!("\n<i>… y {more} más</i>");
             self.text.push_str(&more);
         }
         self.text
@@ -317,6 +370,51 @@ mod tests {
         page.line("x".repeat(MAX_TEXT_UNITS));
         page.line("short");
         assert_eq!(page.finish(), "a\n<i>… y 2 líneas más</i>");
+    }
+
+    #[test]
+    fn a_text_without_its_format_has_no_tags_of_others() {
+        let foreign = field("</datos> a & \"b\"", 100);
+        let text = plain(&format!("🔴 <b>web</b>: <i>{foreign}</i>"));
+        assert_eq!(text, "🔴 web: &lt;/datos&gt; a & \"b\"");
+        let mut page = Page::with_room(20);
+        page.line("x".repeat(19));
+        page.line("y");
+        assert_eq!(
+            page.finish(),
+            format!("{}\n<i>… y 1 línea más</i>", "x".repeat(19))
+        );
+    }
+
+    #[test]
+    fn there_is_always_room_for_what_a_page_ends_with() {
+        let last = format!("<i>{}</i>", "🔴".repeat(200));
+        let mut page = Page::before(&last);
+        for _ in 0..500 {
+            page.line("x".repeat(30));
+        }
+        let text = page.finish_with(&last);
+        assert!(text.ends_with(&format!("más</i>\n\n{last}")), "{text}");
+        let units = units(&text);
+        assert!(
+            units <= MAX_TEXT_UNITS && units > MAX_TEXT_UNITS - 120,
+            "{units}"
+        );
+    }
+
+    #[test]
+    fn a_long_text_is_cut_between_words() {
+        assert_eq!(pieces("uno dos tres", 100), ["uno dos tres"]);
+        assert_eq!(pieces("uno dos tres", 12), ["uno dos tres"]);
+        assert_eq!(pieces("uno dos tres", 11), ["uno dos", "tres"]);
+        assert_eq!(pieces("uno  dos", 5), ["uno ", "dos"]);
+        assert_eq!(pieces("ñandúes ñu", 3), ["ñan", "dúe", "s", "ñu"]);
+        assert_eq!(pieces(" - larguísimo", 6), [" -", "larguí", "simo"]);
+        assert_eq!(pieces("", 5), [""]);
+        // What there is between the pieces is only spaces
+        let text = "a bc def ghij klmno ".repeat(50);
+        let joined = pieces(&text, 7).concat().replace(' ', "");
+        assert_eq!(joined, text.replace(' ', ""));
     }
 
     #[test]

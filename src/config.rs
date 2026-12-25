@@ -1165,6 +1165,9 @@ pub struct Config {
     /// Multi-site central: accept the results of agents (optional section).
     #[serde(default)]
     pub collector: crate::multisite::CollectorConfig,
+    /// A model that answers questions in the chat (optional section).
+    #[serde(default)]
+    pub assistant: crate::assistant::AssistantConfig,
     /// What there should be in the network (optional section).
     #[serde(default)]
     pub inventory: crate::inventory::InventoryConfig,
@@ -1229,6 +1232,7 @@ impl Default for Config {
             capture: crate::capture::CaptureConfig::default(),
             upstream: crate::upstream::UpstreamConfig::default(),
             collector: crate::multisite::CollectorConfig::default(),
+            assistant: crate::assistant::AssistantConfig::default(),
             inventory: Default::default(),
         }
     }
@@ -1312,6 +1316,7 @@ impl Config {
         self.telegram_bot.validate().map_err(Error::msg)?;
         self.upstream.validate().map_err(Error::msg)?;
         self.collector.validate().map_err(Error::msg)?;
+        self.assistant.validate().map_err(Error::msg)?;
         self.flows.validate().map_err(Error::msg)?;
         self.capture.validate().map_err(Error::msg)?;
         self.inventory.validate(self).map_err(Error::msg)?;

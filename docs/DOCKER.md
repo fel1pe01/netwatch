@@ -68,6 +68,8 @@ cp .env.example .env
 | `TELEGRAM_CHAT_ID` | — | **Requerido si `telegram.enabled: true`** |
 | `TELEGRAM_ALLOWED_USER_IDS` | vacía | Quién puede preguntar al bot, con `telegram_bot.commands_enabled: true` |
 | `TELEGRAM_API_BASE_URL` | vacía | Opcional: servidor propio de la Bot API (sustituye a `telegram.api_base_url`); `compose_smoke.sh` la apunta a su mock |
+| `ANTHROPIC_API_KEY` | vacía | Clave de la API de Claude, con `assistant.enabled: true` |
+| `ANTHROPIC_BASE_URL` | vacía | Opcional: otro sitio al que mandar las preguntas, como un proxy |
 | `PROMETHEUS_PORT` | 9090 | Puerto Prometheus |
 | `GRAFANA_PORT` | 3000 | Puerto Grafana |
 | `GRAFANA_ADMIN_USER` | admin | User Grafana |

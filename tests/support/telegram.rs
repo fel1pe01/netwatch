@@ -5,15 +5,18 @@
 // Each test uses a part of it
 #![allow(dead_code)]
 
+use anthropic::transport::mock::MockHttpClient;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Json, Router};
 use chrono::{Duration, Utc};
+use netwatch::assistant::Assistant;
 use netwatch::config::Config;
 use netwatch::incidents::{Incident, IncidentSeverity, IncidentState, IncidentStore};
 use netwatch::metrics::AppMetrics;
 use netwatch::notifications::{Buttons, NotificationManager, TelegramNotifier};
+use netwatch::silences::{NewSilence, SilenceStore};
 use netwatch::storage::Storage;
 use netwatch::telegram_bot::TelegramBot;
 use netwatch::telegram_config::TelegramConfig;
@@ -295,6 +298,19 @@ impl Lab {
     }
 
     pub async fn attending(telegram: Telegram, change: impl FnOnce(&mut Config)) -> Self {
+        Self::build(telegram, None, change).await
+    }
+
+    /// With a model to ask: the Claude API is this mock.
+    pub async fn with_model(claude: &MockHttpClient, change: impl FnOnce(&mut Config)) -> Self {
+        Self::build(Telegram::default(), Some(claude), change).await
+    }
+
+    async fn build(
+        telegram: Telegram,
+        claude: Option<&MockHttpClient>,
+        change: impl FnOnce(&mut Config),
+    ) -> Self {
         // What the bot says of itself is shown with a test that fails
         let log = tracing_subscriber::fmt().with_test_writer();
         let _ = log.with_max_level(tracing::Level::INFO).try_init();
@@ -322,10 +338,19 @@ impl Lab {
             chat_id: CHAT.to_string(),
             enabled: true,
         };
-        let actions = config.telegram_bot.actions_enabled;
+        let assistant = claude.map(|claude| {
+            // Not `claude.client()`, for which what is not there at once is late
+            let client = anthropic::Client::builder().api_key("test-key");
+            let client = client.http_client(claude.clone()).build().unwrap();
+            Arc::new(Assistant::new(&config.assistant, client))
+        });
+        let buttons = Buttons {
+            actions: config.telegram_bot.actions_enabled,
+            explains: assistant.is_some(),
+        };
         let notifier = TelegramNotifier::new(central, config.telegram.clone());
         let mut notifications = NotificationManager::new();
-        notifications.set_telegram(notifier.with_buttons(Buttons { actions }));
+        notifications.set_telegram(notifier.with_buttons(buttons));
         let (config, notifications) = (Arc::new(config), Arc::new(notifications));
         let (metrics, stop) = (Arc::new(AppMetrics::new()), CancellationToken::new());
         let bot = TelegramBot::new(
@@ -333,6 +358,7 @@ impl Lab {
             storage.clone(),
             metrics.clone(),
             notifications.clone(),
+            assistant,
             stop.clone(),
         );
         Self {
@@ -467,5 +493,156 @@ pub fn two_services(config: &mut Config) {
         {"id": "db", "name": "db", "check_type": "tcp", "target": "db.example.com", "port": 5432,
          "enabled": true},
     ]))
+    .unwrap();
+}
+
+/// A bit of everything, for looking at every screen.
+pub async fn fill(lab: &Lab) {
+    let down = ["", "", "x <y> & z", "x", "x"];
+    lab.checks("web", "Service", "http", 0, &down).await;
+    lab.checks("db", "Service", "tcp", 0, &["", "x", "x", "x", ""])
+        .await;
+    lab.checks("sw-1", "Device", "snmp", 0, &["", ""]).await;
+    lab.checks("gateway-10.0.0.1", "Gateway", "icmp", 0, &["", ""])
+        .await;
+    let store = IncidentStore::new(lab.storage.pool.clone());
+    lab.incident("web", IncidentSeverity::Critical).await;
+    for n in 0..20 {
+        let old = lab
+            .incident(&format!("old-{n}"), IncidentSeverity::Info)
+            .await;
+        let end = |incident: &mut Incident| incident.resolve("ana <1>".into(), Some("ok".into()));
+        store.modify(&old.id, end).await.unwrap();
+    }
+    for sql in [
+        "INSERT INTO topology_nodes (id, node_type, label, state, observed_at, created_at, \
+           updated_at) SELECT value, CASE WHEN value LIKE 'gateway%' THEN 'gateway' \
+             ELSE 'service' END, value, 'online', t, t, t \
+         FROM json_each('[\"web\", \"db\", \"gateway-10.0.0.1\", \"only <here>\"]'), \
+           (SELECT '2026-12-24T00:00:00Z' AS t)",
+        "INSERT INTO topology_edges (id, source, target, edge_type, provenance, confidence, \
+           observed_at, created_at, updated_at) \
+         SELECT source, source, target, 'depends_on', 'manual', 1, t, t, t FROM \
+           (SELECT 'web' AS source, 'db' AS target UNION ALL SELECT 'db', 'gateway-10.0.0.1'), \
+           (SELECT '2026-12-24T00:00:00Z' AS t)",
+        "INSERT INTO snmp_devices (target_id, address, sys_name, vendor, model, \
+           cpu_load_percent, memory_total_bytes, memory_used_bytes, last_polled_at) \
+         VALUES ('sw-1', '10.0.0.2:161', 'core', 'Cisco', 'C9300', 12, 100, 40, \
+           '2026-12-24T00:00:00Z')",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9) \
+         INSERT INTO snmp_interfaces SELECT 'sw-1', i, 'Gi0/' || i, 'port', 6, 1500, 1000000000, \
+           1, 1 + (i > 2), 0, 0, 64, 0, 0, 0, 0, NULL, NULL, '2026-12-24T00:00:00Z', 20 FROM n",
+        "INSERT INTO agents (agent_id, site_id, buffered, first_seen_at, registered_at, \
+           last_seen_at) VALUES ('a1', 'madrid', 3, '2026-12-24T00:00:00Z', \
+           '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')",
+        "INSERT INTO devices (id, ip, created_at, updated_at) VALUES ('h1', '10.0.0.9', \
+           '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')",
+        "INSERT INTO interfaces (id, device_id, name, mtu, state, created_at, updated_at, \
+           last_seen) SELECT 'eth0', 'h1', 'eth0', 1500, 'up', t, t, t \
+         FROM (SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS t)",
+    ] {
+        lab.sql(sql).await;
+    }
+    let mut tx = lab.storage.pool.begin().await.unwrap();
+    let now = Utc::now();
+    for hour in 0..14 * 24 {
+        let at = now - Duration::hours(hour);
+        let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // From 84 % and a point more each day: it gets to 90 in some days
+        let used = (84.0 - hour as f64 / 24.0) * 1e7;
+        sqlx::query(
+            "INSERT INTO snmp_interface_history (target_id, if_index, observed_at, in_bps, \
+               out_bps, in_octets, out_octets, in_errors, out_errors) \
+             VALUES ('sw-1', 1, ?1, ?2, 0, 0, 0, 0, 0), ('sw-1', 2, ?1, 960000000, 0, 0, 0, 0, 0)",
+        )
+        .bind(&at)
+        .bind(used)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    for n in 0..7 {
+        sqlx::query(
+            "INSERT INTO anomalies (id, entity_id, entity_type, protocol, kind, severity, value, \
+               baseline_mean, baseline_stddev, score, change, spread_change, description, \
+               evidence, started_at, last_seen_at, ended_at, false_positive) \
+             VALUES (?1, 'db', 'service', 'tcp', 'spike', 'warning', 300, 50, 5, 50, 250, 0, \
+               '300 ms instead of 50', '{}', ?2, ?2, ?3, ?4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind((now - Duration::hours(n)).to_rfc3339())
+        .bind((n > 2).then(|| now.to_rfc3339()))
+        .bind((n == 6).then_some(true))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    for (kind, minutes) in [
+        ("threshold_breached", 5),
+        ("snmp_trap", 9),
+        ("topology_changed", 7),
+    ] {
+        let at = (now - Duration::minutes(minutes)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO events_v2 (id, event_type, event_ts, observed_ts, entity_id, \
+               entity_type, severity, state, source, evidence, dedup_key, metadata, created_at) \
+             VALUES (?1, ?1, ?2, ?2, 'web', 'service', 'warning', 'firing', 'test', '{}', ?1, \
+               '{\"message\": \"it <moved>\"}', ?2)",
+        )
+        .bind(kind)
+        .bind(&at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let silences = SilenceStore::new(lab.storage.pool.clone());
+    let silence = |entity: Option<&str>, tag: Option<&str>| NewSilence {
+        entity_id: entity.map(str::to_string),
+        entity_type: None,
+        subnet: None,
+        tag: tag.map(str::to_string),
+        reason: "moving <it>".to_string(),
+        created_by: "ana".to_string(),
+        starts_at: None,
+        expires_at: now + Duration::hours(3),
+        recurrence: None,
+    };
+    silences.create(silence(Some("db"), None)).await.unwrap();
+    let later = NewSilence {
+        starts_at: Some(now + Duration::hours(1)),
+        ..silence(None, Some("core"))
+    };
+    silences.create(later).await.unwrap();
+    let nightly = NewSilence {
+        recurrence: serde_json::from_value(json!({"start": "02:00", "duration_minutes": 90,
+            "days": ["mon"], "timezone": "Europe/Madrid"}))
+        .unwrap(),
+        entity_type: Some("service".to_string()),
+        ..silence(None, None)
+    };
+    silences.create(nightly).await.unwrap();
+}
+
+pub fn a_bit_of_everything(config: &mut Config) {
+    two_services(config);
+    config.telegram_bot.actions_enabled = true;
+    config.auth.enabled = true;
+    let token = netwatch::auth::AuthUser::new("a".into(), netwatch::auth::Role::Agent);
+    config.auth.tokens.insert("token-of-an-agent".into(), token);
+    config.collector.enabled = true;
+    config.slo.objectives = (0..7)
+        .map(|n| match n {
+            0 => json!({"entity_id": "web", "entity_type": "service", "target": 99.9}),
+            1 => json!({"entity_id": "db", "entity_type": "service", "target": 99, "protocol": "tcp"}),
+            n => json!({"entity_id": format!("ghost-{n}"), "target": 95}),
+        })
+        .map(|objective| serde_json::from_value(objective).unwrap())
+        .collect();
+    config.inventory = serde_json::from_value(json!({
+        "devices": [{"id": "printer <1>", "address": "192.0.2.20"}],
+        "subnets": ["192.0.2.0/24"],
+    }))
     .unwrap();
 }

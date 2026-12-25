@@ -215,6 +215,7 @@ docker compose --profile observability up -d
 | `NETWATCH_LISTEN` | `agent.listen` | HTTP bind address |
 | `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (self-hosted Bot API server), when not empty |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` | none: they are only read from here | The bot, its chat and who may ask it ([TELEGRAM.md](TELEGRAM.md)) |
+| `ANTHROPIC_API_KEY` | none: it is only read from here | The model that answers in the bot, with `assistant.enabled` |
 
 ### Secrets Management
 

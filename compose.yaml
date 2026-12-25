@@ -29,6 +29,9 @@ services:
       - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
       # Self-hosted Bot API server instead of api.telegram.org (empty = default)
       - TELEGRAM_API_BASE_URL=${TELEGRAM_API_BASE_URL:-}
+      # The model that answers in the bot (assistant.enabled), and another place to ask it
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
       # Grafana/Prometheus in the web UI (docs/WEB.md). Browser URLs: empty =
       # same host as the UI with ports 3000/9090; set them if you change
       # GRAFANA_PORT/PROMETHEUS_PORT or use a reverse proxy.

@@ -20,7 +20,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
 | Alerts and notifications | `alerts.rs` (8 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `alertmanager.rs` (webhook) |
-| Telegram | `telegram_config.rs` (credentials, only from the environment), `telegram_api.rs` (client of the Bot API), `telegram_text.rs` (valid HTML that fits, local times), `overview.rs` (how everything is, at a glance), `telegram_bot/` (`mod.rs` listens and says who may; `buttons.rs`, what each button asks for; `screens.rs` and `reports.rs`, what it shows; `actions.rs`, what it does; `digest.rs`, what it tells by itself) |
+| Telegram | `telegram_config.rs` (credentials, only from the environment), `telegram_api.rs` (client of the Bot API), `telegram_text.rs` (valid HTML that fits, local times), `overview.rs` (how everything is, at a glance), `telegram_bot/` (`mod.rs` listens and says who may; `buttons.rs`, what each button asks for; `screens.rs` and `reports.rs`, what it shows; `actions.rs`, what it does; `digest.rs`, what it tells by itself; `briefing.rs`, what the model is told), `assistant.rs` (the model that answers: one request to the Claude API, without tools, for each question) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
@@ -179,6 +179,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_eventbus_dropped_events_total` | counter | `subscriber` |
 | `netwatch_notifications_total` | counter | `channel`, `outcome` |
 | `netwatch_notification_retries_total` | counter | `channel` |
+| `netwatch_assistant_questions_total` / `netwatch_assistant_tokens_total` | counter | `outcome` / `kind` |
 | `netwatch_incidents` / `netwatch_incidents_open` | gauge | `state` / `severity` |
 | `netwatch_monitored_checks` | gauge | `state` |
 | `netwatch_silences_active`, `netwatch_silences_stale` | gauge | — |
@@ -212,7 +213,8 @@ exists on it) enforce it.
 
 1. Built-in defaults (`Config::default()`)
 2. Config file (`--config`; no file is looked up without it)
-3. Environment variables: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` and the `TELEGRAM_*`
+3. Environment variables: `NETWATCH_STORAGE_PATH`, `NETWATCH_LOG_LEVEL`, `NETWATCH_LISTEN` and the `TELEGRAM_*`;
+   `ANTHROPIC_API_KEY` is only read by the SDK of the assistant
 
 `SIGHUP` applies the log level, the tokens, the rate limit and the TLS certificate. Everything else is wired
 at the start and requires a restart.
@@ -253,7 +255,7 @@ at the start and requires a restart.
 6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; captures need tcpdump and its privileges
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
 8. **Backups** — the restore of the whole Compose stack is exercised by `scripts/compose_smoke.sh` every week in the CI; for each change, only against a fake Docker
-9. **Telegram** — verified against a mock Bot API, not the real service
+9. **Telegram and the assistant** — verified against a mock Bot API and a mock Claude API, not the real services
 
 ---
 

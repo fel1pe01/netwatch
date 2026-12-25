@@ -313,6 +313,7 @@ pub async fn timeline_handler(
         except_incident: None,
         began: None,
         limit,
+        names: true,
     };
     let found = timeline::read(pool, &period).await;
     let found = found.map_err(|e| storage_failure("Failed to read the timeline", e))?;

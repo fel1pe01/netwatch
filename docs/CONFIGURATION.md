@@ -751,6 +751,31 @@ telegram_bot:
 
 A value out of its range stops the start.
 
+### Assistant (`assistant`, since 2026-12-25)
+
+A model of Claude that answers in the Telegram bot what somebody asks in their own words, with what
+netwatch knows of the network ([TELEGRAM.md](TELEGRAM.md#preguntar-a-un-modelo)). It needs
+`telegram_bot.commands_enabled` and somebody in `TELEGRAM_ALLOWED_USER_IDS`.
+
+```yaml
+assistant:
+  enabled: true
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `false` | Each question, with the state of the network, **is sent to the Claude API**. Nothing is sent unless somebody asks |
+| `model` | string | `claude-opus-5-6` | The id of the model |
+| `effort` | string | `medium` | How much it thinks before it answers: `low`, `medium`, `high`, `xhigh` or `max`. More is slower and costs more |
+| `timeout_seconds` | u64 | `120` | How long an answer can take, with its retries (10-600) |
+| `max_questions_per_day` | u32 | `50` | Of all the users together, in UTC days (1-10000). Those that fail count too. Netwatch counts them in memory: a restart begins again |
+
+The credential is not a YAML field: it is `ANTHROPIC_API_KEY`, or the session of `ant auth login` of
+the user that runs netwatch. Without one netwatch starts and says so in the log, and the bot works as if
+this were off. The client is the official SDK, which reads its other variables too: `ANTHROPIC_BASE_URL`
+sends the questions somewhere else, such as a proxy. Whoever sets it decides where they go, so it does
+not go through the [SSRF protection](#ssrf-protection-configuration), like `telegram.api_base_url`.
+
 ### SLO Burn-Rate Alerts
 
 ```yaml
@@ -1151,7 +1176,7 @@ The following environment variables override configuration file values:
 | `NETWATCH_PROMETHEUS_INTERNAL_URL` | `observability.prometheus.internal_url` | Prometheus URL for health probes |
 | `TELEGRAM_API_BASE_URL` | `telegram.api_base_url` | Bot API base URL (when not empty) |
 
-`NETWATCH_UPSTREAM_TOKEN` (the token of a multi-site agent), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOWED_USER_IDS` have no YAML counterpart: they are only read from the environment or `.env`.
+`NETWATCH_UPSTREAM_TOKEN` (the token of a multi-site agent), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS` and `ANTHROPIC_API_KEY` (the model of the [assistant](#assistant-assistant-since-2026-12-25)) have no YAML counterpart: they are only read from the environment or `.env`.
 
 These are applied after YAML parsing, so they take precedence over file values. Without `--config` they apply on top of the built-in defaults (until 2026-12-22 they were ignored in that case).
 

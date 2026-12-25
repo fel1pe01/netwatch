@@ -2,8 +2,8 @@
 //! was found in the network and Netwatch itself.
 
 use super::buttons::{Action, Ask, Table};
-use super::screens::{in_pairs, Paging, Reply, Screens};
-use super::COMMANDS;
+use super::screens::{in_pairs, Paging, Reader, Reply, Screens};
+use super::suggested;
 use crate::anomaly::{self, AnomalyFilter};
 use crate::capacity_devices::{device_capacity, Thresholds};
 use crate::capacity_interfaces::{interface_capacity, Assessment};
@@ -19,18 +19,23 @@ use crate::storage::{
     CheckResultsFilter, DevicesFilter, EventsFilter, InterfacesFilter, RoutesFilter,
 };
 use crate::telegram_api::Keyboard;
-use crate::telegram_text::{
-    actor_name, count, escape, field, lasted, number, percent, rate, type_name, Page,
-};
-use crate::traffic::{self, Direction, SortBy};
+use crate::telegram_text::{count, escape, field, lasted, number, percent, rate, type_name, Page};
+use crate::traffic::{self, Direction, InterfaceTraffic, SortBy};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
+use sqlx::SqlitePool;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Things in one message when each takes several lines.
 const PER_PAGE: usize = 5;
 /// Rows of a table in one message, unless somebody asks for another number.
 const ROWS: u32 = 10;
+/// How long the capacity that was worked out is told. It is about days and weeks, and with a
+/// million points of history it takes seconds.
+const CAPACITY_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Metrics of `/metricas`: what the bot told before it had screens.
 const KEY_METRICS: [&str; 6] = [
     "netwatch_health_checks_total",
@@ -95,7 +100,11 @@ impl Screens {
         })
     }
 
-    async fn told_objective(&self, slo: &SloObjective, now: DateTime<Utc>) -> Result<String> {
+    pub(super) async fn told_objective(
+        &self,
+        slo: &SloObjective,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
         let judged = self.judge_objective(slo, now).await?;
         let icon = match (judged.burn, judged.spent) {
             (Some((BurnStatus::FastBurn, ..)), _) => "🔴",
@@ -179,48 +188,28 @@ impl Screens {
 
     // --- Capacity ---
 
-    /// How many resources have a trend, and those that run out, the most urgent first.
-    pub(super) async fn running_out(&self, now: DateTime<Utc>) -> Result<(usize, Vec<Resource>)> {
-        let (pool, month) = (self.pool(), Duration::days(30));
+    /// What there is of capacity, worked out if it was not a moment ago.
+    pub(super) async fn read_capacity(&self) -> Result<Arc<Capacity>> {
+        let mut last = self.last_capacity.clone().lock_owned().await;
+        let kept = last.as_ref().filter(|(at, _)| at.elapsed() < CAPACITY_KEPT);
+        if let Some((_, capacity)) = kept {
+            return Ok(capacity.clone());
+        }
+        let pool = self.pool().clone();
         let threshold = self.config.capacity.saturation_threshold_pct;
-        let (interfaces, devices) = tokio::try_join!(
-            interface_capacity(pool, now, month, threshold, None),
-            device_capacity(pool, now, month, Thresholds::default(), None),
-        )?;
-        let mut resources = Vec::new();
-        for interface in interfaces {
-            let port = interface.if_name.clone();
-            let port = port.unwrap_or_else(|| format!("#{}", interface.if_index));
-            resources.push(Resource {
-                name: format!("{} {port}", interface.target_id),
-                threshold: interface.threshold_pct,
-                trend: interface.trend,
-            });
-        }
-        for device in devices {
-            for resource in device.resources {
-                let what = match resource.resource {
-                    "cpu" => "CPU",
-                    _ => "memoria",
-                };
-                resources.push(Resource {
-                    name: format!("{} {what}", device.target_id),
-                    threshold: resource.threshold_pct,
-                    trend: resource.assessment,
-                });
-            }
-        }
-        let total = resources.len();
-        resources.retain(|r| matches!(r.trend.status, "saturated" | "growing"));
-        resources.sort_by(|a, b| a.trend.urgency().total_cmp(&b.trend.urgency()));
-        Ok((total, resources))
+        // Who asks does not wait for ever. It goes on without them, for the next time
+        let work = tokio::spawn(async move {
+            let capacity = Arc::new(Capacity::read(&pool, Utc::now(), threshold).await?);
+            *last = Some((Instant::now(), capacity.clone()));
+            anyhow::Ok(capacity)
+        });
+        work.await?
     }
 
     pub(super) async fn capacity(&self) -> Result<Reply> {
-        let now = Utc::now();
-        let (day, by, both) = (Duration::hours(24), SortBy::P95, Direction::Total);
-        let busiest = traffic::top_interfaces(self.pool(), now, day, None, by, both, 5);
-        let ((total, running_out), busiest) = tokio::try_join!(self.running_out(now), busiest)?;
+        let capacity = self.read_capacity().await?;
+        let total = capacity.total;
+        let (running_out, busiest) = (&capacity.running_out, &capacity.busiest);
 
         let mut page = Page::new("📊 <b>Capacidad</b>");
         page.blank();
@@ -238,12 +227,11 @@ impl Screens {
         for resource in running_out.iter().take(8) {
             page.line(resource.told());
         }
-        let (busiest, _) = busiest;
         if !busiest.is_empty() {
             page.blank();
             page.line("<b>Enlaces con más tráfico en 24 h</b> (p95)");
         }
-        for interface in &busiest {
+        for interface in busiest {
             let port = interface
                 .if_name
                 .as_deref()
@@ -386,7 +374,7 @@ impl Screens {
         format!(
             "{icon} <b>{covers}</b> · {when}\n   {} ({})",
             field(&silence.reason, 200),
-            actor_name(&silence.created_by)
+            self.who(&silence.created_by)
         )
     }
 
@@ -478,7 +466,7 @@ impl Screens {
         Ok(self.screen(text, rows, Ask::Inventory(page)))
     }
 
-    fn told_finding(&self, finding: &Finding, now: DateTime<Utc>) -> String {
+    pub(super) fn told_finding(&self, finding: &Finding, now: DateTime<Utc>) -> String {
         let (icon, what) = match finding.kind {
             drift::Kind::Missing => ("❌", "falta"),
             drift::Kind::Different => ("✏️", "es distinto"),
@@ -776,14 +764,16 @@ impl Screens {
             None => Page::default(),
         };
         page.line("🤖 <b>Lo que entiendo</b>");
-        for command in COMMANDS {
-            if let Some(description) = command.description {
-                page.line(format!("/{}: {}", command.name, escape(description)));
-            }
+        let asks = self.reader == Reader::Chat { asks: true };
+        for (name, description) in suggested(asks) {
+            page.line(format!("/{name}: {}", escape(description)));
         }
         page.line("También /hosts, /interfaces, /rutas, /checks, /eventos y /metricas.");
         page.blank();
         page.line("O escribe el nombre de algo y te digo cómo está.");
+        if asks {
+            page.line("Si escribes una pregunta, la contesta un modelo de IA con lo que sé.");
+        }
         self.question(page, vec![vec![Ask::Summary.button("⬅️ Menú")]])
     }
 }
@@ -803,6 +793,62 @@ impl Judged {
     pub(super) fn at_risk(&self) -> bool {
         let burns = |(status, ..): (BurnStatus, f64, f64)| status != BurnStatus::Ok;
         self.burn.is_some_and(burns) || self.spent.is_some_and(|spent| spent > 1.0)
+    }
+}
+
+/// Where the use of the interfaces, the CPU and the memory goes.
+pub(super) struct Capacity {
+    /// Resources that have a trend
+    total: usize,
+    /// Those that run out, the most urgent first
+    pub(super) running_out: Vec<Resource>,
+    /// The links with the most traffic of the last day
+    busiest: Vec<InterfaceTraffic>,
+}
+
+/// The last one that was worked out, and when.
+pub(super) type LastCapacity = Arc<Mutex<Option<(Instant, Arc<Capacity>)>>>;
+
+impl Capacity {
+    async fn read(pool: &SqlitePool, now: DateTime<Utc>, threshold: f64) -> Result<Self> {
+        let (month, day) = (Duration::days(30), Duration::hours(24));
+        let (by, both) = (SortBy::P95, Direction::Total);
+        let (interfaces, devices, (busiest, _)) = tokio::try_join!(
+            interface_capacity(pool, now, month, threshold, None),
+            device_capacity(pool, now, month, Thresholds::default(), None),
+            traffic::top_interfaces(pool, now, day, None, by, both, 5),
+        )?;
+        let mut resources = Vec::new();
+        for interface in interfaces {
+            let port = interface.if_name.clone();
+            let port = port.unwrap_or_else(|| format!("#{}", interface.if_index));
+            resources.push(Resource {
+                name: format!("{} {port}", interface.target_id),
+                threshold: interface.threshold_pct,
+                trend: interface.trend,
+            });
+        }
+        for device in devices {
+            for resource in device.resources {
+                let what = match resource.resource {
+                    "cpu" => "CPU",
+                    _ => "memoria",
+                };
+                resources.push(Resource {
+                    name: format!("{} {what}", device.target_id),
+                    threshold: resource.threshold_pct,
+                    trend: resource.assessment,
+                });
+            }
+        }
+        let total = resources.len();
+        resources.retain(|r| matches!(r.trend.status, "saturated" | "growing"));
+        resources.sort_by(|a, b| a.trend.urgency().total_cmp(&b.trend.urgency()));
+        Ok(Self {
+            total,
+            running_out: resources,
+            busiest,
+        })
     }
 }
 
@@ -833,5 +879,45 @@ impl Resource {
             (_, None) => ("🟡", "creciendo".to_string()),
         };
         format!("{icon} <b>{}</b>: {now}, {when}", field(&self.name, 100))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::metrics::AppMetrics;
+    use crate::notifications::NotificationManager;
+    use crate::storage::Storage;
+
+    #[tokio::test]
+    async fn the_capacity_is_worked_out_once_for_everybody() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+        let chat = Screens::new(
+            Arc::new(Config::default()),
+            Arc::new(storage),
+            Arc::new(AppMetrics::new()),
+            Arc::new(NotificationManager::new()),
+            Reader::Chat { asks: true },
+        );
+        let model = chat.read_by(Reader::Model);
+
+        // Who asks leaves at once, and it goes on
+        let hurried = std::time::Duration::ZERO;
+        let left = tokio::time::timeout(hurried, chat.read_capacity()).await;
+        assert!(left.is_err());
+        let first = chat.read_capacity().await.unwrap();
+        for screens in [&chat, &model] {
+            let again = screens.read_capacity().await.unwrap();
+            assert!(Arc::ptr_eq(&first, &again));
+        }
+        // Until it is old
+        let (at, _) = chat.last_capacity.lock().await.take().unwrap();
+        let long_ago = at.checked_sub(CAPACITY_KEPT);
+        *chat.last_capacity.lock().await = long_ago.map(|at| (at, first.clone()));
+        let other = model.read_capacity().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 }

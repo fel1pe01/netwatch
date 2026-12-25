@@ -11,7 +11,7 @@ contradicted the code and were removed; they are in the git history.
 |---|-----------|--------|---------------|------------------------------|
 | 1 | Continuous monitoring and SLA/SLO | Done | `monitoring/`, `check_recorder.rs`, `state_tracker.rs`, `slo.rs` | `slo_tests.rs`, `core_wiring_tests.rs`, `monitoring_tests.rs` |
 | 2 | Topology map | Done | `discovery/`, `topology.rs`, `topology_builder.rs`, `topology_neighbors.rs`, `topology_store.rs`, `topology_api.rs`, `neighbor_store.rs` | `topology_reconcile_tests.rs`, `topology_api_tests.rs`, `topology_export_tests.rs` |
-| 3 | Events and incidents | Done | `events.rs`, `event_recorder.rs`, `alerts.rs`, `incidents.rs`, `notifications.rs`, `overview.rs`, `telegram_bot/` | `alert_rule_tests.rs`, `event_pipeline_tests.rs`, `incident_tests.rs`, `notification_delivery_tests.rs`, `telegram_bot_tests.rs`, `telegram_digest_tests.rs` |
+| 3 | Events and incidents | Done | `events.rs`, `event_recorder.rs`, `alerts.rs`, `incidents.rs`, `notifications.rs`, `overview.rs`, `telegram_bot/`, `assistant.rs` | `alert_rule_tests.rs`, `event_pipeline_tests.rs`, `incident_tests.rs`, `notification_delivery_tests.rs`, `telegram_bot_tests.rs`, `telegram_assistant_tests.rs`, `telegram_digest_tests.rs` |
 | 4 | Observability stack | Done; per-device views are in the web UI, not in Grafana (see below) | `metrics.rs`, `state_metrics.rs`, `observability.rs`, `alertmanager.rs`; `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/` | `observability_assets_tests.rs`, `observability_api_tests.rs`, `metrics_cardinality_test.rs`; `scripts/compose_smoke.sh` |
 | 5 | Inventory and SNMP | Done | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` | `snmp_tests.rs`, `snmp_trap_tests.rs`, `inventory_endpoints_tests.rs` |
 | 6 | Traffic analysis | Done, without sFlow | `netflow.rs`, `flows.rs`, `flow_rules.rs`, `traffic.rs`, `capture.rs` | `flow_tests.rs`, `traffic_tests.rs`, `capture_tests.rs` |
@@ -43,6 +43,7 @@ contradicted the code and were removed; they are in the git history.
 | A release on GitHub (image, SBOM, signature) | `release_test.py`, `actionlint`, and the steps of the `Dockerfile` run on the real base images without Docker (2026-12-24) |
 | The compose stack since the backups are encrypted and the stack scripts changed (2026-12-24) | `backup_stack_test.py`, with a fake Docker. The last run of `scripts/compose_smoke.sh` with a real one is earlier; the CI job `stack` runs it every week once the branch is on GitHub |
 | The real Telegram API | A mock of the Bot API |
+| The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |
 
 ## Known limitations

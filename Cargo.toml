@@ -51,6 +51,10 @@ async-trait = "0.1"
 reqwest = { version = "0.13", features = ["json", "rustls", "gzip"] }
 # URL parsing
 url = "2.5"
+# The model that answers questions in the chat (`assistant`, off by default): the official client
+# of the Claude API, over the reqwest and the rustls that are already here. It only adds its own
+# two crates.
+anthropic = { version = "0.5", default-features = false, features = ["rustls"] }
 # DNS checks. `dnssec-aws-lc-rs` verifies the signatures of the answers with the cryptography
 # that rustls already uses; it adds three small crates (lru-cache, linked-hash-map, untrusted).
 hickory-resolver = { version = "0.26", features = ["tokio", "dnssec-aws-lc-rs"] }
@@ -76,6 +80,8 @@ x509-parser = "0.15"
 sha2 = "0.11"
 
 [dev-dependencies]
+# Its fake API, for the tests of the assistant
+anthropic = { version = "0.5", default-features = false, features = ["rustls", "test-util"] }
 # Temp dirs/files for test isolation (only used by tests)
 tempfile = "3.5"
 # SNMP agent used as an in-process mock device in tests

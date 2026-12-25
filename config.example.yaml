@@ -297,6 +297,16 @@ telegram_bot:
   command_timeout_seconds: 10
   max_concurrent_commands: 3
 
+# A model of Claude answers what somebody asks the bot in their own words, and explains an incident.
+# Each question, with the state of the network, is sent to the Claude API, and costs money. The
+# credential comes from env: ANTHROPIC_API_KEY. Guide: docs/TELEGRAM.md
+assistant:
+  enabled: false
+  model: "claude-opus-5-6"
+  effort: "medium"              # low | medium | high | xhigh | max
+  timeout_seconds: 120
+  max_questions_per_day: 50     # Of all the users together
+
 # API authentication (enabled by default; with no tokens every /api/v1/* call returns 401)
 # Roles: administrator | operator | viewer | agent (multi-site, only sends; see collector).
 # Permissions: Read, Write, Configure, Admin.

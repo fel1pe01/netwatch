@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 use netwatch::alerts::AlertEngine;
 use netwatch::anomaly::AnomalyDetector;
 use netwatch::api::{router as api_router, AppState};
+use netwatch::assistant::Assistant;
 use netwatch::auth::AuthState;
 use netwatch::capacity_planning::CapacityPlanner;
 use netwatch::capacity_watch::CapacityWatch;
@@ -484,6 +485,19 @@ async fn main() -> Result<()> {
     // Initialize event bus
     let event_bus = Arc::new(EventBus::new());
 
+    // The model that answers in the chat, if there is somebody to answer to
+    let assistant = match (config.assistant.enabled, config.telegram_bot.answers()) {
+        (false, _) => None,
+        (true, true) => Assistant::from_env(&config.assistant).await?.map(Arc::new),
+        (true, false) => {
+            tracing::warn!(
+                "assistant: enabled, but it answers in the Telegram bot, which answers nobody \
+                 (telegram_bot.commands_enabled, TELEGRAM_ALLOWED_USER_IDS)"
+            );
+            None
+        }
+    };
+
     // Initialize Telegram notifier
     let mut notification_manager = NotificationManager::new();
     // Initialize centralized Telegram config from environment variables
@@ -493,8 +507,10 @@ async fn main() -> Result<()> {
         let mut notifier = TelegramNotifier::new(central, config.telegram.clone());
         if config.telegram_bot.answers() {
             // Without a bot nobody would answer them
-            let actions = config.telegram_bot.actions_enabled;
-            notifier = notifier.with_buttons(Buttons { actions });
+            notifier = notifier.with_buttons(Buttons {
+                actions: config.telegram_bot.actions_enabled,
+                explains: assistant.is_some(),
+            });
         }
         notification_manager.set_telegram(notifier);
     }
@@ -514,6 +530,7 @@ async fn main() -> Result<()> {
         &storage,
         &app_metrics,
         &notification_manager,
+        assistant,
         &bot_shutdown,
     )?;
 

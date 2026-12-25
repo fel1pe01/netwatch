@@ -81,6 +81,8 @@ impl News {
 pub struct Buttons {
     /// `telegram_bot.actions_enabled`
     pub actions: bool,
+    /// There is a model that explains an incident (`assistant.enabled`)
+    pub explains: bool,
 }
 
 /// Telegram notifier
@@ -267,7 +269,12 @@ impl TelegramNotifier {
             let silence = Action::Silence(About::Incident(id), None);
             row.push(Ask::Do(silence).button_apart("🔕 Silenciar"));
         }
-        vec![row]
+        let mut rows = vec![row];
+        if buttons.explains && matches!(news, News::Opened | News::Worse) {
+            let explain = Ask::Explain(Some(About::Incident(id)));
+            rows.push(vec![explain.button_apart("🤖 Explícamelo")]);
+        }
+        rows
     }
 }
 
@@ -532,7 +539,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut incident = incident();
-        let (all, look) = (Buttons { actions: true }, Buttons { actions: false });
+        let buttons = |actions, explains| Buttons { actions, explains };
+        let (all, look) = (buttons(true, false), buttons(false, false));
         assert!(texts(notifier(None), News::Opened, &incident).is_empty());
         assert_eq!(
             texts(notifier(Some(look)), News::Opened, &incident),
@@ -547,11 +555,19 @@ mod tests {
             texts(notifier(Some(all)), News::Worse, &incident),
             ["Cómo está", "Silenciar"]
         );
-        incident.resolve("ana".to_string(), None).unwrap();
+        // A model explains what is wrong, not that it is over
+        let explained = Some(buttons(false, true));
         assert_eq!(
-            texts(notifier(Some(all)), News::Resolved, &incident),
-            ["Cómo está"]
+            texts(notifier(explained), News::Worse, &incident),
+            ["Cómo está", "Explícamelo"]
         );
+        incident.resolve("ana".to_string(), None).unwrap();
+        for buttons in [Some(all), explained] {
+            assert_eq!(
+                texts(notifier(buttons), News::Resolved, &incident),
+                ["Cómo está"]
+            );
+        }
     }
 
     #[test]

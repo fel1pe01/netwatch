@@ -8,6 +8,7 @@ pub mod alerts;
 pub mod anomaly;
 #[path = "api.rs"]
 pub mod api;
+pub mod assistant;
 #[path = "auth.rs"]
 pub mod auth;
 #[path = "capacity_devices.rs"]
