@@ -22,11 +22,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "api_token.py"
-BINARY = Path(os.environ.get("NETWATCH_BIN", ROOT / "target" / "release" / "netwatch"))
+WINDOWS = os.name == "nt"
+RELEASE = ROOT / "target" / "release" / ("netwatch.exe" if WINDOWS else "netwatch")
+BINARY = Path(os.environ.get("NETWATCH_BIN", RELEASE)).resolve()
 
 
 def clean_env():
-    env = dict(os.environ)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
     for key in list(env):
         if key.startswith("NETWATCH_") and key.endswith("_TOKEN"):
             del env[key]
@@ -46,14 +48,15 @@ class ApiTokenScript(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--config", str(self.config),
              "--env-file", str(self.env_file), *args],
-            capture_output=True, text=True, env=clean_env(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", env=clean_env(),
+            stdin=subprocess.DEVNULL,
         )
         if ok:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
     def env_value(self, var):
-        for line in self.env_file.read_text().splitlines():
+        for line in self.env_file.read_text(encoding="utf-8").splitlines():
             if line.startswith(var + "="):
                 return line.split("=", 1)[1]
         return None
@@ -64,17 +67,18 @@ class ApiTokenScript(unittest.TestCase):
         token = self.env_value("NETWATCH_GRAFANA_TOKEN")
         self.assertRegex(token, r"^nw_[A-Za-z0-9_-]{43}$")
         self.assertIn(token, out)
-        config = self.config.read_text()
+        config = self.config.read_text(encoding="utf-8")
         self.assertIn('  tokens:\n    "${NETWATCH_GRAFANA_TOKEN}":\n      username: "grafana"\n'
                       '      role: "viewer"\n      permissions: ["Read"]\n', config)
         self.assertNotIn(token, config)
         self.assertNotIn("tokens: {}", config)
-        self.assertEqual(stat.S_IMODE(self.env_file.stat().st_mode), 0o600)
+        if not WINDOWS:
+            self.assertEqual(stat.S_IMODE(self.env_file.stat().st_mode), 0o600)
 
     def test_second_token_and_roles(self):
         self.run_script("create", "grafana")
         self.run_script("create", "ops-team", "--role", "operator", "--username", "ana@ops")
-        config = self.config.read_text()
+        config = self.config.read_text(encoding="utf-8")
         self.assertIn('"${NETWATCH_OPS_TEAM_TOKEN}":\n      username: "ana@ops"\n'
                       '      role: "operator"\n      permissions: ["Read", "Write"]', config)
         self.assertIn('"${NETWATCH_GRAFANA_TOKEN}"', config)
@@ -88,7 +92,7 @@ class ApiTokenScript(unittest.TestCase):
         self.assertIn('upstream.agent_id: "agent-madrid"', out)
         self.assertIn("NETWATCH_UPSTREAM_TOKEN", out)
         self.assertIn('"${NETWATCH_AGENT_MADRID_TOKEN}":\n      username: "agent-madrid"\n'
-                      '      role: "agent"\n      permissions: []\n', self.config.read_text())
+                      '      role: "agent"\n      permissions: []\n', self.config.read_text(encoding="utf-8"))
         # El usuario es el agent_id, que no admite '@'
         bad = self.run_script("create", "b", "--role", "agent", "--username", "a@b", ok=False)
         self.assertIn("usuario no válido", bad.stderr)
@@ -97,36 +101,40 @@ class ApiTokenScript(unittest.TestCase):
         self.env_file.write_text("TELEGRAM_CHAT_ID=-100123  # canal\nAPI_TOKEN='x'")
         os.chmod(self.env_file, 0o644)
         out = self.run_script("create", "grafana", "--quiet").stdout
-        content = self.env_file.read_text()
+        content = self.env_file.read_text(encoding="utf-8")
         self.assertTrue(content.startswith("TELEGRAM_CHAT_ID=-100123  # canal\nAPI_TOKEN='x'\n"))
         self.assertNotIn(self.env_value("NETWATCH_GRAFANA_TOKEN"), out)
-        self.assertIn("0o600", out)
+        # En Windows esos números no dicen nada: quien lo ejecuta tiene que mirarlo
+        self.assertEqual("0o600" in out, not WINDOWS)
+        self.assertEqual("icacls" in out, WINDOWS)
 
     def test_duplicates_and_invalid_input_are_rejected(self):
         self.run_script("create", "grafana")
-        before = (self.config.read_text(), self.env_file.read_text())
+        files = lambda: [f.read_text(encoding="utf-8") for f in (self.config, self.env_file)]
+        before = files()
         self.assertIn("ya está registrado", self.run_script("create", "grafana", ok=False).stderr)
         for args in (["create", "Bad Name"], ["create", "x", "--username", 'a"b'],
                      ["create", "x", "--role", "root"]):
             self.assertNotEqual(self.run_script(*args, ok=False).returncode, 0)
-        self.assertEqual(before, (self.config.read_text(), self.env_file.read_text()))
+        self.assertEqual(before, files())
 
     def test_rotate_changes_only_the_value(self):
         self.run_script("create", "grafana")
-        config_before = self.config.read_text()
+        config_before = self.config.read_text(encoding="utf-8")
         old = self.env_value("NETWATCH_GRAFANA_TOKEN")
         self.run_script("rotate", "grafana")
         new = self.env_value("NETWATCH_GRAFANA_TOKEN")
         self.assertNotEqual(old, new)
-        self.assertEqual(config_before, self.config.read_text())
-        self.assertEqual(self.env_file.read_text().count("NETWATCH_GRAFANA_TOKEN="), 1)
+        self.assertEqual(config_before, self.config.read_text(encoding="utf-8"))
+        env_file = self.env_file.read_text(encoding="utf-8")
+        self.assertEqual(env_file.count("NETWATCH_GRAFANA_TOKEN="), 1)
         self.assertNotEqual(self.run_script("rotate", "nope", ok=False).returncode, 0)
 
     def test_revoke_requires_confirmation_and_restores_empty_map(self):
         self.run_script("create", "grafana")
         self.assertIn("--yes", self.run_script("revoke", "grafana", ok=False).stderr)
         self.run_script("revoke", "grafana", "--yes")
-        self.assertIn("  tokens: {}\n", self.config.read_text())
+        self.assertIn("  tokens: {}\n", self.config.read_text(encoding="utf-8"))
         self.assertIsNone(self.env_value("NETWATCH_GRAFANA_TOKEN"))
         self.assertIn("auth.tokens vacío", self.run_script("list").stdout)
 
@@ -134,7 +142,7 @@ class ApiTokenScript(unittest.TestCase):
         self.run_script("create", "a")
         self.run_script("create", "b", "--role", "operator")
         self.run_script("revoke", "a", "--yes")
-        config = self.config.read_text()
+        config = self.config.read_text(encoding="utf-8")
         self.assertNotIn("NETWATCH_A_TOKEN", config)
         self.assertIn('"${NETWATCH_B_TOKEN}"', config)
         self.assertIn('  public_paths:\n    - "/health"', config)
@@ -166,31 +174,36 @@ class ApiTokenEndToEnd(unittest.TestCase):
                      ["create", "agent-1", "--role", "agent"]):
             subprocess.run(base + args, check=True, capture_output=True, env=clean_env())
         config = work / "config.yaml"
-        text = config.read_text()
+        text = config.read_text(encoding="utf-8")
         self.assertEqual(text.count("collector:\n  enabled: false\n"), 1)
         config.write_text(text.replace("collector:\n  enabled: false\n",
-                                       "collector:\n  enabled: true\n"))
+                                       "collector:\n  enabled: true\n"), encoding="utf-8")
 
         port = free_port()
         env = clean_env()
         env.update(NETWATCH_LISTEN=f"127.0.0.1:{port}",
                    NETWATCH_STORAGE_PATH=str(work / "db.sqlite"))
-        server = subprocess.Popen([str(BINARY), "--config", "config.yaml"], cwd=work, env=env,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(server.wait)
-        self.addCleanup(server.terminate)
         url = f"http://127.0.0.1:{port}"
-        for _ in range(60):
-            try:
-                urllib.request.urlopen(url + "/health", timeout=1)
-                break
-            except OSError:
-                self.assertIsNone(server.poll(), "Netwatch terminó al arrancar")
-                time.sleep(0.5)
+
+        def start():
+            server = subprocess.Popen([str(BINARY), "--config", "config.yaml"], cwd=work, env=env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(server.wait)
+            self.addCleanup(server.terminate)
+            for _ in range(60):
+                try:
+                    urllib.request.urlopen(url + "/health", timeout=1)
+                    break
+                except OSError:
+                    self.assertIsNone(server.poll(), "Netwatch terminó al arrancar")
+                    time.sleep(0.5)
+            return server
+
+        server = start()
 
         def verify(name):
-            return subprocess.run(base + ["verify", name, "--url", url],
-                                  capture_output=True, text=True, env=clean_env())
+            return subprocess.run(base + ["verify", name, "--url", url], capture_output=True,
+                                  text=True, encoding="utf-8", env=clean_env())
 
         viewer = verify("viewer")
         self.assertEqual(viewer.returncode, 0, viewer.stdout + viewer.stderr)
@@ -213,16 +226,22 @@ class ApiTokenEndToEnd(unittest.TestCase):
                 return error.code
 
         # Tras rotar o revocar vale lo anterior, hasta que Netwatch lee el cambio
-        env_text = (work / ".env").read_text()
+        env_text = (work / ".env").read_text(encoding="utf-8")
         revoked = re.search(r"^NETWATCH_VIEWER_TOKEN=(.+)$", env_text, re.M).group(1)
         for args in (["rotate", "ops"], ["revoke", "viewer", "--yes"]):
             subprocess.run(base + args, check=True, capture_output=True, env=clean_env())
         stale = verify("ops")
         self.assertEqual(stale.returncode, 1)
-        self.assertIn("pkill -HUP -x netwatch", stale.stdout)
+        self.assertIn("reinícialo", stale.stdout)
+        self.assertEqual("pkill -HUP -x netwatch" in stale.stdout, not WINDOWS)
         self.assertEqual(status_of(revoked), 200)
 
-        server.send_signal(signal.SIGHUP)
+        if WINDOWS:
+            server.terminate()
+            server.wait()
+            start()
+        else:
+            server.send_signal(signal.SIGHUP)
         for _ in range(60):
             rotated = verify("ops")
             if rotated.returncode == 0:

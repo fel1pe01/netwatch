@@ -16,6 +16,7 @@ Subcomandos:
 NOMBRE es un identificador corto (p. ej. "grafana"); la variable será
 NETWATCH_GRAFANA_TOKEN. También se acepta directamente el nombre de la variable.
 Un cambio vale desde que Netwatch lo lee: pkill -HUP -x netwatch, o un reinicio.
+En Windows no hay señales: siempre un reinicio.
 Solo usa la biblioteca estándar.
 """
 
@@ -49,7 +50,7 @@ AGENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ENTRY_RE = re.compile(r'^    "(?P<key>[^"]*)":\s*$')
 TOP_LEVEL_RE = re.compile(r"^\S")
 # Cómo hacer que un Netwatch en marcha lea los cambios
-APPLY = "pkill -HUP -x netwatch, o reinícialo"
+APPLY = "reinícialo" if os.name == "nt" else "pkill -HUP -x netwatch, o reinícialo"
 
 
 class Fail(Exception):
@@ -144,7 +145,13 @@ class EnvFile:
 
     def save(self) -> list[str]:
         notes = []
-        if self.path.exists():
+        if os.name != "posix":
+            # Allí `chmod` no impide que otros lo lean
+            notes.append(
+                f"{self.path} tiene secretos, y lo lee quien pueda leer su carpeta: "
+                f'compruébalo con icacls "{self.path}"'
+            )
+        elif self.path.exists():
             current = stat.S_IMODE(self.path.stat().st_mode)
             if current & 0o077:
                 notes.append(
@@ -356,9 +363,12 @@ def cmd_revoke(args) -> int:
     var = resolve_var(args.name)
     config = open_config(args.config, create=False)
     if not args.yes:
-        if not sys.stdin.isatty():
-            raise Fail("revoke necesita --yes cuando no hay terminal interactiva")
-        answer = input(f"¿Revocar {var}? Los clientes que lo usen recibirán 401 [s/N] ")
+        try:
+            if not sys.stdin.isatty():
+                raise EOFError
+            answer = input(f"¿Revocar {var}? Los clientes que lo usen recibirán 401 [s/N] ")
+        except EOFError:  # en Windows, NUL también dice ser un terminal
+            raise Fail("revoke necesita --yes cuando no hay terminal interactiva") from None
         if answer.strip().lower() not in {"s", "si", "sí", "y", "yes"}:
             print("Cancelado.")
             return 1
@@ -466,6 +476,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # Redirigida, la salida de Windows no siempre tiene «✓»
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     args = build_parser().parse_args(argv)
     args.config = args.config.resolve()
     args.env_file = args.env_file.resolve()

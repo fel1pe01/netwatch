@@ -4,7 +4,7 @@
 # Crea una base con el esquema real (migrations/*.sql) y datos, la respalda mientras
 # hay un escritor activo, restaura en otra ruta y comprueba: filas idénticas, rechazo
 # de archivos manipulados, negativa a sobrescribir sin --force, retención (--keep) y
-# cifrado (con gpg; sin él lo omite y lo dice). No necesita Docker; sí python3 y sha256sum.
+# cifrado (con gpg; sin él lo omite y lo dice). No necesita Docker; sí python3.
 #
 # Con NETWATCH_BIN (p. ej. NETWATCH_BIN=target/release/netwatch) hace además el
 # simulacro con el binario real: netwatch genera datos (resultados de un check TCP y
@@ -14,6 +14,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/backup_crypto.sh
+. "$ROOT/scripts/backup_crypto.sh"
 TMP="$(mktemp -d)"
 SERVER_PID=""
 LISTENER_PID=""
@@ -30,6 +32,7 @@ trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok()   { echo "ok: $*"; }
+now()  { python3 -c 'import time; print(time.time())'; }
 
 python3 - "$ROOT/migrations" "$TMP/live.sqlite" <<'PY'
 import glob, sqlite3, sys
@@ -88,7 +91,7 @@ ok "--force conserva la base anterior"
 # Archivo manipulado: se altera la base dentro del tar y debe ser rechazado.
 mkdir "$TMP/tamper"
 tar -xzf "$ARCHIVE" -C "$TMP/tamper"
-printf 'x' | dd of="$TMP/tamper/netwatch.sqlite" bs=1 seek=100 conv=notrunc status=none
+printf 'x' | dd of="$TMP/tamper/netwatch.sqlite" bs=1 seek=100 conv=notrunc 2>/dev/null
 tar -C "$TMP/tamper" -czf "$TMP/tampered.tar.gz" netwatch.sqlite MANIFEST.json
 if "$ROOT/scripts/restore.sh" "$TMP/tampered.tar.gz" --db "$TMP/never.sqlite" >/dev/null 2>&1; then
   fail "restore aceptó un backup manipulado"
@@ -102,7 +105,7 @@ for _ in 1 2 3; do
   "$ROOT/scripts/backup.sh" --db "$TMP/live.sqlite" --out "$TMP/out" --keep 2 >/dev/null
 done
 count="$(ls -1 "$TMP"/out/netwatch-*.tar.gz | wc -l)"
-[ "$count" = "2" ] || fail "retención: esperados 2 backups, hay $count"
+[ "$count" -eq 2 ] || fail "retención: esperados 2 backups, hay $count"
 ok "retención --keep 2"
 
 # Cifrado: sin la frase, con otra o con un byte cambiado no se restaura nada.
@@ -112,7 +115,7 @@ if command -v gpg >/dev/null; then
   sleep 1
   SECRET="$("$ROOT/scripts/backup.sh" --db "$TMP/live.sqlite" --out "$TMP/enc" --keep 1 --passphrase-file "$TMP/pass")"
   [ "$(ls "$TMP/enc")" = "$(basename "$SECRET")" ] || fail "--keep 1 debía dejar solo el cifrado: $(ls "$TMP/enc")"
-  [ "$(stat -c %a "$SECRET")" = "600" ] || fail "el backup cifrado lo pueden leer otros"
+  [ "$WINDOWS" -eq 1 ] || [ "$(file_mode "$SECRET")" = "600" ] || fail "el backup cifrado lo pueden leer otros"
   ! tar -tzf "$SECRET" >/dev/null 2>&1 || fail "el backup no está cifrado"
   python3 - "$SECRET" "$TMP/damaged.tar.gz.gpg" <<'PY'
 import sys
@@ -129,14 +132,16 @@ PY
   refused "otra frase" "$SECRET" --passphrase-file "$TMP/other"
   refused "un cifrado dañado" "$TMP/damaged.tar.gz.gpg" --passphrase-file "$TMP/pass"
   # Para hacerlo no hace falta saber la frase, y gpg no se queja al abrirlo
-  mkdir -m 700 "$TMP/gnupg"
+  (umask 077; mkdir "$TMP/gnupg")
   "$ROOT/scripts/backup.sh" --db "$TMP/live.sqlite" --out "$TMP/plain" >/dev/null
   gpg --homedir "$TMP/gnupg" --no-autostart --batch --quiet --output "$TMP/plain.tar.gz.gpg" \
     --store "$TMP"/plain/netwatch-*.tar.gz
   refused "uno que no está cifrado" "$TMP/plain.tar.gz.gpg" --passphrase-file "$TMP/pass"
-  chmod 644 "$TMP/pass"
-  refused "una frase que leen otros" "$SECRET" --passphrase-file "$TMP/pass"
-  chmod 600 "$TMP/pass"
+  if [ "$WINDOWS" -eq 0 ]; then
+    chmod 644 "$TMP/pass"
+    refused "una frase que leen otros" "$SECRET" --passphrase-file "$TMP/pass"
+    chmod 600 "$TMP/pass"
+  fi
   BACKUP_PASSPHRASE_FILE="$TMP/pass" "$ROOT/scripts/restore.sh" "$SECRET" --db "$TMP/secret.sqlite" >/dev/null
   rows="$(python3 -c "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM check_results').fetchone()[0])" "$TMP/secret.sqlite")"
   [ "$rows" = "200" ] || fail "filas del backup cifrado: $rows"
@@ -153,7 +158,7 @@ if [ -z "${NETWATCH_BIN:-}" ]; then
 fi
 [ -x "$NETWATCH_BIN" ] || fail "NETWATCH_BIN no es un ejecutable: $NETWATCH_BIN"
 command -v curl >/dev/null || fail "falta curl"
-BIN="$(realpath "$NETWATCH_BIN")"
+BIN="$(cd "$(dirname "$NETWATCH_BIN")" && pwd)/$(basename "$NETWATCH_BIN")"
 TOKEN="drill-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 API_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 API="http://127.0.0.1:$API_PORT"
@@ -174,7 +179,7 @@ for _ in $(seq 50); do [ -s "$TMP/listener.port" ] && break; sleep 0.1; done
 
 cat > "$TMP/api.yaml" <<CONFIG
 agent: {name: "drill", listen: "127.0.0.1:$API_PORT"}
-storage: {path: "$TMP/api.sqlite"}
+storage: {path: "api.sqlite"}
 metrics: {enabled: true}
 api: {enabled: true}
 logging: {level: "warn"}
@@ -264,14 +269,14 @@ stop_server
 rm -f "$TMP/api.sqlite" "$TMP/api.sqlite-wal" "$TMP/api.sqlite-shm"
 ok "backup en caliente; netwatch parado y base borrada"
 
-T0="$(date +%s.%N)"
+T0="$(now)"
 "$ROOT/scripts/restore.sh" "$API_ARCHIVE" --db "$TMP/api.sqlite" >/dev/null
 start_server
 api "$API/api/v1/silences" > "$TMP/silences.json"
-T1="$(date +%s.%N)"
+T1="$(now)"
 check_ids > "$TMP/after.ids"
 missing="$(comm -23 "$TMP/before.ids" "$TMP/after.ids" | wc -l)"
-[ "$missing" = "0" ] || fail "faltan $missing resultados de check tras restaurar"
+[ "$missing" -eq 0 ] || fail "faltan $missing resultados de check tras restaurar"
 python3 -c 'import json,sys; ids=[str(s["id"]) for s in json.load(open(sys.argv[1]))["items"]]; sys.exit(0 if sys.argv[2] in ids else 1)' \
   "$TMP/silences.json" "$SILENCE" || fail "el silencio $SILENCE no está tras restaurar"
 ok "la API sirve los datos restaurados ($(wc -l < "$TMP/before.ids") resultados y el silencio)"

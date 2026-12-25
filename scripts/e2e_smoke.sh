@@ -28,7 +28,7 @@ FAIL_COUNT=0
 NOT_IMPLEMENTED_COUNT=0
 
 # --- dependencias -------------------------------------------------------------
-for dep in curl jq python3 ping timeout; do
+for dep in curl jq python3 ping; do
     if ! command -v "${dep}" >/dev/null 2>&1; then
         echo "Falta la dependencia '${dep}' (necesaria para el E2E)." >&2
         exit 2
@@ -202,9 +202,19 @@ check_binary() {
     log "Using binary: ${BINARY}"
 }
 
-# Ejecuta el binario con timeout para que un comando colgado no bloquee el E2E.
+# Ejecuta el binario con un límite para que un comando colgado no bloquee el E2E. macOS no
+# trae timeout.
 run_bin() {
-    timeout 20 "${BINARY}" "$@"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 20 "${BINARY}" "$@"
+    else
+        python3 -I -c '
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "${BINARY}" "$@"
+    fi
 }
 
 # start_server [config]: arranca el servidor con la configuración dada (por defecto, la del E2E).

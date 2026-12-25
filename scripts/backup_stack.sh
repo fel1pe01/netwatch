@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$KEEP" in ''|*[!0-9]*) echo "--keep debe ser un entero >= 0" >&2; exit 2 ;; esac
-for tool in docker python3 sha256sum; do
+for tool in docker python3; do
   command -v "$tool" >/dev/null || { echo "Se requiere $tool" >&2; exit 1; }
 done
 [ -z "$PASSPHRASE_FILE" ] || check_passphrase_file "$PASSPHRASE_FILE"
@@ -98,7 +98,8 @@ cleanup() {
 }
 trap cleanup EXIT
 OWNER="$(id -u):$(id -g)"
-declare -A META=()
+# Lo que hay de cada servicio, para el manifiesto: componente=archivo
+META=()
 
 # --- netwatch: copia con el contenedor en pausa y verificación con scripts/backup.sh
 vol=$(volume "$NW" /data)
@@ -116,8 +117,9 @@ docker run --rm -v "$vol:/vol:ro" -v "$WORK:/out" "$HELPER" sh -c "
 docker unpause "$NW" >/dev/null
 PAUSED=""
 archive=$(BACKUP_PASSPHRASE_FILE="" scripts/backup.sh --db "$WORK/netwatch.sqlite" --out "$DEST" | tail -n1)
-META[netwatch]=$(basename "$archive")
-echo "ok: netwatch -> ${META[netwatch]}" >&2
+archive=$(basename "$archive")
+META+=("netwatch=$archive")
+echo "ok: netwatch -> $archive" >&2
 
 # --- Prometheus: snapshot por la API de administración (no para el servicio)
 PROM=$(container prometheus)
@@ -130,8 +132,7 @@ if [ -n "$PROM" ]; then
   helper "$vol" "tar -C /vol/snapshots/$snap -czf /out/prometheus.tar.gz . && chown $OWNER /out/prometheus.tar.gz"
   # El snapshot ocupa disco dentro del volumen: se borra una vez copiado
   docker run --rm -v "$vol:/vol" "$HELPER" rm -rf "/vol/snapshots/$snap"
-  META[prometheus]="prometheus.tar.gz"
-  META[prometheus_snapshot]="$snap"
+  META+=("prometheus=prometheus.tar.gz" "prometheus_snapshot=$snap")
   echo "ok: Prometheus -> prometheus.tar.gz (snapshot $snap)" >&2
 else
   echo "aviso: sin Prometheus en el proyecto $PROJECT (perfil observability apagado)" >&2
@@ -146,7 +147,7 @@ if [ -n "$GRAF" ]; then
   helper "$vol" "tar -C /vol -czf /out/grafana.tar.gz . && chown $OWNER /out/grafana.tar.gz"
   docker unpause "$GRAF" >/dev/null
   PAUSED=""
-  META[grafana]="grafana.tar.gz"
+  META+=("grafana=grafana.tar.gz")
   echo "ok: Grafana -> grafana.tar.gz" >&2
 else
   echo "aviso: sin Grafana en el proyecto $PROJECT" >&2
@@ -161,16 +162,14 @@ import json, sys
 silences = [s for s in json.load(sys.stdin) if s["status"]["state"] in ("active", "pending")]
 json.dump(silences, sys.stdout, indent=2)
 ' >"$DEST/alertmanager-silences.json"
-  META[alertmanager]="alertmanager-silences.json"
+  META+=("alertmanager=alertmanager-silences.json")
   echo "ok: Alertmanager -> alertmanager-silences.json" >&2
 else
   echo "aviso: sin Alertmanager en el proyecto $PROJECT" >&2
 fi
 
 # --- Manifiesto con sha256 de todo lo copiado
-args=()
-for key in "${!META[@]}"; do args+=("$key=${META[$key]}"); done
-python3 -I - "$DEST" "$PROJECT" "$STAMP" "${args[@]}" <<'PY'
+python3 -I - "$DEST" "$PROJECT" "$STAMP" "${META[@]}" <<'PY'
 import hashlib, json, os, sys
 dest, project, stamp, *pairs = sys.argv[1:]
 meta = dict(p.split("=", 1) for p in pairs)

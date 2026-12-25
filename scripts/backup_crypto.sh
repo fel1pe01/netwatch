@@ -1,7 +1,24 @@
 #!/usr/bin/env bash
 # scripts/backup_crypto.sh — Cifrado de los backups con GnuPG: AES-256 con la frase de paso
-# de un archivo, que no aparece en los argumentos ni en el entorno. No se ejecuta: lo cargan
-# backup.sh, restore.sh, backup_stack.sh y restore_stack.sh.
+# de un archivo, que no aparece en los argumentos ni en el entorno. Y lo que en esos scripts
+# cambia con el sistema. No se ejecuta: lo cargan backup.sh, restore.sh, backup_stack.sh y
+# restore_stack.sh.
+
+# En Windows (Git Bash) los permisos que se ven no son los que hay, y python3 puede ser un
+# enlace a la tienda de Microsoft que no es Python
+WINDOWS=0
+case "$(uname -s)" in
+  MINGW* | MSYS*)
+    WINDOWS=1
+    if ! python3 -c '' 2>/dev/null && python -c '' 2>/dev/null; then
+      python3() { python "$@"; }
+    fi ;;
+esac
+
+# file_mode <archivo>: sus permisos en octal. GNU y BSD (macOS) no los preguntan igual
+file_mode() {
+  stat -L -c %a -- "$1" 2>/dev/null || stat -L -f %Lp -- "$1"
+}
 
 # check_passphrase_file <archivo>: falla, y dice por qué, si con él no se debe cifrar
 check_passphrase_file() {
@@ -10,7 +27,9 @@ check_passphrase_file() {
     echo "No se puede leer el archivo con la frase de paso: $1" >&2; return 1
   fi
   # Quien la lee abre todos los backups
-  if [ $((0$(stat -L -c %a -- "$1") & 077)) -ne 0 ]; then
+  if [ "$WINDOWS" -eq 1 ]; then
+    echo "Aviso: en Windows no se comprueba quién puede leer $1 (míralo con icacls)" >&2
+  elif [ $((0$(file_mode "$1") & 077)) -ne 0 ]; then
     echo "$1 lo pueden leer otros usuarios: chmod 600" >&2; return 1
   fi
   # GnuPG solo usa la primera línea

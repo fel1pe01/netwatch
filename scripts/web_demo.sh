@@ -65,7 +65,8 @@ read_env_var() {
   value="${line#*=}"
   value="${value%$'\r'}"
   # Quita comillas envolventes; sin comillas, ignora comentarios al final.
-  if [[ "$value" =~ ^\"(.*)\"[[:space:]]*$ ]] || [[ "$value" =~ ^\'(.*)\'[[:space:]]*$ ]]; then
+  local double='^"(.*)"[[:space:]]*$' single="^'(.*)'[[:space:]]*\$" # bash 3.2 las quiere aparte
+  if [[ "$value" =~ $double ]] || [[ "$value" =~ $single ]]; then
     value="${BASH_REMATCH[1]}"
   else
     value="${value%%[[:space:]]#*}"
@@ -132,12 +133,23 @@ trap 'exit 0' INT TERM
 
 CONFIG="${DEMO_DIR}/config.yaml"
 cp "${PROJECT_ROOT}/config.example.yaml" "$CONFIG"
+# `sed -i` no es igual en GNU y en BSD (macOS)
+edit() { "$@" "$CONFIG" >"$CONFIG.new" && mv -- "$CONFIG.new" "$CONFIG"; }
 # El token no se escribe en el archivo: Netwatch expande ${NETWATCH_DEMO_TOKEN}.
-sed -i "s|^  tokens: {}|  tokens:\n    \"\${NETWATCH_DEMO_TOKEN}\":\n      username: \"demo\"\n      role: \"${ROLE}\"\n      permissions: [\"Read\", \"Write\"]|" "$CONFIG"
+edit awk -v role="$ROLE" '
+  /^  tokens: \{\}/ {
+    print "  tokens:"
+    print "    \"${NETWATCH_DEMO_TOKEN}\":"
+    print "      username: \"demo\""
+    print "      role: \"" role "\""
+    print "      permissions: [\"Read\", \"Write\"]"
+    next
+  }
+  { print }'
 if $TELEGRAM_ON; then
-  sed -i '/^telegram:/,/^$/ s/^  enabled: false/  enabled: true/' "$CONFIG"
+  edit sed '/^telegram:/,/^$/ s/^  enabled: false/  enabled: true/'
   if $FORWARD; then
-    sed -i '/^telegram:/,/^$/ s/^  forward_alertmanager: false/  forward_alertmanager: true/' "$CONFIG"
+    edit sed '/^telegram:/,/^$/ s/^  forward_alertmanager: false/  forward_alertmanager: true/'
   fi
 fi
 

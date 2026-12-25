@@ -47,7 +47,6 @@ done
 case "$KEEP" in ''|*[!0-9]*) echo "--keep debe ser un entero >= 0" >&2; exit 2 ;; esac
 [ -f "$DB" ] || { echo "No existe la base de datos: $DB" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "Se requiere python3" >&2; exit 1; }
-command -v sha256sum >/dev/null || { echo "Se requiere sha256sum" >&2; exit 1; }
 [ -z "$PASSPHRASE_FILE" ] || check_passphrase_file "$PASSPHRASE_FILE"
 
 mkdir -p "$OUT"

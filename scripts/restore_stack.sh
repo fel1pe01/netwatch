@@ -90,7 +90,9 @@ for name in netwatch prometheus grafana alertmanager; do
   file=$(manifest "$name" file)
   [ -n "$file" ] || continue
   expected=$(manifest "$name" sha256)
-  actual=$(sha256sum "$FROM/$file" | cut -d' ' -f1)
+  actual=$(python3 -I -c '
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$FROM/$file")
   [ "$expected" = "$actual" ] || { echo "sha256 no coincide para $file" >&2; exit 1; }
 done
 echo "ok: sha256 de todos los archivos" >&2

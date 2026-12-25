@@ -750,6 +750,10 @@ In a Netwatch that is running, change `logging.level` and
 
 `restore.sh` verifies sha256, integrity and row counts *before* touching the destination, refuses to overwrite without `--force`, and keeps the previous database as `<db>.pre-restore-<UTC>`. Stop netwatch before restoring.
 
+They need Python 3 and bash, that of macOS included. On Windows, run them in Git Bash; there the copies, and
+the database that is restored, can be read by whoever can read their folder, and nobody checks who can read
+the passphrase: look at it with `icacls`.
+
 `scripts/backup_restore_drill.sh` automates the drill (real schema from `migrations/`, backup under an active writer, restore, tamper rejection, retention); it runs in `scripts/check.sh` and in CI. With `NETWATCH_BIN=target/release/netwatch` it also runs the binary: netwatch writes check results, a silence is created through the API, the database is backed up hot, deleted and restored, and the API must serve both again. It prints the measured RTO. `check.sh` does this after the release build and CI in the e2e job.
 
 **RPO and RTO (SQLite).** The RPO is the time between backups: the cron line below runs hourly (RPO ≤ 1 h); a daily `0 3 * * *` gives 24 h. Measured on 2026-12-22 (WSL2) with a 342 MB database of 1 000 001 check results: backup 17.7 s (94 MB archive), restore 9.8 s, netwatch up and serving the data 0.1 s later: **RTO ≈ 10 s**. The restore time grows with the database (sha256, `integrity_check` and row counts read all of it).

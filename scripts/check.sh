@@ -208,11 +208,11 @@ show_tail() { printf '%s\n' "${DIM}--- últimas líneas de $STEP_LOG ---${RESET}
 # La CI ejecuta ./scripts/*.sh directamente desde su checkout, así que el bit que
 # cuenta es el registrado en git. Con core.fileMode=false (habitual en WSL) git
 # ignora el del disco: aquí funcionaría y en la CI daría "Permission denied".
-mapfile -t NOEXEC < <(git ls-files -s -- 'scripts/*.sh' 'scripts/*.py' | awk '$1 != "100755" {print $4}')
-if [ "${#NOEXEC[@]}" -eq 0 ]; then
+NOEXEC=$(git ls-files -s -- 'scripts/*.sh' 'scripts/*.py' | awk '$1 != "100755" {printf "%s ", $4}')
+if [ -z "$NOEXEC" ]; then
   record exec-bits PASS 0
 else
-  record exec-bits FAIL 0 "sin +x en git: ${NOEXEC[*]} (git update-index --chmod=+x <archivo>)"
+  record exec-bits FAIL 0 "sin +x en git: ${NOEXEC}(git update-index --chmod=+x <archivo>)"
   ANY_FAIL=1
 fi
 
@@ -242,7 +242,8 @@ if [ "$STEP_RC" -gt 0 ]; then CHECK_FAILED=1; show_tail; fi
 # falla y los siguientes no llegan a ejecutarse.
 step test cargo test --locked --all-targets --all-features --no-fail-fast
 if [ "$STEP_RC" -gt 0 ]; then
-  mapfile -t FAILED_TESTS < <(grep -E '^test .+ \.\.\. FAILED$' "$STEP_LOG" \
+  FAILED_TESTS=() # bash 3.2 (macOS) no tiene mapfile
+  while IFS= read -r t; do FAILED_TESTS+=("$t"); done < <(grep -E '^test .+ \.\.\. FAILED$' "$STEP_LOG" \
     | sed -E 's/^test (.+) \.\.\. FAILED$/\1/' | sort -u)
   if [ "${#FAILED_TESTS[@]}" -eq 0 ]; then
     show_tail   # fallo de compilación o de enlazado, no de un test concreto
@@ -252,7 +253,7 @@ if [ "$STEP_RC" -gt 0 ]; then
     echo "  Tests fallidos:"
     for t in "${FAILED_TESTS[@]}"; do
       base="${t##*::}"
-      if [ -f "$KNOWN_FAILURES_FILE" ] && grep -vE '^\s*(#|$)' "$KNOWN_FAILURES_FILE" | grep -xF "$base" >/dev/null; then
+      if [ -f "$KNOWN_FAILURES_FILE" ] && grep -vE '^[[:space:]]*(#|$)' "$KNOWN_FAILURES_FILE" | grep -xF "$base" >/dev/null; then
         printf '    %s[conocido]%s %s\n' "$YELLOW" "$RESET" "$t"; KNOWN=$((KNOWN + 1))
       else
         printf '    %s[NUEVO]%s    %s\n' "$RED" "$RESET" "$t"; NEW=$((NEW + 1))
@@ -373,6 +374,9 @@ else
 fi
 
 # --- 5. Docker ----------------------------------------------------------------
+docker_answers() {
+  if command -v timeout >/dev/null 2>&1; then timeout 15s docker info; else docker info; fi
+}
 if [ "$QUICK" -eq 1 ]; then
   record docker SKIP 0 "--quick"
 elif [ "$SKIP_DOCKER" -eq 1 ]; then
@@ -381,7 +385,7 @@ elif [ ! -f Dockerfile ]; then
   missing docker "no existe Dockerfile"
 elif ! command -v docker >/dev/null 2>&1; then
   missing docker "no se encuentra el ejecutable docker en PATH; en WSL activa la integración de Docker Desktop"
-elif ! timeout 15s docker info >/dev/null 2>&1; then
+elif ! docker_answers >/dev/null 2>&1; then
   missing docker "Docker no responde en 15 segundos; comprueba Docker Desktop y la integración WSL"
 else
   # Gestionar imagen netwatch:check: si existe, eliminarla y reconstruir; si no, construir directamente.

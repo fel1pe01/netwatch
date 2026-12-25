@@ -44,7 +44,7 @@ release binary in a temporary directory (it loads that directory's `.env`)
 and checks them with `verify`. The end-to-end test is skipped if
 `target/release/netwatch` (or `NETWATCH_BIN`) does not exist.
 
-`tests/backup_stack_test.py` runs `scripts/backup_stack.sh` and
+`tests/backup_stack_test.py` (only on Linux) runs `scripts/backup_stack.sh` and
 `scripts/restore_stack.sh` with a fake `docker` whose volumes are directories: what
 is backed up comes back, a damaged or encrypted archive is refused before the stack
 is touched, and `--keep` counts both kinds. With a real Docker it is

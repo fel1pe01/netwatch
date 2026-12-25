@@ -11,6 +11,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +65,7 @@ def silence(name, state, ends):
     }
 
 
+@unittest.skipUnless(sys.platform == "linux", "lo del contenedor, que aquí se ejecuta fuera, es de Linux")
 class StackBackup(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="backup-stack-test-"))
