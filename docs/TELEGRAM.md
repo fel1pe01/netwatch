@@ -46,6 +46,10 @@ como los escribe Netwatch, en inglés: son los mismos que en la API y en la web.
      actions_enabled: false   # true: también reconocer, resolver, silenciar…
    ```
 
+   En Docker Compose, el contenedor lee el archivo que diga `NETWATCH_CONFIG_FILE` en `.env`; si no lo
+   dice, el de ejemplo, que no activa nada: [cómo usar el tuyo](AUTH.md#docker-compose). Para que vea un
+   cambio en `.env` hay que recrearlo: `docker compose --profile core up -d netwatch`.
+
 6. Escribe `/estado`.
 
 Las credenciales se leen al arrancar: cambiarlas necesita un reinicio, `SIGHUP` no las recarga.

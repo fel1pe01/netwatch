@@ -17,3 +17,4 @@ __pycache__/
 /.claude/settings.local.json
 # Local config (template: config.example.yaml; secrets stay in .env)
 /config.yaml
+/compose.override.yaml

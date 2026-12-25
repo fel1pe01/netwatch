@@ -1,5 +1,8 @@
 # Netwatch - Architecture and Functional Audit
 
+> **Historical.** It describes the project on that date: its totals and its line numbers are no longer true.
+> How it is today is in [ARCHITECTURE.md](ARCHITECTURE.md) and [TESTING.md](TESTING.md).
+
 **Generated:** 2026-11-22
 **Version:** 0.1.0
 **Status:** Code-backed audit of actual implementation (UPDATED post-P0/P1/P2/P3/P4 implementation)

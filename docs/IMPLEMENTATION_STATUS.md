@@ -40,8 +40,7 @@ contradicted the code and were removed; they are in the git history.
 
 | What | What there is instead |
 |------|-----------------------|
-| A release on GitHub (image, SBOM, signature) | `release_test.py`, `actionlint`, and the steps of the `Dockerfile` run on the real base images without Docker (2026-12-24) |
-| The image that the `Dockerfile` builds since 2026-12-24 | `scripts/compose_smoke.sh`, with the binary of 2026-12-25 in the image of 2026-12-23: the whole stack, its backup and its restore work with a real Docker. That of the CI is built with the `Dockerfile`, every week, once the branch is on GitHub |
+| A release on GitHub (images, binaries, SBOM, signature) | `release_test.py`, `actionlint`, and the `Dockerfile`: its image for amd64 runs the whole stack (`scripts/compose_smoke.sh`, 2026-12-25), and the steps of arm64 were run without Docker (2026-12-24) |
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |

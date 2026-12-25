@@ -973,6 +973,23 @@ an older one still sends them.
   `scheduler.inventory_retention_days` after it was last seen, or at once with
   `DELETE FROM neighbors;` while the server is stopped.
 
+### Configuration, `/metrics` and Alertmanager (2026-12-25)
+
+- Look at your configuration with the new version before you replace the one that runs:
+  `netwatch config validate --config config.yaml`. Some values are refused now that did nothing
+  good: a retention of 0 days, an interval of 0, a `telegram.parse_mode` that is not `HTML`,
+  `collector.enabled` without `api.enabled`. The options that do not exist are still ignored,
+  but it tells which ones.
+- `/metrics` asks for a token when it is not in `auth.public_paths`. If you took it out of there,
+  Prometheus gets a `401` until it has the token of a `viewer` ([AUTH.md](AUTH.md#usar-el-token)).
+- `api.enabled: false` and `metrics.enabled: false` had no effect. Now they turn it off.
+- In Compose, Alertmanager is only published on `127.0.0.1` (`ALERTMANAGER_BIND` opens it) and,
+  with the credentials of Telegram in `.env`, it writes to that chat when Netwatch does not answer
+  (`NETWATCH_DOWN_TELEGRAM=false` turns it off).
+- The user, the password and the values of the parameters in the URL of an HTTP check are no longer
+  stored. What was stored before goes away with `scheduler.check_results_retention_days` and
+  `scheduler.events_retention_days`: any `viewer` could read it, so change what was a secret.
+
 ### Rolling Upgrade (Zero Downtime)
 
 Not currently supported (single instance). Plan maintenance window.

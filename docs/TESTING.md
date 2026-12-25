@@ -484,6 +484,10 @@ Under WSL, copy the `.exe` files to a folder of Windows and run them from the re
 `config.example.yaml` and the fixtures. `cli_tests` also needs to know where `netwatch.exe` is: set
 `CARGO_BIN_EXE_netwatch`, and `WSLENV=CARGO_BIN_EXE_netwatch` so that it gets there.
 
+Windows does not delete a file that is still open, so many tests leave their database in `%TEMP%`: 470 MB
+each time that all of them run. Set `TMP` to a folder of your own (and `WSLENV=CARGO_BIN_EXE_netwatch:TMP`), and
+delete it when you finish.
+
 ### Local CI Replica
 
 ```bash

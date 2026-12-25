@@ -53,8 +53,8 @@
 | **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **RESOLVED** (ninguna de esas claves existe ya en `config.rs` ni en `config.example.yaml`) |
 | **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **RESOLVED** (`GET /api/v1/capacity/report`) |
 | **MEDIUM** | CODE-003 | Alertmanager webhook: el endpoint existía pero esperaba claves snake_case y rechazaba el payload real (camelCase) de Alertmanager | `api.rs`, `alertmanager.rs`, `alertmanager/alertmanager.yml` | Webhooks fallaban con 422 | **RESOLVED** (2026-12-22, `tests/telegram_api_tests.rs`) |
-| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** (quedan cifras viejas en `docs/DEVELOPMENT.md`, `docs/PROJECT_STRUCTURE.md` y las secciones antiguas de `docs/IMPLEMENTATION_STATUS.md`; `CLAUDE.md` las marca como históricas) |
-| **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **OPEN** |
+| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **RESOLVED** (2026-12-25: de los documentos vigentes solo el README lleva totales, con la fecha en que se midieron, y los de otra época lo dicen al principio) |
+| **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **RESOLVED** (2026-12-25: ningún documento vigente señala líneas del código) |
 | **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **RESOLVED** (`docs/CONFIGURATION.md`, `docs/API.md`, `docs/OPERATIONS.md`, `CONTRIBUTING.md`, `SECURITY.md`) |
 | **INFO** | DEP-001 | Dependencias duplicadas en Cargo.lock | `Cargo.lock` (base64, block-buffer, syn, etc.) | Normal en árbol grande; solo warnings | **ACKNOWLEDGED** |
 
@@ -527,18 +527,21 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 
 ## N. Estado verificado a 2026-12-25
 
-Rama `feat/pending-phases` (WSL2, sin Docker). Sustituye a M.1 y M.3.
+Rama `feat/bot-and-platforms`, que contiene `feat/pending-phases` (WSL2 con Docker Desktop, y un Windows 10).
+Sustituye a M.1 y M.3.
 
 ### N.1 Comprobaciones
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --locked --all-targets --all-features --no-fail-fast` | 675 pasan, 0 fallan, 0 ignorados |
-| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings`, `cargo build --locked --release` | correctos |
-| `npm run test:web` | 31 pasan |
-| Tests de scripts Python | 42 pasan |
-| `./scripts/e2e_smoke.sh` | 87 pasan, 0 fallan, 0 sin implementar |
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 797 pasan, 0 fallan, 0 ignorados |
+| Los mismos tests en un Windows 10, compilados con MinGW | 767 pasan, 0 fallan (los demás son de lo que Windows no tiene) |
+| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings` (también para Windows y macOS), `cargo build --locked --release` | correctos |
+| `npm run test:web` | 33 pasan |
+| Tests de scripts Python | 47 pasan |
+| `./scripts/e2e_smoke.sh` | 90 pasan, 0 fallan, 0 sin implementar |
 | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
+| `Dockerfile` (amd64) y `./scripts/compose_smoke.sh --no-build` con esa imagen | correctos. El DNS de Docker Desktop no respondía: las imágenes de base se cargaron aparte y las direcciones de los servidores se dieron con `--add-host` |
 | `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; los mismos 2 avisos de crates sin mantenimiento |
 
 ### N.2 Hallazgos nuevos, corregidos en esta rama
@@ -553,14 +556,27 @@ Rama `feat/pending-phases` (WSL2, sin Docker). Sustituye a M.1 y M.3.
 | CODE-020 | `grep -q` con `pipefail` podía dar por fallida una comprobación correcta en los scripts | `313905a` |
 | OBS-006 | Las gráficas de latencia de la web contaban la de un check fallido en la línea, el máximo y la media, y no mostraban los fallidos sin latencia | 2026-12-25: marca aparte, fuera del máximo y de la media; `tests/web_ui.test.cjs` |
 | DOC-004 | `docs/IMPLEMENTATION_STATUS.md`, `docs/PROJECT_STRUCTURE.md` y parte de `docs/ARCHITECTURE.md` describían un proyecto que no es este (módulos inexistentes, objetivos hechos como pendientes) | 2026-12-25: reescritos, sin totales que caduquen |
+| SEC-017 | La URL de un check HTTP se guardaba tal cual: su contraseña y los parámetros con tokens estaban en los resultados, los eventos y la topología, que lee cualquier `viewer` | `b3f8027`: `[REDACTED]` en su lugar. Las filas anteriores lo conservan hasta que se podan |
+| SEC-018 | `/metrics` seguía abierta a cualquiera después de quitarla de `auth.public_paths`, y sin límite de peticiones | `788e977`. Quien la quitó tiene que dar a Prometheus el token de un `viewer` |
+| SEC-019 | Los errores de una configuración mal escrita citaban el fichero: con un rol mal puesto, el log llevaba el token entero de la API; con una URL incorrecta, su contraseña | `f4310fc`: dicen la opción, la línea y lo que debería haber |
+| SEC-020 | El puerto de Alertmanager, que no pide contraseña, se publicaba en todas las interfaces: cualquiera de la red podía silenciar avisos | `3b2bc42`: solo en `127.0.0.1`, salvo `ALERTMANAGER_BIND` |
+| CODE-021 | Un dispositivo SNMP y un check con el mismo id comparten incidente, y el primero que respondía lo cerraba con el otro todavía caído | `7c7437f` |
+| CODE-022 | Sin conexión con Telegram, un aviso se perdía tras tres intentos, justo cuando la que falla es la red | `836b512`: espera hasta 24 h, con la alerta `NetwatchNotificationsWaiting` |
+| CODE-023 | Si la primera dirección de un nombre no contestaba (una IPv6 que no lleva a nada), el check gastaba en ella todo su tiempo y daba por caído el servicio | `098b76b`: prueba la siguiente a los 250 ms |
+| CODE-024 | `api.enabled` y `metrics.enabled` no hacían nada, una opción mal escrita se ignoraba en silencio y un intervalo de 0 paraba su job | `788e977` y `f4310fc`; `netwatch config validate` |
+| CODE-025 | Consultas que leían de más: la métrica de checks vigilados, todos los resultados guardados cada 30 s; los SLO, hasta dos días más que su ventana cada minuto | `3f7e176` y `f6a4d01` |
+| CODE-026 | Con un servidor lento, las consultas de la interfaz web se acumulaban y ninguna de más de 15 s llegaba a verse | `2e875c1` |
+| CODE-027 | En Windows, Netwatch arrancaba en `127.0.0.1:8080` aunque otro programa tuviera ese puerto en todas las direcciones, y se quedaba con sus conexiones locales. En cualquier sistema, con el puerto ocupado abría y migraba la base de datos antes de darse cuenta | `2e4c648`: el puerto es lo primero que toma, y no arranca si alguien contesta en él |
+| OBS-007 | Nadie avisaba de que el propio Netwatch había dejado de responder: Alertmanager se lo mandaba a él | `3b2bc42`: Alertmanager avisa en el mismo chat de Telegram |
+| OBS-008 | Grafana no arrancaba sin Internet, por un plugin que ningún dashboard usa | `76c0598` |
 
 ### N.3 Pendiente
 
-- **Sin verificar, porque aquí no hay Docker, GitHub ni equipos reales:**
-  - `scripts/compose_smoke.sh` desde el cifrado de los backups y los cambios de los scripts del stack, y la construcción de la imagen con el `Dockerfile` actual. En la CI, el job `stack` (semanal y a mano) y el de Docker.
-  - El workflow de release: el repositorio no tiene ninguna etiqueta. Antes de la primera hay que crear en GitHub la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»).
-  - La API real de Telegram y LLDP o SNMP con equipos reales.
-- **Siguen abiertos:** DOC-001 y DOC-002, en documentos históricos.
+- **Sin verificar, porque hace falta un Mac, GitHub, una cuenta o un equipo real:**
+  - macOS: compila y sus analizadores se prueban con salidas de ejemplo, pero nadie ha ejecutado Netwatch en un Mac. Lo hará el job `systems` de la CI, que aún no se ha ejecutado, y con él Windows con el compilador de Microsoft.
+  - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
+  - El workflow de release: el repositorio no tiene ninguna etiqueta. Antes de la primera hay que crear en GitHub la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»). La imagen de arm64 solo se ha probado sin Docker.
+  - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
 
 ---
 
