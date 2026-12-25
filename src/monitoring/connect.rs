@@ -8,6 +8,7 @@
 
 use crate::monitoring::CheckPhases;
 use crate::ssrf::SsrfPolicy;
+use futures::stream::{FuturesUnordered, StreamExt};
 use rustls::pki_types::ServerName;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -141,23 +142,42 @@ pub(crate) async fn open(
 ) -> Result<TcpStream, Failure> {
     let allowed = addresses(policy, host, Some(port), deadline, phases).await?;
     let started = Instant::now();
+    let connected = first_to_answer(&allowed, deadline).await;
+    add(&mut phases.connect_ms, started.elapsed());
+    let stream = connected?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// How long an address has to answer before the next one is tried too, as in browsers (RFC 8305).
+const HEAD_START: Duration = Duration::from_millis(250);
+
+/// Tries the addresses in order, the next one as soon as the others fail or take long. Nothing may
+/// come back from one: IPv6 is broken in many a network, and Windows needs two seconds to say
+/// that a port of its own is closed, as `::1` is for a service that only `127.0.0.1` has.
+async fn first_to_answer(
+    addresses: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> Result<TcpStream, Failure> {
+    let mut waiting = addresses.iter().copied();
+    let mut attempts = FuturesUnordered::new();
     let mut last_error = String::new();
-    for addr in &allowed {
-        match timeout_at(deadline, TcpStream::connect(addr)).await {
-            Err(_) => {
-                add(&mut phases.connect_ms, started.elapsed());
-                return Err(Failure::Timeout("connect"));
-            }
-            Ok(Ok(stream)) => {
-                add(&mut phases.connect_ms, started.elapsed());
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Ok(Err(e)) => last_error = format!("{addr}: {e}"),
+    loop {
+        if let Some(addr) = waiting.next() {
+            attempts.push(async move { (addr, TcpStream::connect(addr).await) });
+        }
+        let turn = match waiting.len() {
+            0 => deadline,
+            _ => deadline.min(tokio::time::Instant::now() + HEAD_START),
+        };
+        match timeout_at(turn, attempts.next()).await {
+            Ok(Some((_, Ok(stream)))) => return Ok(stream),
+            Ok(Some((addr, Err(e)))) => last_error = format!("{addr}: {e}"),
+            Ok(None) => return Err(Failure::Phase("connect", last_error)),
+            Err(_) if turn == deadline => return Err(Failure::Timeout("connect")),
+            Err(_) => {}
         }
     }
-    add(&mut phases.connect_ms, started.elapsed());
-    Err(Failure::Phase("connect", last_error))
 }
 
 async fn resolve(
@@ -236,6 +256,60 @@ mod tests {
             parse_host("fe80::1%enX0"),
             Host::Domain("fe80::1%enX0".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn the_first_address_that_answers_is_the_one() {
+        use tokio::net::{TcpListener, TcpSocket};
+        let within = |ms| tokio::time::Instant::now() + Duration::from_millis(ms);
+        let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (open_at, other_at) = (open.local_addr().unwrap(), other.local_addr().unwrap());
+        let closed_at = closed.local_addr().unwrap();
+
+        // The order of the resolver counts, and nobody else is bothered
+        let stream = first_to_answer(&[open_at, other_at], within(5000)).await;
+        assert_eq!(stream.unwrap().peer_addr().unwrap(), open_at);
+        let bothered = tokio::time::timeout(Duration::from_millis(50), other.accept()).await;
+        assert!(bothered.is_err());
+
+        let stream = first_to_answer(&[closed_at, open_at], within(5000)).await;
+        assert_eq!(stream.unwrap().peer_addr().unwrap(), open_at);
+        let Err(Failure::Phase("connect", why)) =
+            first_to_answer(&[closed_at, closed_at], within(9000)).await
+        else {
+            panic!("both are closed");
+        };
+        assert!(why.starts_with(&closed_at.to_string()), "{why}");
+    }
+
+    /// Once its queue is full, a Linux does not answer who wants to connect.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_address_that_does_not_answer_does_not_use_up_the_time() {
+        use tokio::net::{TcpListener, TcpSocket};
+        let full = TcpSocket::new_v4().unwrap();
+        full.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let full = full.listen(1).unwrap();
+        let full_at = full.local_addr().unwrap();
+        let _queue = [
+            TcpStream::connect(full_at).await.unwrap(),
+            TcpStream::connect(full_at).await.unwrap(),
+        ];
+        let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_at = open.local_addr().unwrap();
+
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(20);
+        let stream = first_to_answer(&[full_at, open_at], deadline).await;
+        assert_eq!(stream.unwrap().peer_addr().unwrap(), open_at);
+        assert!(started.elapsed() >= HEAD_START);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let silent = first_to_answer(&[full_at, full_at], deadline).await;
+        assert!(matches!(silent, Err(Failure::Timeout("connect"))));
     }
 
     #[test]

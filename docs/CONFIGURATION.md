@@ -618,6 +618,10 @@ and `dns` checks. The URL is
   `Proxy-Authorization` are not sent to a different origin (scheme, host, port).
 - **TLS:** the system trust store (read once at startup) plus `ca_file`; the server
   name is verified, also for IP addresses (against the certificate's IP SANs).
+- **Several addresses:** a name may have several, and one of them not answer. The next one is
+  tried when the previous ones fail or have said nothing in 250 ms, and the first that connects
+  is used. The same goes for `tcp` and `tls` checks (since 2026-12-25; before, an address that did
+  not answer used up the whole timeout).
 - **Timeout:** `timeout_ms` covers the whole check, redirects included; the error says
   in which phase it expired, e.g. `timeout after 5000 ms (tls handshake)`. DNS also
   has its own limit, `ssrf.dns_timeout_ms`.
