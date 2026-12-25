@@ -154,13 +154,15 @@ pub async fn refresh(pool: &SqlitePool) -> Result<()> {
     SILENCES_ACTIVE.set(active.len() as i64);
     SILENCES_STALE.set(active.iter().filter(|s| s.is_stale_at(now)).count() as i64);
 
+    // The moment goes as it is stored: with a function of the column, its index is of no use
     let checks: Vec<(String, i64)> = sqlx::query_as(
         "SELECT CASE WHEN success THEN 'up' ELSE 'down' END, COUNT(*) FROM ( \
            SELECT success, ROW_NUMBER() OVER ( \
              PARTITION BY entity_id, entity_type, protocol ORDER BY observed_at DESC) AS rn \
-           FROM check_results WHERE julianday(observed_at) >= julianday('now', '-1 hour') \
+           FROM check_results WHERE observed_at >= ? \
          ) WHERE rn = 1 GROUP BY 1",
     )
+    .bind((now - chrono::Duration::hours(1)).to_rfc3339())
     .fetch_all(pool)
     .await?;
     set_all(&MONITORED_CHECKS, &UP_DOWN, &checks);
