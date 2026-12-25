@@ -278,7 +278,7 @@ snmp:
 | `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
 | `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point; source of `GET /api/v1/capacity/devices`) |
 | `history_retention_days` | `14` | Days of history kept (1-365; pruned about once an hour) |
-| `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id` |
+| `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id`. A check can have the same `id`: they are the same element, with one incident until both answer |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
 | `targets[].port` | `161` | |
 | `targets[].version` | required | `v1` (legacy, clear-text community), `v2c` or `v3` |

@@ -820,6 +820,28 @@ impl IncidentStore {
         .await?)
     }
 
+    /// Whether something else with the id of an entity is down: a device that answers to SNMP can
+    /// have a check with its same id, and one incident for both.
+    async fn another_is_down(
+        &self,
+        event: &Event,
+        failures_threshold: u32,
+    ) -> Result<bool, IncidentError> {
+        let last: Option<(bool, i64)> = sqlx::query_as(
+            "SELECT success, consecutive_failures FROM check_results \
+             WHERE entity_id = ? AND entity_type <> ? AND observed_at > ? \
+             ORDER BY observed_at DESC LIMIT 1",
+        )
+        .bind(&event.entity_id)
+        .bind(format!("{:?}", event.entity_type))
+        .bind((Utc::now() - FRESH).to_rfc3339())
+        .fetch_optional(&self.pool)
+        .await?;
+        let threshold = i64::from(failures_threshold);
+        let down = |(success, failures): (bool, i64)| !success && failures >= threshold;
+        Ok(last.is_some_and(down))
+    }
+
     async fn last_failure(&self, entity_id: &str) -> Result<Option<CheckEvidence>, IncidentError> {
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT target, protocol, error FROM check_results \
@@ -1367,6 +1389,18 @@ impl IncidentEngine {
     }
 
     async fn handle_recovery_event(&mut self, event: Event) -> Result<()> {
+        if event.event_type == EventType::CheckCompleted
+            && self
+                .store
+                .another_is_down(&event, self.failures_threshold)
+                .await?
+        {
+            tracing::debug!(
+                "{} answers in one way, and still not in another one",
+                event.entity_id
+            );
+            return Ok(());
+        }
         let key = firing_dedup_key(&event);
         // The condition cleared: the deferred firing event it answers is obsolete. Only
         // that one: another condition of the same entity (a different alert rule, the
@@ -1636,6 +1670,36 @@ mod tests {
             .await
             .unwrap()
             .len()
+    }
+
+    #[tokio::test]
+    async fn an_outage_lasts_until_everything_with_its_id_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let mut happens = async |event_type, entity_type, failures: i64| {
+            if entity_type == EntityType::Service {
+                check(&engine, "gw", ago(0), failures).await;
+            }
+            let event = Event::new(
+                event_type,
+                "gw".to_string(),
+                entity_type,
+                Severity::Critical,
+                "test".to_string(),
+                EventEvidence::default(),
+            );
+            engine.process_event(event).await.unwrap();
+            let gw = ["gw".to_string()];
+            engine.store.active_of(&gw, ago(60)).await.unwrap().len()
+        };
+        let (failed, completed) = (EventType::CheckFailed, EventType::CheckCompleted);
+        // It does not answer to its check, nor to SNMP
+        let down = happens(failed.clone(), EntityType::Service, 3).await;
+        assert_eq!(down, 1);
+        assert_eq!(happens(failed, EntityType::Device, 3).await, 1);
+        // SNMP works again: it is not over
+        assert_eq!(happens(completed.clone(), EntityType::Device, 0).await, 1);
+        assert_eq!(happens(completed, EntityType::Service, 0).await, 0);
     }
 
     #[tokio::test]
