@@ -1,6 +1,6 @@
 # Netwatch
 
-Agente modular de monitorización de red escrito en Rust (Tokio + Axum + SQLite). Descubre interfaces y rutas, ejecuta checks ICMP/TCP/DNS/HTTP/TLS, detecta drift y anomalías, correlaciona incidentes y expone una API REST y métricas Prometheus. Objetivo: Linux/WSL.
+Agente modular de monitorización de red escrito en Rust (Tokio + Axum + SQLite). Descubre interfaces y rutas, ejecuta checks ICMP/TCP/DNS/HTTP/TLS, detecta drift y anomalías, correlaciona incidentes y expone una API REST y métricas Prometheus. Funciona en Linux, WSL y Windows, y compila para macOS ([qué cambia en cada uno](docs/SETUP.md#windows-y-macos)).
 
 ## Inicio rápido
 
@@ -11,6 +11,8 @@ cp config.example.yaml config.yaml             # configuración
 # añade un token en config.yaml → auth.tokens (ver "Autenticación" más abajo)
 ./target/release/netwatch --config config.yaml # arrancar (desde la raíz del repo)
 ```
+
+En Windows el programa es `.\target\release\netwatch.exe`, y los scripts de Python se ejecutan con `python scripts\…`: los pasos, en [docs/SETUP.md](docs/SETUP.md#windows).
 
 ```bash
 curl http://127.0.0.1:8080/health              # {"status":"ok"}
@@ -90,7 +92,8 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | CLI (`monitor ping/tcp`, `discover local`, `topology export`, `inventory drift/export`, `capacity report`, `incident report`, `capture`) | ✅ |
 | API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `topology/snapshots`, `topology/diff`, `neighbors`, `inventory/drift`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/neighbors`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses` (causas probables: listar y confirmar), `incidents/<id>/report`, `timeline`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección a la que conectan, también tras una redirección. DNS: 10 tipos de registro, respuestas esperadas, servidor propio y DNSSEC; TCP: saludo del servidor; TLS: caducidad, cadena y STARTTLS (SMTP, IMAP, POP3 y FTP) | ✅ |
-| Descubrimiento Linux (`/sys/class/net`, `/proc/net/route`), drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
+| Descubrimiento de interfaces, rutas y vecinos del equipo, drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
+| Windows y macOS: el mismo binario, con lo que cada sistema permite (en Windows no hay VLAN del equipo, capturas ni `SIGHUP`). Los tests pasan en un Windows 10; en macOS solo se ha comprobado que compila y que entiende la salida de ejemplo de sus comandos | ✅ Windows, 🟡 macOS ([docs/SETUP.md](docs/SETUP.md#windows-y-macos)) |
 | Tendencia de capacidad por interfaz con intervalo de confianza (`/api/v1/capacity/interfaces`) y de CPU/memoria por dispositivo SNMP con histórico (`/api/v1/capacity/devices`, umbrales 80 % y 85 %); un incidente avisa antes de que se agoten (`capacity.warn_within_days`) | ✅ |
 | Ranking de tráfico por interfaz (`/api/v1/traffic/top`, desde el histórico SNMP) | ✅ |
 | Tráfico por host, conversación, servicio y protocolo con un colector de NetFlow v5/v9 e IPFIX integrado (`flows`, apagado por defecto; solo rol `operator`), y detectores de escaneos de red y de puertos, picos de conexiones y volumen inusual, con regla, umbral, evidencia e incidente que se resuelve solo; probado con `softflowd`, sin sFlow | ✅ ([docs/OPERATIONS.md](docs/OPERATIONS.md#flow-records-netflow-and-ipfix)) |
@@ -112,7 +115,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 | Cambios de configuración sin reiniciar (`SIGHUP`): tokens, nivel de log, límite de peticiones y certificado TLS; lo demás necesita un reinicio, y el log dice qué falta. Con un error en el fichero no cambia nada ([docs/OPERATIONS.md](docs/OPERATIONS.md#changing-the-configuration-without-a-restart)) | ✅ |
 | Stack Docker/Compose (límites de CPU/memoria, persistencia tras parar/arrancar, `down -v` limpio; validado con `./scripts/compose_smoke.sh` sobre una copia aislada el 2026-12-22) | ✅ |
 
-**Limitaciones:** solo Linux, ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
+**Limitaciones:** ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
 **Verificado el 2026-12-25** (WSL2, sin Docker): `cargo test --locked --all-targets --all-features --no-fail-fast` → 675 tests pasan, 0 fallan, 0 ignorados; `npm run test:web` → 31 pasan; tests de scripts Python → 42 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 87 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` OK; `cargo audit` sin vulnerabilidades (2 avisos permitidos: `chrono` y `rustls-pemfile` sin mantenimiento) y `cargo deny` ok. Sin verificar desde los últimos cambios: el stack con Docker (la última ejecución local de `compose_smoke.sh` es anterior al cifrado de los backups), el workflow de release en GitHub y la API real de Telegram. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
 

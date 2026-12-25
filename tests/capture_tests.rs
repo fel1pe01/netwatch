@@ -1,6 +1,10 @@
 //! Packet captures (Objective 6) end to end: the API, the files, their expiry, the command
 //! line and the server when it is stopped. `tests/fixtures/capture/tcpdump.sh` stands in for
-//! tcpdump, which needs privileges the tests do not have.
+//! tcpdump, which needs privileges the tests do not have. Windows has no captures.
+#![cfg(unix)]
+
+#[path = "support/process.rs"]
+mod process;
 
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthConfig, AuthState, AuthUser, Role};
@@ -668,13 +672,11 @@ async fn a_server_that_is_stopped_keeps_the_capture() {
     let admin = AuthUser::new("root".into(), Role::Administrator);
     config.auth.tokens.insert("admin".into(), admin);
     let log = std::fs::File::create(dir.path().join("log.txt")).unwrap();
-    let mut process = Process(
+    let mut process = Process(process::spawn(
         netwatch(dir.path(), &config, &[])
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(log),
+    ));
     let url = format!("http://127.0.0.1:{port}");
     for _ in 0..200 {
         if reqwest::get(format!("{url}/health")).await.is_ok() {
@@ -693,11 +695,7 @@ async fn a_server_that_is_stopped_keeps_the_capture() {
     let (status, body) = start.await;
     assert_eq!(status, 202, "{body}");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let kill = std::process::Command::new("kill")
-        .arg(process.0.id().to_string())
-        .status()
-        .unwrap();
-    assert!(kill.success());
+    process::stop(&process.0);
     let status = process.0.wait().unwrap();
     let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
     assert!(status.success(), "{log}");

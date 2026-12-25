@@ -1,8 +1,9 @@
 //! SIGHUP: a new configuration without a restart (`src/reload.rs`), with the real binary.
+//! Windows has no such signal.
+#![cfg(unix)]
 
 use netwatch::auth::{AuthUser, Role};
 use netwatch::config::Config;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -23,8 +24,14 @@ impl Drop for Process {
 struct Orphan(u32);
 
 impl Orphan {
+    /// A process that has ended and nobody has asked about yet is not alive.
     fn alive(&self) -> bool {
-        Path::new(&format!("/proc/{}/cwd", self.0)).exists()
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", &self.0.to_string()])
+            .output()
+            .unwrap()
+            .stdout;
+        !state.is_empty() && !state.starts_with(b"Z")
     }
 }
 
@@ -296,7 +303,11 @@ async fn closing_the_terminal_still_ends_it_unless_nohup() {
             "echo $$ > pid; exec {nohup}{binary} --config config.yaml > log.txt 2>&1 < /dev/null"
         );
         let mut terminal = setup.command("script");
-        terminal.args(["-q", "-e", "-c", &line, "/dev/null"]);
+        if cfg!(target_os = "linux") {
+            terminal.args(["-q", "-e", "-c", &line, "/dev/null"]);
+        } else {
+            terminal.args(["-q", "/dev/null", "/bin/sh", "-c", &line]);
+        }
         let mut terminal = Process(terminal.spawn().unwrap());
         until("it starts", || setup.log().contains("Running netwatch on")).await;
         let pid = std::fs::read_to_string(setup.dir.path().join("pid")).unwrap();

@@ -25,7 +25,7 @@ pub trait DiscoverySource: Send + Sync {
     }
 }
 
-/// Production implementation using system files
+/// Production implementation: what this system says
 pub struct SystemDiscoverySource;
 
 #[async_trait]
@@ -39,11 +39,7 @@ impl DiscoverySource for SystemDiscoverySource {
     }
 
     async fn discover_addresses(&self) -> Result<Vec<(String, IpAddr)>> {
-        let addresses = if_addrs::get_if_addrs()?;
-        Ok(addresses
-            .into_iter()
-            .map(|a| (a.name.clone(), a.ip()))
-            .collect())
+        crate::discovery::interfaces::discover_addresses().await
     }
 }
 

@@ -684,7 +684,7 @@ fn neighbor(address: &str, mac: &str, seen_seconds_ago: u32) -> Neighbor {
         mac: mac.to_string(),
         interface: "eth0".to_string(),
         reachable: seen_seconds_ago == 0,
-        seen_seconds_ago,
+        seen_seconds_ago: Some(seen_seconds_ago),
         router: false,
     }
 }
@@ -984,6 +984,44 @@ async fn neighbours_are_machines_and_not_addresses() {
 
     let pruned = neighbor_store::prune(pool, Utc::now(), 1).await.unwrap();
     assert_eq!(pruned, 1);
+}
+
+/// Windows keeps for days who has left, and does not tell since when.
+#[tokio::test]
+async fn a_neighbour_without_a_date_has_not_been_seen_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, ..) = setup(&dir).await;
+    let pool = &storage.pool;
+    let start = Utc::now() - chrono::Duration::hours(3);
+    let record = |known: Neighbor, hours: i64| async move {
+        let now = start + chrono::Duration::hours(hours);
+        neighbor_store::record(pool, &[known], now).await.unwrap();
+        let filter = neighbor_store::NeighborFilter::default();
+        let (rows, _) = neighbor_store::list(pool, &filter, 1, 0).await.unwrap();
+        let seen: chrono::DateTime<Utc> = rows[0].last_seen.parse().unwrap();
+        (seen - start).num_hours()
+    };
+    let undated = |mac: &str| Neighbor {
+        reachable: false,
+        seen_seconds_ago: None,
+        ..neighbor("192.168.1.20", mac, 0)
+    };
+    let (laptop, phone) = ("02:00:00:00:00:20", "02:00:00:00:00:30");
+    assert_eq!(record(undated(laptop), 0).await, 0, "it is new");
+    assert_eq!(record(undated(laptop), 1).await, 0);
+    assert_eq!(record(neighbor("192.168.1.20", laptop, 0), 2).await, 2);
+    assert_eq!(record(undated(laptop), 3).await, 2);
+
+    // Deleted while Windows lists it, it would be seen again the next time
+    let days = |days: i64| start + chrono::Duration::days(days);
+    record(undated(laptop), 24 * 40).await;
+    assert_eq!(neighbor_store::prune(pool, days(40), 30).await.unwrap(), 0);
+    assert_eq!(record(undated(laptop), 24 * 41).await, 2);
+    assert_eq!(neighbor_store::prune(pool, days(70), 30).await.unwrap(), 0);
+    assert_eq!(neighbor_store::prune(pool, days(72), 30).await.unwrap(), 1);
+
+    record(neighbor("192.168.1.20", laptop, 0), 0).await;
+    assert_eq!(record(undated(phone), 3).await, 3, "another card has it");
 }
 
 /// A router that lends its address to what is behind it (NAT): each device answers on a port.

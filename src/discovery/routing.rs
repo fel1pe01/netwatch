@@ -1,9 +1,9 @@
-//! Routes of this host, IPv4 and IPv6, from `/proc/net`.
+//! Routes of this host, IPv4 and IPv6.
 
-use anyhow::{anyhow, Result};
+use super::system;
+use anyhow::Result;
 use ipnet::IpNet;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Once;
 
 /// Routes of each family taken into account: anyone in an IPv6 network can announce as many as
@@ -23,6 +23,29 @@ pub struct RouteEntry {
 }
 
 impl RouteEntry {
+    pub(super) fn new(
+        network: IpNet,
+        next_hop: Option<IpAddr>,
+        interface: &str,
+        metric: Option<u32>,
+    ) -> Self {
+        let mask = match network {
+            IpNet::V4(network) => format!("{}/{}", network.netmask(), network.prefix_len()),
+            IpNet::V6(network) => format!("/{}", network.prefix_len()),
+        };
+        Self {
+            destination: network.addr().to_string(),
+            gateway: next_hop.map(|hop| match hop {
+                IpAddr::V6(hop) if is_link_local(&hop) => format!("{hop}%{interface}"),
+                hop => hop.to_string(),
+            }),
+            interface: interface.to_string(),
+            metric,
+            mask: (network.prefix_len() > 0).then_some(mask),
+            evidence: "routing_table",
+        }
+    }
+
     /// The route of everything that has no other (`0.0.0.0/0` or `::/0`).
     pub fn is_default(&self) -> bool {
         self.mask.is_none() && matches!(self.destination.as_str(), "0.0.0.0" | "::")
@@ -65,77 +88,32 @@ impl std::fmt::Display for RouteEntry {
 }
 
 pub async fn discover_routes() -> Result<Vec<RouteEntry>> {
-    let data = std::fs::read_to_string("/proc/net/route")?;
-    let mut routes = limited(parse_proc_net_route(&data)?);
-    match std::fs::read_to_string("/proc/net/ipv6_route") {
-        Ok(data) => routes.extend(limited(parse_proc_net_ipv6_route(&data)?)),
-        // Where IPv6 is off there is no such file
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(routes)
+    Ok(limited(system::routes().await?))
 }
 
+/// The first ones of each family.
 fn limited(mut routes: Vec<RouteEntry>) -> Vec<RouteEntry> {
     static WARNED: Once = Once::new();
-    if routes.len() > MAX_ROUTES {
+    let known = routes.len();
+    let (mut v4, mut v6) = (0, 0);
+    routes.retain(|route| {
+        let count = match route.family() {
+            "ipv6" => &mut v6,
+            _ => &mut v4,
+        };
+        *count += 1;
+        *count <= MAX_ROUTES
+    });
+    if routes.len() < known {
         // This is read every few seconds
         WARNED.call_once(|| {
             tracing::warn!(
-                "The kernel has {} routes: only {MAX_ROUTES} are taken into account",
-                routes.len()
+                "This host has {known} routes: only {MAX_ROUTES} of IPv4 and as many of IPv6 \
+                 are taken into account"
             )
         });
-        routes.truncate(MAX_ROUTES);
     }
     routes
-}
-
-/// Parses `/proc/net/ipv6_route` (addresses are plain hex, in network order). It mixes the
-/// routes with the addresses of the host itself, which `ip -6 route` does not show either.
-pub fn parse_proc_net_ipv6_route(data: &str) -> Result<Vec<RouteEntry>> {
-    // linux/route.h and ipv6_route.h
-    const UP: u32 = 0x1;
-    /// `RTF_REJECT`, `RTF_ANYCAST`, `RTF_CACHE` and `RTF_LOCAL`
-    const NOT_A_PATH: u32 = 0x0200 | 0x0010_0000 | 0x0100_0000 | 0x8000_0000;
-    let hex = |s: &str| u32::from_str_radix(s, 16).map_err(|e| anyhow!("hex parse error: {e}"));
-    let address = |s: &str| {
-        u128::from_str_radix(s, 16)
-            .map(Ipv6Addr::from)
-            .map_err(|e| anyhow!("IPv6 address parse error: {e}"))
-    };
-
-    let mut routes = Vec::new();
-    for line in data.lines() {
-        // Destination and its prefix, source and its prefix, next hop, metric, references,
-        // uses, flags and interface
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let &[destination, prefix, _, _, next_hop, metric, _, _, flags, interface] =
-            parts.as_slice()
-        else {
-            continue;
-        };
-        let flags = hex(flags)?;
-        let destination = address(destination)?;
-        if flags & UP == 0 || flags & NOT_A_PATH != 0 || destination.is_multicast() {
-            continue;
-        }
-        let prefix = hex(prefix)?;
-        let next_hop = address(next_hop)?;
-        let gateway = (!next_hop.is_unspecified()).then(|| match is_link_local(&next_hop) {
-            true => format!("{next_hop}%{interface}"),
-            false => next_hop.to_string(),
-        });
-        routes.push(RouteEntry {
-            destination: destination.to_string(),
-            gateway,
-            interface: interface.to_string(),
-            metric: Some(hex(metric)?),
-            mask: (prefix > 0).then(|| format!("/{prefix}")),
-            evidence: "routing_table",
-        });
-    }
-    Ok(routes)
 }
 
 /// `fe80::/10`: every link has these, so the address alone names nothing.
@@ -143,156 +121,142 @@ pub fn is_link_local(address: &Ipv6Addr) -> bool {
     address.segments()[0] & 0xffc0 == 0xfe80
 }
 
-/// Parses `/proc/net/route` (IPv4; addresses are little-endian hex).
-pub fn parse_proc_net_route(data: &str) -> Result<Vec<RouteEntry>> {
-    let mut routes: Vec<RouteEntry> = Vec::new();
-
-    for (i, line) in data.lines().enumerate() {
-        if i == 0 || line.trim().is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // Iface Destination Gateway Flags RefCnt Use Metric Mask ... (Mask is column 8)
-        if parts.len() < 8 {
-            continue;
-        }
-        let iface = parts[0].to_string();
-        let dest_hex = parts[1];
-        let gateway_hex = parts[2];
-        let mask_hex = parts[7];
-        let metric_str = parts[6];
-
-        let hex_to_u32 =
-            |s: &str| u32::from_str_radix(s, 16).map_err(|e| anyhow!("hex parse error: {}", e));
-
-        let dest_val = hex_to_u32(dest_hex)?;
-        let dest_addr = Ipv4Addr::from(dest_val.to_le_bytes());
-        let dest_str = dest_addr.to_string();
-
-        let gateway = if gateway_hex != "00000000" {
-            let gw_val = hex_to_u32(gateway_hex)?;
-            Some(Ipv4Addr::from(gw_val.to_le_bytes()).to_string())
-        } else {
-            None
-        };
-
-        let mask = if mask_hex != "00000000" {
-            let mask_val = hex_to_u32(mask_hex)?;
-            let mask_addr = Ipv4Addr::from(mask_val.to_le_bytes());
-            // Count on the address in network order: the raw value is little-endian,
-            // where 255.255.255.0 reads 0x00FFFFFF and has no leading ones.
-            let prefix_len = u32::from(mask_addr).leading_ones();
-            Some(format!("{}/{}", mask_addr, prefix_len))
-        } else {
-            None
-        };
-
-        let metric = metric_str.parse::<u32>().ok();
-
-        routes.push(RouteEntry {
-            destination: dest_str,
-            gateway,
-            interface: iface,
-            metric,
-            mask,
-            evidence: "routing_table",
-        });
+/// What the tables of macOS and Windows have and that of Linux does not: groups, broadcast, the
+/// host with itself, its own addresses (`own`), and the hosts of a network that is there too.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(super) fn only_paths(routes: Vec<RouteEntry>, own: &[IpAddr]) -> Vec<RouteEntry> {
+    let is_host = |network: &IpNet| network.prefix_len() == network.max_prefix_len();
+    let mut on_link = std::collections::HashMap::<String, Vec<IpNet>>::new();
+    for route in routes.iter().filter(|route| route.gateway.is_none()) {
+        let network = route.network().filter(|network| !is_host(network));
+        let networks = on_link.entry(route.interface.clone()).or_default();
+        networks.extend(network);
     }
-    Ok(routes)
+    let says_something = |route: &RouteEntry| {
+        let Some(network) = route.network() else {
+            return false;
+        };
+        let address = network.addr();
+        let elsewhere = match address {
+            IpAddr::V4(ip) => !(ip.is_loopback() || ip.is_multicast() || ip.is_broadcast()),
+            IpAddr::V6(ip) => !(ip.is_loopback() || ip.is_multicast()),
+        };
+        let told = || {
+            let networks = on_link.get(&route.interface);
+            let mut networks = networks.into_iter().flatten();
+            own.contains(&address) || networks.any(|network| network.contains(&address))
+        };
+        elsewhere
+            && !super::interfaces::is_loopback(&route.interface)
+            && !(route.gateway.is_none() && is_host(&network) && told())
+    };
+    routes.into_iter().filter(says_something).collect()
 }
 
 #[cfg(test)]
-mod parse_tests {
+mod tests {
     use super::*;
 
-    const SAMPLE: &str =
-        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
-eth0\t00000000\t015015AC\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
-eth0\t005015AC\t00000000\t0001\t0\t0\t0\t00F0FFFF\t1500\t0\t0\n";
+    fn route(network: &str, next_hop: Option<&str>, interface: &str) -> RouteEntry {
+        let next_hop = next_hop.map(|hop| hop.parse().unwrap());
+        RouteEntry::new(network.parse().unwrap(), next_hop, interface, Some(7))
+    }
 
     #[test]
-    fn parses_default_and_connected_routes() {
-        let routes = parse_proc_net_route(SAMPLE).unwrap();
-        assert_eq!(routes.len(), 2);
-        assert_eq!(routes[0].destination, "0.0.0.0");
-        assert_eq!(routes[0].gateway.as_deref(), Some("172.21.80.1"));
-        assert_eq!(routes[0].metric, Some(100), "metric column, not MTU");
-        assert_eq!(routes[0].mask, None);
-        assert_eq!(routes[1].destination, "172.21.80.0");
-        assert_eq!(routes[1].gateway, None);
-        assert_eq!(routes[1].mask.as_deref(), Some("255.255.240.0/20"));
-        assert_eq!(routes[1].metric, Some(0));
+    fn a_route_is_written_the_same_wherever_it_comes_from() {
+        let shown = |network: &str, next_hop: Option<&str>| {
+            let route = route(network, next_hop, "en0");
+            let (gateway, mask) = (route.gateway.clone(), route.mask.clone());
+            assert_eq!(route.network(), Some(network.parse().unwrap()));
+            assert_eq!(route.is_default(), network.ends_with("/0"));
+            (route.to_string(), gateway, mask)
+        };
+        let text = |text: &str| Some(text.to_string());
+        assert_eq!(
+            shown("0.0.0.0/0", Some("192.0.2.1")),
+            (
+                "default via 192.0.2.1 dev en0 metric 7".to_string(),
+                text("192.0.2.1"),
+                None
+            )
+        );
+        assert_eq!(
+            shown("10.8.0.0/20", None),
+            (
+                "10.8.0.0/20 dev en0 metric 7".to_string(),
+                None,
+                text("255.255.240.0/20")
+            )
+        );
+        assert_eq!(
+            shown("2001:db8::/32", Some("fe80::1")),
+            (
+                "2001:db8::/32 via fe80::1%en0 dev en0 metric 7".to_string(),
+                text("fe80::1%en0"),
+                text("/32")
+            )
+        );
     }
 
     #[test]
     fn the_routes_of_a_flood_are_cut() {
-        let route = parse_proc_net_route(SAMPLE).unwrap().remove(0);
-        assert_eq!(limited(vec![route.clone(); 3]).len(), 3);
-        assert_eq!(limited(vec![route; MAX_ROUTES + 1]).len(), MAX_ROUTES);
+        let v4 = route("192.0.2.0/24", None, "eth0");
+        let v6 = route("2001:db8::/64", None, "eth0");
+        assert_eq!(limited(vec![v4.clone(); 3]).len(), 3);
+        let mut flood = vec![v6; MAX_ROUTES + 9];
+        flood.push(v4);
+        let left = limited(flood);
+        assert_eq!(left.len(), MAX_ROUTES + 1);
+        assert_eq!(left[MAX_ROUTES].family(), "ipv4", "each family has its own");
     }
 
     #[test]
-    fn short_lines_are_skipped() {
-        let routes = parse_proc_net_route("header\neth0\t00000000\t00000000\n").unwrap();
-        assert!(routes.is_empty());
-        assert!(parse_proc_net_ipv6_route("fe80 40\n\n").unwrap().is_empty());
-        assert!(
-            parse_proc_net_ipv6_route("x 40 0 00 0 00000100 0 0 00000001 eth0").is_err(),
-            "what is not understood is an error, not one route less"
-        );
-    }
-
-    #[test]
-    fn the_routes_of_ipv6_leave_out_the_addresses_of_the_host() {
-        let zero = "0".repeat(32);
-        let line = |to: &str, prefix: &str, via: &str, metric: &str, flags: &str, dev: &str| {
-            format!("{to} {prefix} {zero} 00 {via} {metric} 00000001 00000000 {flags}     {dev}\n")
-        };
-        let lan = "20010db8000100000000000000000000";
-        let own = "20010db8000100000000000000000005";
-        let router = "fe800000000000000000000000000001";
-        let table = [
-            line(lan, "40", &zero, "00000100", "00000001", "eth0"),
-            line(&zero, "00", router, "00000400", "00450003", "eth0"),
-            // Not up, rejected, local, anycast and multicast
-            line(lan, "40", &zero, "00000100", "00000000", "down0"),
-            line(&zero, "00", &zero, "ffffffff", "00200200", "lo"),
-            line(own, "80", &zero, "00000000", "80200001", "eth0"),
-            line(lan, "80", &zero, "00000000", "00100001", "eth0"),
-            line(
-                "ff000000000000000000000000000000",
-                "08",
-                &zero,
-                "00000100",
-                "00000001",
-                "eth0",
-            ),
-        ]
-        .concat();
-        let routes = parse_proc_net_ipv6_route(&table).unwrap();
-        let shown: Vec<String> = routes.iter().map(RouteEntry::to_string).collect();
+    fn what_is_no_path_to_anywhere_is_left_out() {
+        let own = ["192.0.2.5", "10.8.0.2", "2001:db8::5"].map(|ip| ip.parse().unwrap());
+        let table = vec![
+            route("0.0.0.0/0", Some("192.0.2.1"), "en0"),
+            route("192.0.2.0/24", None, "en0"),
+            // Its own address, the gateway and the broadcast of that network
+            route("192.0.2.5/32", None, "en0"),
+            route("192.0.2.1/32", None, "en0"),
+            route("192.0.2.255/32", None, "en0"),
+            // A tunnel: its own end, and the other one
+            route("10.8.0.2/32", None, "utun3"),
+            route("10.8.0.1/32", None, "utun3"),
+            // One host of the network of another interface
+            route("192.0.2.9/32", None, "utun3"),
+            route("198.51.100.7/32", Some("192.0.2.1"), "en0"),
+            // The host with itself, and everybody at once
+            route("127.0.0.0/8", None, "lo0"),
+            route("198.51.100.0/24", None, "lo0"),
+            route("127.0.0.1/32", None, "en0"),
+            route("224.0.0.0/4", None, "en0"),
+            route("255.255.255.255/32", None, "en0"),
+            route("::/0", Some("fe80::1"), "en0"),
+            route("2001:db8::/64", None, "en0"),
+            route("2001:db8::5/128", None, "en0"),
+            route("fe80::/64", None, "en0"),
+            route("fe80::5/128", None, "en0"),
+            route("::1/128", None, "en0"),
+            route("ff00::/8", None, "en0"),
+        ];
+        let left = only_paths(table, &own);
+        let shown: Vec<String> = left
+            .iter()
+            .map(|route| format!("{} {}", route.network().unwrap(), route.interface))
+            .collect();
         assert_eq!(
             shown,
             [
-                "2001:db8:1::/64 dev eth0 metric 256",
-                "default via fe80::1%eth0 dev eth0 metric 1024",
+                "0.0.0.0/0 en0",
+                "192.0.2.0/24 en0",
+                "10.8.0.1/32 utun3",
+                "192.0.2.9/32 utun3",
+                "198.51.100.7/32 en0",
+                "::/0 en0",
+                "2001:db8::/64 en0",
+                "fe80::/64 en0",
             ]
         );
-        assert!(routes[1].is_default() && !routes[0].is_default());
-        assert_eq!(routes[0].family(), "ipv6");
-        let network = routes[0].network().unwrap();
-        assert!(network.contains(&"2001:db8:1::9".parse::<IpAddr>().unwrap()));
-        assert!(!network.contains(&"192.168.1.9".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn ipv4_routes_are_written_as_ip_route_does() {
-        let routes = parse_proc_net_route(SAMPLE).unwrap();
-        assert_eq!(
-            routes[0].to_string(),
-            "default via 172.21.80.1 dev eth0 metric 100"
-        );
-        assert_eq!(routes[1].to_string(), "172.21.80.0/20 dev eth0");
-        assert_eq!(routes[1].family(), "ipv4");
     }
 }

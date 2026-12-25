@@ -28,7 +28,7 @@ Descubrimiento pasivo de red local.
 
 #### `netwatch discover local`
 
-Lista las interfaces, las rutas IPv4 e IPv6 y los vecinos (ARP y NDP) del host local. Los lee del kernel (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` y netlink); no envía nada a la red.
+Lista las interfaces, las rutas IPv4 e IPv6 y los vecinos (ARP y NDP) del host local. No envía nada a la red: pregunta al sistema. En Linux, al kernel (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` y netlink); en macOS y Windows, a los comandos que ya traen ([SETUP.md](SETUP.md#windows-y-macos)).
 
 ```bash
 netwatch discover local
@@ -42,12 +42,14 @@ Discovered N interfaces:
   - name: eth0, state: up, ip4: 192.168.1.10, ip6: fe80::..., mac: aa:bb:cc:dd:ee:ff, mtu: 1500
   ...
 Discovered M routes:
-  - dest: 0.0.0.0/0, via: 192.168.1.1, dev: eth0, metric: 100, mask: 0.0.0.0
+  - dest: 0.0.0.0, via: 192.168.1.1, dev: eth0, metric: 100, mask: none
   ...
 Discovered K neighbors:
   - address: 192.168.1.1, mac: 02:00:5e:00:53:01, dev: eth0, seen: 4 s ago
   ...
 ```
+
+Un dato que el sistema no da sale como `none`, o `seen: unknown` en un vecino: Windows, por ejemplo, solo dice cuándo lo vio si es ahora mismo.
 
 **Código**: `discovery::interfaces::discover_interfaces()`, `discovery::routing::discover_routes()`, `discovery::neighbors::discover_neighbors()`.
 
@@ -208,7 +210,7 @@ netwatch --config config.yaml inventory drift --exit-code
 
 ### `netwatch capture`
 
-Captura paquetes en un fichero con `tcpdump`, solo las cabeceras salvo que se pida el contenido. No necesita el servidor ni `capture.enabled`, pero sí los privilegios de `tcpdump`: root o `CAP_NET_RAW` ([OPERATIONS.md](OPERATIONS.md#packet-captures)). Con `--config` se usa su `capture.tcpdump_path`.
+Captura paquetes en un fichero con `tcpdump`, solo las cabeceras salvo que se pida el contenido. No existe en Windows. No necesita el servidor ni `capture.enabled`, pero sí los privilegios de `tcpdump`: root (el único que puede en macOS) o `CAP_NET_RAW` ([OPERATIONS.md](OPERATIONS.md#packet-captures)). Con `--config` se usa su `capture.tcpdump_path`.
 
 ```bash
 sudo netwatch capture --interface eth0 --seconds 30 --output web.pcap --host 192.0.2.10 --port 443
@@ -246,7 +248,7 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 - Carga `.env` al inicio (`config::load_env_file()`).
 - Bind por defecto: `127.0.0.1:8080` (config `agent.listen`).
 - Logs via `tracing` (nivel en `logging.level` o `NETWATCH_LOG_LEVEL`).
-- Graceful shutdown en SIGINT/SIGTERM (drena writer actor, cierra pool SQLite, aborta scheduler).
+- Graceful shutdown en SIGINT/SIGTERM (drena writer actor, cierra pool SQLite, aborta scheduler). En Windows, con Ctrl+C o Ctrl+Inter, al cerrar la ventana y al apagar el equipo.
 
 ---
 
@@ -279,4 +281,4 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 3. **Timeouts hardcoded en CLI** (2000ms) — no configurables via flag.
 4. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
 5. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
-6. **Discovery solo Linux** — `/sys/class/net`, `/proc/net/route`; no funciona en macOS/Windows nativo.
+6. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).

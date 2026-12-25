@@ -299,42 +299,17 @@ impl DiscoveryPersistTask {
         let known_routes = self.routes.clone();
         let now = Utc::now();
         Box::pin(async move {
-            // Run discovery in spawn_blocking (blocking I/O)
-            let interfaces_result = tokio::task::spawn_blocking({
-                let discovery_source = discovery_source.clone();
-                move || match tokio::runtime::Builder::new_current_thread().build() {
-                    Ok(rt) => rt.block_on(discovery_source.discover_interfaces()),
-                    Err(e) => Err(e.into()),
-                }
-            })
-            .await;
-
-            let routes_result = tokio::task::spawn_blocking({
-                let discovery_source = discovery_source.clone();
-                move || match tokio::runtime::Builder::new_current_thread().build() {
-                    Ok(rt) => rt.block_on(discovery_source.discover_routes()),
-                    Err(e) => Err(e.into()),
-                }
-            })
-            .await;
+            let interfaces_result = discovery_source.discover_interfaces().await;
+            let routes_result = discovery_source.discover_routes().await;
 
             let now_str = now.to_rfc3339();
             // What works is stored, also if the rest does not
             let mut failed = Vec::new();
 
-            match flatten(interfaces_result) {
+            match interfaces_result {
                 Ok(interfaces) => {
                     for iface in interfaces {
                         let candidate_id = iface.ipv4.clone().unwrap_or_else(|| iface.name.clone());
-                        let device_type =
-                            if iface.name.starts_with("veth") || iface.name.starts_with("docker") {
-                                "virtual"
-                            } else if iface.name == "lo" {
-                                "loopback"
-                            } else {
-                                "physical"
-                            };
-
                         let device = upsert_device(
                             &storage,
                             &candidate_id,
@@ -342,7 +317,7 @@ impl DiscoveryPersistTask {
                             &iface.ipv4,
                             &iface.ipv6,
                             &iface.mac,
-                            device_type,
+                            crate::discovery::interfaces::kind(&iface.name),
                             &now,
                         )
                         .await;
@@ -378,7 +353,7 @@ impl DiscoveryPersistTask {
                 Err(e) => failed.push(Err(e.context("interfaces"))),
             }
 
-            match flatten(routes_result) {
+            match routes_result {
                 Ok(routes) => {
                     let announced =
                         announce_routes(&storage.pool, &event_bus, &known_routes, &routes).await;
@@ -510,10 +485,6 @@ fn route_change(known: &BTreeSet<String>, found: &BTreeSet<String>) -> Option<Ev
         evidence,
     );
     Some(event.with_metadata("summary".to_string(), summary.into()))
-}
-
-fn flatten<T>(outcome: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
-    outcome.map_err(anyhow::Error::from)?
 }
 
 /// Create the discovery persist task

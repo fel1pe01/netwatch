@@ -88,7 +88,7 @@ impl Net {
             mac: mac.to_string(),
             interface: "eth0".to_string(),
             reachable: true,
-            seen_seconds_ago: 0,
+            seen_seconds_ago: Some(0),
             router: false,
         };
         let pool = &self.storage.pool;
@@ -581,6 +581,35 @@ async fn what_is_exported_is_a_valid_inventory() {
     assert_eq!(ids, ["sw-1", "host-n1"], "{yaml}");
     let report = net.report(&source, &config).await;
     assert!(!report.differs(), "{:?}\n{yaml}", told(&report));
+}
+
+/// Each system has its own name for the interface of the host with itself.
+#[tokio::test]
+async fn the_loopback_is_neither_unexpected_nor_exported() {
+    let net = Net::new().await;
+    let mut source = network();
+    for (name, address) in [
+        ("lo", "10.97.0.1"),
+        ("lo0", "10.98.0.1"),
+        ("Loopback Pseudo-Interface 1", "10.99.0.1"),
+    ] {
+        source.interfaces.push(LocalInterface {
+            name: name.to_string(),
+            ipv4: Some(address.to_string()),
+            ..source.interfaces[0].clone()
+        });
+    }
+    let config = config(
+        "{interfaces: [{name: eth0}], subnets: [10.0.0.0/24], \
+          report_unexpected: [interface, subnet]}",
+    );
+    let report = net.report(&source, &config).await;
+    assert!(!report.differs(), "{:?}", told(&report));
+    let yaml = export(&net.storage.pool, &source, &config).await.unwrap();
+    assert!(yaml.contains("eth0"), "{yaml}");
+    for loopback in ["lo0", "Loopback", "10.97", "10.98", "10.99"] {
+        assert!(!yaml.contains(loopback), "{loopback}: {yaml}");
+    }
 }
 
 #[test]

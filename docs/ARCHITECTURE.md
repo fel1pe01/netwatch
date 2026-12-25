@@ -14,7 +14,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 
 | Area | Modules |
 |------|---------|
-| Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `lib.rs` |
+| Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `command.rs` (runs the commands of the system, and what the systems do not tell alike: the name of the host, the signals that are ignored), `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
 | Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
@@ -25,7 +25,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
 | Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites), `agent_watch.rs` (central: an incident for each agent that says nothing) |
-| Network | `discovery/` (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLAN interfaces and neighbours through netlink), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `mac.rs` (finds the MAC addresses that viewers must not get, also inside names and IPv6 addresses), `drift.rs` |
+| Network | `discovery/` (interfaces, routes, neighbours and VLANs of this host: `linux/` reads `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` and netlink; `macos.rs` and `windows.rs`, what the commands of the system print), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `mac.rs` (finds the MAC addresses that viewers must not get, also inside names and IPv6 addresses), `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
 ### Server Startup and Shutdown
@@ -41,9 +41,9 @@ main()
   → Packet captures (capture.enabled): private directory, leftovers of the previous run removed
   → Forwarder task (upstream.enabled): registers with the central, sends the outbox
   → Axum server (HTTPS with tls.enabled; a certificate that does not load stops the start)
-  → SIGHUP: read the configuration again; take the log level, the tokens, the rate limit and
+  → SIGHUP (not on Windows): read the configuration again; take the log level, the tokens, the rate limit and
     the TLS certificate from it, or nothing if it is not valid
-  → SIGINT/SIGTERM: stop the scheduler, the bot, the receivers (the flow collector stores
+  → SIGINT/SIGTERM (Windows: Ctrl+C, Ctrl+Break, the console closes, the computer shuts down): stop the scheduler, the bot, the receivers (the flow collector stores
     what it has of the current minute) and the running capture (its file is kept), give
     running jobs a moment, drain the writer queue, exit 0
 ```
@@ -239,7 +239,7 @@ at the start and requires a restart.
 | `prometheus::default_registry()` | Simplicity; shared with health check metrics | Custom registry needed for multi-tenant |
 | System `ping` for ICMP | No CAP_NET_RAW needed; works in containers with `--cap-add=NET_RAW` | Raw socket implementation for portability |
 | System `tcpdump` for captures | The privilege goes to a small, well-known program instead of to netwatch; netwatch only reads the packets to cut them | Captures too fast for a pipe |
-| Linux-only discovery (`/sys`, `/proc`) | MVP scope; cross-platform later via `rtnetlink`/`getifaddrs` | Windows/macOS agent requirement |
+| On macOS and Windows, the commands of the system (`netstat`, `arp`, `route print`, `netsh`) | Reading those tables takes the C API of each one, and the project has no `unsafe` code. What they print hardly changes; what depends on the language of Windows is not read, except the state of the neighbours | A safe crate that covers the tables; a command that disappears |
 | Broadcast channel for events | In-process, zero-dep, sufficient for single-node | Multi-node → Kafka/NATS |
 | Static Bearer tokens with three roles (no OIDC) | Simple to operate; tokens come from the configuration (usually `${VAR}` from the environment) and are kept in memory as is (`docs/AUTH.md`) | SSO requirement |
 
@@ -248,8 +248,8 @@ at the start and requires a restart.
 ## Limitations (Current)
 
 1. **TLS on the API** — served by netwatch itself since 2026-12-23 (`tls.enabled`, rustls, optional mTLS); a certificate that does not load stops the start
-2. **Configuration reload** — `SIGHUP` applies the log level, the tokens, the rate limit and the TLS certificate; any other change requires a restart
-3. **Linux-only discovery** — `/sys/class/net`, `/proc/net/route`
+2. **Configuration reload** — `SIGHUP` applies the log level, the tokens, the rate limit and the TLS certificate; any other change requires a restart, and on Windows every change
+3. **Windows** — no VLANs of the host and no packet captures ([SETUP.md](SETUP.md#windows-y-macos))
 4. **ICMP requires the `ping` binary** — no raw socket fallback
 5. **SNMP** — read-only: no SET. v1/v2c traps do not authenticate the sender, only SNMPv3 ones do
 6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; captures need tcpdump and its privileges

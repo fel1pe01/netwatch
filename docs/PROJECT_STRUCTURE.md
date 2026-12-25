@@ -20,14 +20,14 @@ Where each thing is. How the parts work together is in [ARCHITECTURE.md](ARCHITE
 
 | Area | Modules |
 |------|---------|
-| Entry and configuration | `main.rs` (CLI, server, jobs, shutdown), `lib.rs`, `config.rs`, `logging.rs`, `reload.rs` (SIGHUP) |
+| Entry and configuration | `main.rs` (CLI, server, jobs, shutdown), `lib.rs`, `config.rs`, `logging.rs`, `reload.rs` (SIGHUP), `command.rs` (commands of the system) |
 | API | `api.rs`, `incident_api.rs`, `topology_api.rs`, `server.rs` and `tls.rs` (HTTPS), `auth.rs`, `rate_limit.rs` |
 | Persistence | `storage.rs`, the `*_store.rs` and `json.rs` (JSON that is the same each time) |
 | Checks | `scheduler.rs`, `monitoring_jobs.rs`, `monitoring/`, `check_recorder.rs`, `state_tracker.rs`, `ssrf.rs` |
 | Events and incidents | `events.rs`, `event_recorder.rs`, `incidents.rs`, `root_cause.rs`, `timeline.rs`, `incident_report.rs` |
 | Alerts | `alerts.rs`, `silences.rs`, `slo.rs`, `notifications.rs`, `alertmanager.rs` |
 | Telegram | `telegram_config.rs`, `telegram_api.rs`, `telegram_text.rs`, `telegram_bot/`, `overview.rs`, `assistant.rs` (the model that answers) |
-| Network | `discovery/`, `topology.rs`, `topology_builder.rs`, `topology_neighbors.rs`, `topology_store.rs`, `neighbor_store.rs`, `inventory.rs`, `drift.rs`, `mac.rs` |
+| Network | `discovery/` (`linux/`, `macos.rs`, `windows.rs`), `topology.rs`, `topology_builder.rs`, `topology_neighbors.rs`, `topology_store.rs`, `neighbor_store.rs`, `inventory.rs`, `drift.rs`, `mac.rs` |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs`, `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs` |
 | Anomalies | `anomaly.rs` |
 | Traffic | `netflow.rs`, `flows.rs`, `flow_rules.rs`, `capture.rs` |

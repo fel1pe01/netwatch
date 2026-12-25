@@ -425,13 +425,6 @@ fn read(path: &str) -> Result<Vec<u8>, UpstreamError> {
     })
 }
 
-fn hostname() -> Option<String> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    let name = name.trim();
-    (!name.is_empty() && name.len() <= 253 && !name.chars().any(char::is_control))
-        .then(|| name.to_string())
-}
-
 fn storage(e: impl fmt::Display) -> Failure {
     Failure::Storage(e.to_string())
 }
@@ -558,7 +551,7 @@ impl Forwarder {
                 site_id: config.site_id.clone(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 config_hash: None,
-                hostname: hostname(),
+                hostname: crate::command::hostname(),
                 buffered: None,
             },
             config_hash,

@@ -1,0 +1,6 @@
+# The same bytes on every system. Git for Windows would change the line ends, and then sqlx
+# (which keeps the hash of each migration) would not open a database made elsewhere, nor would
+# bash understand the scripts.
+* text=auto eol=lf
+# An old document with both kinds
+AUDIT_REPORT.md -text

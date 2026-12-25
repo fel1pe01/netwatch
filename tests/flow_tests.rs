@@ -6,6 +6,9 @@
 //! from a web server, asks a DNS server and pings a host, and 192.0.2.66 tries five ports of
 //! 192.0.2.80. v9 and IPFIX add an IPv6 connection, which v5 cannot carry.
 
+#[path = "support/process.rs"]
+mod process;
+
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthConfig, AuthState, AuthUser, Role};
 use netwatch::config::Config;
@@ -654,7 +657,7 @@ async fn the_binary_collects_flows_and_stores_them_when_stopped() {
     let path = dir.path().join("config.yaml");
     std::fs::write(&path, yaml_serde::to_string(&config).unwrap()).unwrap();
     let log = std::fs::File::create(dir.path().join("log.txt")).unwrap();
-    let mut process = Process(
+    let mut process = Process(process::spawn(
         std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
             .arg("--config")
             .arg(&path)
@@ -662,10 +665,8 @@ async fn the_binary_collects_flows_and_stores_them_when_stopped() {
             .env_remove("NETWATCH_STORAGE_PATH")
             .env_remove("NETWATCH_LISTEN")
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
+            .stderr(log),
+    ));
     let metrics = || async {
         match reqwest::get(format!("http://127.0.0.1:{http}/metrics")).await {
             Ok(response) => response.text().await.unwrap_or_default(),
@@ -681,12 +682,8 @@ async fn the_binary_collects_flows_and_stores_them_when_stopped() {
             .contains("netwatch_flow_records_total{version=\"v5\"} 16")
     })
     .await;
-    // Before the minute is over: SIGTERM must not lose it
-    let kill = std::process::Command::new("kill")
-        .arg(process.0.id().to_string())
-        .status()
-        .unwrap();
-    assert!(kill.success());
+    // Before the minute is over: it must not be lost
+    process::stop(&process.0);
     let status = process.0.wait().unwrap();
     let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
     assert!(status.success(), "{log}");

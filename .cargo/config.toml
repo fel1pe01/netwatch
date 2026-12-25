@@ -1,0 +1,9 @@
+# What the C code of some dependencies needs to be built for Windows (docs/SETUP.md). Whatever is
+# already in the environment wins.
+[env]
+# With MSVC: the assembler code of the cryptography, already assembled. If NASM is installed, it
+# is used instead.
+AWS_LC_SYS_PREBUILT_NASM = "1"
+# With MinGW, from Linux or WSL: its headers may offer by default only what Windows XP had
+# (Ubuntu 22.04), and SQLite needs what came later.
+CFLAGS_x86_64_pc_windows_gnu = "-D_WIN32_WINNT=0x0A00"

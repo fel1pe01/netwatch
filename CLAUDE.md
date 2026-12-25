@@ -1,7 +1,7 @@
 # CLAUDE.md — Netwatch
 
-Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL. Un solo binario
-hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
+Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL, Windows y macOS (en
+este, aún sin ejecutar: solo se ha compilado). Un solo binario hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
 funciona como CLI: `discover local`, `monitor ping|tcp`, `topology export`, `inventory drift|export`, `capacity report`,
 `incident report` y `capture`.
 
@@ -91,7 +91,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
 
 - **Entrada:** `main.rs` contiene la CLI (clap), el cableado del servidor, el registro de jobs y el
   drenado al recibir SIGTERM. `config.rs` define la configuración, `logging.rs` el log, `reload.rs` lo
-  que cambia con SIGHUP y `lib.rs` hace los re-exports.
+  que cambia con SIGHUP y `lib.rs` hace los re-exports. `command.rs` ejecuta los comandos del sistema
+  (`ping` y, en macOS y Windows, los que enseñan la red): sin shell, con límite de tiempo y de tamaño.
 - **API:** `api.rs` tiene el router Axum, todos los `/api/v1/*` y sirve `web/` en `/` y `/ui/*`.
   Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer` y `agent`, que solo puede
   enviar al colector multi-sitio), `rate_limit.rs` y `tls.rs`.
@@ -143,8 +144,10 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y
   comparación de sitios. Los resultados remotos no abren incidentes en el central; que un agente deje
   de dar señales, sí (`agent_watch.rs`).
-- **Red:** `discovery/` (lee `/sys/class/net`, `/proc/net/route` y `/proc/net/ipv6_route`; las VLAN y
-  los vecinos, por netlink), `inventory.rs` (sección `inventory`: lo que debería haber), `drift.rs` (lo compara con lo que hay,
+- **Red:** `discovery/`, con lo común en `interfaces.rs`, `routing.rs`, `neighbors.rs` y `vlans.rs`, y lo
+  de cada sistema aparte: `linux/` lee `/sys/class/net`, `/proc/net/route` y `/proc/net/ipv6_route`, y las
+  VLAN y los vecinos por netlink; `macos.rs` y `windows.rs` entienden lo que escriben sus comandos, y sus
+  analizadores se compilan y se prueban en todos. Además, `inventory.rs` (sección `inventory`: lo que debería haber), `drift.rs` (lo compara con lo que hay,
   avisa de lo que dura y nunca pone una MAC en un evento) y `ssrf.rs`. El grafo está en `topology*.rs`: `topology.rs` (modelo,
   exportación a Mermaid, DOT o JSON y `Dependencies`), `topology_builder.rs` (lo de este host y la
   reconciliación), `topology_neighbors.rs` (lo que aportan otros: dispositivos SNMP, enlaces LLDP y
@@ -229,6 +232,12 @@ externo.
   que se serializa lleva `serialize_with = "crate::json::sorted"`, y un hash de JSON sale de
   `json::sha256`.
 - El modo WAL de SQLite genera `netwatch.sqlite-wal` y `-shm`.
+- **Windows y macOS:** lo que solo existe en un sistema va detrás de `cfg`, y sus tests también
+  (`capture_tests.rs` y `reload_tests.rs` son de Unix). Un `clippy` en Linux no ve el código de los otros:
+  cómo comprobarlo desde aquí, en `docs/TESTING.md`; en la CI lo hace el job `systems`. En Windows, un
+  puerto cerrado tarda unos dos segundos en rechazar la conexión, y dentro de unas comillas dobles de YAML
+  las rutas van con `/`. Los scripts tienen que valer para el bash 3.2 y las herramientas BSD de macOS (sin
+  `mapfile`, `timeout`, `realpath` ni `stat -c`).
 
 ## Archivos que no debes tomar como referencia
 

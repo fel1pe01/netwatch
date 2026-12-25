@@ -114,7 +114,7 @@ fn neighbor(address: &str, interface: &str, mac: &str, seen_seconds_ago: u32) ->
         mac: mac.to_string(),
         interface: interface.to_string(),
         reachable: seen_seconds_ago == 0,
-        seen_seconds_ago,
+        seen_seconds_ago: Some(seen_seconds_ago),
         router: false,
     }
 }

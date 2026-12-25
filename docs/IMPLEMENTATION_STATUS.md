@@ -45,10 +45,14 @@ contradicted the code and were removed; they are in the git history.
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |
+| macOS | The compiler and clippy for that system, the parsers with examples of what its commands print, and the scripts with bash 3.2 and tools like the ones it has. Nobody has run netwatch on a Mac: the CI job `systems` will, once the branch is on GitHub |
+| Windows, built with the compiler of Microsoft | The tests and the binary built with MinGW, on a Windows 10 (2026-12-25) |
+| The service of Windows and that of macOS ([OPERATIONS.md](OPERATIONS.md#running-as-a-service)) | On Windows, the objects of the task without registering it, and its command by hand. On macOS, nothing |
 
 ## Known limitations
 
-- Linux only: discovery reads `/sys/class/net`, `/proc/net` and netlink.
+- On Windows there are no VLANs of the host, packet captures or reload, and since when a neighbour was seen is
+  only known if it answers now ([SETUP.md](SETUP.md#windows-y-macos)).
 - ICMP needs the `ping` binary of the system, and captures need `tcpdump` and its privileges.
 - One netwatch per database: there is no high availability.
 - The API uses static Bearer tokens; there is no OIDC.

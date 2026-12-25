@@ -301,7 +301,7 @@ async fn main() -> Result<()> {
                             iface.ipv4.unwrap_or_else(|| "none".to_string()),
                             iface.ipv6.unwrap_or_else(|| "none".to_string()),
                             iface.mac.unwrap_or_else(|| "none".to_string()),
-                            iface.mtu.unwrap_or(0)
+                            iface.mtu.map_or("none".to_string(), |m| m.to_string())
                         );
                     }
                     println!("Discovered {} routes:", routes.len());
@@ -318,11 +318,12 @@ async fn main() -> Result<()> {
                     println!("Discovered {} neighbors:", neighbors.len());
                     for n in neighbors {
                         println!(
-                            "  - address: {}, mac: {}, dev: {}, seen: {} s ago{}",
+                            "  - address: {}, mac: {}, dev: {}, seen: {}{}",
                             n.address,
                             n.mac,
                             n.interface,
-                            n.seen_seconds_ago,
+                            n.seen_seconds_ago
+                                .map_or("unknown".to_string(), |ago| format!("{ago} s ago")),
                             if n.router { ", router" } else { "" }
                         );
                     }
@@ -1070,9 +1071,9 @@ const RECEIVERS_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// period is 10 s before SIGKILL).
 const WRITER_FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Resolves on Ctrl+C (SIGINT) or SIGTERM. `docker stop` and systemd send SIGTERM:
+/// Resolves on Ctrl+C (SIGINT) or SIGTERM. `docker stop`, systemd and launchd send SIGTERM:
 /// without it the process was killed after the grace period without flushing the
-/// writer queue.
+/// writer queue. On Windows, also when its console closes or the computer shuts down.
 async fn shutdown_requested() {
     let interrupt = async {
         if let Err(e) = signal::ctrl_c().await {
@@ -1092,8 +1093,24 @@ async fn shutdown_requested() {
             }
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    // Not when a user logs off, which is told to the programs of the others too
+    #[cfg(windows)]
+    let terminate = async {
+        use signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+        match (ctrl_break(), ctrl_close(), ctrl_shutdown()) {
+            (Ok(mut stopped), Ok(mut closed), Ok(mut shut_down)) => {
+                tokio::select! {
+                    _ = stopped.recv() => {}
+                    _ = closed.recv() => {}
+                    _ = shut_down.recv() => {}
+                }
+            }
+            _ => {
+                tracing::error!("Failed to listen for the end of the console");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
     tokio::select! {
         _ = interrupt => {}
         _ = terminate => {}

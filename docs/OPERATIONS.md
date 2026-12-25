@@ -6,17 +6,18 @@ This guide covers operational procedures for deploying, monitoring, and maintain
 
 1. [Deployment](#deployment)
 2. [Running Locally](#running-locally)
-3. [Docker Deployment](#docker-deployment)
-4. [Configuration Management](#configuration-management)
-5. [Monitoring Netwatch](#monitoring-netwatch)
-6. [Log Analysis](#log-analysis)
-7. [Database Management](#database-management)
-8. [Troubleshooting](#troubleshooting)
-9. [Backup and Recovery](#backup-and-recovery)
-10. [Upgrading](#upgrading)
-11. [Multi-site Deployment](#multi-site-deployment)
-12. [Flow Records (NetFlow and IPFIX)](#flow-records-netflow-and-ipfix)
-13. [Packet Captures](#packet-captures)
+3. [Running as a Service](#running-as-a-service)
+4. [Docker Deployment](#docker-deployment)
+5. [Configuration Management](#configuration-management)
+6. [Monitoring Netwatch](#monitoring-netwatch)
+7. [Log Analysis](#log-analysis)
+8. [Database Management](#database-management)
+9. [Troubleshooting](#troubleshooting)
+10. [Backup and Recovery](#backup-and-recovery)
+11. [Upgrading](#upgrading)
+12. [Multi-site Deployment](#multi-site-deployment)
+13. [Flow Records (NetFlow and IPFIX)](#flow-records-netflow-and-ipfix)
+14. [Packet Captures](#packet-captures)
 
 ## Deployment
 
@@ -24,8 +25,8 @@ This guide covers operational procedures for deploying, monitoring, and maintain
 
 - Rust 1.100.1 (for building from source): the version of the CI, and the only one that is tested
 - Docker 23+, or an older one with BuildKit, and Docker Compose 2.0+ (for containerized deployment)
-- SQLite 3.35+ (included in Docker image)
-- Linux (required for network discovery)
+- Linux, Windows 10 or later, or macOS. What each one cannot do, and what has been checked on it, is in
+  [SETUP.md](SETUP.md#windows-y-macos). SQLite is inside the binary
 
 ### Building from Source
 
@@ -134,7 +135,137 @@ curl -X POST http://localhost:8080/api/v1/monitor/ping \
   -d '{"target":"1.2.3.4"}'
 ```
 
+## Running as a Service
+
+In the three systems: the program where the service cannot change it, and a directory that nobody else can
+read with `config.yaml`, `.env` and the database, because the second has the tokens and the third says who
+is on the network. Relative paths of the configuration start in that directory.
+
+### Linux (systemd)
+
+```bash
+sudo useradd --system --home-dir /var/lib/netwatch --shell /usr/sbin/nologin netwatch
+sudo install -m 755 target/release/netwatch /usr/local/bin/netwatch
+sudo install -d -o netwatch -g netwatch -m 700 /var/lib/netwatch
+sudo install -o netwatch -g netwatch -m 600 config.yaml .env /var/lib/netwatch/
+```
+
+```ini
+# /etc/systemd/system/netwatch.service
+[Unit]
+Description=Netwatch
+# Otherwise every check fails while the computer starts
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=netwatch
+WorkingDirectory=/var/lib/netwatch
+ExecStart=/usr/local/bin/netwatch --config config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+# For ping, and for tcpdump if you want captures
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/netwatch
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`sudo systemctl enable --now netwatch` starts it, now and with the computer. The log is in
+`journalctl -u netwatch`.
+
+### macOS (launchd)
+
+Not verified: nobody has run Netwatch on a Mac yet. The account is better one of its own, without
+administrator rights: yours reads everything you have. Here it is `netwatch`, a standard user made in System
+Settings → Users & Groups.
+
+```bash
+sudo mkdir -p /usr/local/bin
+sudo install -o root -g wheel -m 755 target/release/netwatch /usr/local/bin/netwatch
+sudo install -d -o netwatch -g staff -m 700 /usr/local/var/netwatch
+sudo install -o netwatch -g staff -m 600 config.yaml .env /usr/local/var/netwatch/
+sudo install -o root -g wheel -m 644 netwatch.plist /Library/LaunchDaemons/netwatch.plist
+```
+
+With this `netwatch.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>netwatch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/netwatch</string><string>--config</string><string>config.yaml</string>
+  </array>
+  <key>WorkingDirectory</key><string>/usr/local/var/netwatch</string>
+  <key>UserName</key><string>netwatch</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>EnvironmentVariables</key><dict><key>NO_COLOR</key><string>1</string></dict>
+  <key>StandardOutPath</key><string>/usr/local/var/netwatch/netwatch.log</string>
+  <key>StandardErrorPath</key><string>/usr/local/var/netwatch/netwatch.log</string>
+</dict>
+</plist>
+```
+
+```bash
+sudo launchctl bootstrap system /Library/LaunchDaemons/netwatch.plist   # start it, now and with the computer
+sudo launchctl kill HUP system/netwatch                                 # read the configuration again
+sudo launchctl bootout system/netwatch                                  # stop it
+```
+
+### Windows (Task Scheduler)
+
+In PowerShell, as administrator, from the folder with `netwatch.exe`, `config.yaml` and `.env`. In
+`config.yaml`, `storage.path` has to be `"data/netwatch.sqlite"`: it is the only folder where the service
+can write.
+
+```powershell
+$program = "$env:ProgramFiles\netwatch"; $service = "$env:ProgramData\netwatch"
+New-Item -ItemType Directory $program, $service, "$service\data" -ErrorAction Stop | Out-Null
+
+# Local Service: an account with few privileges and no password. Its name depends on the language of
+# Windows, and its number does not. The administrators and the system can do everything
+$account = '*S-1-5-19'
+icacls $service /inheritance:r /grant "${account}:(OI)(CI)RX" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+icacls "$service\data" /grant "${account}:(OI)(CI)M"
+Copy-Item netwatch.exe $program
+Copy-Item config.yaml, .env $service
+
+$task = @{
+  Action    = New-ScheduledTaskAction -Execute cmd.exe -WorkingDirectory $service `
+                -Argument "/c `"`"$program\netwatch.exe`" --config config.yaml >> data\netwatch.log 2>&1`""
+  Trigger   = New-ScheduledTaskTrigger -AtStartup
+  Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount
+  Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
+                -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+}
+Register-ScheduledTask -TaskName Netwatch @task
+Start-ScheduledTask -TaskName Netwatch
+```
+
+- Other services of Windows run as Local Service, and could read the `.env` too. To keep it from them, use a
+  local account without administrator rights that is only for Netwatch.
+- `Stop-ScheduledTask -TaskName Netwatch` ends it at once, like a power cut: the database holds, and the
+  checks of that moment are lost. When the computer shuts down, Windows asks it to end, and it does so in
+  order.
+- After a change in `config.yaml` or `.env`, stop it and start it: Windows has no `SIGHUP`.
+- `netwatch.log` grows for ever: with `logging.level: warn` much less. Delete it while Netwatch is stopped.
+- To get to it from another computer, or to receive traps and flow records, open the port:
+  `New-NetFirewallRule -DisplayName 'Netwatch flows' -Direction Inbound -Protocol UDP -LocalPort 2055 -Action Allow`.
+
 ## Docker Deployment
+
+A container sees its own network, not that of the computer: with Docker Desktop, on Windows and on macOS,
+that of a virtual machine. To watch one of them, run the binary on it.
 
 ### Docker Compose Profiles
 
@@ -252,9 +383,12 @@ Since 2026-12-23 (the signal ends an older Netwatch). On `SIGHUP`, Netwatch read
 
 ```bash
 pkill -HUP -x netwatch                               # run by hand
-systemctl reload netwatch                            # a service with the unit below
+sudo systemctl reload netwatch                       # a service of systemd
+sudo launchctl kill HUP system/netwatch              # one of launchd (macOS)
 docker compose --profile core kill -s HUP netwatch   # Compose, with the limits below
 ```
+
+Windows has no such signal: there every change needs a restart.
 
 | Section | What happens |
 |---------|--------------|
@@ -283,14 +417,7 @@ ERROR netwatch::reload: The configuration stays as it was: rate_limit.max_reques
 **Variables.** A value of `.env` is read again; one that Netwatch got in its environment cannot
 change while it runs, and wins over `.env`. That is the case of `EnvironmentFile=` in systemd and
 of `environment:` in Compose. To rotate tokens with a reload under systemd, keep them in a `.env`
-in the working directory, next to `config.yaml`:
-
-```ini
-[Service]
-WorkingDirectory=/var/lib/netwatch
-ExecStart=/usr/local/bin/netwatch --config config.yaml
-ExecReload=/bin/kill -HUP $MAINPID
-```
+in the working directory, next to `config.yaml`, as in [this unit](#linux-systemd).
 
 Variables that are not in the file (`NETWATCH_LISTEN`, `NETWATCH_STORAGE_PATH`, the ones of
 Telegram, Grafana and Prometheus, and `NETWATCH_UPSTREAM_TOKEN`) need a restart, and the log does
@@ -1030,7 +1157,12 @@ to a duration and a size, and only the headers of the packets. Off by default.
 
 ### Setup
 
-1. Install tcpdump and let it capture, which takes `CAP_NET_RAW`:
+Not on Windows, where Netwatch refuses to start with `capture.enabled`. macOS brings its own tcpdump, and
+only root can capture with it. Do not run the server as root for that: capture by hand, with `sudo netwatch
+capture`, or give its account access to `/dev/bpf*`. The ChmodBPF package that comes with Wireshark does it
+for the group `access_bpf`.
+
+1. On Linux, install tcpdump and let it capture, which takes `CAP_NET_RAW`:
 
    | Netwatch runs | What to do |
    |---------------|------------|

@@ -419,7 +419,7 @@ capture:
   retention_hours: 24               # files are deleted after this
   max_files: 20                     # with this many, new captures are refused
   allow_payload: false              # the content of the packets: passwords, messages...
-  tcpdump_path: "/usr/bin/tcpdump"
+  # tcpdump_path: "/usr/bin/tcpdump"  # the default; on macOS it is /usr/sbin/tcpdump
 
 # Kafka configuration (optional)
 # kafka:

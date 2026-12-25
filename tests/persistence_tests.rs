@@ -1327,3 +1327,35 @@ async fn the_migration_takes_the_variables_of_the_traps_out_of_the_events() {
     assert!(queued[1].contains("varbinds"));
     assert_eq!(queued[3], "{");
 }
+
+#[tokio::test]
+async fn neighbours_survive_the_migration_that_dates_what_has_no_date() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261225000000").await;
+    sqlx::query(
+        "INSERT INTO neighbors (interface, address, mac, first_seen, last_seen) VALUES \
+         ('eth0', '192.0.2.1', '02:42:ac:11:00:01', '2026-12-01T00:00:00+00:00', \
+          '2026-12-02T00:00:00+00:00')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let kept: (String, String, Option<String>) =
+        sqlx::query_as("SELECT address, last_seen, undated_at FROM neighbors")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept.0, "192.0.2.1");
+    assert_eq!(
+        (kept.1.as_str(), kept.2),
+        ("2026-12-02T00:00:00+00:00", None)
+    );
+    // And it is still deleted when nobody sees it
+    let now = "2027-01-02T00:00:00Z".parse().unwrap();
+    let deleted = netwatch::neighbor_store::prune(&storage.pool, now, 30).await;
+    assert_eq!(deleted.unwrap(), 1);
+}

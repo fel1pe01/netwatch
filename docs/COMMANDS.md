@@ -30,13 +30,13 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch --version` / `--help` | Versión / ayuda |
 | `netwatch monitor ping <TARGET>` | ICMP (necesita `ping` instalado); salida JSON |
 | `netwatch monitor tcp <HOST> <PORT>` | Conexión TCP; salida JSON |
-| `netwatch discover local` | Interfaces, rutas y vecinos del host (Linux) |
+| `netwatch discover local` | Interfaces, rutas y vecinos del host |
 | `netwatch inventory drift [--format markdown\|json] [--exit-code]` | Lo que no es como dice la sección `inventory` |
 | `netwatch inventory export` | Lo que hay ahora, como sección `inventory` |
 | `netwatch topology export [--format mermaid\|dot\|json]` | El grafo descubierto por el servidor, para dibujarlo o guardarlo |
 | `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
 | `netwatch incident report <ID> [--format markdown\|json]` | Informe reproducible de un incidente (ver [CLI.md](CLI.md)) |
-| `netwatch capture --interface <IF> --seconds <N> --output <FICHERO>` | Captura paquetes con `tcpdump`, solo las cabeceras (necesita root o `CAP_NET_RAW`; ver [CLI.md](CLI.md)) |
+| `netwatch capture --interface <IF> --seconds <N> --output <FICHERO>` | Captura paquetes con `tcpdump`, solo las cabeceras (necesita root o `CAP_NET_RAW`; no en Windows; ver [CLI.md](CLI.md)) |
 
 Ejemplos:
 

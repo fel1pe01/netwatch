@@ -13,6 +13,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::watch;
 use yaml_serde::Value;
@@ -149,14 +150,31 @@ fn changed_sections(before: &Value, now: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Windows has no SIGHUP: a new configuration waits there for a restart.
+#[cfg(not(unix))]
+pub struct Hangups;
+
+#[cfg(not(unix))]
+impl Hangups {
+    pub fn listen() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub async fn reload(self, _: Option<Reloader>) {
+        std::future::pending().await
+    }
+}
+
 /// SIGHUP, which ends whoever does not listen for it. One that arrives during the start waits
 /// for [`Hangups::reload`].
+#[cfg(unix)]
 pub struct Hangups {
     signals: Signal,
     /// The other use of the signal: the terminal netwatch was started in has closed
     ends_with_terminal: bool,
 }
 
+#[cfg(unix)]
 impl Hangups {
     pub fn listen() -> std::io::Result<Self> {
         Ok(Self {
@@ -181,6 +199,7 @@ impl Hangups {
     }
 }
 
+#[cfg(unix)]
 fn report(result: Result<Outcome>) {
     let label = if result.is_ok() { "ok" } else { "error" };
     CONFIG_RELOADS_TOTAL.with_label_values(&[label]).inc();
@@ -204,18 +223,16 @@ fn report(result: Result<Outcome>) {
 }
 
 /// Whether there is a terminal that can close. After it has closed, there is none.
+#[cfg(unix)]
 fn has_terminal() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
 /// Started with nohup, or something else that wants netwatch to outlive the terminal.
+#[cfg(unix)]
 fn hangup_was_ignored() -> bool {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("SigIgn:"))
-        .and_then(|signals| u64::from_str_radix(signals.trim(), 16).ok())
-        .is_some_and(|signals| signals & 1 == 1) // SIGHUP is signal 1, the first bit
+    let ignored = crate::command::ignored_signals().unwrap_or_default();
+    ignored & 1 == 1 // SIGHUP is signal 1, the first bit
 }
 
 #[cfg(test)]

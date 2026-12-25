@@ -7,7 +7,7 @@
 //! incident, and `inventory_restored` ends it.
 
 use crate::config::Config;
-use crate::discovery::interfaces::LocalInterface;
+use crate::discovery::interfaces::{is_loopback, LocalInterface};
 use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::DiscoverySource;
 use crate::events::{Event, EventBus, EventEvidence, EventType, Severity};
@@ -302,7 +302,7 @@ impl Actual {
             return None;
         };
         let networks = self.addresses.iter();
-        let networks = networks.filter(|(name, ip)| name != "lo" && !ip.is_loopback());
+        let networks = networks.filter(|(name, ip)| !is_loopback(name) && !ip.is_loopback());
         let mut networks: Vec<IpNet> = networks
             .filter_map(|(name, ip)| Some(subnet_of(*ip, name, routes)?.0))
             .collect();
@@ -733,7 +733,7 @@ fn unexpected_interfaces(expected: &InventoryConfig, actual: &Actual) -> Unexpec
         .flatten()
         .map(|i| i.name.as_str())
         // The end of a container has another name each time
-        .filter(|name| *name != "lo" && !name.starts_with("veth") && !listed.contains(name))
+        .filter(|name| !is_loopback(name) && !name.starts_with("veth") && !listed.contains(name))
         .collect();
     names.sort();
     let named = names.into_iter();
@@ -829,7 +829,7 @@ pub fn inventory_of(actual: &Actual) -> InventoryConfig {
         .interfaces
         .iter()
         .flatten()
-        .filter(|i| i.name != "lo" && !i.name.starts_with("veth"))
+        .filter(|i| !is_loopback(&i.name) && !i.name.starts_with("veth"))
         .map(|i| ExpectedInterface {
             name: i.name.clone(),
             state: match i.oper_state.as_deref() {

@@ -9,9 +9,9 @@
 | Requisito | Versión mínima | Verificación | Notas |
 |-----------|----------------|--------------|-------|
 | Rust toolchain | 1.100.1, la de la CI: es la única que se prueba | ✅ | `cargo --version` |
-| `ping` (iputils-ping) | cualquiera | ✅ código | Requerido para ICMP; el Dockerfile lo instala |
-| SQLite3 | 3.x | ✅ código | `libsqlite3-0` en runtime |
-| Linux / WSL2 | kernel 5.10+ | ✅ código | Discovery usa `/sys/class/net` y `/proc/net/route` |
+| Linux / WSL2, Windows 10 u 11, o macOS | kernel 5.10+ en Linux | ✅ Linux y Windows 10 | Diferencias entre ellos, en [Windows y macOS](#windows-y-macos) |
+| `ping` (iputils-ping) | cualquiera | ✅ código | Requerido para ICMP; el Dockerfile lo instala. Windows y macOS ya lo traen |
+| Compilador de C | cualquiera | ✅ | Para SQLite y el cifrado, que van dentro del binario: `gcc` en Linux, Visual Studio Build Tools en Windows, `xcode-select --install` en macOS |
 | Docker + Compose | 20.10+ / 2.0+ | ✅ 2026-12-22 ([DOCKER.md](DOCKER.md#resumen-de-verificaciones)) | Solo para despliegue en contenedor; perfil `core`, `observability`, `messaging`, `full` |
 
 ---
@@ -23,9 +23,9 @@
 cargo build --locked --release
 ```
 
-- **Binario resultante**: `target/release/netwatch` ✅ (ruta estándar Cargo)
-- **Tamaño aproximado**: ~15-20 MB (stripped)
-- **Dependencias dinámicas**: `libsqlite3.so.0`, `libgcc_s.so.1`, `libc.so.6`, `ld-linux-x86-64.so.2` (glibc)
+- **Binario resultante**: `target/release/netwatch` (en Windows, `netwatch.exe`)
+- **Dependencias dinámicas**: solo las bibliotecas del sistema (`ldd target/release/netwatch`). SQLite y las
+  migraciones van dentro: se puede copiar a otra máquina y ejecutarlo desde cualquier directorio
 
 ### Verificación rápida del binario
 
@@ -136,7 +136,7 @@ auth:
       permissions: ["Read", "Write", "Configure", "Admin"]   # obligatorio
 ```
 
-4. Arranca Netwatch o, si ya estaba en marcha, `pkill -HUP -x netwatch`. Envía
+4. Arranca Netwatch o, si ya estaba en marcha, `pkill -HUP -x netwatch` (en Windows, reinícialo). Envía
    `Authorization: Bearer <token>`:
 
 ```bash
@@ -180,6 +180,94 @@ curl http://127.0.0.1:8080/health
 
 ---
 
+## Windows y macOS
+
+Es el mismo programa, con la misma configuración, API, interfaz web y bot de Telegram. No hace falta Docker ni
+WSL. De hecho, en un contenedor de Docker Desktop Netwatch no ve la red de tu equipo, sino la de una máquina
+virtual: para vigilar un Windows o un Mac hay que ejecutarlo en él.
+
+### Lo que cambia
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| De dónde salen interfaces, rutas y vecinos | `/sys`, `/proc` y netlink | `ifconfig`, `netstat`, `arp` y `ndp` | La API de Windows, `route print` y `netsh` |
+| VLAN del propio equipo | Sí | Sí | No: cada controlador las crea a su manera |
+| Cuándo se vio a un vecino | Sí | En IPv6 sí; en IPv4, solo que fue hace menos de 20 minutos (sale `0 s`) | Solo si responde ahora. Eso lo dice con palabras, y Netwatch solo entiende las inglesas y las españolas: en otro idioma, cuenta como presente todo el que Windows recuerde, aunque ya no esté |
+| Ping | Con decimales | Con decimales | En milisegundos enteros; por debajo de uno, 0,5 |
+| Un puerto cerrado | Se sabe al momento | Se sabe al momento | Windows tarda unos dos segundos en decirlo: con un `timeout_ms` menor, el check falla igual, pero dice `timeout` |
+| [Captura de paquetes](OPERATIONS.md#packet-captures) | Con `tcpdump` | Con el `tcpdump` del sistema, que allí solo captura como root: a mano, con `sudo netwatch capture` | No. Si se activa, Netwatch no arranca |
+| Cambiar la configuración sin reiniciar | `SIGHUP` | `SIGHUP` | No: hay que reiniciar |
+| Pararlo en orden | Ctrl+C o `SIGTERM` | Ctrl+C o `SIGTERM` | Ctrl+C, Ctrl+Inter, cerrar la ventana o apagar el equipo |
+| [Backups](OPERATIONS.md#backup-and-recovery) (`scripts/backup.sh`) | Sí | Sí | Desde Git Bash |
+
+**Qué se ha comprobado.** En Linux, todo. En un Windows 10 de 64 bits en español, los tests y el binario
+(compilado desde WSL, con MinGW). En macOS nadie lo ha ejecutado todavía: el código compila para él, y sus
+analizadores se prueban con la salida de ejemplo de cada comando. La CI ejecutará los tests en los dos cuando la
+rama esté en GitHub (job `systems`).
+
+### Windows
+
+Compilarlo necesita [Rust](https://rustup.rs) (el instalador ofrece también las Build Tools de Visual Studio) y
+[Git](https://git-scm.com). En PowerShell:
+
+```powershell
+cd $HOME                                                         # una carpeta que otros usuarios no leen
+git clone https://github.com/fel1pe01/netwatch
+cd netwatch
+cargo build --locked --release
+Copy-Item config.example.yaml config.yaml
+python scripts\api_token.py create admin --role administrator   # o a mano: docs/AUTH.md
+.\target\release\netwatch.exe --config config.yaml
+```
+
+Después, abre `http://127.0.0.1:8080/` y entra con el token, que está en `.env`.
+
+- **Secretos:** `.env` y la base de datos tienen los permisos de su carpeta. La de tu usuario no la leen los
+  demás; una nueva en `C:\`, sí. `icacls .env` dice quién puede leerlo.
+- **Rutas en `config.yaml`:** escríbelas con `/` (`"C:/netwatch/netwatch.sqlite"`). Entre comillas dobles, YAML
+  toma `\` por el principio de un carácter especial y Netwatch no arranca.
+- **Cortafuegos:** no pregunta nada mientras Netwatch solo escuche en `127.0.0.1`. Para entrar desde otro equipo,
+  o recibir traps o NetFlow, hay que permitir el puerto (como administrador):
+  `New-NetFirewallRule -DisplayName Netwatch -Direction Inbound -Protocol UDP -LocalPort 2055 -Action Allow`.
+- **Nombres de las interfaces:** los de Windows (`Wi-Fi`, `Ethernet`). `netwatch discover local` los muestra.
+
+También se puede compilar desde WSL, y el resultado es un `.exe` que no necesita instalar nada en Windows:
+
+```bash
+sudo apt install gcc-mingw-w64-x86-64
+rustup target add x86_64-pc-windows-gnu
+cargo build --locked --release --target x86_64-pc-windows-gnu
+
+dir=/mnt/c/Users/TU_USUARIO/netwatch
+mkdir -p "$dir"
+cp target/x86_64-pc-windows-gnu/release/netwatch.exe "$dir/"
+cp config.example.yaml "$dir/config.yaml"
+scripts/api_token.py --config "$dir/config.yaml" --env-file "$dir/.env" create admin --role administrator
+```
+
+Y en PowerShell: `cd $HOME\netwatch` y `.\netwatch.exe --config config.yaml`.
+
+### macOS
+
+```bash
+xcode-select --install                                    # el compilador de C
+curl --proto '=https' -sSf https://sh.rustup.rs | sh      # Rust
+git clone https://github.com/fel1pe01/netwatch && cd netwatch
+cargo build --locked --release
+cp config.example.yaml config.yaml
+./scripts/api_token.py create admin --role administrator
+./target/release/netwatch --config config.yaml
+```
+
+Desde macOS 15, el sistema puede pedir permiso para que un programa acceda a la red local. Sin él fallan los checks
+a direcciones de tu red: se concede en Ajustes del Sistema → Privacidad y seguridad → Red local.
+
+### Arrancar con el sistema
+
+Con systemd, launchd o el Programador de tareas: [OPERATIONS.md](OPERATIONS.md#running-as-a-service).
+
+---
+
 ## Rotación de credenciales
 
 ### Telegram
@@ -196,12 +284,14 @@ Añade el token nuevo como otra entrada de `auth.tokens`, haz que Netwatch lo le
 la señal otra vez. Detalle en [AUTH.md](AUTH.md#rotar-y-revocar).
 
 `SIGHUP` aplica sin reiniciar los tokens, el nivel de log, el límite de peticiones
-y el certificado TLS; lo demás necesita un reinicio
+y el certificado TLS; lo demás, y todo en Windows, necesita un reinicio
 ([OPERATIONS.md](OPERATIONS.md#changing-the-configuration-without-a-restart)).
 
 ---
 
 ## Comprobar la instalación
+
+En Linux y macOS:
 
 ```bash
 ./scripts/e2e_smoke.sh                # con el binario release y el puerto 8080 libre

@@ -21,7 +21,8 @@ fn check(host: &str, port: u16) -> TcpCheck {
     TcpCheck {
         host: host.to_string(),
         port,
-        timeout_ms: 1000,
+        // Windows takes two seconds to say that a port of its own is closed
+        timeout_ms: 5000,
         expected_banner: None,
     }
 }
@@ -155,7 +156,7 @@ async fn a_ping_answers_whatever_the_ports_of_the_policy() {
 
 #[tokio::test]
 async fn a_failed_ping_says_why() {
-    // `ping` refuses a broadcast address, and sends nothing
+    // The `ping` of any system refuses a broadcast address, and sends nothing
     let (res, quality) = run_icmp_check(None, "255.255.255.255", 1, 1000).await;
     assert_eq!((res.success, res.evidence.as_str()), (false, "icmp"));
     let error = res.error.unwrap();

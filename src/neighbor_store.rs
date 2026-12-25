@@ -1,4 +1,4 @@
-//! Neighbours of this host (`neighbors`): what the kernel knew each time it was asked. A full
+//! Neighbours of this host (`neighbors`): what its system knew each time it was asked. A full
 //! table forgets a host soon, and one with room never does: what counts is when it was last seen.
 
 use crate::discovery::neighbors::{discover_neighbors, Neighbor};
@@ -25,37 +25,44 @@ pub struct NeighborRow {
     pub last_seen: String,
 }
 
-/// Asks the kernel and stores what it knows.
+/// Asks the system and stores what it knows.
 pub async fn observe(pool: &SqlitePool) -> Result<()> {
     let neighbors = discover_neighbors()
         .await
-        .context("the kernel did not list its neighbours")?;
+        .context("the system did not list its neighbours")?;
     record(pool, &neighbors, Utc::now()).await
 }
 
-/// Stores what the kernel knows now.
+/// Stores what the system knows now. When it does not say how long ago it saw one, the date that
+/// is known stays, unless it is new or has another card: then the system has just learnt it.
 pub async fn record(pool: &SqlitePool, neighbors: &[Neighbor], now: DateTime<Utc>) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE neighbors SET reachable = 0 WHERE reachable = 1")
         .execute(&mut *tx)
         .await?;
     for neighbor in neighbors {
+        let seen = neighbor.seen_seconds_ago;
+        let seen = seen.map(|ago| now - Duration::seconds(ago.into()));
         sqlx::query(
             "INSERT INTO neighbors (interface, address, mac, router, reachable, first_seen, \
-                                    last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
+                                    last_seen, undated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7) \
              ON CONFLICT(interface, address) DO UPDATE SET \
                  previous_mac = CASE WHEN mac = excluded.mac THEN previous_mac ELSE mac END, \
                  mac_changed_at = CASE WHEN mac = excluded.mac THEN mac_changed_at \
                                        ELSE excluded.last_seen END, \
                  mac = excluded.mac, router = excluded.router, reachable = excluded.reachable, \
-                 last_seen = MAX(last_seen, excluded.last_seen)",
+                 last_seen = CASE WHEN ?7 IS NULL OR mac <> excluded.mac \
+                                  THEN MAX(last_seen, excluded.last_seen) ELSE last_seen END, \
+                 undated_at = excluded.undated_at",
         )
         .bind(&neighbor.interface)
         .bind(neighbor.address.to_string())
         .bind(&neighbor.mac)
         .bind(neighbor.router)
         .bind(neighbor.reachable)
-        .bind((now - Duration::seconds(neighbor.seen_seconds_ago.into())).to_rfc3339())
+        .bind(seen.unwrap_or(now).to_rfc3339())
+        .bind(seen.is_none().then(|| now.to_rfc3339()))
         .execute(&mut *tx)
         .await?;
     }
@@ -125,12 +132,16 @@ pub async fn list(
     Ok((rows, total))
 }
 
-/// Deletes the neighbours not seen for `retention_days`.
+/// Deletes the neighbours not seen for `retention_days`, unless the system still lists them
+/// without a date: the next time they would be new, that is, seen now.
 pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>, retention_days: u32) -> Result<u64> {
     let cutoff = now - Duration::days(i64::from(retention_days));
-    Ok(sqlx::query("DELETE FROM neighbors WHERE last_seen < ?")
-        .bind(cutoff.to_rfc3339())
-        .execute(pool)
-        .await?
-        .rows_affected())
+    Ok(sqlx::query(
+        "DELETE FROM neighbors \
+         WHERE last_seen < ?1 AND (undated_at IS NULL OR undated_at < ?1)",
+    )
+    .bind(cutoff.to_rfc3339())
+    .execute(pool)
+    .await?
+    .rows_affected())
 }

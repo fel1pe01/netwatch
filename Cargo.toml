@@ -38,7 +38,6 @@ chrono = { version = "0.4", features = ["serde"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 regex = "1.10"
 once_cell = "1.17"
-if-addrs = "0.9.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 # Graph for topology
 petgraph = "0.6"
@@ -63,9 +62,6 @@ hickory-resolver = { version = "0.26", features = ["tokio", "dnssec-aws-lc-rs"] 
 # as direct dependencies adds no crate.
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
-# Netlink socket to ask the kernel for the VLAN interfaces, without unsafe code. In the graph
-# through tokio, like hyper through axum.
-socket2 = "0.6"
 http-body-util = "0.1"
 tower-service = "0.3"
 # TLS
@@ -78,6 +74,17 @@ x509-parser = "0.15"
 # sha256 of the agent configuration (multi-site, upstream.rs). Already in the graph
 # through sqlx-core and async-snmp: adding it adds no crate.
 sha2 = "0.11"
+
+# How each system is asked about its network without unsafe code; macOS, only through its commands
+[target.'cfg(target_os = "linux")'.dependencies]
+# Addresses of the interfaces
+if-addrs = "0.9.0"
+# Netlink socket for the VLANs and the neighbours. In the graph through tokio
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# Adapters, with their addresses. In the graph through hickory-resolver
+ipconfig = "0.3"
 
 [dev-dependencies]
 # Its fake API, for the tests of the assistant

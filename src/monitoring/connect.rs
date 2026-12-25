@@ -193,6 +193,9 @@ async fn resolve(
     let dns_deadline = tokio::time::Instant::now()
         .checked_add(dns_timeout)
         .map_or(deadline, |d| d.min(deadline));
+    // Windows understands `fe80::1%5`, but not `fe80::1%Wi-Fi`
+    #[cfg(windows)]
+    let name: &str = &crate::discovery::with_interface_number(name).await;
     let started = Instant::now();
     let answer = timeout_at(dns_deadline, tokio::net::lookup_host((name, port))).await;
     add(&mut phases.dns_ms, started.elapsed());

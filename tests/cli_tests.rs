@@ -1,3 +1,6 @@
+#[path = "support/process.rs"]
+mod process;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
@@ -28,7 +31,9 @@ fn cli_monitor_ping_success() {
     assert_eq!(json["timeout_ms"], 2000);
 }
 
-/// Without `ping` (package `iputils-ping`) the check fails and says so.
+/// Without `ping` (package `iputils-ping`) the check fails and says so. macOS and Windows always
+/// have it, in a place that does not depend on the PATH.
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_monitor_ping_without_ping() {
     let empty = tempfile::tempdir().unwrap();
@@ -46,13 +51,9 @@ fn cli_monitor_ping_without_ping() {
 
 #[test]
 fn cli_monitor_tcp_success() {
+    // The system answers for it until the end of the test
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let _ = listener.accept();
-    });
 
     let mut cmd = netwatch_bin();
     cmd.args(["monitor", "tcp", "127.0.0.1", &port.to_string()])
@@ -205,16 +206,21 @@ fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
     drop(taken);
 }
 
-/// `config.example.yaml` with `tls` pointing at the test PKI (`tests/fixtures/tls`).
-fn example_config_with_tls(cert: &str) -> String {
+/// `config.example.yaml` in a directory, with `tls` on and that certificate of the test PKI
+/// (`tests/fixtures/tls`), which is copied there if it exists.
+fn write_example_config_with_tls(work: &std::path::Path, cert: &str) -> std::path::PathBuf {
     let example =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.yaml"))
             .unwrap();
-    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls");
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    std::fs::copy(fixtures.join("server.key"), work.join("server.key")).unwrap();
+    if fixtures.join(cert).exists() {
+        std::fs::copy(fixtures.join(cert), work.join(cert)).unwrap();
+    }
     let config = example.replacen(
         "tls:\n  enabled: false\n  cert_file: \"/data/certs/server.pem\"\n  key_file: \"/data/certs/server.key\"",
         &format!(
-            "tls:\n  enabled: true\n  cert_file: \"{fixtures}/{cert}\"\n  key_file: \"{fixtures}/server.key\""
+            "tls:\n  enabled: true\n  cert_file: \"{cert}\"\n  key_file: \"server.key\""
         ),
         1,
     );
@@ -222,7 +228,9 @@ fn example_config_with_tls(cert: &str) -> String {
         config, example,
         "tls anchor not found in config.example.yaml"
     );
-    config
+    let path = work.join("netwatch.yaml");
+    std::fs::write(&path, config).unwrap();
+    path
 }
 
 /// With `tls.enabled` the binary serves HTTPS on the same listener (and nothing
@@ -233,8 +241,7 @@ fn cli_serve_https_when_tls_is_enabled() {
     use std::time::{Duration, Instant};
 
     let work = tempfile::tempdir().unwrap();
-    let config = work.path().join("netwatch.yaml");
-    std::fs::write(&config, example_config_with_tls("server.pem")).unwrap();
+    let config = write_example_config_with_tls(work.path(), "server.pem");
     let port = StdTcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -298,8 +305,7 @@ fn cli_serve_https_when_tls_is_enabled() {
 #[test]
 fn cli_serve_refuses_tls_without_a_readable_certificate() {
     let work = tempfile::tempdir().unwrap();
-    let path = work.path().join("netwatch.yaml");
-    std::fs::write(&path, example_config_with_tls("missing.pem")).unwrap();
+    let path = write_example_config_with_tls(work.path(), "missing.pem");
     let mut cmd = netwatch_bin();
     cmd.arg("--config")
         .arg(&path)
@@ -428,7 +434,8 @@ fn cli_serve_refuses_empty_auth_token() {
         .stderr(predicates::str::contains("empty token"));
 }
 
-/// Example config with the database at `db` (the file's own path, not the cwd's).
+/// Example config with the database at `db` (the file's own path, not the cwd's), written with
+/// `/` because `\` means something else between quotes in YAML.
 fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path::PathBuf {
     let example = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml"),
@@ -436,7 +443,7 @@ fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path
     .unwrap();
     let yaml = example.replacen(
         "path: \"netwatch.sqlite\"",
-        &format!("path: \"{}\"", db.display()),
+        &format!("path: \"{}\"", db.display().to_string().replace('\\', "/")),
         1,
     );
     assert_ne!(
@@ -529,9 +536,8 @@ fn cli_capacity_report_reads_the_database_of_the_config() {
     assert_eq!(report["trends"].as_array().unwrap().len(), 1, "{report}");
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_serve_exits_cleanly_on_sigterm() {
+fn cli_serve_exits_cleanly_when_it_is_stopped() {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -542,16 +548,16 @@ fn cli_serve_exits_cleanly_on_sigterm() {
         .local_addr()
         .unwrap()
         .port();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
-        .arg("--config")
-        .arg(&config)
-        .current_dir(work.path())
-        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
-        .env("NETWATCH_LOG_LEVEL", "warn")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = process::spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NETWATCH_LOG_LEVEL", "warn")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut healthy = false;
@@ -570,13 +576,8 @@ fn cli_serve_exits_cleanly_on_sigterm() {
     }
     assert!(healthy, "netwatch did not become healthy");
 
-    // What `docker stop` and systemd send. It used to kill the process (only
-    // Ctrl+C was handled), losing the writer queue.
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    // It used to kill the process (only Ctrl+C was handled), losing the writer queue.
+    process::stop(&child);
     let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -584,7 +585,7 @@ fn cli_serve_exits_cleanly_on_sigterm() {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("netwatch did not stop within 15 s of SIGTERM");
+            panic!("netwatch did not stop within 15 s");
         }
         std::thread::sleep(Duration::from_millis(100));
     };

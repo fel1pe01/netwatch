@@ -17,7 +17,6 @@ use prometheus::IntCounterVec;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -27,6 +26,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const NOT_ON_WINDOWS: &str = "packets are captured with tcpdump, which Windows does not have";
 /// Longest capture, whatever the configuration says.
 pub const MAX_SECONDS: u64 = 600;
 /// Largest file, whatever the configuration says.
@@ -83,7 +83,11 @@ fn default_max_files() -> u32 {
 }
 
 fn default_tcpdump_path() -> PathBuf {
-    "/usr/bin/tcpdump".into()
+    if cfg!(target_os = "macos") {
+        "/usr/sbin/tcpdump".into()
+    } else {
+        "/usr/bin/tcpdump".into()
+    }
 }
 
 /// `capture` in the configuration file.
@@ -158,6 +162,13 @@ impl CaptureConfig {
         }
         if self.directory.as_os_str().is_empty() {
             return Err("capture.directory must not be empty".into());
+        }
+        if cfg!(windows) {
+            // The path of the others is not absolute there
+            return match self.enabled {
+                true => Err(format!("capture.enabled: {NOT_ON_WINDOWS}")),
+                false => Ok(()),
+            };
         }
         if !self.tcpdump_path.is_absolute() {
             return Err("capture.tcpdump_path must be an absolute path".into());
@@ -246,6 +257,9 @@ pub struct CaptureRequest {
 
 impl CaptureRequest {
     fn validate(&self) -> Result<(), String> {
+        if cfg!(windows) {
+            return Err(NOT_ON_WINDOWS.into());
+        }
         if !valid_interface(&self.interface) {
             return Err(format!("invalid interface name {:?}", self.interface));
         }
@@ -310,7 +324,7 @@ pub enum CaptureError {
     NotStarted,
 }
 
-/// The link types tcpdump finds in Linux, and where the network protocol is in them.
+/// The link types tcpdump finds in Linux and macOS, and where the network protocol is in them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Link {
     Ethernet,
@@ -319,6 +333,8 @@ enum Link {
     Cooked2,
     /// The packet starts with the IP header (tunnels)
     Raw,
+    /// It has four bytes before, the family of its addresses (loopback and tunnels of macOS)
+    Family,
 }
 
 impl Link {
@@ -328,6 +344,7 @@ impl Link {
             113 => Self::Cooked,
             276 => Self::Cooked2,
             101 | 228 | 229 => Self::Raw,
+            0 | 108 => Self::Family,
             _ => return None,
         })
     }
@@ -347,11 +364,14 @@ fn header_end(link: Link, packet: &[u8]) -> Option<usize> {
         Link::Ethernet => (14, word(12)?),
         Link::Cooked => (16, word(14)?),
         Link::Cooked2 => (20, word(0)?),
-        Link::Raw => match byte(0)? >> 4 {
-            4 => (0, 0x0800),
-            6 => (0, 0x86dd),
-            _ => return Some(0),
-        },
+        Link::Raw | Link::Family => {
+            let at = if link == Link::Family { 4 } else { 0 };
+            match byte(at)? >> 4 {
+                4 => (at, 0x0800),
+                6 => (at, 0x86dd),
+                _ => return Some(at),
+            }
+        }
     };
     // VLAN tags
     while matches!(kind, 0x8100 | 0x88a8) {
@@ -587,11 +607,34 @@ async fn copy_packets(
 
 /// Creates a file only its owner can read; one that exists is never overwritten.
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// The folder of the captures, which only its owner can open.
+fn private_directory(directory: &Path) -> Result<()> {
+    if !directory.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(directory)
+            .with_context(|| format!("cannot create capture.directory {directory:?}"))?;
+    }
+    let known = std::fs::metadata(directory)
+        .with_context(|| format!("cannot read capture.directory {directory:?}"))?;
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&known.permissions()) & 0o077 != 0 {
+        bail!("capture.directory {directory:?} must be private (chmod 700)");
+    }
+    if !known.is_dir() {
+        bail!("capture.directory {directory:?} is not a directory");
+    }
+    Ok(())
 }
 
 /// A capture as the API shows it. The path of its file is not part of it.
@@ -789,20 +832,7 @@ impl Captures {
     ) -> Result<Self> {
         config.validate().map_err(|e| anyhow!(e))?;
         let directory = &config.directory;
-        if !directory.exists() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(directory)
-                .with_context(|| format!("cannot create capture.directory {directory:?}"))?;
-        }
-        let mode = std::fs::metadata(directory)
-            .with_context(|| format!("cannot read capture.directory {directory:?}"))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            bail!("capture.directory {directory:?} must be private (chmod 700)");
-        }
+        private_directory(directory)?;
         for entry in std::fs::read_dir(directory)?.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "part") && capture_id(&path).is_some() {
@@ -1189,6 +1219,9 @@ mod tests {
         let raw = [&ipv4(6, 0, 0), &tcp(0), SECRET].concat();
         assert_eq!(kept(Link::Raw, &raw), 40);
         assert_eq!(kept(Link::Raw, SECRET), 0);
+        let family = [&[2, 0, 0, 0], &raw[..]].concat();
+        assert_eq!(kept(Link::of(0).unwrap(), &family), 44);
+        assert_eq!(kept(Link::Family, &[&[30, 0, 0, 0], SECRET].concat()), 4);
     }
 
     /// Whatever arrives from the network, and cut anywhere.
@@ -1202,7 +1235,8 @@ mod tests {
                 &[&[0, 1, 0x81, 0], &[0, 2, 0x88, 0xa8], &[0, 3, 8, 0]],
             ),
         ];
-        for link in [Link::Ethernet, Link::Cooked, Link::Cooked2, Link::Raw] {
+        use Link::*;
+        for link in [Ethernet, Cooked, Cooked2, Raw, Family] {
             for packet in &packets {
                 for len in 0..=packet.len() {
                     assert!(headers_len(link, &packet[..len]) <= len);
@@ -1230,6 +1264,19 @@ mod tests {
         assert!("tcp or udp".parse::<Protocol>().is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_instead_of_failing_later() {
+        CaptureConfig::default().validate().unwrap();
+        let config = CaptureConfig {
+            enabled: true,
+            interfaces: vec!["eth0".into()],
+            ..CaptureConfig::default()
+        };
+        assert!(config.validate().unwrap_err().contains(NOT_ON_WINDOWS));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn requests_and_configuration_are_validated() {
         let good = CaptureRequest {

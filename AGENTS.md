@@ -1,6 +1,6 @@
 # Netwatch — Agent Guide
 
-Rust network monitoring agent (Tokio + Axum + SQLite). Linux/WSL target. Discovers interfaces/routes, runs ICMP/TCP/DNS/HTTP/TLS checks, SNMP v1/v2c/v3 polling and traps, topology graph, drift detection, anomaly detection, capacity planning, alerting, incident correlation, Prometheus metrics, REST API.
+Rust network monitoring agent (Tokio + Axum + SQLite). Linux/WSL, Windows and macOS. Discovers interfaces/routes, runs ICMP/TCP/DNS/HTTP/TLS checks, SNMP v1/v2c/v3 polling and traps, topology graph, drift detection, anomaly detection, capacity planning, alerting, incident correlation, Prometheus metrics, REST API.
 
 ---
 
@@ -64,7 +64,8 @@ src/
   auth.rs              # Token auth (optional), public paths
   tls.rs               # TLS config loading (rustls)
   monitoring/          # ICMP, TCP, DNS, HTTP, TLS check implementations
-  discovery/           # Linux /sys/class/net + /proc/net/route parsing
+  discovery/           # Interfaces, routes, neighbours, VLANs: linux/, macos.rs, windows.rs
+  command.rs           # Runs the commands of the system
   monitoring_jobs.rs   # Registers check jobs from config; discovery persist task
   check_recorder.rs    # Every check result goes through here: hysteresis, check_results, event
   state_tracker.rs     # Hysteresis: down after N failures, up after M successes
@@ -175,10 +176,10 @@ Key sections:
 
 | Area | Status | Notes |
 |------|--------|-------|
-| ICMP monitoring | ✅ | System `ping` binary; Linux only; no raw socket fallback |
+| ICMP monitoring | ✅ | System `ping` binary (Linux, macOS, Windows); no raw socket fallback |
 | TCP/DNS/HTTP/TLS | ✅ | Total duration by protocol; phases (DNS, connect, TLS, TTFB) measured, stored in `check_results` and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` |
 | SNMP | ✅ | v1/v2c/v3 polling with history, inventory, VLANs and LLDP; traps and informs |
-| Discovery | ✅ | Linux `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLANs and neighbours by netlink |
+| Discovery | ✅ | Linux: `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLANs and neighbours by netlink. macOS and Windows: the commands of the system; no VLANs on Windows |
 | Topology | ✅ | Graph from discovery; Mermaid/DOT/JSON export; `DependsOn`/`GatewayOf` edges for incident correlation |
 | Scheduler | ✅ | Jobs for ICMP, HTTP, DNS, TLS, synthetic, topology, SNMP, anomaly, capacity, alerts |
 | EventBus | ✅ | Broadcast (1000); topology changes, check results, anomaly events, alert events |
@@ -190,7 +191,7 @@ Key sections:
 | Capacity planning | ✅ | Growth with confidence interval, time to saturation, early warning, markdown/JSON reports |
 | Auth on API | ✅ | Token-based (Bearer), roles (administrator/operator/viewer, and `agent`), public paths `/health`, `/metrics` |
 | TLS on API | ✅ | HTTPS with rustls on the same port (`tls.enabled`), TLS 1.2/1.3, optional mTLS; fail-closed if the certificate cannot be loaded |
-| Config reload | ✅ | `SIGHUP` applies log level, tokens, rate limit and TLS certificate (`src/reload.rs`); the rest needs a restart |
+| Config reload | ✅ | `SIGHUP` applies log level, tokens, rate limit and TLS certificate (`src/reload.rs`); the rest needs a restart, and on Windows everything |
 
 ---
 

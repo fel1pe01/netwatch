@@ -232,7 +232,7 @@ discovery:
 | `enabled` | bool | `true` | Enable network discovery |
 | `interval` | u64 | `300` | Discovery interval in seconds (topology reconciliation runs at the same interval) |
 | `absence_multiplier` | u64 | `3` | Absence detection threshold multiplier. An element is considered absent if `last_seen > interval * absence_multiplier` |
-| `neighbors` | bool | `true` | Keep the machines this host sees in its own networks, as its kernel knows them (ARP and IPv6 neighbour discovery; nothing is sent), and add them to the topology. `GET /api/v1/neighbors` lists them. They are deleted `scheduler.inventory_retention_days` after they were last seen. In a network with visitors it is a record of who was connected and when: set `false` if you must not keep it |
+| `neighbors` | bool | `true` | Keep the machines this host sees in its own networks, as its kernel knows them (ARP and IPv6 neighbour discovery; nothing is sent), and add them to the topology. `GET /api/v1/neighbors` lists them. They are deleted `scheduler.inventory_retention_days` after they were last seen; on Windows, not while it still lists them. In a network with visitors it is a record of who was connected and when: set `false` if you must not keep it |
 | `monitor_gateways` | bool | `true` | Ping the gateways of the default routes (3 echo requests per run; entity type `gateway`, id `gateway-<ip>`). A gateway outage opens one incident and holds back the incidents of what depends on it (`docs/API.md`, Incidents). A gateway that has never answered a ping is not recorded, because many routers and those of public clouds ignore them; while IPv4 or IPv6 has no default route left, its last known gateways are still checked. At most 8 are: first the ones of IPv4, and then the ones that have been answering for longest, because anyone in an IPv6 network can announce routers. The address comes from the kernel routing table, so it is not checked against `ssrf` |
 | `gateway_check_interval` | u64 | `30` | Seconds between gateway checks (minimum 5) |
 
@@ -624,7 +624,8 @@ and `dns` checks. The URL is
   not answer used up the whole timeout).
 - **Timeout:** `timeout_ms` covers the whole check, redirects included; the error says
   in which phase it expired, e.g. `timeout after 5000 ms (tls handshake)`. DNS also
-  has its own limit, `ssrf.dns_timeout_ms`.
+  has its own limit, `ssrf.dns_timeout_ms`. Windows takes about two seconds to say that a
+  port is closed: with less than that, the check fails just the same, but as a timeout.
 - Errors name the phase: `dns: …`, `connect: …`, `tls: …`, `http: …`, `redirect: …`.
 
 `tls` checks (`src/monitoring/tls.rs`) go through the same path (SSRF on every
@@ -687,7 +688,7 @@ example.com: the zone is not signed`, or `the signature is not valid, or the ser
 out`. The last one also happens with a forwarder that removes the signatures, such as the DNS
 proxy of WSL: give a `dns_server` that keeps them.
 
-`icmp` checks run the system `ping` (package `iputils-ping`) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`; its ports do not apply). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
+`icmp` checks run the system `ping` (package `iputils-ping`; Windows and macOS bring theirs) against a target that must pass the `ssrf` policy (private/loopback addresses need `allowed_cidrs` / `allow_loopback`; its ports do not apply). A run is up while at least one reply arrives; `latency_ms` is the average RTT, and the packet loss (%) and jitter (RTT deviation, `mdev`) of the burst are stored in `check_results.packet_loss_pct` / `jitter_ms` and reported by `GET /api/v1/slo`. `timeout_ms` is the wait per reply (default 2000).
 
 Options of `dns` and `tls` checks in a check of another type, or with a value that makes no sense,
 stop the startup and the reload. Until 2026-12-23 an unknown `record_type` asked for `A`
@@ -933,7 +934,7 @@ Unknown fields in a rule stop the start: a misspelled option would otherwise be 
 
 ### Packet captures (`capture`, since 2026-12-23)
 
-Optional section: captures that an administrator asks for through the API, with tcpdump. Privileges, containers and privacy: [OPERATIONS.md](OPERATIONS.md#packet-captures). The command `netwatch capture` only takes `tcpdump_path` from here.
+Optional section, not on Windows: captures that an administrator asks for through the API, with tcpdump. Privileges, containers and privacy: [OPERATIONS.md](OPERATIONS.md#packet-captures). The command `netwatch capture` only takes `tcpdump_path` from here.
 
 ```yaml
 capture:
@@ -951,7 +952,7 @@ capture:
 | `retention_hours` | `24` | 1-720. A file is deleted after this, also if captures have been turned off since |
 | `max_files` | `20` | 1-1000. With this many files, new captures are refused until one is deleted or expires |
 | `allow_payload` | `false` | Let a request ask for the content of the packets (`payload: true`), not only their headers |
-| `tcpdump_path` | `/usr/bin/tcpdump` | Absolute path |
+| `tcpdump_path` | `/usr/bin/tcpdump`, and `/usr/sbin/tcpdump` on macOS | Absolute path |
 
 ### Expected inventory (`inventory`, since 2026-12-24)
 
@@ -1195,7 +1196,8 @@ The application loads configuration in this order:
 5. Validate and use
 
 On `SIGHUP` it does the same again, and takes `logging`, `auth`, `rate_limit` and the certificate
-of `tls` from the result. The other sections need a restart. If anything in the file is wrong,
+of `tls` from the result. The other sections need a restart, and on Windows, which has no such
+signal, all of them. If anything in the file is wrong,
 nothing changes. Details, and what to expect in systemd and Docker:
 [OPERATIONS.md](OPERATIONS.md#changing-the-configuration-without-a-restart).
 

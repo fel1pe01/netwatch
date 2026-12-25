@@ -23,6 +23,7 @@ pub mod capacity_watch;
 pub mod capture;
 #[path = "check_recorder.rs"]
 pub mod check_recorder;
+mod command;
 #[path = "config.rs"]
 pub mod config;
 #[path = "config_file_test.rs"]

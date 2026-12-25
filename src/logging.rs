@@ -16,7 +16,12 @@ pub struct LogLevel(reload::Handle<LevelFilter, Registry>);
 /// Installs the global tracing subscriber. Fails if one is already installed.
 pub fn init_logging(level: &str) -> Result<LogLevel, tracing_subscriber::util::TryInitError> {
     let (filter, handle) = reload::Layer::new(parse_level(level).unwrap_or(LevelFilter::INFO));
-    let output = tracing_subscriber::fmt::layer().with_filter(SnmpLines::default());
+    let mut output = tracing_subscriber::fmt::layer();
+    if cfg!(windows) {
+        // The console may show the codes of the colours instead of the colours
+        output.set_ansi(false);
+    }
+    let output = output.with_filter(SnmpLines::default());
     tracing_subscriber::registry()
         .with(filter)
         .with(output)
