@@ -147,8 +147,8 @@ Los botones salen si el bot contesta a alguien, y los dos últimos, si puede act
 aviso se queda como estaba.
 
 Abren una incidencia los checks que fallan, las reglas de alerta, los SLO, las anomalías, la
-capacidad, el inventario, los detectores de tráfico y los trabajos de Netwatch que dejan de
-funcionar. Lo que cubre un silencio, o explica la caída
+capacidad, el inventario, los detectores de tráfico, los trabajos de Netwatch que dejan de funcionar
+y, en un central, los agentes que dejan de dar señales. Lo que cubre un silencio, o explica la caída
 de algo de lo que depende, espera ([API.md](API.md)).
 
 ### Recordatorio de lo que nadie atiende

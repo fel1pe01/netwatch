@@ -139,7 +139,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
 - **Multi-sitio:** `upstream.rs` es el lado del agente (`upstream.enabled`): cola `upstream_outbox`,
   que se escribe en la misma transacción que el resultado o el evento, y reenvío al central.
   `multisite.rs` es el central (`collector.enabled`): contrato, tablas `agents` y `remote_*`, y
-  comparación de sitios. Los resultados remotos no abren incidentes en el central.
+  comparación de sitios. Los resultados remotos no abren incidentes en el central; que un agente deje
+  de dar señales, sí (`agent_watch.rs`).
 - **Red:** `discovery/` (lee `/sys/class/net`, `/proc/net/route` y `/proc/net/ipv6_route`; las VLAN y
   los vecinos, por netlink), `inventory.rs` (sección `inventory`: lo que debería haber), `drift.rs` (lo compara con lo que hay,
   avisa de lo que dura y nunca pone una MAC en un evento) y `ssrf.rs`. El grafo está en `topology*.rs`: `topology.rs` (modelo,

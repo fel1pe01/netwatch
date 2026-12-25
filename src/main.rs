@@ -858,6 +858,24 @@ async fn main() -> Result<()> {
         });
     }
 
+    // The agents that say nothing. When this is no longer a central, it still ends what it left
+    // announced
+    if config.collector.enabled || netwatch::agent_watch::pending(&storage.pool).await? {
+        let (pool, bus) = (storage.pool.clone(), event_bus.clone());
+        let stale_after = config.collector.enabled;
+        let stale_after = stale_after.then(|| config.collector.stale_after());
+        let watch = netwatch::agent_watch::AgentWatch::new(stale_after, Utc::now());
+        let watch = Arc::new(watch);
+        scheduler.add_job(netwatch::scheduler::Job {
+            name: "agent_watch".to_string(),
+            interval: Duration::from_secs(60),
+            task: Arc::new(move || {
+                let (pool, bus, watch) = (pool.clone(), bus.clone(), watch.clone());
+                Box::pin(async move { watch.run(&pool, &bus, Utc::now()).await })
+            }),
+        });
+    }
+
     // What the chat is told with no incident behind it
     let digest = Digest::start(
         &telegram_config,

@@ -1,3 +1,5 @@
+#[path = "agent_watch.rs"]
+pub mod agent_watch;
 #[path = "alertmanager.rs"]
 pub mod alertmanager;
 #[path = "alerts.rs"]

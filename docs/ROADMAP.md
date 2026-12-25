@@ -342,7 +342,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 ### Decisions (2026-12-23)
 - Agents push over HTTPS to the API port of the central; no extra broker or port. Delivery is at-least-once and the central deduplicates by `(agent_id, id)`.
 - Remote results stay in their own tables: they do not feed the central's incidents, SLO or alerts, since each agent already runs its own.
-- The central tells a stale agent from a failed target: `status` in `/api/v1/agents`, `netwatch_collector_agents{status}` and the `NetwatchAgentStale` rule.
+- The central tells a stale agent from a failed target: `status` in `/api/v1/agents`, `netwatch_collector_agents{status}`, the `NetwatchAgentStale` rule and, since 2026-12-25, an incident until the agent is back (`src/agent_watch.rs`).
 
 ### Risks
 - Clock sync: require NTP/chrony on agents; use observed_at from agent (the collector rejects results more than 5 minutes in the future)

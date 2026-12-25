@@ -838,7 +838,7 @@ upstream:                     # on each agent
 | Field | Default | Description |
 |-------|---------|-------------|
 | `collector.enabled` | `false` | Take results, events and topologies from tokens with role `agent` (`/api/v1/agents/*`). Requires `auth.enabled`: without it Netwatch does not start |
-| `collector.stale_after_seconds` | `120` | An agent that sends nothing for longer is `stale` (30-86400; at least a few of its heartbeats) |
+| `collector.stale_after_seconds` | `120` | An agent that sends nothing for longer is `stale` (30-86400; at least a few of its heartbeats), and an incident says so until it is back |
 | `collector.retention_days` | `30` | Remote results and events older than this are deleted by the `retention_prune` job (1-365) |
 | `collector.max_batch` | `1000` | Results plus events per request (1-1000). Agents learn it when they register and send smaller batches |
 | `upstream.enabled` | `false` | Queue every check result and event, and send them and the topology to the central |

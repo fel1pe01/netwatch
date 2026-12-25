@@ -501,7 +501,7 @@ List events with pagination. Requires authentication (Viewer role minimum).
 | `event_type` | When |
 |--------------|------|
 | `check_failed`, `check_completed` | What is checked went down (after `scheduler.consecutive_failures_threshold` failures) or came back |
-| `threshold_breached`, `threshold_recovered` | An alert rule or an SLO objective; also `threshold_recovered` when a finding of `flows` ends |
+| `threshold_breached`, `threshold_recovered` | An alert rule, an SLO objective, a resource that runs out or, on a central, an agent that says nothing; also `threshold_recovered` when a finding of `flows` ends |
 | `anomaly_detected` | A detector of `anomaly` or of `flows` |
 | `topology_changed` | The structure of the graph changed (see [`/api/v1/topology`](#get-apiv1topology)) |
 | `route_changed` | Routes of this host appeared or disappeared: `evidence.raw` lists them as `ip route` writes them, in `added` and `removed` (50 of each at most; `metadata.summary` has the total) |
@@ -1265,7 +1265,7 @@ Viewer role. `{ total, stale_after_seconds, items }`, one item per registered ag
 
 #### GET /api/v1/agents/results and /api/v1/agents/events
 
-Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events).
+Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events). An agent that goes `stale` does.
 
 #### GET /api/v1/agents/topology?agent_id=ID
 

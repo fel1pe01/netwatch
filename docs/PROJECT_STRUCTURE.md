@@ -31,5 +31,5 @@ Where each thing is. How the parts work together is in [ARCHITECTURE.md](ARCHITE
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs`, `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs` |
 | Anomalies | `anomaly.rs` |
 | Traffic | `netflow.rs`, `flows.rs`, `flow_rules.rs`, `capture.rs` |
-| Multi-site | `upstream.rs` (agent), `multisite.rs` (central) |
+| Multi-site | `upstream.rs` (agent), `multisite.rs` and `agent_watch.rs` (central) |
 | Metrics | `metrics.rs`, `monitoring/metrics.rs`, `state_metrics.rs`, `observability.rs` |

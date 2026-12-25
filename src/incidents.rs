@@ -1508,7 +1508,7 @@ pub(crate) fn name_some<T: AsRef<str>>(names: &[T]) -> String {
 
 /// What an incident is called and, for the notifications, what was measured or what failed.
 fn title_and_description(event: &Event, dependents: &[String]) -> (String, String) {
-    let title = match event.event_type {
+    let of_its_type = || match event.event_type {
         EventType::CheckFailed => format!("Check failed: {}", event.entity_id),
         EventType::ThresholdBreached => {
             if let Some(th) = &event.evidence.threshold {
@@ -1537,7 +1537,9 @@ fn title_and_description(event: &Event, dependents: &[String]) -> (String, Strin
         }
         _ => format!("Event: {}", event.entity_id),
     };
-    let message = event.metadata.get("message").and_then(|m| m.as_str());
+    let said = |key: &str| event.metadata.get(key).and_then(|text| text.as_str());
+    let title = said("title").map_or_else(of_its_type, str::to_string);
+    let message = said("message");
     let description = match (
         &event.evidence.anomaly,
         &event.evidence.check_result,

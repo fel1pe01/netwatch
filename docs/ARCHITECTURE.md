@@ -24,7 +24,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`discover local`,
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
-| Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites) |
+| Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites), `agent_watch.rs` (central: an incident for each agent that says nothing) |
 | Network | `discovery/` (`/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLAN interfaces and neighbours through netlink), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `mac.rs` (finds the MAC addresses that viewers must not get, also inside names and IPv6 addresses), `drift.rs` |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
@@ -72,6 +72,7 @@ next run that works: the incident engine opens and resolves an incident of the j
 | `anomaly_detection` | `anomaly.enabled` | `anomaly.interval` |
 | `slo_burn_rate` | `slo.enabled` with objectives | `slo.interval` |
 | `capacity_planning` | `capacity.enabled` and `capacity.warn_within_days` > 0, or something announced | `capacity.interval` |
+| `agent_watch` | `collector.enabled`, or something announced | 60 s |
 | `telegram_digest` (reminder of what nobody attends, daily summary, events) | Telegram is configured and one of the three is on | 60 s |
 | `state_metrics` | always | 30 s |
 | `retention_prune` | always | `scheduler.retention_prune_interval` (3600 s) |

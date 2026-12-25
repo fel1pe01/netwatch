@@ -897,13 +897,15 @@ echo 'NETWATCH_UPSTREAM_TOKEN=nw_...' >> .env && chmod 600 .env   # the token of
   is retried later). `rate_limit.max_requests` (100 per minute and client address by default)
   is shared by all agents behind the same address: raise it, or use `key_type: "token"`.
 - **Alerts**: each agent opens and notifies its own incidents. They reach the central as events
-  (`GET /api/v1/agents/events`) and do not open incidents there.
+  (`GET /api/v1/agents/events`) and do not open incidents there; that an agent says nothing does.
 
 ### Watching the agents
 
 `GET /api/v1/agents`, or "Multi-sitio" in the web UI, shows each agent with its last contact,
 version, configuration hash and pending items; `stale` means nothing arrived for
-`collector.stale_after_seconds`.
+`collector.stale_after_seconds`. Since 2026-12-25 the central opens an incident for each agent
+that goes stale (`Agent silent: …`), which ends when it is back. A central that has just started
+waits that long before it says so.
 
 | Metric | Where | Meaning |
 |--------|-------|---------|
@@ -916,7 +918,7 @@ version, configuration hash and pending items; `stale` means nothing arrived for
 
 To retire an agent, revoke its token (`./scripts/api_token.py revoke agent-madrid`) and send
 [`SIGHUP`](#changing-the-configuration-without-a-restart) to the central. It stays listed as
-`stale` until its row is deleted from `agents`:
+`stale`, with its incident, until its row is deleted from `agents`:
 `sqlite3 netwatch.sqlite "DELETE FROM agents WHERE agent_id = 'agent-madrid'"`.
 
 ## Flow Records (NetFlow and IPFIX)

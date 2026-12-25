@@ -17,7 +17,7 @@ contradicted the code and were removed; they are in the git history.
 | 6 | Traffic analysis | Done, without sFlow | `netflow.rs`, `flows.rs`, `flow_rules.rs`, `traffic.rs`, `capture.rs` | `flow_tests.rs`, `traffic_tests.rs`, `capture_tests.rs` |
 | 7 | Anomaly detection | Done, on latencies only | `anomaly.rs` | `anomaly_tests.rs` |
 | 8 | Engineering quality | Done, except that **the release workflow has never run** | `auth.rs`, `tls.rs`, `server.rs`, `ssrf.rs`, `rate_limit.rs`, `reload.rs`; `.github/workflows/`, `scripts/check.sh` | `api_tls_tests.rs`, `reload_tests.rs`, `persistence_tests.rs`, `release_test.py` |
-| 9 | Multi-site | Done | `upstream.rs`, `multisite.rs` | `multisite_tests.rs` |
+| 9 | Multi-site | Done | `upstream.rs`, `multisite.rs`, `agent_watch.rs` | `multisite_tests.rs` |
 | 10 | Root cause analysis | Done | `root_cause.rs`, `timeline.rs`, `incident_api.rs` | `root_cause_tests.rs`, `incident_api_tests.rs` |
 | 11 | Change audit and drift | Done | `inventory.rs`, `drift.rs` | `drift_tests.rs` |
 | 12 | Maintenance and silences | Done | `silences.rs` | `silence_tests.rs` |
