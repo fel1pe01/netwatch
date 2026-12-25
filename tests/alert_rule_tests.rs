@@ -405,6 +405,87 @@ async fn an_alert_held_back_by_a_silence_is_also_remembered() {
 }
 
 #[tokio::test]
+async fn each_rule_tells_where_it_fires() {
+    // Both ids have a colon, which is also what separates the parts of a key
+    let ids = ["rule", "rule:web"];
+    let down = ids.map(|id| {
+        let mut down = rule(AlertCondition::Down);
+        down.id = id.to_string();
+        down
+    });
+    let mut rules = Rules::new(down.to_vec()).await;
+    let now = Utc::now();
+    for (entity, latency) in [("web", None), ("web:1", None), ("db", Some(5))] {
+        rules
+            .check_of(entity, "Service", "http", now, latency)
+            .await;
+    }
+    assert_eq!(rules.evaluate().await.len(), 4);
+    // An alert of something else is not of a rule
+    let mut event = Event::new(
+        EventType::ThresholdBreached,
+        "db".to_string(),
+        EntityType::Service,
+        Severity::Critical,
+        "alert_engine".to_string(),
+        EventEvidence::default(),
+    );
+    event.dedup_key = "slo:db:http".to_string();
+    rules.incidents.process_event(event.clone()).await.unwrap();
+    event.dedup_key = "alert:rule:db:http".to_string();
+    let silences = SilenceStore::new(rules.storage.pool.clone());
+    silences.defer_event(&event, "Service").await.unwrap();
+
+    let incidents = rules.active().await;
+    let of = |key: &str| {
+        let incident = incidents.iter().find(|i| i.dedup_key == key);
+        incident.unwrap().id.clone()
+    };
+    let web = of("alert:rule:web:http");
+    let seen = IncidentState::Acknowledged;
+    let by = "ops".to_string();
+    netwatch::incidents::transition(&rules.store, None, &web, seen, by, None)
+        .await
+        .unwrap();
+
+    let status = netwatch::alerts::status(&rules.storage.pool, &down).await;
+    let (status, truncated) = status.unwrap();
+    assert!(!truncated);
+    let firing = |at: usize| {
+        let mut firing: Vec<_> = status[at]
+            .firing
+            .iter()
+            .map(|f| {
+                (
+                    f.entity_id.as_str(),
+                    f.state.as_str(),
+                    f.incident_id.clone(),
+                )
+            })
+            .collect();
+        assert!(status[at].firing.iter().all(|f| f.protocol == "http"));
+        firing.sort();
+        firing
+    };
+    assert_eq!(
+        firing(0),
+        [
+            ("db", "deferred", None),
+            ("web", "acknowledged", Some(web)),
+            ("web:1", "open", Some(of("alert:rule:web:1:http"))),
+        ]
+    );
+    assert_eq!(status[1].rule.id, "rule:web");
+    assert_eq!(
+        firing(1),
+        [
+            ("web", "open", Some(of("alert:rule:web:web:http"))),
+            ("web:1", "open", Some(of("alert:rule:web:web:1:http"))),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn the_cooldown_is_the_minimum_time_between_changes() {
     let mut calm = rule(AlertCondition::Down);
     calm.cooldown_seconds = 300;

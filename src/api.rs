@@ -2458,7 +2458,7 @@ pub(crate) fn optional_filter(
 ) -> Result<Option<String>, ApiError> {
     match value {
         Some(v) if v.is_empty() => Ok(None),
-        Some(v) if v.len() > max => Err(api_error(
+        Some(v) if v.chars().count() > max => Err(api_error(
             StatusCode::BAD_REQUEST,
             &format!("{name} is longer than {max} characters"),
         )),
@@ -2655,6 +2655,10 @@ pub fn router(app_state: AppState) -> Router {
         .route(
             "/api/v1/inventory/drift",
             get(topology_api::inventory_drift_handler),
+        )
+        .route(
+            "/api/v1/alerts/rules",
+            get(incident_api::alert_rules_handler),
         )
         .route("/api/v1/anomalies", get(incident_api::anomalies_handler))
         .route(

@@ -27,6 +27,7 @@ const categories = [
     ["Causas probables", "/api/v1/incidents/hypotheses", "window=24h&limit=50&offset=0", ["summary", "confidence_pct", "basis", "explains", "started_at", "ended_at", "decision", "id"], hypothesisRow],
     ["Cronología", "/api/v1/timeline", "limit=100", ["timestamp", "kind", "entity_id", "summary"]],
     ["Anomalías", "/api/v1/anomalies", "limit=50&offset=0", ["severity", "kind", "entity_id", "protocol", "description", "started_at", "ended_at", "false_positive", "feedback_by", "id"]],
+    ["Reglas de alerta", "/api/v1/alerts/rules", "", ["name", "enabled", "firing", "fires_when", "entity_type", "protocol", "severity", "cooldown_seconds", "description", "id"], alertRuleRow],
     ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
   ] },
   { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP, estadísticas y avisos de los dispositivos.", resources: [
@@ -193,6 +194,26 @@ function hypothesisRow(hypothesis) {
   return {
     ...hypothesis, confidence_pct: Math.round(100 * confidence), explains: [...new Set(symptoms.map((symptom) => symptom.entity_id))],
     decision: by ? `${confirmed ? "confirmada" : "descartada"} por ${by}` : null
+  };
+}
+
+// What has to happen for a rule to fire
+const alertConditions = {
+  down: () => "no responde",
+  up: () => "responde, y no debería",
+  latency_threshold: (is) => `la latencia pasa de ${is.threshold_ms} ms`,
+  latency_percentile: (is) => `el p${is.percentile} de la latencia pasa de ${is.threshold_ms} ms en ${is.window_seconds} s`,
+  failure_rate: (is) => `falla más del ${formatNumber("", 100 * is.threshold)} % en ${is.window_seconds} s`,
+  sustained_degradation: (is) => `${is.failure_count} fallos seguidos en ${is.window_seconds} s`,
+  packet_loss: (is) => `se pierde más del ${is.threshold_pct} % en ${is.window_seconds} s`,
+  topology_change: (is) => `la topología ha cambiado en ${is.window_seconds} s`
+};
+
+function alertRuleRow(rule) {
+  const states = { acknowledged: ", reconocida", deferred: ", aplazada" };
+  return {
+    ...rule, fires_when: alertConditions[rule.condition.type]?.(rule.condition) ?? rule.condition.type,
+    firing: rule.firing.map((one) => `${one.entity_id} (${one.protocol}${states[one.state] ?? ""})`)
   };
 }
 
@@ -714,7 +735,8 @@ async function refreshData(version) {
   updatePager(data);
   const paged = Number.isFinite(data.total) && Number.isFinite(data.limit);
   $("data-meta").textContent = (paged ? `${data.total} en total · mostrando ${lastRows.length} desde ${data.offset ?? 0} (límite ${data.limit})` : `${lastRows.length} filas.`)
-    + (data.enabled === false ? " Desactivado en la configuración." : "");
+    + (data.enabled === false ? " Desactivado en la configuración." : "")
+    + (data.truncated ? " Hay más, que no caben aquí." : "");
   drawCharts($("history-chart"), historyCharts(path, lastRows));
 }
 

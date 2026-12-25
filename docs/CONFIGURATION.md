@@ -527,7 +527,7 @@ rules:
 | `cooldown_seconds` | u64 | Yes | Minimum time between two changes of the rule for an entity, at most 86400. Within it the rule neither clears nor fires again; `0` follows every change |
 | `labels` | map<string,string> | No | Labels of the incidents it opens |
 
-A rule opens one incident per entity and protocol, and resolves it when its condition clears. Every `interval` it looks at the entities that were checked in the last hour. Without a new result it stays as it was: a check that runs every ten minutes does not "recover" in between. After a restart it goes on from its open incidents. A rule that could never fire (unknown `entity_type` or `protocol`, a failure rate of `10` instead of `0.1`, a repeated `id`...) makes the server refuse to start.
+A rule opens one incident per entity and protocol, and resolves it when its condition clears. Every `interval` it looks at the entities that were checked in the last hour. Without a new result it stays as it was: a check that runs every ten minutes does not "recover" in between. After a restart it goes on from its open incidents. Where each rule is firing now is in **Reglas de alerta** of the web UI and in `GET /api/v1/alerts/rules`. A rule that could never fire (unknown `entity_type` or `protocol`, a failure rate of `10` instead of `0.1`, a repeated `id`...) makes the server refuse to start.
 
 #### Alert Conditions
 

@@ -257,6 +257,21 @@ pub async fn anomalies_handler(
     ))
 }
 
+/// GET /api/v1/alerts/rules - the alert rules of the configuration and where they fire (Viewer)
+pub async fn alert_rules_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let config = &state.config.alert;
+    let status = crate::alerts::status(&state.storage.pool, &config.rules).await;
+    let (rules, truncated) =
+        status.map_err(|e| storage_failure("Failed to read what the rules found", e))?;
+    Ok(Json(json!({
+        "enabled": config.enabled.unwrap_or(true),
+        "interval": config.interval.unwrap_or(60),
+        "total": rules.len(),
+        "items": rules,
+        "truncated": truncated,
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct FeedbackRequest {
     false_positive: bool,

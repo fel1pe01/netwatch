@@ -619,6 +619,14 @@ test_http_placeholder_endpoints() {
         fi
     done
 
+    ep="/api/v1/alerts/rules"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '.enabled == true and .interval == 60 and .total == 0 and .items == []' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: the rules of the configuration, none"
+    else
+        fail "HTTP ${ep}: unexpected answer: ${resp}"
+    fi
+
     # What there is, exported as the expected inventory, differs in nothing
     local inventory="${WORK_DIR}/inventory.yaml" drift
     if NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin inventory export > "${inventory}" 2>> "${LOG_FILE}" \

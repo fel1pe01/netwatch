@@ -16,6 +16,7 @@ use crate::storage::alert_announced;
 use crate::timeline::describe_change;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -310,6 +311,68 @@ impl AlertEngine {
             }
         })
     }
+}
+
+/// Most of the firing alerts that are listed: with more, it is the outage that has to be looked at.
+const MAX_FIRING: usize = 1000;
+
+/// A rule of the configuration and where it is firing.
+#[derive(Debug, Serialize)]
+pub struct RuleStatus {
+    #[serde(flatten)]
+    pub rule: AlertRule,
+    pub firing: Vec<Firing>,
+}
+
+/// An entity a rule is firing for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Firing {
+    pub entity_id: String,
+    pub protocol: String,
+    /// `open` or `acknowledged`, as its incident; `deferred` if it has none because a silence or
+    /// the outage of something else explains it
+    pub state: String,
+    pub since: String,
+    pub incident_id: Option<String>,
+}
+
+/// The rules and what each one has found, as [`alert_announced`] knows it, and whether the oldest
+/// alerts are missing because there are more than [`MAX_FIRING`].
+pub async fn status(pool: &SqlitePool, rules: &[AlertRule]) -> Result<(Vec<RuleStatus>, bool)> {
+    let mut announced: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT dedup_key, entity_id, state, created_at AS since, id FROM incidents \
+         WHERE state IN ('open', 'acknowledged') AND instr(dedup_key, 'alert:') = 1 \
+         UNION ALL \
+         SELECT dedup_key, entity_id, 'deferred', deferred_at, NULL FROM deferred_alerts \
+         WHERE instr(dedup_key, 'alert:') = 1 \
+         ORDER BY since DESC LIMIT ?",
+    )
+    .bind(MAX_FIRING as i64 + 1)
+    .fetch_all(pool)
+    .await?;
+    let truncated = announced.len() > MAX_FIRING;
+    announced.truncate(MAX_FIRING);
+    let firing = |rule: &AlertRule| {
+        let of_rule = announced
+            .iter()
+            .filter_map(|(key, entity, state, since, id)| {
+                // The ids may have a colon, and a protocol does not
+                let protocol = key.strip_prefix(&format!("alert:{}:{entity}:", rule.id))?;
+                (!protocol.contains(':')).then(|| Firing {
+                    entity_id: entity.clone(),
+                    protocol: protocol.to_string(),
+                    state: state.clone(),
+                    since: since.clone(),
+                    incident_id: id.clone(),
+                })
+            });
+        of_rule.collect()
+    };
+    let status = rules.iter().map(|rule| RuleStatus {
+        firing: firing(rule),
+        rule: rule.clone(),
+    });
+    Ok((status.collect(), truncated))
 }
 
 fn applies(rule: &AlertRule, check: &LatestCheck) -> bool {

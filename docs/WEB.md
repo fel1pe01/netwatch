@@ -191,7 +191,9 @@ token nunca forma parte de la URL). La categoría activa se marca con
   tiene en común: qué lo explica, con qué confianza y a quién afecta (`explains`).
   **Cronología** pone en una sola lista las caídas, anomalías, alertas, cambios de
   la red, incidentes y silencios; con `entity_id=` se ve solo lo de una entidad y
-  aquello de lo que depende.
+  aquello de lo que depende. **Reglas de alerta** enseña las de la configuración, cuándo
+  saltan y dónde lo están haciendo ahora (`firing`): «reconocida» si alguien ha reconocido
+  su incidente, y «aplazada» si no lo tiene porque la explican un silencio u otra caída.
 - **Operaciones** permite ping y TCP ad hoc, consultar incidentes, sus causas
   probables y su informe, reconocer/resolver/cerrar incidentes, confirmar o
   descartar una causa, crear/cancelar silencios y generar el informe de capacidad. Selecciona una operación, indica
@@ -233,9 +235,7 @@ de operador o administrador, y cada envío pide confirmación.
 ## Limitaciones
 
 La interfaz no configura trabajos, reglas, destinos, Telegram ni el agente:
-estas opciones siguen estando en YAML/variables de entorno o en el CLI. No
-hay una API de consulta específica para las reglas de alertas:
-pueden observarse sus eventos/incidentes y métricas cuando corresponda. Las
+estas opciones siguen estando en YAML/variables de entorno o en el CLI. Las
 páginas aparecen con cualquier token: si su rol no alcanza, un aviso muestra el
 error 403.
 

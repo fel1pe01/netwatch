@@ -62,6 +62,12 @@ const nestedFixtures = {
     { id: "h1", basis: "observed", entity_id: "gw", entity_type: "gateway", entity_label: "gw", summary: "gw is down, and so are the 2 that need it", confidence: 0.8333, evidence: [], symptoms: [{ entity_id: "web" }, { entity_id: "<i>db</i>" }, { entity_id: "web" }], started_at: "2026-01-01T00:00:00Z", ended_at: null, confirmed: true, confirmed_by: "ops", confirmed_at: "2026-01-01T00:00:00Z" },
     { id: "h2", basis: "correlated", entity_id: "switch", entity_type: "device", entity_label: "switch", summary: "switch may be down", confidence: 0.4, evidence: [], symptoms: [], started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T01:00:00Z", confirmed: false, confirmed_by: null, confirmed_at: null },
   ] },
+  "/api/v1/alerts/rules": { enabled: false, interval: 60, total: 2, items: [
+    { id: "slow", name: "<b>Lento</b>", description: null, enabled: true, entity_type: "service", protocol: "http", condition: { type: "failure_rate", threshold: 0.125, window_seconds: 300 }, severity: "warning", cooldown_seconds: 60, labels: {}, firing: [
+      { entity_id: "web", protocol: "http", state: "open", since: "2026-01-01T00:00:00Z", incident_id: "i-1" }, { entity_id: "db", protocol: "http", state: "deferred", since: "2026-01-01T00:00:00Z", incident_id: null },
+    ] },
+    { id: "new", name: "De una versión posterior", description: null, enabled: false, entity_type: "device", protocol: null, condition: { type: "something_else" }, severity: "critical", cooldown_seconds: 0, labels: {}, firing: [] },
+  ], truncated: true },
   "/api/v1/timeline": { since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z", limit: 100, truncated: false, items: [{ timestamp: "2026-01-01T00:00:00Z", kind: "anomaly", entity_id: "web", summary: "Anomaly: <b>latency</b> spike" }] },
   "/api/v1/topology/snapshots": { total: 1, limit: 50, offset: 0, items: [{ id: "version-1", timestamp: "2026-01-01T00:00:00Z", nodes: 7, edges: 6 }] },
   "/api/v1/snmp/neighbors": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", local_port_num: 7, remote_index: 1, local_if_index: 7, local_port: "Gi1/0/7", chassis_id: null, port_id: "eth0", port_descr: null, sys_name: "server-1", sys_descr: null, observed_at: "2026-01-01T00:00:00Z" }] },
@@ -547,6 +553,11 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   const causes = await text("Incidentes", "Causas probables");
   assert.match(causes[0], /^gw is down, and so are the 2 that need it \| 83 \| observed \| web, <i>db<\/i> \| .+ \| — \| confirmada por ops \| h1$/);
   assert.match(causes[1], /^switch may be down \| 40 \| correlated \| — \| .+ \| .+ \| — \| h2$/);
+  assert.deepEqual(await text("Incidentes", "Reglas de alerta"), [
+    "<b>Lento</b> | sí | web (http), db (http, aplazada) | falla más del 12.5 % en 300 s | service | http | warning | 60 | — | slow",
+    "De una versión posterior | no | — | something_else | device | — | critical | 0 | — | new",
+  ]);
+  assert.equal(await page.locator("#data-meta").textContent(), "2 filas. Desactivado en la configuración. Hay más, que no caben aquí.");
   assert.match((await text("Incidentes", "Cronología"))[0], / \| anomaly \| web \| Anomaly: <b>latency<\/b> spike$/);
   assert.equal(await page.locator("#data-result b").count(), 0);
   assert.match((await text("SNMP y tráfico", "Vecinos LLDP"))[0], /^core-sw-1 \| Gi1\/0\/7 \| server-1 \| — \| eth0 \| — \| — \| /);

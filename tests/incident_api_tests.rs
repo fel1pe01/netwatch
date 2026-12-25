@@ -26,6 +26,10 @@ struct TestServer {
 }
 
 async fn spawn(auth_enabled: bool) -> TestServer {
+    spawn_with(auth_enabled, Config::default()).await
+}
+
+async fn spawn_with(auth_enabled: bool, config: Config) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let dir = tempfile::tempdir().unwrap();
@@ -51,7 +55,7 @@ async fn spawn(auth_enabled: bool) -> TestServer {
         Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
         auth_state,
         Arc::new(RateLimiter::new(RateLimitConfig::default())),
-        Arc::new(Config::default()),
+        Arc::new(config),
     );
     let app = router(app_state);
     let handle = tokio::spawn(async move {
@@ -588,6 +592,59 @@ async fn the_timeline_has_everything_in_order() {
         let url = format!("{}/api/v1/{path}", srv.base_url);
         assert_eq!(Client::new().get(url).send().await.unwrap().status(), 401);
     }
+}
+
+#[tokio::test]
+async fn the_alert_rules_are_shown_with_what_they_found() {
+    let mut config = Config::default();
+    config.alert.rules = serde_json::from_value(json!([{
+        "id": "slow", "name": "Slow", "description": null, "enabled": true,
+        "entity_type": "service", "protocol": "http", "severity": "warning", "cooldown_seconds": 60,
+        "condition": { "type": "latency_threshold", "threshold_ms": 500.0 }
+    }]))
+    .unwrap();
+    config.alert.enabled = Some(false);
+    let srv = spawn_with(true, config).await;
+    let id = seed_incident_of(&srv.storage, "alert:slow:web:http", "web").await;
+
+    let url = format!("{}/api/v1/alerts/rules", srv.base_url);
+    assert_eq!(Client::new().get(&url).send().await.unwrap().status(), 401);
+    let (status, mut body) = srv.get("/api/v1/alerts/rules").await;
+    assert_eq!(status, 200);
+    let since = body["items"][0]["firing"][0]["since"].take();
+    assert!(since
+        .as_str()
+        .unwrap()
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .is_ok());
+    assert_eq!(
+        body,
+        json!({ "enabled": false, "interval": 60, "total": 1, "items": [{
+            "id": "slow", "name": "Slow", "description": null, "enabled": true,
+            "entity_type": "service", "protocol": "http", "severity": "warning", "cooldown_seconds": 60,
+            "condition": { "type": "latency_threshold", "threshold_ms": 500.0 }, "labels": {},
+            "firing": [{ "entity_id": "web", "protocol": "http", "state": "open", "since": null, "incident_id": id }]
+        }], "truncated": false })
+    );
+
+    // With more alerts than there is room for, the oldest ones are missing, and it says so
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+         INSERT INTO deferred_alerts (dedup_key, entity_id, entity_type, event_json, deferred_at) \
+         SELECT 'alert:gone:e' || i || ':http', 'e' || i, 'Service', '{}', '2999-01-01T00:00:00.000Z' \
+         FROM n",
+    )
+    .execute(&srv.storage.pool)
+    .await
+    .unwrap();
+    let (_, body) = srv.get("/api/v1/alerts/rules").await;
+    assert_eq!(body["truncated"], true);
+    assert_eq!(body["items"][0]["firing"], json!([]));
+
+    // Characters, and not bytes, are what a filter has a limit of
+    let long = |n| format!("/api/v1/anomalies?entity_id={}", "ñ".repeat(n));
+    assert_eq!(srv.get(&long(256)).await.0, 200);
+    assert_eq!(srv.get(&long(257)).await.0, 400);
 }
 
 #[tokio::test]

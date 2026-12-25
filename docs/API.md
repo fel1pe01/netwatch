@@ -1037,6 +1037,18 @@ measurements before, during and after, affected entities, silences, probable cau
 commands. Viewer role. `format` is `json` (default) or `markdown`; `before_minutes` (30) and
 `after_minutes` (15) accept 0 to 1440. Secrets are redacted.
 
+#### GET /api/v1/alerts/rules
+
+The rules of [`alert.rules`](CONFIGURATION.md#alert-configuration) and where each one is firing. Viewer role.
+They are changed in the configuration, not here.
+
+`{ "enabled", "interval", "total", "items": [...], "truncated" }`: `enabled` is that of the section (with `false`
+no rule is evaluated), and each item has the fields of the rule and `firing`, a list of
+`{ "entity_id", "protocol", "state", "since", "incident_id" }`, the last ones first. `state` is that of its
+incident (`open`, `acknowledged`), or `deferred` when there is none because a silence, or the outage of something
+it depends on, explains it. One that somebody has resolved or closed by hand is not there, even if the reason
+lasts. There is room for 1000 between all the rules: with more, `truncated` is `true` and the oldest are missing.
+
 #### GET /api/v1/anomalies
 
 Unusual latencies found by the detectors of [`anomaly`](CONFIGURATION.md#anomaly-detection-configuration),
