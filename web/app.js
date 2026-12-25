@@ -95,6 +95,8 @@ const STORAGE_KEY = "netwatch.session";
 let current = categories[0];
 let entity = "";                // the one of the detail view; without one, the list of them
 let generation = 0;
+let reading = new AbortController(); // of what the current page is asking for
+let refreshing = 0;             // how many of its queries have no answer yet
 let token = "";
 let tokenHeader = "Authorization";
 let lastRows = [];
@@ -147,15 +149,24 @@ function display(value) {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-function send(path, method = "GET", body, timeoutMs = 15000) {
-  const headers = {};
-  if (token) headers[tokenHeader] = `Bearer ${token}`;
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  return fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs), cache: "no-store" });
+// What was being asked for no longer counts, and the server need not go on with it
+function supersede() {
+  reading.abort();
+  reading = new AbortController();
+  return ++generation;
 }
 
-async function request(path, method, body) {
-  const response = await send(path, method, body);
+function send(path, method = "GET", body, timeoutMs = 15000, given = null) {
+  const headers = {}, late = AbortSignal.timeout(timeoutMs);
+  // Where it cannot join them (Safari before 17.4), what nobody waits for goes on until it is late
+  const signal = given && AbortSignal.any ? AbortSignal.any([given, late]) : late;
+  if (token) headers[tokenHeader] = `Bearer ${token}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  return fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: "no-store" });
+}
+
+async function request(path, method, body, signal) {
+  const response = await send(path, method, body, undefined, signal);
   const text = await response.text();
   let result;
   try { result = JSON.parse(text); } catch { throw new Error(`Respuesta no válida (${response.status}): ${text.slice(0, 200)}`); }
@@ -163,6 +174,11 @@ async function request(path, method, body) {
     throw new Error(`HTTP ${response.status}: ${display(result.error || result.message || result)}`);
   }
   return result;
+}
+
+// For what the current page shows
+function read(path) {
+  return request(path, "GET", undefined, reading.signal);
 }
 
 function rowsOf(data) {
@@ -528,7 +544,7 @@ function graph(data) {
 
 function setCategory(category, updateHash = true) {
   current = category;
-  generation++;
+  supersede();
   showNotice("");
   document.querySelectorAll("nav button").forEach((button) => {
     const active = button.dataset.id === category.id;
@@ -574,7 +590,7 @@ function resourceChanged() {
   $("history-chart").replaceChildren();
   $("compare-chart").replaceChildren();
   updatePager(null);
-  generation++;
+  supersede();
 }
 
 function queryParams() {
@@ -608,7 +624,7 @@ function metricCard(name, value, label, state) {
 
 // The answers in order, null for what failed, and why it did
 async function requestAll(urls) {
-  const results = await Promise.allSettled(urls.map((url) => request(url)));
+  const results = await Promise.allSettled(urls.map(read));
   return {
     answers: results.map((result) => result.status === "fulfilled" ? result.value : null),
     errors: results.filter((result) => result.status === "rejected").map((result) => result.reason.message)
@@ -638,11 +654,11 @@ const SESSION_DATA = ["summary", "recent-incidents", "latency-chart", "topology-
   "history-chart", "cap-list", "tg-received", "detail-known", "detail-entities", "detail-name", "detail-kind",
   "detail-summary", "detail-latency", "detail-checks", "detail-resources", "detail-interfaces", "detail-timeline",
   "detail-incidents", "detail-anomalies", "detail-relations", "detail-properties"];
-const initialText = new Map(["topology-detail", "action-result"].map((id) => [id, $(id).textContent]));
+const initialText = new Map(["topology-detail", "action-result", "tg-preview"].map((id) => [id, $(id).textContent]));
 
 // Another token may be of someone who cannot see what the previous one could
 function forgetSession() {
-  generation += 1; // what was asked for with the previous token no longer counts
+  supersede();
   lastRows = [];
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
   initialText.forEach((text, id) => { $(id).textContent = text; });
@@ -726,7 +742,7 @@ async function refreshDetail(version) {
 async function refreshData(version) {
   const [, path, , columns, toRows] = current.resources[Number($("resource").value)];
   const query = $("query").value.trim().replace(/^\?/, "");
-  const data = await request(path + (query ? `?${query}` : ""));
+  const data = await read(path + (query ? `?${query}` : ""));
   if (version !== generation) return;
   lastRows = toRows ? rowsOf(data).flatMap(toRows) : rowsOf(data);
   table($("data-result"), lastRows, columns);
@@ -743,7 +759,7 @@ async function refreshData(version) {
 // The topology of this instance or of the remote agent chosen in the selector, which
 // only appears when some agent has sent its own.
 async function refreshTopology(version) {
-  const agents = await request("/api/v1/agents").then((data) => data.items || []).catch(() => []);
+  const agents = await read("/api/v1/agents").then((data) => data.items || []).catch(() => []);
   if (version !== generation) return;
   const select = $("topology-source"), chosen = select.value;
   const remote = agents.filter((agent) => agent.topology_nodes !== null);
@@ -752,14 +768,15 @@ async function refreshTopology(version) {
   remote.forEach((agent) => option(select, `${agent.agent_id} (${agent.site_id})`, agent.agent_id));
   select.value = remote.some((agent) => agent.agent_id === chosen) ? chosen : "";
   $("topology-source-label").hidden = remote.length === 0;
-  const data = await request(select.value ? `/api/v1/agents/topology?agent_id=${encodeURIComponent(select.value)}` : "/api/v1/topology");
+  const data = await read(select.value ? `/api/v1/agents/topology?agent_id=${encodeURIComponent(select.value)}` : "/api/v1/topology");
   if (version === generation) graph(data);
 }
 
 async function refresh() {
   if (current.id === "actions") return;
   if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return; }
-  const version = ++generation;
+  const version = supersede();
+  refreshing++;
   $("connection").textContent = "Consultando…";
   $("connection").className = "status";
   try {
@@ -785,6 +802,8 @@ async function refresh() {
     $("connection").textContent = "Error de consulta";
     $("connection").className = "status bad";
     showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+  } finally {
+    refreshing--;
   }
 }
 
@@ -912,7 +931,7 @@ function renderReceived(data) {
 }
 
 async function refreshTelegram(version) {
-  const [status, received] = await Promise.all([request("/api/v1/telegram/status"), request("/api/v1/alerts/received?limit=20")]);
+  const [status, received] = await Promise.all([read("/api/v1/telegram/status"), read("/api/v1/alerts/received?limit=20")]);
   if (version !== generation) return;
   const pill = $("tg-status");
   pill.textContent = status.configured ? "Configurado" : "No configurado";
@@ -999,7 +1018,7 @@ function captureTable(items, enabled) {
 }
 
 async function refreshCaptures(version) {
-  const data = await request("/api/v1/captures?limit=50");
+  const data = await read("/api/v1/captures?limit=50");
   if (version !== generation) return;
   $("cap-status").textContent = data.enabled ? "Activadas" : "Desactivadas";
   $("cap-status").className = `pill ${data.enabled ? "ok" : "bad"}`;
@@ -1265,11 +1284,16 @@ $("action-form").addEventListener("submit", async (event) => {
   let body;
   try { if (example !== null) body = JSON.parse($("action-body").value); } catch (error) { showNotice(`JSON inválido: ${error.message}`); return; }
   if (method !== "GET" && !confirm(`¿Ejecutar ${method} ${template.replace("{id}", id)}?`)) return;
+  const asked = token;
+  const show = (text, notice) => {
+    if (token !== asked) return; // see forgetSession
+    $("action-result").textContent = text;
+    showNotice(notice);
+  };
   try {
     const result = await request(template.replace("{id}", encodeURIComponent(id)), method, body);
-    $("action-result").textContent = JSON.stringify(result, null, 2);
-    showNotice("");
-  } catch (error) { $("action-result").textContent = `Error: ${error.message}`; showNotice(error.message); }
+    show(JSON.stringify(result, null, 2), "");
+  } catch (error) { show(`Error: ${error.message}`, error.message); }
 });
 $("connect").addEventListener("click", () => {
   const header = $("token-header").value.trim();
@@ -1348,7 +1372,8 @@ window.addEventListener("hashchange", () => {
   const category = categoryFromHash();
   if (category && (category !== current || category.id === "detail")) setCategory(category, false);
 });
-setInterval(() => { if ($("auto-refresh").checked && !document.hidden) refresh(); }, 15000);
+// One that takes long is not given up to ask for the same again
+setInterval(() => { if ($("auto-refresh").checked && !document.hidden && !refreshing) refresh(); }, 15000);
 restoreSession();
 actionChanged();
 setCategory(categoryFromHash() || current, false);

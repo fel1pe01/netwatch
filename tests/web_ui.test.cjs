@@ -156,7 +156,11 @@ before(async () => {
     if (url.pathname === "/health") return reply(res, 200, { status: "ok" });
     if (req.headers.authorization !== `Bearer ${token}`) return reply(res, 401, { error: "Unauthorized" });
     if (mock.detail) mock.asked.push(url);
-    if (mock.slow && url.pathname === mock.slow.path) await mock.slow.until;
+    if (mock.slow && url.pathname === mock.slow.path) {
+      const { givenUp, until } = mock.slow;
+      res.on("close", () => { if (!res.writableEnded) givenUp?.(); });
+      await until;
+    }
     if (url.pathname === mock.broken) return reply(res, 503, { error: "Internal server error" });
     const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
     if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
@@ -444,15 +448,74 @@ test("the ports of one device are never shown under the name of another", async 
   assert.equal(await page.locator("#detail-resources").textContent(), "");
 });
 
+// What is asked for there (the list of devices) is not answered until `answer()`
+function slow(t, path = "/api/v1/devices") {
+  let answer, givenUp;
+  const until = new Promise((resolve) => { answer = resolve; });
+  const abandoned = new Promise((resolve) => { givenUp = resolve; });
+  mock.slow = { path, until, givenUp };
+  t.after(() => { answer(); mock.slow = null; });
+  return { answer, abandoned };
+}
+
+test("what a page was asking for is given up when another takes its place", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  const { abandoned } = slow(t);
+  const asked = page.waitForRequest(/\/api\/v1\/devices/);
+  await page.evaluate(() => { location.hash = "#inventory"; });
+  await asked;
+  await page.evaluate(() => { location.hash = "#topology"; });
+  await abandoned;
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Router (device)" }).waitFor();
+  assert.equal(await page.locator("#notice").isHidden(), true);
+});
+
+test("the automatic query does not cut short the one that takes long", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.clock.install();
+  await page.goto(base);
+  await connect(page);
+  const { answer, abandoned } = slow(t);
+  let asked = 0, cut = false;
+  abandoned.then(() => { cut = true; });
+  page.on("request", (request) => { if (request.url().includes("/api/v1/devices")) asked++; });
+  const first = page.waitForRequest(/\/api\/v1\/devices/);
+  await page.evaluate(() => { location.hash = "#inventory"; });
+  await first;
+  await page.clock.runFor(46000);
+  assert.deepEqual({ asked, cut }, { asked: 1, cut: false });
+  answer();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  const next = page.waitForRequest(/\/api\/v1\/devices/);
+  await page.clock.runFor(16000);
+  await next;
+  assert.equal(asked, 2);
+});
+
 test("another token does not see what the previous one left on the screen", async (t) => {
   const page = await openDetail(t, "#topology");
   await page.getByRole("button", { name: "core (device)" }).click();
   assert.match(await page.locator("#topology-detail").textContent(), /rack4/);
   await page.getByRole("link", { name: "Ver el detalle" }).click();
   await page.locator("#detail-properties").getByText("rack4").waitFor();
+  // The answer to an operation comes when the token has already changed
+  const path = "/api/v1/incidents/i-1", { answer } = slow(t, path);
+  const result = page.locator("#action-result"), empty = await result.textContent();
+  await page.getByRole("button", { name: "Operaciones", exact: true }).click();
+  await page.locator("#action").selectOption({ label: "Detalle de incidente" });
+  await page.locator("#action-id").fill("i-1");
+  const answered = page.waitForResponse((response) => response.url().endsWith(path));
+  await page.locator("#action-form").getByRole("button").click();
   await page.locator("#token").fill("of-someone-else");
   await page.locator("#connect").click();
+  answer();
+  await (await answered).finished();
+  await page.getByRole("button", { name: "Resumen", exact: true }).click();
   await page.getByText(/HTTP 401/).waitFor();
+  assert.equal(await result.textContent(), empty);
   for (const id of ["topology-detail", "topology-graph", "detail-body", "summary"]) {
     assert.doesNotMatch(await page.locator(`#${id}`).textContent(), /rack4|Example|Gi1/, id);
   }
