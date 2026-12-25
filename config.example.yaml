@@ -17,10 +17,10 @@ storage:
   busy_timeout_ms: 5000
 
 metrics:
-  enabled: true
+  enabled: true                     # /metrics, for Prometheus
 
 api:
-  enabled: true
+  enabled: true                     # /api/v1/* and the web UI
 
 logging:
   level: "info"

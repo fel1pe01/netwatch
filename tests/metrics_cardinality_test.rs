@@ -1,7 +1,6 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::AuthState;
 use netwatch::config::Config;
-use netwatch::metrics::AppMetrics;
 use netwatch::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
 };
@@ -44,13 +43,7 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         let _dir = dir; // the database is there as long as the server

@@ -3,7 +3,6 @@ use netwatch::auth::AuthState;
 use netwatch::config::{
     Config, SchedulerConfig, SyntheticCheck, SyntheticCheckType, SyntheticChecksConfig,
 };
-use netwatch::metrics::AppMetrics;
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig as SsrfConfigStruct, SsrfState};
 use netwatch::state_tracker::{EventType as StEventType, StateTracker, StateTrackerConfig};
@@ -51,13 +50,7 @@ async fn spawn_default_config_server(
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         axum::serve(listener, app.into_make_service())
@@ -103,13 +96,7 @@ async fn spawn_relaxed_config_server(
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         axum::serve(listener, app.into_make_service())

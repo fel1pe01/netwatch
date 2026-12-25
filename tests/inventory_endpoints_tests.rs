@@ -1,7 +1,6 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthState, AuthUser, Role};
 use netwatch::config::Config;
-use netwatch::metrics::AppMetrics;
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
@@ -49,13 +48,7 @@ async fn spawn_test_server(auth_enabled: bool) -> (String, tokio::task::JoinHand
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         let _dir = dir; // the database is there as long as the server
@@ -609,13 +602,7 @@ async fn spawn_test_server_with_closed_db() -> (String, tokio::task::JoinHandle<
         config,
     );
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         let _dir = dir; // the database is there as long as the server
@@ -820,13 +807,7 @@ async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>)
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         let _dir = dir; // the database is there as long as the server

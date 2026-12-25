@@ -277,7 +277,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 | `curl` / scripts | `-H "Authorization: Bearer $TOKEN"` |
 | Interfaz web | Campo **Token de API**, botón **Conectar** (ver [WEB.md](WEB.md)) |
 | Alertmanager → webhook | `http_config.authorization.credentials_file` con el token (tipo `Bearer` por defecto) en cada `webhook_configs` |
-| Prometheus | No lo necesita: `/metrics` es pública por defecto |
+| Prometheus | No lo necesita: `/metrics` es pública por defecto. Si la quitas de `auth.public_paths`, `authorization.credentials_file` en su `scrape_configs`, con el token de un `viewer` (hasta el 2026-12-25 seguía abierta aunque se quitara) |
 
 Con `token_header` personalizado (por ejemplo `X-Netwatch-Token`) el valor
 **sigue llevando** el prefijo `Bearer `: `X-Netwatch-Token: Bearer <token>`.

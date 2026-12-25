@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::incident_api;
 use crate::incidents::IncidentStore;
 use crate::mac;
+use crate::metrics::AppMetrics;
 use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
 use crate::ssrf::SsrfState;
@@ -143,6 +144,8 @@ pub struct AppState {
     pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
     /// Packet captures (`None` unless `capture.enabled`).
     pub captures: Option<crate::capture::Captures>,
+    /// What `/metrics` says of this process: since when it runs.
+    pub metrics: Arc<AppMetrics>,
 }
 
 impl AppState {
@@ -166,7 +169,14 @@ impl AppState {
                 .ok(),
             notifications: None,
             captures: None,
+            metrics: Arc::new(AppMetrics::new()),
         }
+    }
+
+    /// Attaches the metrics of the process, which began before its server.
+    pub fn with_metrics(mut self, metrics: Arc<AppMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Attaches the packet captures.
@@ -2591,9 +2601,47 @@ pub async fn sites_compare_handler(
     })))
 }
 
+/// Everything that the server answers. `auth` and `rate_limit` decide on all of it but the web UI,
+/// which shows nothing without the API.
 pub fn router(app_state: AppState) -> Router {
+    let api = app_state.config.api.enabled;
+    let mut routes = Router::new().route("/health", get(health_handler));
+    if app_state.config.metrics.enabled {
+        routes = routes.route("/metrics", get(metrics_handler));
+    }
+    if api {
+        routes = routes.merge(api_routes());
+    }
+    let routes = routes
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.rate_limiter.clone(),
+            rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.auth_state.clone(),
+            auth_middleware,
+        ))
+        .with_state(app_state);
+    if !api {
+        return routes;
+    }
+    routes.merge(
+        Router::new()
+            .route("/", get(ui_index))
+            .route("/ui/app.js", get(ui_script))
+            .route("/ui/style.css", get(ui_style)),
+    )
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> String {
+    let AppMetrics {
+        uptime, start_time, ..
+    } = &*state.metrics;
+    AppMetrics::metrics_handler(uptime.clone(), *start_time).await
+}
+
+fn api_routes() -> Router<AppState> {
     Router::new()
-        .route("/health", get(health_handler))
         .route("/api/v1/devices", get(devices_handler))
         .route("/api/v1/hosts", get(hosts_handler))
         .route("/api/v1/vlans", get(vlans_handler))
@@ -2738,21 +2786,6 @@ pub fn router(app_state: AppState) -> Router {
         .route(
             "/api/v1/telegram/alertmanager",
             post(telegram_alertmanager_handler),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            app_state.rate_limiter.clone(),
-            rate_limit_middleware,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            app_state.auth_state.clone(),
-            auth_middleware,
-        ))
-        .with_state(app_state)
-        .merge(
-            Router::new()
-                .route("/", get(ui_index))
-                .route("/ui/app.js", get(ui_script))
-                .route("/ui/style.css", get(ui_style)),
         )
 }
 

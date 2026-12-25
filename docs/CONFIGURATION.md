@@ -189,7 +189,12 @@ metrics:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable Prometheus metrics endpoint at `/metrics` |
+| `enabled` | bool | `true` | Serve the metrics for Prometheus at `/metrics`. With `false` it answers `404`, and the gauges that come from the database are not worked out |
+
+Like the API, `/metrics` asks for a token unless it is in [`auth.public_paths`](#authentication-configuration),
+where it is by default. Until 2026-12-25 it was open and without a limit also after taking it out of there: a
+Prometheus that reads such a Netwatch needs a token now ([AUTH.md](AUTH.md#usar-el-token)). `enabled` was
+ignored until then, here and in `api`.
 
 ### API Configuration
 
@@ -200,7 +205,7 @@ api:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable HTTP API endpoints |
+| `enabled` | bool | `true` | Serve `/api/v1/*` and the web UI. With `false` only `/health` and `/metrics` are left. The checks, the alerts and the Telegram bot go on; `collector.enabled` needs it |
 
 ### Logging Configuration
 
@@ -1016,7 +1021,7 @@ auth:
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable token authentication |
 | `tokens` | map<string,AuthUser> | `{}` | API tokens mapped to users (in production, use secure storage) |
-| `public_paths` | Vec<string> | `["/health", "/metrics"]` | Paths that don't require authentication |
+| `public_paths` | Vec<string> | `["/health", "/metrics"]` | Prefixes of the paths that don't require authentication |
 | `token_header` | string | `"Authorization"` | Token header name |
 
 **Roles**: Administrator (full access), Operator (read/write), Viewer (read-only, MAC fields hidden), Agent (only sends to the multi-site collector)
@@ -1148,7 +1153,7 @@ rate_limit:
 | `max_requests` | u32 | `100` | Maximum requests per window |
 | `window_seconds` | u64 | `60` | Time window in seconds |
 | `key_type` | string | `"ip"` | `"ip"`: one bucket per client address. `"user"` / `"token"`: one bucket per authenticated user (requests without a user fall back to the client address) |
-| `excluded_paths` | Vec<string> | `["/health", "/metrics"]` | Path prefixes that are never limited |
+| `excluded_paths` | Vec<string> | `["/health", "/metrics"]` | Path prefixes that are never limited; `[]` for none (until 2026-12-25, so was leaving it out) |
 | `trusted_proxies` | Vec<string> | `[]` | CIDRs (or addresses) of reverse proxies whose `X-Forwarded-For` is believed |
 
 The client address is the TCP peer of the connection. `X-Forwarded-For` is used only

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use axum::{routing::get, Router};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use netwatch::alerts::AlertEngine;
@@ -710,7 +709,7 @@ async fn main() -> Result<()> {
     // Gauges derived from persisted state (incidents, silences, SNMP, latest checks)
     netwatch::state_metrics::init();
     netwatch::metrics::init_operational_metrics();
-    {
+    if config.metrics.enabled {
         let pool = storage.pool.clone();
         let stale_after = config
             .collector
@@ -959,9 +958,6 @@ async fn main() -> Result<()> {
     // Start HTTP server
     let addr: SocketAddr = config.agent.listen.parse()?;
 
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-
     let app_state = AppState::new(
         storage.clone(),
         ssrf_state.clone(),
@@ -971,12 +967,9 @@ async fn main() -> Result<()> {
     )
     .with_telegram(notification_manager.telegram_notifier())
     .with_notifications(Some(notification_manager.clone()))
-    .with_captures(captures);
-
-    let app = api_router(app_state).merge(Router::new().route(
-        "/metrics",
-        get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    .with_captures(captures)
+    .with_metrics(app_metrics);
+    let app = api_router(app_state);
 
     // TLS (tls.enabled): any problem loading the certificate or key stops the
     // startup; there is no fallback to plain HTTP.

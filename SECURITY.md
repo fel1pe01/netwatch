@@ -15,7 +15,8 @@ Only the latest commit on `main` receives fixes. There are no long-term support 
 
 - **API authentication** is on by default (Bearer tokens, roles `administrator` / `operator` /
   `viewer`). With no tokens configured every `/api/v1/*` call returns `401`. `/health` and
-  `/metrics` are public by default (`auth.public_paths`).
+  `/metrics` are public by default (`auth.public_paths`). Up to 2026-12-25 `/metrics` stayed open
+  even when it was taken out of that list.
 - **TLS on the API** (`tls.enabled`): HTTPS with rustls on `agent.listen`, TLS 1.2/1.3
   (`min_version`), ALPN h2/http1.1, optional mTLS (`require_client_auth` + `ca_file`). If the
   certificate or key cannot be loaded the server does not start; it never falls back to plain

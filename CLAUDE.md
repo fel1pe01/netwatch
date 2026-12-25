@@ -204,7 +204,7 @@ externo.
 - El bind por defecto es `127.0.0.1:8080`. Dentro del contenedor, `compose.yaml` lo cambia a
   `0.0.0.0:8080`.
 - Sin autenticación solo quedan los `auth.public_paths` (por defecto `/health` y `/metrics`), que se
-  comparan por prefijo.
+  comparan por prefijo, y la página web, que sin la API no enseña nada.
 - TLS en la API: con `tls.enabled` el mismo puerto sirve HTTPS (`src/server.rs`, rustls) y
   mTLS opcional. Si el certificado o la clave no cargan, el servidor no arranca (fail-closed,
   sin vuelta a HTTP). La PKI de tests está en `tests/fixtures/tls/`.

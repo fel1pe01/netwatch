@@ -732,7 +732,7 @@ curl http://prometheus:9090/api/v1/targets
 **Symptoms:** Expected metrics missing from `/metrics`
 
 **Causes:**
-1. Feature not enabled in config (e.g., `discovery.enabled: false`)
+1. Feature not enabled in config (e.g., `discovery.enabled: false`), or `metrics.enabled: false`, and then all of `/metrics` is missing
 2. No checks have run yet (scheduler interval not elapsed)
 3. Metric registration failed (check startup logs)
 

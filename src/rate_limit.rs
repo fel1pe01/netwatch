@@ -28,7 +28,7 @@ pub struct RateLimitConfig {
     #[serde(default = "default_key_type")]
     pub key_type: String,
     /// Paths to exclude from rate limiting
-    #[serde(default)]
+    #[serde(default = "default_excluded_paths")]
     pub excluded_paths: Vec<String>,
     /// Reverse proxies (CIDRs) whose `X-Forwarded-For` is believed. The client is
     /// the right-most address of that header that is not itself a trusted proxy.
@@ -54,6 +54,10 @@ fn default_key_type() -> String {
     "ip".to_string()
 }
 
+fn default_excluded_paths() -> Vec<String> {
+    vec!["/health".to_string(), "/metrics".to_string()]
+}
+
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
@@ -61,7 +65,7 @@ impl Default for RateLimitConfig {
             max_requests: 100,
             window_seconds: 60,
             key_type: "ip".to_string(),
-            excluded_paths: vec!["/health".to_string(), "/metrics".to_string()],
+            excluded_paths: default_excluded_paths(),
             trusted_proxies: Vec::new(),
         }
     }
