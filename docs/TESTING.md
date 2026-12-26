@@ -56,8 +56,8 @@ nothing is published without the checks or without a tag, that the jobs that pub
 use their actions by commit, and that the workflows, the `Dockerfile` and the scripts
 agree with each other. `tests/alertmanager_start_test.py` (only on Linux) runs
 `alertmanager/start.sh` with a fake Alertmanager: when it is told to send to Telegram
-that netwatch is down, and that the token stays in a file that nobody else reads and out
-of its log.
+that netwatch is down, that the token stays in a file that nobody else reads and out
+of its log, that why it does not start is in that log, and that the signals of Docker reach it.
 `tests/roadmap_test.py` fails if `docs/ROADMAP.md` cites a test
 that no longer exists, or if an objective has none. `tests/claude_config_test.py` does
 the same with what `.claude/` cites.

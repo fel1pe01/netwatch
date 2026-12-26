@@ -34,6 +34,24 @@ else
   # Line by line: a filter that waits to have more of them would keep the log to itself
   mkfifo "$work/log"
   awk '{ gsub("/bot[^/]*/", "/bot***/"); print; fflush() }' <"$work/log" >&2 &
-  exec >"$work/log" 2>&1
+  filter=$!
+  alertmanager --config.file="$config" "$@" >"$work/log" 2>&1 &
+  alertmanager=$!
+  # When this script ends so does the container, and with it the filter. The last thing that
+  # Alertmanager says is why it ends: the script waits until that is out, and passes on what
+  # `docker stop` and a reload ask for
+  trap 'kill -TERM "$alertmanager" 2>/dev/null || :' TERM INT
+  trap 'kill -HUP "$alertmanager" 2>/dev/null || :' HUP
+  code=0
+  wait "$alertmanager" || code=$?
+  # A signal interrupts each wait
+  while kill -0 "$alertmanager" 2>/dev/null; do
+    code=0
+    wait "$alertmanager" || code=$?
+  done
+  while kill -0 "$filter" 2>/dev/null; do
+    wait "$filter" || :
+  done
+  exit "$code"
 fi
 exec alertmanager --config.file="$config" "$@"

@@ -8,10 +8,13 @@ la configuración lo comprueba `scripts/check_observability.sh`; que el mensaje 
 import os
 import pathlib
 import re
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -79,6 +82,67 @@ class AlertmanagerStart(unittest.TestCase):
         said = 'level=warn err="telebot: Post \\"https://api.telegram.org/bot%s/sendMessage\\": EOF"\nlevel=info\n'
         _, log = self.start(TELEGRAM_BOT_TOKEN=TOKEN, TELEGRAM_CHAT_ID="4242", SAYS=said % TOKEN)
         self.assertEqual(log, said % "***")
+
+    def run_as_a_container(self, alertmanager):
+        """El proceso, con el log en un archivo: al acabar él, acaba el contenedor con todo lo demás."""
+        (self.work / "alertmanager").write_text(f"#!/bin/sh\n{alertmanager}\n")
+        log = self.work / "log"
+        with log.open("w") as said:
+            process = subprocess.Popen(
+                ["sh", str(START)],
+                env={
+                    "PATH": f"{self.work}:{os.environ['PATH']}",
+                    "TMPDIR": str(self.work),
+                    "ALERTMANAGER_CONFIG": str(CONFIG),
+                    "TELEGRAM_BOT_TOKEN": TOKEN,
+                    "TELEGRAM_CHAT_ID": "4242",
+                },
+                stderr=said,
+            )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process, log
+
+    def wait_until(self, happens, otherwise):
+        deadline = time.monotonic() + 30
+        while not happens():
+            self.assertLess(time.monotonic(), deadline, otherwise)
+            time.sleep(0.01)
+
+    def test_why_it_ends_reaches_the_log(self):
+        """Aunque el filtro vaya despacio, y aunque Docker pida algo cuando Alertmanager ya ha acabado."""
+        pid, go = self.work / "pid", self.work / "go"
+        awk = self.work / "awk"
+        awk.write_text(f'#!/bin/sh\nwhile [ ! -e {go} ]; do sleep 0.02; done\nexec {shutil.which("awk")} "$@"\n')
+        awk.chmod(0o755)
+        for asked in (None, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(asked=asked):
+                for left in (pid, go):
+                    left.unlink(missing_ok=True)
+                process, log = self.run_as_a_container(
+                    f'echo "level=error msg=wrong" >&2; echo $$ >{pid}.new; mv {pid}.new {pid}; exit 3'
+                )
+                self.wait_until(pid.exists, "Alertmanager no arranca")
+                self.wait_until(lambda: not pathlib.Path("/proc", pid.read_text().strip()).exists(), "no acaba")
+                if asked:
+                    process.send_signal(asked)
+                self.assertIsNone(process.poll())
+                go.touch()
+                self.assertEqual(process.wait(timeout=30), 3)
+                self.assertEqual(log.read_text(), "level=error msg=wrong\n")
+
+    def test_the_signals_of_docker_reach_it(self):
+        process, log = self.run_as_a_container(
+            """trap 'echo reload' HUP
+               trap 'echo stopped; exit 0' TERM
+               echo ready
+               while :; do sleep 0.05; done"""
+        )
+        for asked, said in [(None, "ready\n"), (signal.SIGHUP, "reload\n"), (signal.SIGTERM, "stopped\n")]:
+            if asked:
+                process.send_signal(asked)
+            self.wait_until(lambda: log.read_text().endswith(said), f"no dice {said!r}")
+        self.assertEqual(process.wait(timeout=30), 0)
 
     def test_without_them_the_configuration_is_the_one_that_is_written(self):
         both = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": "4242"}
