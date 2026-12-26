@@ -189,7 +189,7 @@ pub struct Hangups {
 impl Hangups {
     pub fn listen() -> std::io::Result<Self> {
         Ok(Self {
-            ends_with_terminal: has_terminal() && !hangup_was_ignored(),
+            ends_with_terminal: has_terminal() && !crate::command::hangup_is_ignored(),
             signals: signal(SignalKind::hangup())?,
         })
     }
@@ -234,16 +234,26 @@ fn report(result: Result<Outcome>) {
 }
 
 /// Whether there is a terminal that can close. After it has closed, there is none.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn has_terminal() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
-/// Started with nohup, or something else that wants netwatch to outlive the terminal.
-#[cfg(unix)]
-fn hangup_was_ignored() -> bool {
-    let ignored = crate::command::ignored_signals().unwrap_or_default();
-    ignored & 1 == 1 // SIGHUP is signal 1, the first bit
+/// macOS opens it also after it has closed, for as long as the program that it was given to goes on.
+/// What fails then is to write in it, even nothing.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_terminal() -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    /// The same in every BSD. Without it, the first to open one that has closed waits for it to
+    /// come back
+    const O_NONBLOCK: i32 = 4;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).custom_flags(O_NONBLOCK);
+    let terminal = options.open("/dev/tty");
+    terminal
+        .and_then(|mut terminal| terminal.write(&[]))
+        .is_ok()
 }
 
 #[cfg(test)]

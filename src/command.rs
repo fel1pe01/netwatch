@@ -71,23 +71,14 @@ pub(crate) async fn output(program: &str, arguments: &[&str]) -> anyhow::Result<
         .with_context(|| format!("{program} {}", arguments.join(" ")))
 }
 
-/// The signals that this process was told to ignore, a bit for each one.
+/// Whether this process was told to ignore SIGHUP: with nohup, or by something else that wants it to
+/// outlive the terminal. What a process ignores, its children ignore too: one that sends the signal
+/// to itself goes on, or does not.
 #[cfg(unix)]
-pub(crate) fn ignored_signals() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    let signals = {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
-        line.to_string()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let signals = {
-        let pid = std::process::id().to_string();
-        let mut ps = quiet("/bin/ps");
-        let output = ps.args(["-o", "sigignore=", "-p", &pid]).output().ok()?;
-        String::from_utf8(output.stdout).ok()?
-    };
-    u64::from_str_radix(signals.trim(), 16).ok()
+pub(crate) fn hangup_is_ignored() -> bool {
+    let mut child = quiet("/bin/sh");
+    let child = child.args(["-c", "kill -HUP $$; echo ignored"]).output();
+    child.is_ok_and(|child| !child.stdout.is_empty())
 }
 
 /// The name of this host.
@@ -115,13 +106,6 @@ mod tests {
     #[test]
     fn this_host_has_a_name() {
         assert!(hostname().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_signals_that_are_ignored_are_known() {
-        // Rust ignores SIGPIPE, the signal 13, in every program
-        assert_eq!(ignored_signals().unwrap() >> 12 & 1, 1);
     }
 
     #[tokio::test]

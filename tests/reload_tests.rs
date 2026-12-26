@@ -306,16 +306,18 @@ async fn a_signal_during_the_start_waits_for_its_end() {
 async fn closing_the_terminal_still_ends_it_unless_nohup() {
     for (nohup, outcome) in [
         ("", "The terminal has closed"),
-        ("nohup ", "nothing has changed"),
+        // As nohup does; that of macOS also wants a session with windows
+        ("trap '' HUP; ", "nothing has changed"),
     ] {
         let setup = Setup::new(&[]);
         setup.save();
         // `script` gives the command a terminal; its output goes to the log all the same
         let binary = env!("CARGO_BIN_EXE_netwatch");
-        let line = format!(
-            "echo $$ > pid; exec {nohup}{binary} --config config.yaml > log.txt 2>&1 < /dev/null"
-        );
+        let line =
+            format!("echo $$ > pid; {nohup}exec {binary} --config config.yaml > log.txt 2>&1");
         let mut terminal = setup.command("script");
+        // That of macOS may not start with `/dev/null` as its own input
+        terminal.stdin(Stdio::piped());
         if cfg!(target_os = "linux") {
             terminal.args(["-q", "-e", "-c", &line, "/dev/null"]);
         } else {
