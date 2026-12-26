@@ -587,6 +587,7 @@ fn expected_percentile(sorted: &[f64], p: f64) -> f64 {
 #[tokio::test]
 async fn a_simulated_day_produces_the_expected_slo_values() {
     use netwatch::storage::{CheckResult, CheckResultMessage, CheckResultWriter};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqliteSynchronous};
 
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
@@ -604,7 +605,13 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
     let jitter = |i: i64| (!failed(i)).then_some((i % 4) as f64 * 0.5);
     let latency = |i: i64| (!failed(i)).then_some(10 + (i % 50) as u128);
 
-    let (writer, tx) = CheckResultWriter::new(st.pool.clone(), 256);
+    // It does not wait for the disk after each check: on a slow one, 1440 waits take longer than the
+    // minute between two checks, and the first ones would be out of the window by the end
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("test.sqlite"))
+        .synchronous(SqliteSynchronous::Off);
+    let pool = SqlitePool::connect_with(options).await.unwrap();
+    let (writer, tx) = CheckResultWriter::new(pool, 256);
     let writer_handle = tokio::spawn(writer.run());
     let now = Utc::now();
     for i in 0..1440i64 {
