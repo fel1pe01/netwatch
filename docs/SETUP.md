@@ -9,7 +9,7 @@
 | Requisito | Versión mínima | Verificación | Notas |
 |-----------|----------------|--------------|-------|
 | Rust toolchain | 1.100.1, la de la CI: es la única que se prueba | ✅ | `cargo --version` |
-| Linux / WSL2, Windows 10 u 11, o macOS | kernel 5.10+ en Linux | ✅ Linux y Windows 10 | Diferencias entre ellos, en [Windows y macOS](#windows-y-macos) |
+| Linux / WSL2, Windows 10 u 11, o macOS | kernel 5.10+ en Linux | ✅ Linux y Windows 10; macOS 15, solo en la CI | Diferencias entre ellos, en [Windows y macOS](#windows-y-macos) |
 | `ping` (iputils-ping) | cualquiera | ✅ código | Requerido para ICMP; el Dockerfile lo instala. Windows y macOS ya lo traen |
 | Compilador de C | cualquiera | ✅ | Para SQLite y el cifrado, que van dentro del binario: `gcc` en Linux, Visual Studio Build Tools en Windows, `xcode-select --install` en macOS |
 | Docker + Compose | 20.10+ / 2.0+ | ✅ 2026-12-22 ([DOCKER.md](DOCKER.md#resumen-de-verificaciones)) | Solo para despliegue en contenedor; perfil `core`, `observability`, `messaging`, `full` |
@@ -203,9 +203,10 @@ virtual: para vigilar un Windows o un Mac hay que ejecutarlo en él.
 | [Backups](OPERATIONS.md#backup-and-recovery) (`scripts/backup.sh`) | Sí | Sí | Desde Git Bash |
 
 **Qué se ha comprobado.** En Linux, todo. En un Windows 10 de 64 bits en español, los tests y el binario
-(compilado desde WSL, con MinGW). En macOS nadie lo ha ejecutado todavía: el código compila para él, y sus
-analizadores se prueban con la salida de ejemplo de cada comando. La CI ejecutará los tests en los dos cuando la
-rama esté en GitHub (job `systems`).
+(compilado desde WSL, con MinGW). Con cada cambio, la CI ejecuta los tests en un Windows Server 2025, con el
+compilador de Microsoft, y en un macOS 15 con procesador de Apple; en este, también el E2E y el simulacro de backup
+(job `systems`). Fuera de la CI nadie lo ha usado en un Mac: queda por probar allí lo que pide permisos (capturas
+como root, la red local) y el servicio.
 
 ### Windows
 

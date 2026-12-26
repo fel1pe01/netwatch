@@ -1,7 +1,7 @@
 # CLAUDE.md — Netwatch
 
 Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL, Windows y macOS (en
-este, aún sin ejecutar: solo se ha compilado). Un solo binario hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
+este solo lo ha ejecutado la CI). Un solo binario hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
 funciona como CLI: `config validate`, `discover local`, `monitor ping|tcp`, `topology export`,
 `inventory drift|export`, `capacity report`, `incident report` y `capture`.
 

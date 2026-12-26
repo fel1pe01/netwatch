@@ -44,8 +44,7 @@ contradicted the code and were removed; they are in the git history.
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |
-| macOS | The compiler and clippy for that system, the parsers with examples of what its commands print, and the scripts with bash 3.2 and tools like the ones it has. Nobody has run netwatch on a Mac: the CI job `systems` will, once the branch is on GitHub |
-| Windows, built with the compiler of Microsoft | The tests and the binary built with MinGW, on a Windows 10 (2026-12-25) |
+| macOS outside of the CI: captures as root, the permission for the local network, a network with neighbours and VLANs | The CI job `systems`, with every change: clippy, the Rust tests, the token manager, the backup drill and the E2E on macOS 15. The parsers, with examples of what its commands print |
 | The service of Windows and that of macOS ([OPERATIONS.md](OPERATIONS.md#running-as-a-service)) | On Windows, the objects of the task without registering it, and its command by hand. On macOS, nothing |
 
 ## Known limitations

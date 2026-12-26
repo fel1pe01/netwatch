@@ -525,7 +525,7 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 
 ---
 
-## N. Estado verificado a 2026-12-25
+## N. Estado verificado a 2026-12-26
 
 Rama `feat/bot-and-platforms`, que contiene `feat/pending-phases` (WSL2 con Docker Desktop, y un Windows 10).
 Sustituye a M.1 y M.3.
@@ -534,14 +534,17 @@ Sustituye a M.1 y M.3.
 
 | Comprobación | Resultado |
 |---|---|
-| `cargo test --locked --all-targets --all-features --no-fail-fast` | 797 pasan, 0 fallan, 0 ignorados |
-| Los mismos tests en un Windows 10, compilados con MinGW | 767 pasan, 0 fallan (los demás son de lo que Windows no tiene) |
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 796 pasan, 0 fallan, 0 ignorados |
+| Los mismos tests en un Windows 10, compilados con MinGW (2026-12-25) | 767 pasan, 0 fallan (los demás son de lo que Windows no tiene) |
+| CI de GitHub (`5d63155`): `check`, `security`, `e2e`, `docker` y `systems` en un Windows Server 2025 | correctos |
+| CI de GitHub: `systems` en un macOS 15 (tests, E2E y simulacro de backup) | la primera vez falló, y de ahí salieron CODE-028 y CODE-029; lo que da con cada cambio, en la página de la ejecución |
 | `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings` (también para Windows y macOS), `cargo build --locked --release` | correctos |
 | `npm run test:web` | 33 pasan |
-| Tests de scripts Python | 47 pasan |
+| Tests de scripts Python | 54 pasan |
 | `./scripts/e2e_smoke.sh` | 90 pasan, 0 fallan, 0 sin implementar |
 | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
-| `Dockerfile` (amd64) y `./scripts/compose_smoke.sh --no-build` con esa imagen | correctos. El DNS de Docker Desktop no respondía: las imágenes de base se cargaron aparte y las direcciones de los servidores se dieron con `--add-host` |
+| `./scripts/compose_smoke.sh --no-build`, con el binario compilado fuera de la imagen | correcto |
+| `Dockerfile` (amd64) y el mismo stack con esa imagen (2026-12-25) | correctos. El DNS de Docker Desktop no respondía: las imágenes de base se cargaron aparte y las direcciones de los servidores se dieron con `--add-host` |
 | `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; los mismos 2 avisos de crates sin mantenimiento |
 
 ### N.2 Hallazgos nuevos, corregidos en esta rama
@@ -567,13 +570,17 @@ Sustituye a M.1 y M.3.
 | CODE-025 | Consultas que leían de más: la métrica de checks vigilados, todos los resultados guardados cada 30 s; los SLO, hasta dos días más que su ventana cada minuto | `3f7e176` y `f6a4d01` |
 | CODE-026 | Con un servidor lento, las consultas de la interfaz web se acumulaban y ninguna de más de 15 s llegaba a verse | `2e875c1` |
 | CODE-027 | En Windows, Netwatch arrancaba en `127.0.0.1:8080` aunque otro programa tuviera ese puerto en todas las direcciones, y se quedaba con sus conexiones locales. En cualquier sistema, con el puerto ocupado abría y migraba la base de datos antes de darse cuenta | `2e4c648`: el puerto es lo primero que toma, y no arranca si alguien contesta en él |
+| CODE-028 | En macOS, cerrar la terminal no terminaba Netwatch, que seguía en segundo plano, y `nohup` no lo dejaba en marcha. Salió al fallar la CI la primera vez que se ejecutó en ese sistema | `8c7accd`: pregunta al sistema de una forma que vale también allí |
+| CODE-029 | En macOS, el motivo de un ping fallido a una IPv6 salía como `ping: ping6: …` | `d21af06` |
 | OBS-007 | Nadie avisaba de que el propio Netwatch había dejado de responder: Alertmanager se lo mandaba a él | `3b2bc42`: Alertmanager avisa en el mismo chat de Telegram |
 | OBS-008 | Grafana no arrancaba sin Internet, por un plugin que ningún dashboard usa | `76c0598` |
+| OBS-009 | Con Telegram configurado, si Alertmanager no arrancaba, su log podía quedarse vacío: el contenedor terminaba antes que el filtro que le quita el token | `40081b3`: espera a que salga todo |
 
 ### N.3 Pendiente
 
 - **Sin verificar, porque hace falta un Mac, GitHub, una cuenta o un equipo real:**
-  - macOS: compila y sus analizadores se prueban con salidas de ejemplo, pero nadie ha ejecutado Netwatch en un Mac. Lo hará el job `systems` de la CI, que aún no se ha ejecutado, y con él Windows con el compilador de Microsoft.
+  - macOS fuera de la CI: las capturas como root, el permiso para la red local y una red con vecinos y VLAN.
+  - El job semanal de la CI con el stack de Compose, que solo se ejecuta desde `main` o a mano.
   - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
   - El workflow de release: el repositorio no tiene ninguna etiqueta. Antes de la primera hay que crear en GitHub la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»). La imagen de arm64 solo se ha probado sin Docker.
   - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
