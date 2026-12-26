@@ -20,8 +20,9 @@ este: los datos de abajo se comprobaron contra el código el 2026-12-22.
 
 ## Comandos
 
-Son los mismos que ejecuta la CI (`.github/workflows/ci.yml`). Si cambias uno, cambia también el
-otro y `scripts/check.sh`.
+Son los mismos que ejecuta la CI (`.github/workflows/ci.yml`), que pone delante de algunos
+`scripts/ci_run.py`: si fallan, dice por qué en la página de la ejecución. Si cambias uno, cambia también
+el otro y `scripts/check.sh`.
 
 | Qué | Comando |
 |---|---|

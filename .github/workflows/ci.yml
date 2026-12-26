@@ -77,8 +77,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      # ci_run.py: si falla, qué tests y por qué, en la página de la ejecución
       - name: Run tests
-        run: cargo test --locked --all-targets --all-features --no-fail-fast
+        run: python3 scripts/ci_run.py cargo test --locked --all-targets --all-features --no-fail-fast
 
       - name: Run doc tests
         run: cargo test --locked --doc --all-features
@@ -93,7 +94,8 @@ jobs:
         run: ./scripts/backup_restore_drill.sh
 
   # Lo que cambia con el sistema: cómo lee la red, el ping, cómo se le para, los scripts con las
-  # herramientas de macOS. Lo demás es igual en todos, y ya lo comprueba `check`.
+  # herramientas de macOS. Lo demás es igual en todos, y ya lo comprueba `check`. Ninguno de sus
+  # pasos espera a que el anterior vaya bien: es lento, y así una ejecución dice todo lo que falla.
   systems:
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -113,6 +115,7 @@ jobs:
         shell: bash
     env:
       NETWATCH_BIN: ${{ matrix.binary }}
+      CI_RUN: ${{ matrix.python }} scripts/ci_run.py
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -127,22 +130,24 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: $CI_RUN cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked --all-targets --all-features --no-fail-fast
+        if: ${{ !cancelled() }}
+        run: $CI_RUN cargo test --locked --all-targets --all-features --no-fail-fast
 
       # Crea un token y entra con él en el binario que han compilado los tests
       - name: Test the token manager
-        run: ${{ matrix.python }} -m unittest discover -s tests -p 'api_token_test.py' -v
+        if: ${{ !cancelled() }}
+        run: $CI_RUN ${{ matrix.python }} -m unittest discover -s tests -p 'api_token_test.py' -v
 
       - name: Backup/restore drill against the API
-        if: runner.os == 'macOS'
-        run: ./scripts/backup_restore_drill.sh
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: $CI_RUN ./scripts/backup_restore_drill.sh
 
       - name: Run E2E smoke test
-        if: runner.os == 'macOS'
-        run: ./scripts/e2e_smoke.sh
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: $CI_RUN ./scripts/e2e_smoke.sh
 
   security:
     name: Security audit
@@ -196,7 +201,7 @@ jobs:
         run: cargo build --locked --release
 
       - name: Run E2E smoke test
-        run: ./scripts/e2e_smoke.sh
+        run: python3 scripts/ci_run.py ./scripts/e2e_smoke.sh
 
       - name: Backup/restore drill against the API
         run: NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh
@@ -225,10 +230,11 @@ jobs:
       # promtool/amtool from the images compose.yaml pins: Prometheus config,
       # alert rule unit tests and Alertmanager config (same script as check.sh).
       - name: Validate Prometheus rules and Alertmanager config
-        run: ./scripts/check_observability.sh
+        run: python3 scripts/ci_run.py ./scripts/check_observability.sh
 
       - name: Lint the workflows
-        run: ./scripts/check_workflows.sh
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci_run.py ./scripts/check_workflows.sh
 
   # El stack de compose.yaml entero, con su simulacro de backup y restauración. Descarga cerca
   # de 1 GB de imágenes: una vez a la semana y a mano, no en cada cambio.

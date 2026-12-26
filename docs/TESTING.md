@@ -460,7 +460,12 @@ of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh
 
 The job `systems` runs clippy, the Rust tests and those of the token manager on Windows and on macOS, and there also
 the backup drill and the E2E. What only one system has is only tested on it: packet captures and `SIGHUP`, for
-example, have no tests on Windows.
+example, have no tests on Windows. Its steps do not wait for the previous one to go well, so that one run says
+all that fails there.
+
+`scripts/ci_run.py` goes before the commands that fail for a reason that has to be read. It leaves their output as
+it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
+test of `cargo test` that failed with what it said, or the last lines of anything else.
 
 ### Checking Windows and macOS from Linux
 
