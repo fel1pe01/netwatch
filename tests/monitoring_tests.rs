@@ -156,11 +156,18 @@ async fn a_ping_answers_whatever_the_ports_of_the_policy() {
 
 #[tokio::test]
 async fn a_failed_ping_says_why() {
-    // The `ping` of any system refuses a broadcast address, and sends nothing
-    let (res, quality) = run_icmp_check(None, "255.255.255.255", 1, 1000).await;
+    // Nothing is sent to a broadcast address, except by macOS, whose hosts answer to it. That one
+    // needs to be told the interface of a link-local address
+    let refused = if cfg!(target_os = "macos") {
+        "fe80::1"
+    } else {
+        "255.255.255.255"
+    };
+    let (res, quality) = run_icmp_check(None, refused, 1, 1000).await;
     assert_eq!((res.success, res.evidence.as_str()), (false, "icmp"));
     let error = res.error.unwrap();
     assert!(error.starts_with("ping: "), "{error}");
+    assert!(!error.contains("ping6"), "{error}");
     assert_eq!(quality, None);
 
     let blocked = SsrfPolicy::new(SsrfConfig::default()).unwrap();

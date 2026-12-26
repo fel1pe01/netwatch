@@ -181,7 +181,10 @@ mod one_by_one {
             }
             None => match error.trim() {
                 "" => Ok(None),
-                why => Err(why.trim_start_matches("ping: ").to_string()),
+                why => {
+                    let said = why.strip_prefix("ping: ").or(why.strip_prefix("ping6: "));
+                    Err(said.unwrap_or(why).to_string())
+                }
             },
         }
     }
