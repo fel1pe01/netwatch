@@ -484,7 +484,8 @@ async fn the_timeline_has_everything_in_order() {
 
     let srv = spawn(true).await;
     srv.seed_outage().await;
-    let id = seed_incident(&srv.storage, "k1").await;
+    // It is dated in whole milliseconds, rounded down: made after the incident, it could seem to be
+    // from before it
     let silence = NewSilence {
         entity_id: Some("printer".to_string()),
         reason: "new toner".to_string(),
@@ -496,6 +497,7 @@ async fn the_timeline_has_everything_in_order() {
         .create(silence)
         .await
         .unwrap();
+    let id = seed_incident(&srv.storage, "k1").await;
     let insert = "INSERT INTO events_v2 (id, event_type, event_ts, observed_ts, entity_id, \
                   entity_type, severity, state, source, evidence, dedup_key, metadata) \
                   VALUES (?1, ?2, ?3, ?3, ?4, 'System', 'info', 'pending', 'test', ?5, ?1, '{}')";
@@ -531,8 +533,8 @@ async fn the_timeline_has_everything_in_order() {
     assert_eq!(
         kinds(&all),
         [
-            "silence",
             "incident",
+            "silence",
             "check_state_change",
             "anomaly",
             "anomaly",
