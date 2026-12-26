@@ -1,12 +1,22 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+// Resources: [name, path, query, columns?, rows?]. Without columns, those of the answer; the ones
+// that no row has are left out. rows() turns an item with others inside into plain rows.
+const TREND_COLUMNS = ["status", "last_24h_pct", "threshold_pct", "headroom_pct", "days_to_threshold", "days_low", "days_high", "slope_per_day", "model", "r2", "buckets"];
 const categories = [
   { id: "overview", name: "Resumen", description: "Una vista general del estado de tu red." },
   { id: "topology", name: "Topología", description: "Explora los dispositivos y sus relaciones." },
-  { id: "inventory", name: "Inventario", description: "Dispositivos, interfaces y rutas descubiertos.", resources: [
+  { id: "detail", name: "Detalle", description: "Todo lo que se sabe de un dispositivo, una interfaz, un gateway o un servicio." },
+  { id: "inventory", name: "Inventario", description: "Dispositivos, interfaces, rutas y redes descubiertos.", resources: [
     ["Dispositivos", "/api/v1/devices", "limit=50&offset=0"], ["Hosts", "/api/v1/hosts", "limit=50&offset=0"],
-    ["Interfaces", "/api/v1/interfaces", "limit=50&offset=0"], ["Rutas", "/api/v1/routes", "limit=50&offset=0"]
+    ["Interfaces", "/api/v1/interfaces", "limit=50&offset=0"], ["Rutas", "/api/v1/routes", "limit=50&offset=0"],
+    ["Subredes", "/api/v1/subnets", "", ["cidr", "interfaces", "evidence", "confidence", "observed_at"]],
+    ["Gateways", "/api/v1/gateways", "", ["ip", "interface", "default", "state", "latency_ms", "packet_loss_pct", "checked_at", "serves", "dependents", "observed_at"], gatewayRows],
+    ["VLAN", "/api/v1/vlans", "", ["vlan_id", "name", "seen_on", "untagged_if_indexes", "egress_if_indexes", "pvid_if_indexes", "observed_at"], vlanRows],
+    ["Vecinos", "/api/v1/neighbors", "limit=50&offset=0", ["address", "interface", "mac", "previous_mac", "mac_changed_at", "router", "present", "reachable", "first_seen", "last_seen"]],
+    ["Diferencias con lo esperado", "/api/v1/inventory/drift", "", ["kind", "entity_type", "name", "field", "expected", "actual", "detail", "since", "confirmed"]],
+    ["Versiones de la topología", "/api/v1/topology/snapshots", "limit=50&offset=0", ["timestamp", "nodes", "edges", "id"]]
   ] },
   { id: "monitoring", name: "Monitorización", description: "Resultados de checks y eventos persistidos.", resources: [
     ["Checks", "/api/v1/checks", "limit=50&offset=0"], ["Checks fallidos", "/api/v1/checks", "limit=50&offset=0&success=false"],
@@ -14,14 +24,33 @@ const categories = [
   ] },
   { id: "incidents", name: "Incidentes", description: "Incidentes, causas probables y mantenimiento.", resources: [
     ["Incidentes", "/api/v1/incidents", "limit=50&offset=0"], ["Incidentes abiertos", "/api/v1/incidents", "limit=50&offset=0&state=open"],
-    ["Hipótesis", "/api/v1/incidents/hypotheses", ""], ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
+    ["Causas probables", "/api/v1/incidents/hypotheses", "window=24h&limit=50&offset=0", ["summary", "confidence_pct", "basis", "explains", "started_at", "ended_at", "decision", "id"], hypothesisRow],
+    ["Cronología", "/api/v1/timeline", "limit=100", ["timestamp", "kind", "entity_id", "summary"]],
+    ["Anomalías", "/api/v1/anomalies", "limit=50&offset=0", ["severity", "kind", "entity_id", "protocol", "description", "started_at", "ended_at", "false_positive", "feedback_by", "id"]],
+    ["Reglas de alerta", "/api/v1/alerts/rules", "", ["name", "enabled", "firing", "fires_when", "entity_type", "protocol", "severity", "cooldown_seconds", "description", "id"], alertRuleRow],
+    ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
   ] },
-  { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP y estadísticas de interfaces.", resources: [
+  { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP, estadísticas y avisos de los dispositivos.", resources: [
     ["Dispositivos SNMP", "/api/v1/snmp/devices", ""], ["Interfaces SNMP", "/api/v1/snmp/interfaces", ""],
-    ["Ranking de tráfico", "/api/v1/traffic/top", ""], ["Histórico de interfaz", "/api/v1/snmp/interfaces/history", "target_id=&if_index="]
+    ["Vecinos LLDP", "/api/v1/snmp/neighbors", "limit=50&offset=0", ["target_id", "local_port", "sys_name", "port_descr", "port_id", "chassis_id", "sys_descr", "observed_at"]],
+    ["Ranking de tráfico", "/api/v1/traffic/top", ""], ["Histórico de interfaz", "/api/v1/snmp/interfaces/history", "target_id=&if_index="],
+    ["Histórico de CPU y memoria", "/api/v1/snmp/devices/history", "target_id=", ["observed_at", "cpu_load_percent", "memory_used_bytes", "memory_total_bytes"]],
+    ["Traps e informs", "/api/v1/snmp/traps", "limit=50&offset=0", ["received_at", "source", "target_id", "version", "kind", "trap_name", "trap_oid", "if_index", "uptime_ticks", "varbinds"]]
+  ] },
+  { id: "flows", name: "Flujos", description: "Quién usa la red, según los registros NetFlow e IPFIX. Solo para operadores.", resources: [
+    ["Quién usa la red", "/api/v1/flows/top", "window=1h&group=src&by=bytes&limit=20", ["exporter", "target_id", "if_index", "if_name", "src", "dst", "protocol", "port", "service", "bytes", "packets", "flows", "share_pct", "avg_bps", "last_seen_at"]],
+    ["Hallazgos", "/api/v1/flows/findings", "limit=50&offset=0", ["severity", "type", "source", "target", "metric", "value", "threshold", "usual", "started_at", "last_seen_at", "ended_at", "rule_id", "evidence"]],
+    ["Reglas", "/api/v1/flows/rules", "", ["id", "type", "enabled", "severity", "metric", "threshold", "factor", "memory_hours", "resolve_after_seconds", "sources", "ignore_sources", "ignore_destinations", "ignore_ports"]]
+  ] },
+  { id: "captures", name: "Capturas", description: "Paquetes de una interfaz durante un rato, para abrirlos con Wireshark. Solo para administradores." },
+  { id: "sites", name: "Multi-sitio", description: "El mismo destino visto desde cada sitio y el estado de los agentes remotos.", resources: [
+    ["Comparar sitios", "/api/v1/sites/compare", "window=1h", ["target", "protocol", "site_id", "up", "scope", "avg_latency_ms", "latency_diff_ms", "p95_latency_ms", "availability_pct", "availability_diff_pct", "samples", "agents", "last_observed_at"]],
+    ["Agentes", "/api/v1/agents", "", ["agent_id", "site_id", "status", "last_seen_at", "last_result_at", "buffered", "results_received", "events_received", "topology_nodes", "version", "hostname", "config_hash", "registered_at", "first_seen_at"]],
+    ["Resultados remotos", "/api/v1/agents/results", "limit=50&offset=0"], ["Eventos remotos", "/api/v1/agents/events", "limit=50&offset=0"]
   ] },
   { id: "capacity", name: "Capacidad y SLO", description: "Proyecciones y objetivos de disponibilidad.", resources: [
-    ["Capacidad de interfaces", "/api/v1/capacity/interfaces", ""], ["SLO", "/api/v1/slo", "entity_id=&target=99.9&window=24h"]
+    ["Capacidad de interfaces", "/api/v1/capacity/interfaces", "", ["device_name", "target_id", "if_index", "if_name", "speed_bps", "current_utilization_pct", ...TREND_COLUMNS], trendRow],
+    ["Capacidad de CPU y memoria", "/api/v1/capacity/devices", "", ["device_name", "target_id", "resource", "current_pct", ...TREND_COLUMNS], deviceTrendRows], ["SLO", "/api/v1/slo", "entity_id=&target=99.9&window=24h"]
   ] },
   { id: "telegram", name: "Telegram", description: "Envía mensajes y alertas de Alertmanager al canal mediante el bot." },
   { id: "actions", name: "Operaciones", description: "Consultas ad hoc y gestión de incidentes y silencios." },
@@ -36,10 +65,14 @@ const operations = [
   ["Reconocer incidente", "POST", "/api/v1/incidents/{id}/acknowledge", { reason: "" }],
   ["Resolver incidente", "POST", "/api/v1/incidents/{id}/resolve", { reason: "" }],
   ["Cerrar incidente", "POST", "/api/v1/incidents/{id}/close", { reason: "" }],
-  ["Detalle de hipótesis", "GET", "/api/v1/incidents/hypotheses/{id}", null],
-  ["Confirmar hipótesis", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true, actor: "" }],
+  ["Causas probables de un incidente", "GET", "/api/v1/incidents/{id}/hypotheses", null],
+  ["Informe de incidente", "GET", "/api/v1/incidents/{id}/report", null],
+  ["Detalle de causa probable", "GET", "/api/v1/incidents/hypotheses/{id}", null],
+  ["Confirmar o descartar una causa", "POST", "/api/v1/incidents/{id}/hypothesis/confirm", { hypothesis_id: "", confirmed: true }],
+  ["Valorar una anomalía", "POST", "/api/v1/anomalies/{id}/feedback", { false_positive: true }],
   ["Crear silencio", "POST", "/api/v1/silences", { entity_id: null, entity_type: null, reason: "", duration_minutes: 60 }],
   ["Cancelar silencio", "DELETE", "/api/v1/silences/{id}", null],
+  ["Cambios en la topología desde una versión", "GET", "/api/v1/topology/diff?from={id}", null],
   ["Informe de capacidad", "POST", "/api/v1/capacity/report", { format: "json" }]
 ];
 
@@ -49,10 +82,21 @@ const templates = {
   investigating: "🔎 Investigando una degradación\nEstamos analizando un aumento de latencia. Próxima actualización en 30 minutos."
 };
 
+// Charts of the history resources: [title, value of a point, unit]
+const HISTORY_CHARTS = {
+  "/api/v1/snmp/interfaces/history": [["Tráfico de entrada", (point) => point.in_bps, "bps"], ["Tráfico de salida", (point) => point.out_bps, "bps"]],
+  "/api/v1/snmp/devices/history": [
+    ["Carga de CPU", (point) => point.cpu_load_percent, "%"],
+    ["Memoria usada", (point) => point.memory_total_bytes ? 100 * point.memory_used_bytes / point.memory_total_bytes : null, "%"]
+  ]
+};
 const TELEGRAM_MAX = 4096;
 const STORAGE_KEY = "netwatch.session";
 let current = categories[0];
+let entity = "";                // the one of the detail view; without one, the list of them
 let generation = 0;
+let reading = new AbortController(); // of what the current page is asking for
+let refreshing = 0;             // how many of its queries have no answer yet
 let token = "";
 let tokenHeader = "Authorization";
 let lastRows = [];
@@ -105,11 +149,24 @@ function display(value) {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-async function request(path, method = "GET", body) {
-  const headers = {};
+// What was being asked for no longer counts, and the server need not go on with it
+function supersede() {
+  reading.abort();
+  reading = new AbortController();
+  return ++generation;
+}
+
+function send(path, method = "GET", body, timeoutMs = 15000, given = null) {
+  const headers = {}, late = AbortSignal.timeout(timeoutMs);
+  // Where it cannot join them (Safari before 17.4), what nobody waits for goes on until it is late
+  const signal = given && AbortSignal.any ? AbortSignal.any([given, late]) : late;
   if (token) headers[tokenHeader] = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000), cache: "no-store" });
+  return fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: "no-store" });
+}
+
+async function request(path, method, body, signal) {
+  const response = await send(path, method, body, undefined, signal);
   const text = await response.text();
   let result;
   try { result = JSON.parse(text); } catch { throw new Error(`Respuesta no válida (${response.status}): ${text.slice(0, 200)}`); }
@@ -117,6 +174,11 @@ async function request(path, method = "GET", body) {
     throw new Error(`HTTP ${response.status}: ${display(result.error || result.message || result)}`);
   }
   return result;
+}
+
+// For what the current page shows
+function read(path) {
+  return request(path, "GET", undefined, reading.signal);
 }
 
 function rowsOf(data) {
@@ -130,15 +192,67 @@ function rowsOf(data) {
   return [data];
 }
 
+function gatewayRows(gateway) {
+  const check = gateway.last_check || {};
+  return { ...gateway, latency_ms: check.latency_ms, packet_loss_pct: check.packet_loss_pct, checked_at: check.observed_at };
+}
+
+// One row per place where the VLAN is configured
+function vlanRows({ vlan_id, devices, local_interfaces }) {
+  return [
+    ...devices.map((device) => ({ ...device, vlan_id, seen_on: device.target_id })),
+    ...local_interfaces.map(({ interface: name, parent }) => ({ vlan_id, name, seen_on: parent ? `este equipo (${parent})` : "este equipo" }))
+  ];
+}
+
+function hypothesisRow(hypothesis) {
+  const { symptoms, confidence, confirmed, confirmed_by: by } = hypothesis;
+  return {
+    ...hypothesis, confidence_pct: Math.round(100 * confidence), explains: [...new Set(symptoms.map((symptom) => symptom.entity_id))],
+    decision: by ? `${confirmed ? "confirmada" : "descartada"} por ${by}` : null
+  };
+}
+
+// What has to happen for a rule to fire
+const alertConditions = {
+  down: () => "no responde",
+  up: () => "responde, y no debería",
+  latency_threshold: (is) => `la latencia pasa de ${is.threshold_ms} ms`,
+  latency_percentile: (is) => `el p${is.percentile} de la latencia pasa de ${is.threshold_ms} ms en ${is.window_seconds} s`,
+  failure_rate: (is) => `falla más del ${formatNumber("", 100 * is.threshold)} % en ${is.window_seconds} s`,
+  sustained_degradation: (is) => `${is.failure_count} fallos seguidos en ${is.window_seconds} s`,
+  packet_loss: (is) => `se pierde más del ${is.threshold_pct} % en ${is.window_seconds} s`,
+  topology_change: (is) => `la topología ha cambiado en ${is.window_seconds} s`
+};
+
+function alertRuleRow(rule) {
+  const states = { acknowledged: ", reconocida", deferred: ", aplazada" };
+  return {
+    ...rule, fires_when: alertConditions[rule.condition.type]?.(rule.condition) ?? rule.condition.type,
+    firing: rule.firing.map((one) => `${one.entity_id} (${one.protocol}${states[one.state] ?? ""})`)
+  };
+}
+
+function trendRow(row) {
+  const time = row.time_to_threshold || {};
+  return { ...row, ...row.fit, days_to_threshold: time.days, days_low: time.days_low, days_high: time.days_high };
+}
+
+function deviceTrendRows({ target_id, device_name, resources }) {
+  return resources.map((resource) => ({ target_id, device_name, ...trendRow(resource) }));
+}
+
 // ---- Cell formatting -------------------------------------------------------
 
 const toneByValue = {
   ok: ["true", "up", "online", "ok", "resolved", "closed", "success", "active", "sent"],
-  warn: ["warning", "degraded", "acknowledged", "pending", "expired"],
-  bad: ["false", "down", "offline", "critical", "open", "firing", "error", "failed", "cancelled"]
+  warn: ["warning", "degraded", "acknowledged", "pending", "expired", "stale", "partial", "growing"],
+  bad: ["false", "down", "offline", "critical", "open", "firing", "error", "failed", "cancelled", "saturated"]
 };
-const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|oper_status|admin_status)$/;
+const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|scope|oper_status|admin_status)$/;
 const dateKeys = /(_at|_ts|timestamp|last_seen|first_seen|observed|_time)$/;
+const quantityKeys = /(?:^|_)(bytes|bps)$/;
+const entityKeys = /^(entity_id|target_id)$/;
 
 function tone(value) {
   const text = String(value).toLowerCase();
@@ -151,6 +265,18 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? null : date.toLocaleString();
 }
 
+// 1500000 bps is shown as 1.5 Mbps; the exact number is in the title of the cell.
+function formatNumber(key, value) {
+  const [, unit] = quantityKeys.exec(key) || [];
+  if (!unit) return Number.isInteger(value) ? String(value) : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const step = Math.min(Math.max(Math.floor(Math.log10(Math.abs(value) || 1) / 3), 0), 4);
+  return `${(value / 1000 ** step).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${["", "k", "M", "G", "T"][step]}${unit === "bps" ? "bps" : "B"}`;
+}
+
+function detailAddress(id) {
+  return id ? `#detail/${encodeURIComponent(id)}` : "#detail";
+}
+
 function fillCell(cell, key, value) {
   if (value === null || value === undefined || value === "") { cell.append(element("span", "muted", "—")); return; }
   if (typeof value === "boolean" || (badgeKeys.test(key) && typeof value !== "object")) {
@@ -160,7 +286,9 @@ function fillCell(cell, key, value) {
   }
   const date = dateKeys.test(key) ? formatDate(value) : null;
   if (date) { cell.textContent = date; cell.title = value; return; }
+  if (Array.isArray(value) && value.every((item) => typeof item !== "object")) { cell.textContent = value.join(", ") || "—"; return; }
   if (typeof value === "object") { cell.append(element("code", "", JSON.stringify(value))); return; }
+  if (typeof value === "number") { cell.textContent = formatNumber(key, value); cell.title = String(value); return; }
   cell.textContent = String(value);
 }
 
@@ -171,14 +299,22 @@ function table(container, rows, columns) {
     return;
   }
   const objects = rows.map((row) => row && typeof row === "object" && !Array.isArray(row) ? row : { valor: row });
-  const keys = columns || [...new Set(objects.flatMap(Object.keys))];
+  const present = new Set(objects.flatMap(Object.keys));
+  const keys = columns ? columns.filter((key) => present.has(key)) : [...present];
   const result = document.createElement("table");
   const head = result.createTHead().insertRow();
   keys.forEach((key) => { const th = element("th", "", key); th.scope = "col"; head.append(th); });
   const body = result.createTBody();
   objects.forEach((object) => {
     const row = body.insertRow();
-    keys.forEach((key) => fillCell(row.insertCell(), key, object[key]));
+    keys.forEach((key) => {
+      const cell = row.insertCell(), value = object[key];
+      // What an agent sends has the ids of its own network
+      if (!entityKeys.test(key) || !value || "agent_id" in object) { fillCell(cell, key, value); return; }
+      const link = element("a", "", value);
+      link.href = detailAddress(value);
+      cell.append(link);
+    });
   });
   container.append(result);
 }
@@ -203,33 +339,162 @@ function svgElement(name, attrs = {}) {
   return node;
 }
 
-function lineChart(container, series, unit) {
+const CHART_MARKS = 60; // with more points than these, only the line is drawn
+
+// points: [{ value, at, note, failed }], the oldest first. What failed has no value, or one that
+// says little: it is a red mark on the axis, and it breaks the line. The details of a point are
+// shown with the mouse and with the arrow keys. It has to be in the page, to know its width.
+function lineChart(container, series, unit, name = "Serie de valores") {
   container.replaceChildren();
-  const valid = series.filter((point) => Number.isFinite(point.value));
-  if (!valid.length) { container.append(element("p", "empty", "Sin muestras disponibles.")); return; }
-  const width = 700, height = 190, pad = 30;
-  const max = Math.max(...valid.map((point) => point.value), 1);
-  const svg = svgElement("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Serie de valores en ${unit}` });
-  [0.5, 1].forEach((fraction) => {
-    const y = height - pad - fraction * (height - 2 * pad);
-    svg.append(svgElement("line", { x1: pad, y1: y, x2: width - pad, y2: y, stroke: "#1d2e40", "stroke-dasharray": "3 4" }));
+  const points = series.filter((point) => Number.isFinite(point.value) || point.failed);
+  if (!points.length) { container.append(element("p", "empty", "Sin muestras disponibles.")); return; }
+  const measured = (point) => Number.isFinite(point.value) && !point.failed;
+  const values = points.filter(measured).map((point) => point.value);
+  const width = Math.max(container.clientWidth, 400), height = 190, pad = 30, base = height - pad;
+  const max = Math.max(...values, 0);
+  const top = unit === "%" ? 100 : Math.max(max, 1); // a percentage is read against the whole
+  const show = (value) => unit === "bps" ? formatNumber("bps", value) : `${value.toFixed(2)} ${unit}`;
+  const x = (index) => points.length === 1 ? width / 2 : pad + index * (width - 2 * pad) / (points.length - 1);
+  const y = (value) => base - Math.min(value / top, 1) * (base - pad);
+  const svg = svgElement("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", tabindex: 0, "aria-label": `${name} (${unit})` });
+  const text = (content, attrs) => {
+    const node = svgElement("text", { fill: "#91a5b8", "font-size": 11, ...attrs });
+    node.textContent = content;
+    svg.append(node);
+  };
+  [0, 0.5, 1].forEach((share) => svg.append(svgElement("line", { x1: pad, y1: y(share * top), x2: width - pad, y2: y(share * top), stroke: share ? "#1d2e40" : "#34516a" })));
+
+  const lines = [[]];
+  points.forEach((point, index) => { if (measured(point)) lines.at(-1).push(index); else lines.push([]); });
+  lines.filter((line) => line.length > 1).forEach((line) => svg.append(svgElement("polyline", {
+    points: line.map((index) => `${x(index)},${y(points[index].value)}`).join(" "), fill: "none", stroke: "#36c8b0", "stroke-width": 2, "stroke-linejoin": "round"
+  })));
+  const alone = new Set(lines.filter((line) => line.length === 1).flat());
+  points.forEach((point, index) => {
+    if (point.failed) svg.append(svgElement("path", { class: "failed", d: `M${x(index)},${base}v-10`, stroke: "#f07878", "stroke-width": 3 }));
+    else if (points.length <= CHART_MARKS || alone.has(index)) svg.append(svgElement("circle", { cx: x(index), cy: y(point.value), r: 4, fill: "#55d9c0", stroke: "#101d2b", "stroke-width": 2 }));
   });
-  svg.append(svgElement("line", { x1: pad, y1: height - pad, x2: width - pad, y2: height - pad, stroke: "#34516a" }));
-  const points = valid.map((point, index) => {
-    const x = valid.length === 1 ? width / 2 : pad + index * (width - 2 * pad) / (valid.length - 1);
-    const y = height - pad - (point.value / max) * (height - 2 * pad);
-    const circle = svgElement("circle", { cx: x, cy: y, r: 3, fill: point.failed ? "#f07878" : "#55d9c0" });
-    const title = svgElement("title"); title.textContent = `${point.label}: ${point.value} ${unit}`; circle.append(title);
-    svg.append(circle);
-    return `${x},${y}`;
+  const failures = points.length - values.length;
+  text([
+    ...(values.length ? [`Máx. ${show(max)}`, `media ${show(values.reduce((sum, value) => sum + value, 0) / values.length)}`] : []),
+    `${points.length} muestras`, ...(failures ? [`${failures} con error`] : [])
+  ].join(" · "), { x: pad, y: 15 });
+  if (points.length > 1) {
+    text(points[0].at || "", { x: pad, y: height - 10 });
+    text(points.at(-1).at || "", { x: width - pad, y: height - 10, "text-anchor": "end" });
+  }
+
+  const cursor = svgElement("line", { y1: pad, y2: base, stroke: "#91a5b8", visibility: "hidden" });
+  const tip = element("p", "tip");
+  tip.hidden = true;
+  tip.setAttribute("aria-live", "polite");
+  let selected = points.length;
+  const select = (index) => {
+    selected = Math.min(Math.max(index, 0), points.length - 1);
+    const point = points[selected], at = x(selected);
+    ["x1", "x2"].forEach((side) => cursor.setAttribute(side, at));
+    cursor.setAttribute("visibility", "visible");
+    const value = Number.isFinite(point.value) ? show(point.value) : "";
+    tip.replaceChildren(element("strong", "", point.failed ? `Falló ${value && `(${value})`}`.trim() : value), [point.at, point.note].filter(Boolean).join(" · "));
+    // On the side with room for it
+    tip.style.left = at < width / 2 ? `${at + 8}px` : "auto";
+    tip.style.right = at < width / 2 ? "auto" : `${width - at + 8}px`;
+    tip.hidden = false;
+  };
+  const leave = () => { tip.hidden = true; cursor.setAttribute("visibility", "hidden"); };
+  svg.addEventListener("pointermove", (event) => {
+    const { x: at } = new DOMPoint(event.clientX, 0).matrixTransform(svg.getScreenCTM().inverse());
+    select(points.length === 1 ? 0 : Math.round((at - pad) * (points.length - 1) / (width - 2 * pad)));
   });
-  svg.insertBefore(svgElement("polyline", { points: points.join(" "), fill: "none", stroke: "#36c8b0", "stroke-width": 2 }), svg.querySelector("circle"));
-  const values = valid.map((point) => point.value);
-  const average = values.reduce((sum, value) => sum + value, 0) / values.length;
-  const label = svgElement("text", { x: pad, y: 15, fill: "#91a5b8", "font-size": 11 });
-  label.textContent = `Máx. ${max.toFixed(2)} ${unit} · media ${average.toFixed(2)} ${unit} · ${valid.length} muestras`;
-  svg.append(label);
-  container.append(svg);
+  svg.addEventListener("pointerleave", leave);
+  svg.addEventListener("blur", leave);
+  svg.addEventListener("keydown", (event) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (step) { event.preventDefault(); select(selected + step); }
+  });
+  svg.append(cursor);
+  container.append(svg, tip);
+}
+
+// charts: [title, points, unit]
+function drawCharts(container, charts) {
+  const figures = charts.map(([title]) => {
+    const figure = element("figure");
+    figure.append(element("figcaption", "", title), element("div", "chart"));
+    return figure;
+  });
+  container.replaceChildren(...figures);
+  charts.forEach(([title, points, unit], index) => lineChart(figures[index].lastChild, points, unit, title));
+}
+
+function historyCharts(path, rows) {
+  const points = rows.slice().reverse();
+  return (HISTORY_CHARTS[path] || []).map(([title, valueOf, unit]) => [title, points.map((point) => ({ value: valueOf(point) ?? NaN, at: formatDate(point.observed_at) })), unit]);
+}
+
+function latencyPoint(check) {
+  return { value: check.latency_ms ?? NaN, at: formatDate(check.observed_at), note: check.error || check.target || check.entity_id, failed: check.success === false };
+}
+
+// How a target is seen across the sites (`scope` of /api/v1/sites/compare).
+const SCOPES = { ok: "responde en todos los sitios", partial: "caído en parte de los sitios", down: "caído en todos los sitios" };
+const MAX_COMPARED_TARGETS = 12;
+
+// Two decimals, never rounded up: with a failure, the availability is not 100 %
+function percentage(value) {
+  return value == null ? null : `${(Math.floor(value * 100 + 1e-6) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} %`;
+}
+
+function milliseconds(value) {
+  return `${Number(value).toLocaleString(undefined, { maximumFractionDigits: 1 })} ms`;
+}
+
+// One panel per target with a bar per site, the fastest first. Bars share a scale only
+// inside their panel: the comparison is between sites, not between targets.
+function compareSites(container, rows) {
+  container.replaceChildren();
+  const targets = new Map();
+  rows.forEach((row) => {
+    const key = `${row.target} · ${row.protocol}`;
+    if (!targets.has(key)) targets.set(key, []);
+    targets.get(key).push(row);
+  });
+  [...targets].slice(0, MAX_COMPARED_TARGETS).forEach(([name, sites]) => {
+    const panel = element("section", "compare");
+    const head = element("h3", "", name);
+    head.append(element("span", `badge ${tone(sites[0].scope)}`.trim(), SCOPES[sites[0].scope] || display(sites[0].scope)));
+    const list = element("ol");
+    const slowest = Math.max(...sites.map((site) => site.avg_latency_ms || 0), 0);
+    sites.forEach((site) => {
+      const row = element("li");
+      row.tabIndex = 0;
+      const label = element("span", "site", site.site_id);
+      if (!site.up) label.append(element("span", "badge bad", "caído"));
+      const track = element("span", "track");
+      const measured = site.avg_latency_ms !== null && site.avg_latency_ms !== undefined;
+      if (measured) {
+        const bar = element("span", "bar");
+        // The value goes after the bar and needs its room
+        bar.style.width = `calc((100% - 92px) * ${slowest > 0 ? site.avg_latency_ms / slowest : 0})`;
+        track.append(bar);
+      }
+      track.append(element("span", "value", measured ? milliseconds(site.avg_latency_ms) : "sin latencia"));
+      const tip = element("span", "tip");
+      const facts = [`${site.availability_pct} % disponible`, `${site.samples} muestras`];
+      if (measured) {
+        tip.append(element("strong", "", milliseconds(site.avg_latency_ms)));
+        facts.unshift(site.latency_diff_ms > 0 ? `${milliseconds(site.latency_diff_ms)} más que ${sites[0].site_id}` : "el sitio más rápido");
+        if (site.p95_latency_ms !== null) facts.unshift(`p95 ${milliseconds(site.p95_latency_ms)}`);
+      }
+      tip.append(facts.join(" · "));
+      row.append(label, track, tip);
+      list.append(row);
+    });
+    panel.append(head, list);
+    container.append(panel);
+  });
+  const hidden = targets.size - MAX_COMPARED_TARGETS;
+  if (hidden > 0) container.append(element("p", "hint", `Hay ${hidden} destinos más en la tabla; usa target= para ver uno.`));
 }
 
 function graph(data) {
@@ -265,6 +530,8 @@ function graph(data) {
       svg.querySelectorAll(".node.selected").forEach((item) => item.classList.remove("selected"));
       group.classList.add("selected");
       $("topology-detail").textContent = JSON.stringify(node, null, 2);
+      $("topology-open").href = detailAddress(node.id);
+      $("topology-open").hidden = $("topology-source").value !== ""; // of another network
     };
     group.addEventListener("click", select);
     group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); } });
@@ -277,7 +544,7 @@ function graph(data) {
 
 function setCategory(category, updateHash = true) {
   current = category;
-  generation++;
+  supersede();
   showNotice("");
   document.querySelectorAll("nav button").forEach((button) => {
     const active = button.dataset.id === category.id;
@@ -287,8 +554,9 @@ function setCategory(category, updateHash = true) {
   $("page-title").textContent = category.name;
   $("breadcrumb").textContent = category.name.toUpperCase();
   $("page-description").textContent = category.description;
-  document.title = `Netwatch | ${category.name}`;
-  if (updateHash && location.hash !== `#${category.id}`) history.replaceState(null, "", `#${category.id}`);
+  const address = category.id === "detail" ? detailAddress(entity) : `#${category.id}`;
+  document.title = `Netwatch | ${category.id === "detail" && entity || category.name}`;
+  if (updateHash && location.hash !== address) history.replaceState(null, "", address);
   document.querySelectorAll(".page").forEach((page) => { page.hidden = true; });
   const page = category.resources ? "data" : (["grafana", "prometheus"].includes(category.id) ? "external" : category.id);
   $(page).hidden = false;
@@ -298,11 +566,16 @@ function setCategory(category, updateHash = true) {
     resourceChanged();
   }
   if (page === "external") openExternal(category.id);
+  if (page === "detail") $("detail-entity").value = entity;
   refresh();
 }
 
+// "#incidents", or "#detail/web" for the detail of an entity
 function categoryFromHash() {
-  const id = decodeURIComponent(location.hash.replace(/^#/, ""));
+  const [id, ...rest] = location.hash.slice(1).split("/");
+  if (id === "detail") {
+    try { entity = decodeURIComponent(rest.join("/")); } catch { entity = ""; } // a "%" by hand
+  }
   return categories.find((category) => category.id === id);
 }
 
@@ -314,9 +587,10 @@ function resourceChanged() {
   $("data-result").replaceChildren();
   $("data-meta").textContent = "";
   $("table-filter").value = "";
-  $("history-card").hidden = true;
+  $("history-chart").replaceChildren();
+  $("compare-chart").replaceChildren();
   updatePager(null);
-  generation++;
+  supersede();
 }
 
 function queryParams() {
@@ -348,60 +622,173 @@ function metricCard(name, value, label, state) {
   return card;
 }
 
+// The answers in order, null for what failed, and why it did
+async function requestAll(urls) {
+  const results = await Promise.allSettled(urls.map(read));
+  return {
+    answers: results.map((result) => result.status === "fulfilled" ? result.value : null),
+    errors: results.filter((result) => result.status === "rejected").map((result) => result.reason.message)
+  };
+}
+
 async function refreshOverview(version) {
-  const urls = ["/health", "/api/v1/devices?limit=1", "/api/v1/checks?limit=50", "/api/v1/checks?limit=1&success=false", "/api/v1/incidents?limit=5", "/api/v1/incidents?limit=1&state=open"];
-  const results = await Promise.allSettled(urls.map((url) => request(url)));
+  const { answers, errors } = await requestAll(["/health", "/api/v1/devices?limit=1", "/api/v1/checks?limit=50", "/api/v1/checks?limit=1&success=false", "/api/v1/incidents?limit=5", "/api/v1/incidents?limit=1&state=open"]);
   if (version !== generation) return [];
-  const errors = results.filter((r) => r.status === "rejected").map((r) => r.reason.message);
-  const value = (i) => results[i].status === "fulfilled" ? results[i].value : null;
-  const failed = value(3)?.total, open = value(5)?.total;
+  const [health, devices, checks, { total: failed } = {}, incidents, { total: open } = {}] = answers.map((answer) => answer || undefined);
   $("summary").replaceChildren(
-    metricCard("Agente", value(0)?.status || "Sin conexión", "Estado HTTP", value(0)?.status === "ok" ? "good" : "alert"),
-    metricCard("Dispositivos", value(1)?.total ?? "—", "Inventario"),
-    metricCard("Checks", value(2)?.total ?? "—", "Resultados registrados"),
-    metricCard("Checks fallidos", failed ?? "—", "Resultados con error", failed > 0 ? "alert" : ""),
-    metricCard("Incidentes", value(4)?.total ?? "—", "Todos los estados"),
-    metricCard("Abiertos", open ?? "—", "Incidentes sin reconocer", open > 0 ? "alert" : "")
+    metricCard("Agente", health?.status || "Sin conexión", "Estado HTTP", health?.status === "ok" ? "good" : "alert"),
+    metricCard("Dispositivos", devices?.total, "Inventario"),
+    metricCard("Checks", checks?.total, "Resultados registrados"),
+    metricCard("Checks fallidos", failed, "Resultados con error", failed > 0 ? "alert" : ""),
+    metricCard("Incidentes", incidents?.total, "Todos los estados"),
+    metricCard("Abiertos", open, "Incidentes sin reconocer", open > 0 ? "alert" : "")
   );
-  table($("recent-incidents"), value(4)?.items || [], ["title", "severity", "state", "created_at"]);
-  lineChart($("latency-chart"), (value(2)?.items || []).slice().reverse().map((item) => ({ value: item.latency_ms == null ? NaN : Number(item.latency_ms), label: `${item.target || item.entity_id} · ${item.observed_at || ""}`, failed: item.success === false })), "ms");
+  table($("recent-incidents"), incidents?.items || [], ["title", "severity", "state", "created_at"]);
+  lineChart($("latency-chart"), (checks?.items || []).slice().reverse().map(latencyPoint), "ms", "Latencia de los últimos checks");
   loadObservability().then(renderServiceTiles); // non-fatal: never adds to errors
   return errors;
 }
 
+// What the views have painted with the data of a session
+const SESSION_DATA = ["summary", "recent-incidents", "latency-chart", "topology-graph", "data-result", "data-meta", "compare-chart",
+  "history-chart", "cap-list", "tg-received", "detail-known", "detail-entities", "detail-name", "detail-kind",
+  "detail-summary", "detail-latency", "detail-checks", "detail-resources", "detail-interfaces", "detail-timeline",
+  "detail-incidents", "detail-anomalies", "detail-relations", "detail-properties"];
+const initialText = new Map(["topology-detail", "action-result", "tg-preview"].map((id) => [id, $(id).textContent]));
+
+// Another token may be of someone who cannot see what the previous one could
+function forgetSession() {
+  supersede();
+  lastRows = [];
+  SESSION_DATA.forEach((id) => $(id).replaceChildren());
+  initialText.forEach((text, id) => { $(id).textContent = text; });
+  $("topology-open").hidden = true;
+}
+
+const PERIOD_HOURS = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 };
+
+async function refreshDetail(version) {
+  const about = entity ? `&entity_id=${encodeURIComponent(entity)}` : "";
+  const period = $("detail-window").value;
+  const since = new Date(Date.now() - PERIOD_HOURS[period] * 3600000).toISOString();
+  const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`];
+  if (entity) {
+    urls.push(`/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
+      `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`);
+  }
+  const { answers: [topology, checks, slo, incidents, anomalies, timeline], errors } = await requestAll(urls);
+  if (version !== generation) return [];
+  const nodes = new Map((topology?.nodes || []).map((node) => [node.id, node]));
+  const results = checks?.items || [];
+  const known = [...nodes.values()].map(({ id, label, node_type, state }) => ({ entity_id: id, label, node_type, state }));
+  new Map(results.map((check) => [check.entity_id, check])).forEach(({ target, entity_type }, id) => {
+    if (!nodes.has(id)) known.push({ entity_id: id, label: target, node_type: entity_type, state: null });
+  });
+  const suggestions = $("detail-entities");
+  if (document.activeElement !== $("detail-entity") || !suggestions.options.length) { // not while choosing
+    suggestions.replaceChildren();
+    known.forEach(({ entity_id: id, label }) => option(suggestions, label, id));
+  }
+  $("detail-list").hidden = entity !== "";
+  $("detail-body").hidden = entity === "";
+  if (!entity) { table($("detail-known"), known, ["entity_id", "label", "node_type", "state"]); return errors; }
+
+  if ($("detail-body").dataset.entity !== entity) { // these two are asked for later
+    $("detail-resources").replaceChildren();
+    $("detail-interfaces").replaceChildren();
+    $("detail-body").dataset.entity = entity;
+  }
+  const node = nodes.get(entity);
+  $("detail-name").textContent = node?.label || entity;
+  $("detail-kind").textContent = node ? `${node.node_type} · ${entity}` : !topology || !checks ? ""
+    : results.length ? "No está en la topología." : "No está en la topología ni tiene checks guardados: revisa el identificador.";
+  const { report } = slo || {}, latency = report?.latency_ms;
+  const underway = incidents?.items.filter(({ state }) => ["open", "acknowledged"].includes(state)).length;
+  const unusual = anomalies?.items.filter((anomaly) => !anomaly.ended_at).length;
+  const state = node?.state || (results.length ? (results[0].success ? "online" : "offline") : null);
+  $("detail-summary").replaceChildren(
+    metricCard("Estado", state, node ? "Según la topología" : "Según el último check", { online: "good", offline: "alert" }[state]),
+    metricCard("Disponibilidad", percentage(report?.availability == null ? null : 100 * report.availability), report ? `${report.successful_checks} de ${report.total_checks} checks` : ""),
+    metricCard("Latencia p95", latency ? milliseconds(latency.p95) : null, latency ? `p50 ${milliseconds(latency.p50)} · p99 ${milliseconds(latency.p99)}` : "Sin medidas"),
+    metricCard("Pérdida de paquetes", percentage(report?.packet_loss_pct), report?.jitter_ms == null ? "De los checks ICMP" : `Jitter ${milliseconds(report.jitter_ms)}`, report?.packet_loss_pct > 0 ? "alert" : ""),
+    metricCard("Incidentes en curso", underway, incidents ? `${incidents.total} en total` : "", underway > 0 ? "alert" : ""),
+    metricCard("Anomalías en curso", unusual, anomalies ? `${anomalies.total} en total` : "", unusual > 0 ? "alert" : "")
+  );
+  const protocols = new Map();
+  results.slice().reverse().forEach((check) => protocols.set(check.protocol, [...(protocols.get(check.protocol) || []), check]));
+  drawCharts($("detail-latency"), [...protocols].map(([protocol, list]) => [`Latencia ${protocol}`, list.map(latencyPoint), "ms"]));
+  const relations = (topology?.edges || []).filter((edge) => edge.source === entity || edge.target === entity).map((edge) => {
+    const other = edge.source === entity ? edge.target : edge.source;
+    return { relation: `${edge.edge_type} ${edge.source === entity ? "→" : "←"}`, entity_id: other, label: nodes.get(other)?.label, state: nodes.get(other)?.state, provenance: edge.provenance };
+  });
+  table($("detail-relations"), relations);
+  table($("detail-properties"), Object.entries(node?.properties || {}).map(([property, value]) => ({ property, value })));
+  table($("detail-timeline"), timeline?.items || [], ["timestamp", "kind", "entity_id", "summary"]);
+  table($("detail-incidents"), incidents?.items || [], ["title", "severity", "state", "created_at", "resolved_at", "id"]);
+  table($("detail-anomalies"), anomalies?.items || [], ["severity", "kind", "protocol", "description", "started_at", "ended_at", "id"]);
+  table($("detail-checks"), results, ["observed_at", "protocol", "target", "success", "latency_ms", "packet_loss_pct", "jitter_ms", "error"]);
+
+  const polled = protocols.has("snmp");
+  $("detail-snmp").hidden = !polled;
+  if (!polled) return errors;
+  const target = `target_id=${encodeURIComponent(entity)}`, history = "/api/v1/snmp/devices/history";
+  const snmp = await requestAll([`${history}?${target}`, `/api/v1/snmp/interfaces?${target}`]);
+  if (version !== generation) return [];
+  drawCharts($("detail-resources"), historyCharts(history, rowsOf(snmp.answers[0] || [])));
+  table($("detail-interfaces"), rowsOf(snmp.answers[1] || []), ["if_index", "if_name", "if_descr", "oper_status", "speed_bps", "in_bps", "out_bps", "in_utilization_pct", "out_utilization_pct", "in_errors", "out_errors", "observed_at"]);
+  return errors.concat(snmp.errors);
+}
+
 async function refreshData(version) {
-  const resource = current.resources[Number($("resource").value)];
+  const [, path, , columns, toRows] = current.resources[Number($("resource").value)];
   const query = $("query").value.trim().replace(/^\?/, "");
-  const data = await request(resource[1] + (query ? `?${query}` : ""));
+  const data = await read(path + (query ? `?${query}` : ""));
   if (version !== generation) return;
-  lastRows = rowsOf(data);
-  table($("data-result"), lastRows);
+  lastRows = toRows ? rowsOf(data).flatMap(toRows) : rowsOf(data);
+  table($("data-result"), lastRows, columns);
+  compareSites($("compare-chart"), path === "/api/v1/sites/compare" ? lastRows : []);
   applyFilter();
   updatePager(data);
-  $("data-meta").textContent = data.total === undefined
-    ? `${lastRows.length} filas.`
-    : `${data.total} en total · mostrando ${lastRows.length} desde ${data.offset ?? 0} (límite ${data.limit ?? "—"})`;
-  const history = resource[1].endsWith("/history");
-  $("history-card").hidden = !history;
-  if (history) lineChart($("history-chart"), lastRows.slice().reverse().map((item) => ({ value: item.in_bps == null ? NaN : Number(item.in_bps), label: item.observed_at })), "bps de entrada");
+  const paged = Number.isFinite(data.total) && Number.isFinite(data.limit);
+  $("data-meta").textContent = (paged ? `${data.total} en total · mostrando ${lastRows.length} desde ${data.offset ?? 0} (límite ${data.limit})` : `${lastRows.length} filas.`)
+    + (data.enabled === false ? " Desactivado en la configuración." : "")
+    + (data.truncated ? " Hay más, que no caben aquí." : "");
+  drawCharts($("history-chart"), historyCharts(path, lastRows));
+}
+
+// The topology of this instance or of the remote agent chosen in the selector, which
+// only appears when some agent has sent its own.
+async function refreshTopology(version) {
+  const agents = await read("/api/v1/agents").then((data) => data.items || []).catch(() => []);
+  if (version !== generation) return;
+  const select = $("topology-source"), chosen = select.value;
+  const remote = agents.filter((agent) => agent.topology_nodes !== null);
+  select.replaceChildren();
+  option(select, "Esta instancia", "");
+  remote.forEach((agent) => option(select, `${agent.agent_id} (${agent.site_id})`, agent.agent_id));
+  select.value = remote.some((agent) => agent.agent_id === chosen) ? chosen : "";
+  $("topology-source-label").hidden = remote.length === 0;
+  const data = await read(select.value ? `/api/v1/agents/topology?agent_id=${encodeURIComponent(select.value)}` : "/api/v1/topology");
+  if (version === generation) graph(data);
 }
 
 async function refresh() {
   if (current.id === "actions") return;
   if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return; }
-  const version = ++generation;
+  const version = supersede();
+  refreshing++;
   $("connection").textContent = "Consultando…";
   $("connection").className = "status";
   try {
-    if (current.id === "overview") {
-      const errors = await refreshOverview(version);
+    if (current.id === "overview" || current.id === "detail") {
+      const errors = await (current.id === "detail" ? refreshDetail : refreshOverview)(version);
       if (errors.length) throw new Error([...new Set(errors)].join("\n"));
     } else if (current.id === "topology") {
-      const data = await request("/api/v1/topology");
-      if (version !== generation) return;
-      graph(data);
+      await refreshTopology(version);
     } else if (current.id === "telegram") {
       await refreshTelegram(version);
+    } else if (current.id === "captures") {
+      await refreshCaptures(version);
     } else {
       await refreshData(version);
     }
@@ -415,6 +802,8 @@ async function refresh() {
     $("connection").textContent = "Error de consulta";
     $("connection").className = "status bad";
     showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+  } finally {
+    refreshing--;
   }
 }
 
@@ -542,7 +931,7 @@ function renderReceived(data) {
 }
 
 async function refreshTelegram(version) {
-  const [status, received] = await Promise.all([request("/api/v1/telegram/status"), request("/api/v1/alerts/received?limit=20")]);
+  const [status, received] = await Promise.all([read("/api/v1/telegram/status"), read("/api/v1/alerts/received?limit=20")]);
   if (version !== generation) return;
   const pill = $("tg-status");
   pill.textContent = status.configured ? "Configurado" : "No configurado";
@@ -555,7 +944,118 @@ async function refreshTelegram(version) {
   renderReceived(received);
 }
 
-// ---- Wiring -------------------------------------------------------------------
+// ---- Packet captures ----------------------------------------------------------
+
+const CAPTURE_STATES = { running: ["warn", "en marcha"], completed: ["ok", "terminada"], failed: ["bad", "fallida"], deleted: ["", "borrada"] };
+const CAPTURE_DOWNLOAD_MS = 300000;
+let captureTimer;
+
+// The list says what happened, so it is read again also when the action fails.
+async function captureAction(button, action) {
+  let problem = "";
+  button.disabled = true;
+  try { await action(); } catch (error) { problem = error.message; }
+  button.disabled = false;
+  if (current.id !== "captures") return;
+  await refresh();
+  if (problem) showNotice(problem);
+}
+
+// A link cannot carry the token: the file is read here and handed to the browser.
+async function downloadCapture(capture) {
+  const response = await send(`/api/v1/captures/${encodeURIComponent(capture.id)}/pcap`, "GET", undefined, CAPTURE_DOWNLOAD_MS);
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.json().catch(() => ({}))).error || "no se pudo descargar la captura"}`);
+  const link = element("a");
+  link.href = URL.createObjectURL(await response.blob());
+  link.download = `netwatch-${capture.interface}-${capture.id}.pcap`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+function captureButtons(capture) {
+  const path = `/api/v1/captures/${encodeURIComponent(capture.id)}`;
+  const actions = {
+    running: [["Parar", () => request(`${path}/stop`, "POST")]],
+    completed: [
+      ["Descargar", () => downloadCapture(capture)],
+      ["Borrar", () => request(path, "DELETE"), "¿Borrar los paquetes de esta captura? No se pueden recuperar."]
+    ]
+  }[capture.state] || [];
+  return actions.map(([label, action, question]) => {
+    const button = element("button", "small", label);
+    button.type = "button";
+    button.setAttribute("aria-label", `${label} la captura «${capture.reason}»`);
+    button.addEventListener("click", () => { if (!question || confirm(question)) captureAction(button, action); });
+    return button;
+  });
+}
+
+function captureTable(items, enabled) {
+  if (!items.length) return element("p", "empty", "Todavía no se ha capturado nada.");
+  const result = document.createElement("table");
+  const head = result.createTHead().insertRow();
+  ["Inicio", "Estado", "Interfaz", "Filtro", "Motivo", "Usuario", "Paquetes", "Tamaño", "Se borra", ""].forEach((name) => { const th = element("th", "", name); th.scope = "col"; head.append(th); });
+  const body = result.createTBody();
+  items.forEach((capture) => {
+    const row = body.insertRow();
+    const cell = (key) => { const item = row.insertCell(); fillCell(item, key, capture[key]); return item; };
+    cell("started_at");
+    const [tone, label] = CAPTURE_STATES[capture.state] || ["", capture.state];
+    const state = row.insertCell();
+    state.append(element("span", `badge ${tone}`.trim(), label));
+    if (capture.error) state.append(element("div", "hint", capture.error));
+    cell("interface");
+    const filter = row.insertCell();
+    filter.append(capture.filter || "todo");
+    if (capture.payload) filter.append(" ", element("span", "badge warn", "con contenido"));
+    ["reason", "requested_by", "packets", "bytes"].forEach(cell);
+    fillCell(row.insertCell(), "expires_at", capture.state === "completed" ? capture.expires_at : null);
+    const actions = row.insertCell();
+    actions.className = "cell-actions";
+    if (enabled) actions.append(...captureButtons(capture));
+  });
+  return result;
+}
+
+async function refreshCaptures(version) {
+  const data = await read("/api/v1/captures?limit=50");
+  if (version !== generation) return;
+  $("cap-status").textContent = data.enabled ? "Activadas" : "Desactivadas";
+  $("cap-status").className = `pill ${data.enabled ? "ok" : "bad"}`;
+  $("cap-text").textContent = data.enabled
+    ? `Hasta ${data.max_duration_seconds} s y ${formatNumber("bytes", data.max_bytes)} por captura; los archivos se borran a las ${data.retention_hours} h. ${data.allow_payload ? "Se guardan solo las cabeceras, salvo que pidas también el contenido." : "Se guardan solo las cabeceras, sin el contenido."}`
+    : "Para usarlas, activa capture.enabled e indica las interfaces en capture.interfaces. Las capturas que ya hay solo se pueden consultar.";
+  $("cap-form").hidden = !data.enabled;
+  const names = [...$("cap-interface").options].map((item) => item.value);
+  if (names.join() !== data.interfaces.join()) {
+    $("cap-interface").replaceChildren();
+    data.interfaces.forEach((name) => option($("cap-interface"), name === "any" ? "any (todas)" : name, name));
+  }
+  $("cap-duration").max = data.max_duration_seconds;
+  $("cap-payload-label").hidden = !data.allow_payload;
+  if (!data.allow_payload) $("cap-payload").checked = false;
+  $("cap-count").textContent = `${data.total} en total`;
+  $("cap-list").replaceChildren(captureTable(data.items, data.enabled));
+  // Do not wait for the next automatic query to see the one in progress end
+  clearTimeout(captureTimer);
+  const running = data.items.find((capture) => capture.state === "running");
+  if (running) {
+    const left = Date.parse(running.started_at) + running.duration_seconds * 1000 - Date.now();
+    captureTimer = setTimeout(() => { if (current.id === "captures" && $("auto-refresh").checked) refresh(); }, Math.max(left, 0) + 1500);
+  }
+}
+
+function startCapture() {
+  const body = { interface: $("cap-interface").value, duration_seconds: Number($("cap-duration").value), reason: $("cap-reason").value.trim() };
+  if ($("cap-protocol").value) body.protocol = $("cap-protocol").value;
+  if ($("cap-host").value.trim()) body.host = $("cap-host").value.trim();
+  if ($("cap-port").value) body.port = Number($("cap-port").value);
+  if ($("cap-payload").checked) {
+    if (!confirm("¿Guardar también el contenido de los paquetes? Puede incluir datos personales y contraseñas.")) return;
+    body.payload = true;
+  }
+  captureAction($("cap-start"), () => request("/api/v1/captures", "POST", body));
+}
 
 // ---- Grafana / Prometheus ----------------------------------------------------
 
@@ -784,16 +1284,23 @@ $("action-form").addEventListener("submit", async (event) => {
   let body;
   try { if (example !== null) body = JSON.parse($("action-body").value); } catch (error) { showNotice(`JSON inválido: ${error.message}`); return; }
   if (method !== "GET" && !confirm(`¿Ejecutar ${method} ${template.replace("{id}", id)}?`)) return;
+  const asked = token;
+  const show = (text, notice) => {
+    if (token !== asked) return; // see forgetSession
+    $("action-result").textContent = text;
+    showNotice(notice);
+  };
   try {
     const result = await request(template.replace("{id}", encodeURIComponent(id)), method, body);
-    $("action-result").textContent = JSON.stringify(result, null, 2);
-    showNotice("");
-  } catch (error) { $("action-result").textContent = `Error: ${error.message}`; showNotice(error.message); }
+    show(JSON.stringify(result, null, 2), "");
+  } catch (error) { show(`Error: ${error.message}`, error.message); }
 });
 $("connect").addEventListener("click", () => {
+  const header = $("token-header").value.trim();
+  if (!header) { showNotice("Introduce el nombre de la cabecera de autenticación."); return; }
+  if (token !== $("token").value || tokenHeader !== header) forgetSession();
   token = $("token").value;
-  tokenHeader = $("token-header").value.trim();
-  if (!tokenHeader) { showNotice("Introduce el nombre de la cabecera de autenticación."); return; }
+  tokenHeader = header;
   saveSession();
   refresh();
 });
@@ -805,6 +1312,13 @@ $("remember-token").addEventListener("change", () => {
   saveSession();
 });
 $("resource").addEventListener("change", () => { resourceChanged(); refresh(); });
+$("topology-source").addEventListener("change", refresh);
+$("detail-window").addEventListener("change", refresh);
+$("detail-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const address = detailAddress($("detail-entity").value.trim());
+  if (location.hash === address) refresh(); else location.hash = address;
+});
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
 $("table-filter").addEventListener("input", applyFilter);
 $("page-prev").addEventListener("click", () => movePage(-1));
@@ -852,11 +1366,14 @@ $("tg-alert-form").addEventListener("submit", (event) => {
   sendAlert(alertPayload(), $("tg-alertname").value.trim());
 });
 
+$("cap-form").addEventListener("submit", (event) => { event.preventDefault(); startCapture(); });
+
 window.addEventListener("hashchange", () => {
   const category = categoryFromHash();
-  if (category && category !== current) setCategory(category, false);
+  if (category && (category !== current || category.id === "detail")) setCategory(category, false);
 });
-setInterval(() => { if ($("auto-refresh").checked && !document.hidden) refresh(); }, 15000);
+// One that takes long is not given up to ask for the same again
+setInterval(() => { if ($("auto-refresh").checked && !document.hidden && !refreshing) refresh(); }, 15000);
 restoreSession();
 actionChanged();
 setCategory(categoryFromHash() || current, false);

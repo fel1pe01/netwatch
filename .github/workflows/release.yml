@@ -1,115 +1,239 @@
-# Release pipeline: multi-arch image on GHCR, SBOM, keyless signature and a GitHub release.
+# Release pipeline. A tag vX.Y.Z runs every check of the CI, publishes the image for amd64 and
+# arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the binaries.
+# By hand ("Run workflow") it checks and builds the same, and publishes nothing: to try it.
 #
-# NOT VERIFIED: this workflow has never run (no tag has been pushed from this environment).
-# Expect to fix permissions, the arm64 build or action versions on the first real tag.
+# The jobs that can publish, and the one whose binaries they sign, name by commit or digest the
+# actions and the images that build: whoever takes over one of them can move its tags, and would
+# sign as this workflow. They do not read the caches of the CI either, which other workflows write.
+#
+# NOT VERIFIED on GitHub: it has never run there. What can be checked without it: actionlint,
+# tests/release_test.py, and the steps of the Dockerfile for both architectures.
 name: Release
 
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
 
+# Each job asks for what it needs beyond this
 permissions:
-  contents: write      # create the GitHub release
-  packages: write      # push to GHCR
-  id-token: write      # keyless cosign signing (OIDC)
-
-env:
-  IMAGE: ghcr.io/${{ github.repository }}
+  contents: read
 
 jobs:
-  verify:
-    name: Verify (fmt, clippy, tests)
+  checks:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # Before anything slow. Those that publish ask again: a run can be repeated days later, when
+  # there are newer versions
+  version:
+    name: Version
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - name: Compare the tag with Cargo.toml
+        run: ./scripts/release_version.sh
+
+  # Those of Linux are built with the image, and signed with these
+  binaries:
+    name: Binary (${{ matrix.system }})
+    needs: [checks, version]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - system: windows-x86_64.exe
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            file: netwatch.exe
+          - system: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            file: netwatch
+          - system: macos-x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            file: netwatch
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # The C library inside: not every Windows has that of Visual Studio
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: "1.100.1"   # igual que RUST_TOOLCHAIN en ci.yml
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-targets --all-features --no-fail-fast
+          persist-credentials: false
+      - name: Install the toolchain of the CI
+        run: |
+          toolchain="$(sed -n 's/^  RUST_TOOLCHAIN: "\(.*\)"$/\1/p' .github/workflows/ci.yml)"
+          rustup toolchain install "$toolchain" --profile minimal --target "$TARGET"
+          rustup default "$toolchain"
+      # With the list of its crates, like those of Linux
+      - name: Build
+        run: |
+          cargo install --locked --version 0.7.8 cargo-auditable
+          cargo auditable build --locked --release --target "$TARGET"
+      - name: Name it
+        env:
+          SYSTEM: ${{ matrix.system }}
+          FILE: ${{ matrix.file }}
+        run: |
+          version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          mkdir dist
+          cp "target/$TARGET/release/$FILE" "dist/netwatch-v$version-$SYSTEM"
+          # A Mac with Apple silicon may not run what is for Intel
+          if [ "$SYSTEM" != macos-x86_64 ]; then
+            "dist/netwatch-v$version-$SYSTEM" --version | tr -d '\r' | grep -x "netwatch $version"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.system }}
+          path: dist/
+          if-no-files-found: error
 
   image:
     name: Build, push, sign
-    needs: verify
+    needs: [checks, version, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write      # push to GHCR
+      id-token: write      # keyless cosign signing (OIDC)
+    env:
+      SBOM_SCANNER: docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0   # with every tag
+          persist-credentials: false
+      - name: Version, and whether it is the latest one
+        id: version
+        run: ./scripts/release_version.sh >> "$GITHUB_OUTPUT"
+      - name: Name of the image
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      # The compiler runs on amd64. Only the packages of the arm64 image are installed emulated
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          cache-binary: false
+      # What can fail goes before the image is published: only the signature is after
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Build the binaries, with their SBOM (the crates)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: binary
+          platforms: linux/amd64,linux/arm64
+          outputs: type=local,dest=binaries
+          sbom: generator=${{ env.SBOM_SCANNER }}
+          provenance: false
+      # One by one: any job of this run could leave another artifact, and this one signs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-windows-x86_64.exe
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-macos-aarch64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-macos-x86_64
+          path: dist
+      - name: Name the binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for arch in amd64:x86_64 arm64:aarch64; do
+            name="dist/netwatch-v$VERSION-linux-${arch#*:}"
+            install -m 755 "binaries/linux_${arch%:*}/netwatch" "$name"
+            # BuildKit wraps it in an in-toto statement. It fails if the crates are not there
+            jq -e '.predicate | select(any(.packages[]; .name == "tokio"))' \
+              "binaries/linux_${arch%:*}/sbom.spdx.json" > "$name.spdx.json"
+          done
+          "dist/netwatch-v$VERSION-linux-x86_64" --version | grep -x "netwatch $VERSION"
+          cd dist
+          # All of them and nothing else: the SBOM is that of the two of Linux
+          for system in linux-x86_64 linux-aarch64 windows-x86_64.exe macos-aarch64 macos-x86_64; do
+            [ -s "netwatch-v$VERSION-$system" ]
+          done
+          [ "$(find . -type f | wc -l)" -eq 7 ]
+          sha256sum -- * > SHA256SUMS
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # A fix of an old version does not move `latest` back
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-            type=raw,value=latest
-      - id: build
-        uses: docker/build-push-action@v6
+            type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # With the binaries that are already built
+      - name: Build the image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
+          sbom: generator=${{ env.SBOM_SCANNER }}
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - uses: sigstore/cosign-installer@v3
-      - name: Sign the image (keyless)
-        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
-      - name: SBOM (SPDX)
-        uses: anchore/sbom-action@v0
+      - name: Sign the image and the checksums (keyless)
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-          format: spdx-json
-          output-file: sbom.spdx.json
-          upload-artifact: true
-      - name: Attest SBOM
-        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${{ steps.build.outputs.digest }}"
-      - name: Upload SBOM for the release job
-        uses: actions/upload-artifact@v4
-        with:
-          name: sbom
-          path: sbom.spdx.json
+          name: release
+          path: dist/
+          if-no-files-found: error
 
   release:
     name: GitHub release
-    needs: image
+    if: github.event_name == 'push'
+    needs: [image]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the GitHub release
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@v2
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config
-      - run: cargo build --locked --release
-      - uses: actions/download-artifact@v4
+          fetch-depth: 0   # with every tag
+          persist-credentials: false
+      - name: Version, and whether it is the latest one
+        id: version
+        run: ./scripts/release_version.sh >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sbom
-      - name: Package binary and checksums
-        run: |
-          mkdir dist
-          cp target/release/netwatch dist/netwatch-${GITHUB_REF_NAME}-linux-x86_64
-          cp sbom.spdx.json dist/
-          (cd dist && sha256sum * > SHA256SUMS)
-      - uses: softprops/action-gh-release@v2
+          name: release
+          path: dist
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           generate_release_notes: true
+          make_latest: ${{ steps.version.outputs.latest }}
+          fail_on_unmatched_files: true
           files: dist/*

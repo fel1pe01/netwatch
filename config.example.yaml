@@ -1,8 +1,11 @@
 # Netwatch Configuration Example
-# Copy this file to netwatch.yaml and adjust as needed
+# Copy this file to config.yaml and adjust as needed
+#
+# In a netwatch that is running, `pkill -HUP -x netwatch` applies what changed in logging, auth,
+# rate_limit and the certificate of tls. The other sections need a restart.
 
 agent:
-  name: "netwatch"
+  name: "netwatch"                  # another name is shown in Telegram
   listen: "127.0.0.1:8080"
 
 storage:
@@ -14,10 +17,10 @@ storage:
   busy_timeout_ms: 5000
 
 metrics:
-  enabled: true
+  enabled: true                     # /metrics, for Prometheus
 
 api:
-  enabled: true
+  enabled: true                     # /api/v1/* and the web UI
 
 logging:
   level: "info"
@@ -25,6 +28,9 @@ logging:
 discovery:
   enabled: true
   interval: 300
+  # Keep the machines the kernel sees in its own networks (ARP and IPv6 neighbour discovery) and
+  # draw them in the topology: in a network with visitors, a record of who was there and when
+  neighbors: true
   # Ping the gateways of the default routes (incident root cause for what depends on them)
   monitor_gateways: true
   gateway_check_interval: 30
@@ -41,6 +47,24 @@ snmp:
   max_interfaces: 256               # interfaces read per device
   history_interval_seconds: 300     # interface traffic history point per target (0 = off)
   history_retention_days: 14
+  # Traps and informs. Accepted only with one of the communities (v1/v2c) or the credentials of
+  # one of the users (SNMPv3), from allowed_sources and within max_per_second; kept
+  # retention_days in SQLite (GET /api/v1/snmp/traps). linkDown/linkUp from a target triggers an
+  # immediate poll of it. When enabled, it needs communities or users.
+  traps:
+    enabled: false
+    listen: "127.0.0.1:1162"        # 0.0.0.0:162 needs CAP_NET_BIND_SERVICE
+    communities: []                 # v1/v2c, in clear text: ["${SNMP_TRAP_COMMUNITY:-}"]
+    users: []                       # SNMPv3, authenticated and encrypted
+    # users:
+    #   - username: "traps"
+    #     auth_protocol: "SHA256"   # default; SHA1, SHA384, SHA512, MD5
+    #     auth_password: "${SNMP_TRAP_AUTH_PASSWORD:-}"
+    #     priv_protocol: "AES128"   # default; AES192, AES256
+    #     priv_password: "${SNMP_TRAP_PRIV_PASSWORD:-}"
+    allowed_sources: []             # IPs/CIDRs; empty = only the addresses of the targets
+    max_per_second: 50              # all sources together; the rest is dropped
+    retention_days: 7
   targets: []
   # targets:
   #   - id: "core-sw-1"             # [A-Za-z0-9._-], unique
@@ -75,6 +99,13 @@ scheduler:
 capacity:
   enabled: true
   interval: 3600
+  warn_within_days: 14            # opens an incident before an interface, a CPU or a memory of the
+                                  # SNMP devices reaches its threshold; 0 = never
+  lookback_window_seconds: 2592000
+  saturation_threshold_pct: 80    # of the interfaces and, in the report, of the latencies
+  min_samples: 10                 # report: hours with checks
+  confidence_level: 0.95          # report: 0.8, 0.9, 0.95 or 0.99
+  # nominal_capacity: 200         # report: milliseconds that are 100 %; default, the highest seen
 
 anomaly:
   enabled: true
@@ -87,7 +118,13 @@ anomaly:
   enable_drift_detection: true
   enable_pattern_break_detection: false
   anomaly_cooldown_seconds: 300
-  min_absolute_change: 10.0
+  min_absolute_change: 10.0         # ms; a smaller difference is never an anomaly
+  pattern_mean_change: 0.5          # pattern break: 0.5 = the mean changed 50 %
+  pattern_stddev_change: 1.0
+  rules: []                         # the first one that names the entity counts
+  # rules:
+  #   - { tags: ["backup"], detectors: [] }                   # nothing is looked for in these
+  #   - { entities: ["wan"], detectors: ["spike"], min_absolute_change: 50 }
 
 alert:
   enabled: true
@@ -98,7 +135,7 @@ alert:
     #   name: "ICMP Check Down"
     #   description: "Alert when ICMP check fails"
     #   enabled: true
-    #   entity_type: "device"
+    #   entity_type: "service"    # or "gateway", "device" (SNMP targets)
     #   protocol: "icmp"
     #   condition:
     #     type: "down"
@@ -135,6 +172,27 @@ alert:
     #   cooldown_seconds: 300
     #   labels:
     #     team: "network"
+    #
+    # - id: "packet_loss"
+    #   name: "Packet Loss"
+    #   enabled: true
+    #   entity_type: "service"
+    #   condition:
+    #     type: "packet_loss"       # of the icmp checks
+    #     threshold_pct: 5
+    #     window_seconds: 900
+    #   severity: "warning"
+    #   cooldown_seconds: 300
+    #
+    # - id: "network_changed"
+    #   name: "Network Changed"
+    #   enabled: true
+    #   entity_type: "topology"
+    #   condition:
+    #     type: "topology_change"
+    #     window_seconds: 3600
+    #   severity: "info"
+    #   cooldown_seconds: 0
 
 synthetic_checks:
   enabled: true
@@ -157,6 +215,8 @@ synthetic_checks:
     #   expected_status: 200
     #   headers:
     #     - ["Authorization", "Bearer ${API_TOKEN:-}"]
+    #   # CA (PEM) of an internal service, trusted on top of the system store
+    #   # ca_file: "/data/certs/internal-ca.pem"
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -164,7 +224,10 @@ synthetic_checks:
     #   name: "DNS Resolution Check"
     #   check_type: "dns"
     #   target: "example.com"
-    #   record_type: "A"
+    #   record_type: "A"            # or AAAA, CAA, CNAME, MX, NS, PTR, SOA, SRV, TXT
+    #   # expected_answers: ["192.0.2.0/24"]  # each must be among the answers
+    #   # dns_server: "192.0.2.53"            # instead of the servers of the system
+    #   # dnssec: true                        # the answer must have a valid signature
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -173,6 +236,7 @@ synthetic_checks:
     #   check_type: "tcp"
     #   target: "example.com"
     #   port: 443
+    #   # expected_body: "SSH-2.0"  # what the server says when somebody connects
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -183,6 +247,7 @@ synthetic_checks:
     #   port: 443
     #   check_expiry_days: 30
     #   verify_hostname: true
+    #   # starttls: "smtp"          # or imap, pop3, ftp: ports that begin in clear text
     #   timeout_ms: 5000
     #   enabled: true
     #
@@ -206,19 +271,45 @@ telegram:
   # Forward notifications received on /api/v1/alerts/webhook to Telegram.
   # Leave false if alertmanager.yml already uses telegram_configs (avoids duplicates).
   forward_alertmanager: false
+  # Bot API base URL (a self-hosted Bot API server); TELEGRAM_API_BASE_URL overrides it.
+  api_base_url: "https://api.telegram.org"
+  # Of the times in the messages (IANA, e.g. "Europe/Madrid").
+  timezone: "UTC"
+  # Remind every so many minutes (5-10080) of the incidents that nobody acknowledges. 0: never.
+  reminder_minutes: 0
+  # How everything is, once a day at this time of `timezone`.
+  # daily_summary: "09:00"
+  # What else to tell, that opens no incident:
+  # started, topology_changed, snmp_trap, packet_capture.
+  events: []
 
-# Telegram bot commands (token/chat/allowed users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALLOWED_USER_IDS)
+# The bot answers with buttons how everything is, only in the chat of the notifications and only to
+# some users (token, chat and users come from env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+# TELEGRAM_ALLOWED_USER_IDS). Guide: docs/TELEGRAM.md
 telegram_bot:
   commands_enabled: false
+  # Those users can also acknowledge, resolve and close incidents, and silence alerts.
+  actions_enabled: false
   polling_timeout_seconds: 30
   per_user_rate_limit: 20
   per_chat_rate_limit: 20
   max_rows: 50
-  command_timeout_seconds: 5
+  command_timeout_seconds: 10
   max_concurrent_commands: 3
 
+# A model of Claude answers what somebody asks the bot in their own words, and explains an incident.
+# Each question, with the state of the network, is sent to the Claude API, and costs money. The
+# credential comes from env: ANTHROPIC_API_KEY. Guide: docs/TELEGRAM.md
+assistant:
+  enabled: false
+  model: "claude-opus-5-6"
+  effort: "medium"              # low | medium | high | xhigh | max
+  timeout_seconds: 120
+  max_questions_per_day: 50     # Of all the users together
+
 # API authentication (enabled by default; with no tokens every /api/v1/* call returns 401)
-# Roles: administrator | operator | viewer. Permissions: Read, Write, Configure, Admin.
+# Roles: administrator | operator | viewer | agent (multi-site, only sends; see collector).
+# Permissions: Read, Write, Configure, Admin.
 # Generate a random token (python3 -c "import secrets; print('nw_' + secrets.token_urlsafe(32))"),
 # export it (e.g. NETWATCH_ADMIN_TOKEN) and use the variable as the key: never write the value here.
 # Placeholders are expanded even inside comments, so the key below is written as
@@ -238,16 +329,97 @@ auth:
   token_header: "Authorization"
 
 # SLO burn-rate alerts (optional). Each objective raises an incident when the error budget burns
-# too fast (1h and 6h burn rate >= 14.4 critical, >= 6 warning). Checks inside silences are excluded.
+# too fast in 1h and in 6h. Checks inside silences are excluded.
 slo:
   enabled: true
   interval: 60                      # seconds between evaluations
+  fast_burn_rate: 14.4              # times too fast: critical
+  slow_burn_rate: 6                 # and warning; an objective can have its own
   objectives: []
   # objectives:
   #   - entity_id: "device-1"
-  #     entity_type: "device"       # device (default) | service | interface
+  #     entity_type: "device"       # device (default) | service | interface | gateway
   #     protocol: "icmp"            # optional; omit to use all protocols
   #     target: 99.9                # availability target, percent
+
+# Multi-site monitoring (docs/OPERATIONS.md). Agents at each site check the same targets and
+# forward results, events and topology to a central Netwatch, which compares the sites.
+#
+# Central: takes them from tokens with role "agent", whose username is the agent_id
+# (./scripts/api_token.py create agent-madrid --role agent). Needs auth.enabled.
+collector:
+  enabled: false
+  stale_after_seconds: 120          # an agent silent for longer is "stale"
+  retention_days: 30                # of remote results and events
+  max_batch: 1000                   # results plus events per request (at most 1000)
+
+# Agent: everything it stores is also queued in SQLite and sent to the central, so neither a
+# restart nor a central that is down loses results. The token of the agent comes only from
+# NETWATCH_UPSTREAM_TOKEN (.env). url must be https unless allow_http is true (labs only: the
+# token would travel in clear). Keep the clocks in sync (NTP/chrony).
+upstream:
+  enabled: false
+  url: ""                           # https://central.example:8080
+  agent_id: ""                      # username of the token at the central
+  site_id: ""                       # e.g. "madrid"
+  ca_file: ""                       # CA (PEM) of the central, instead of the system store
+  client_cert_file: ""              # mTLS: certificate and key (PEM) of this agent
+  client_key_file: ""
+  allow_http: false
+  flush_interval_seconds: 10
+  heartbeat_interval_seconds: 30
+  batch_size: 500
+  max_buffered: 1000000             # queue limit; beyond it the oldest items are dropped
+  timeout_seconds: 10
+
+# NetFlow v5/v9 and IPFIX collector: who uses the network, by host and service, and rules that
+# find scans and unusual traffic (docs/OPERATIONS.md). Flow export has no authentication: only
+# the addresses in allowed_exporters are read, and the port must be reachable by them alone.
+flows:
+  enabled: false
+  listen: "127.0.0.1:2055"          # e.g. 192.0.2.5:2055, the interface that faces the exporters
+  allowed_exporters: []             # required when enabled: IPs/CIDRs of the routers
+  max_datagrams_per_second: 1000    # all exporters together; the rest is dropped
+  retention_days: 7                 # who talks to whom is personal data: keep it briefly
+  max_conversations: 1000           # stored per minute, the largest; the rest is added up
+  # Omit rules to use these four (GET /api/v1/flows/rules shows them); rules: [] turns them off.
+  # rules:
+  #   - id: "flow-host-scan"
+  #     type: "new_destinations"    # destinations not contacted in memory_hours, per minute
+  #     threshold: 100
+  #     memory_hours: 24
+  #   - id: "flow-port-scan"
+  #     type: "port_scan"           # ports of one destination per minute
+  #     threshold: 50
+  #   - id: "flow-connection-rate"
+  #     type: "connection_rate"     # flows per minute, and factor times the usual rate
+  #     threshold: 600
+  #     factor: 5
+  #   - id: "flow-volume"
+  #     type: "volume"              # bytes per minute, and factor times the usual rate
+  #     threshold: 500000000
+  #     factor: 5
+  #     severity: "warning"         # info | warning (default) | critical
+  #     resolve_after_seconds: 600  # the incident is resolved after this long without repeating
+  #     sources: []                 # only these IPs/CIDRs; empty = every source
+  #     ignore_sources: ["192.0.2.50"]       # known noise: a backup server, a vulnerability scanner
+  #     ignore_destinations: []
+  #     ignore_ports: [873]
+
+# Packet captures asked for by an administrator (POST /api/v1/captures), with tcpdump. They keep
+# only the headers of the packets unless allow_payload is true and the request asks for more.
+# netwatch needs auth.enabled and privileges for it: docs/OPERATIONS.md, section "Packet
+# Captures". `netwatch capture` does not need this section, only the privileges.
+capture:
+  enabled: false
+  interfaces: []                    # required when enabled: the ones that may be captured on
+  directory: "captures"             # created with access for the netwatch user only
+  max_duration_seconds: 60          # longest capture that can be asked for (at most 600)
+  max_bytes: 10485760               # largest file
+  retention_hours: 24               # files are deleted after this
+  max_files: 20                     # with this many, new captures are refused
+  allow_payload: false              # the content of the packets: passwords, messages...
+  # tcpdump_path: "/usr/bin/tcpdump"  # the default; on macOS it is /usr/sbin/tcpdump
 
 # Kafka configuration (optional)
 # kafka:
@@ -262,6 +434,9 @@ slo:
 #   url: "http://alertmanager:9093"
 
 # TLS/HTTPS configuration
+# HTTPS for the API, the web UI and /metrics on agent.listen (fail-closed: if the
+# certificate or the key cannot be loaded, the server does not start). min_version:
+# "1.2" or "1.3". require_client_auth: mTLS with client certificates signed by ca_file.
 tls:
   enabled: false
   cert_file: "/data/certs/server.pem"
@@ -287,6 +462,32 @@ ssrf:
   allowed_ports: []
   blocked_ports: []
 
+# What there should be in the network: what differs is announced once it lasts.
+# `netwatch inventory export` writes this section from what there is now.
+inventory:
+  enabled: false
+  interval: 300
+  confirm_after_seconds: 600
+  severity: "warning"               # of the incidents: info, warning, critical
+  report_unexpected: []             # also what is not listed: device, interface, route, subnet
+  devices: []
+  # devices:
+  #   - id: "printer"
+  #     address: "192.0.2.20"
+  #     mac: "00:00:5e:00:53:20"
+  #   - id: "core-sw-1"             # one of snmp.targets: also what SNMP says
+  #     model: "C9300-24T"
+  #     serial_number: "FOC1234X0AB"
+  #     software_version: "17.9.4"
+  interfaces: []
+  # interfaces:
+  #   - { name: "eth0", address: "192.0.2.5", mtu: 1500, state: "up" }
+  #   - { device: "core-sw-1", name: "Gi1/0/24", state: "up", speed_mbps: 1000, vlan: 10 }
+  routes: []
+  # routes:
+  #   - { destination: "default", gateway: "192.0.2.1", interface: "eth0" }
+  subnets: []                       # e.g. ["192.0.2.0/24"]
+
 # Grafana / Prometheus in the web UI (docs/WEB.md). url: what the browser opens
 # ("" = same host as the UI, ports 3000 / 9090). internal_url: what Netwatch
 # probes for health ("" = url, else 127.0.0.1); compose.yaml sets
@@ -310,3 +511,6 @@ rate_limit:
   excluded_paths:
     - "/health"
     - "/metrics"
+  # Reverse proxies whose X-Forwarded-For is believed (CIDRs). Empty: the client is
+  # the TCP peer and the header is ignored.
+  trusted_proxies: []

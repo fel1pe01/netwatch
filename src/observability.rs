@@ -348,19 +348,19 @@ pub async fn probe(client: &reqwest::Client, service: Service, base: &str) -> Pr
         Err(e) => Probe {
             status: "down",
             embeddable: None,
-            detail: if e.is_timeout() {
-                format!(
-                    "{} no responde en {} s desde Netwatch.",
-                    service.name(),
-                    PROBE_TIMEOUT.as_secs()
-                )
-            } else {
-                format!(
-                    "Netwatch no puede conectar con {}. ¿Está arrancado? \
-                     (docker compose --profile observability up -d)",
-                    service.name()
-                )
-            },
+            detail: format!(
+                "{}. ¿Está arrancado? (docker compose --profile observability up -d)",
+                // A closed port of Windows takes this long to say so
+                if e.is_timeout() {
+                    format!(
+                        "{} no responde en {} s desde Netwatch",
+                        service.name(),
+                        PROBE_TIMEOUT.as_secs()
+                    )
+                } else {
+                    format!("Netwatch no puede conectar con {}", service.name())
+                }
+            ),
         },
     }
 }

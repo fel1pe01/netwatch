@@ -1,829 +1,456 @@
-use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize};
-use sqlx::Row;
-use std::collections::HashMap;
-use std::sync::Arc;
+//! Alert rules of the configuration (`alert.rules`), evaluated over the stored check results.
+//!
+//! A rule looks at every entity and protocol it applies to. Its condition is met, is not met,
+//! or there is nothing to look at: without recent results the rule stays as it was, because
+//! silence is not a recovery. Only the changes are emitted, `ThresholdBreached` when the rule
+//! starts firing and `ThresholdRecovered` when it clears, both with the dedup key
+//! `alert:<rule>:<entity>:<protocol>`, so that the incident engine opens one incident per rule
+//! and entity and resolves it.
 
-use crate::config::{AlertCondition, AlertConfig as ConfigAlertConfig, AlertRule, AlertSeverity};
+use crate::config::{AlertCondition, AlertRule, AlertSeverity, ALERT_TOPOLOGY};
 use crate::events::{
     EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
 };
-use crate::storage::Storage;
+use crate::slo::percentile_cont;
+use crate::storage::alert_announced;
+use crate::timeline::describe_change;
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Alert evaluation result
-#[derive(Debug, Clone)]
-pub struct AlertEvaluation {
-    pub rule_id: String,
-    pub rule_name: String,
-    pub entity_id: String,
-    pub entity_type: String,
-    pub protocol: String,
-    pub fired: bool,
-    pub severity: AlertSeverity,
-    pub message: String,
-    pub evidence: serde_json::Value,
-    pub evaluated_at: DateTime<Utc>,
+/// An entity whose last check is older than this is not evaluated.
+const FRESH: Duration = Duration::hours(1);
+
+pub struct AlertEngine {
+    pool: SqlitePool,
+    event_bus: Arc<EventBus>,
+    rules: Arc<[AlertRule]>,
+    /// Last known state per `<rule>:<entity>:<protocol>`.
+    states: HashMap<String, RuleState>,
 }
 
-/// Alert rule engine
-pub struct AlertEngine {
-    storage: Arc<Storage>,
-    event_bus: Arc<EventBus>,
-    rules: Vec<AlertRule>,
-    /// Cache of last evaluation time per rule/entity for cooldown
-    last_evaluation: HashMap<String, DateTime<Utc>>,
-    /// Cache of active alerts for deduplication
-    active_alerts: HashMap<String, AlertEvaluation>,
+#[derive(Debug, Clone, Copy)]
+struct RuleState {
+    firing: bool,
+    /// Unknown until the first change after a start.
+    changed_at: Option<DateTime<Utc>>,
+}
+
+/// The last check of an entity with a protocol, or the graph of the network.
+#[derive(Debug, sqlx::FromRow)]
+struct LatestCheck {
+    entity_id: String,
+    entity_type: String,
+    protocol: String,
+    success: bool,
+    latency_ms: Option<i64>,
+    error: Option<String>,
+}
+
+/// What a condition finds.
+struct Reading {
+    met: bool,
+    value: f64,
+    threshold: f64,
+    message: String,
 }
 
 impl AlertEngine {
-    pub fn new(storage: Arc<Storage>, event_bus: Arc<EventBus>, config: AlertEngineConfig) -> Self {
+    pub fn new(pool: SqlitePool, event_bus: Arc<EventBus>, rules: Vec<AlertRule>) -> Self {
         Self {
-            storage,
+            pool,
             event_bus,
-            rules: config.rules,
-            last_evaluation: HashMap::new(),
-            active_alerts: HashMap::new(),
+            rules: rules.into(),
+            states: HashMap::new(),
         }
     }
 
-    /// Add a new alert rule
-    pub fn add_rule(&mut self, rule: AlertRule) {
-        self.rules.push(rule);
-    }
-
-    /// Remove a rule by ID
-    pub fn remove_rule(&mut self, rule_id: &str) {
-        self.rules.retain(|r| r.id != rule_id);
-    }
-
-    /// Enable/disable a rule
-    pub fn set_rule_enabled(&mut self, rule_id: &str, enabled: bool) {
-        if let Some(rule) = self.rules.iter_mut().find(|r| r.id == rule_id) {
-            rule.enabled = enabled;
+    /// Evaluates every enabled rule for every entity that has been checked lately.
+    pub async fn run_evaluation(&mut self) -> Result<()> {
+        let rules = self.rules.clone();
+        if !rules.iter().any(|r| r.enabled) {
+            return Ok(());
         }
-    }
-
-    /// Evaluate all rules for a specific entity/protocol combination
-    pub async fn evaluate_entity(
-        &mut self,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-    ) -> Result<Vec<AlertEvaluation>> {
-        let mut evaluations = Vec::new();
-
-        // Collect rule indices to evaluate to avoid borrowing issues
-        let rule_indices: Vec<usize> = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter_map(|(i, rule)| {
-                if !rule.enabled {
-                    return None;
-                }
-                if rule.entity_type != entity_type {
-                    return None;
-                }
-                if let Some(ref proto) = rule.protocol {
-                    if proto != protocol {
-                        return None;
-                    }
-                }
-                let cooldown_key = format!("{}:{}:{}", rule.id, entity_id, protocol);
-                if let Some(&last_eval) = self.last_evaluation.get(&cooldown_key) {
-                    let cooldown = Duration::seconds(rule.cooldown_seconds as i64);
-                    if Utc::now() - last_eval < cooldown {
-                        return None;
-                    }
-                }
-                Some(i)
-            })
-            .collect();
-
-        for idx in rule_indices {
-            let rule_id = self.rules[idx].id.clone();
-            let cooldown_key = format!("{}:{}:{}", rule_id, entity_id, protocol);
-
-            match self
-                .evaluate_rule_by_index(idx, entity_id, entity_type, protocol)
-                .await
-            {
-                Ok(Some(eval)) => {
-                    self.last_evaluation.insert(cooldown_key, eval.evaluated_at);
-                    evaluations.push(eval);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!("Error evaluating rule {}: {}", rule_id, e);
+        let now = Utc::now();
+        let mut subjects: Vec<LatestCheck> = sqlx::query_as(
+            "SELECT entity_id, lower(entity_type) AS entity_type, protocol, success, latency_ms, \
+                    error \
+             FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY entity_id, protocol \
+                                                ORDER BY observed_at DESC) AS newest \
+                   FROM check_results WHERE observed_at >= ?) \
+             WHERE newest = 1",
+        )
+        .bind((now - FRESH).to_rfc3339())
+        .fetch_all(&self.pool)
+        .await?;
+        subjects.push(LatestCheck {
+            entity_id: "network".to_string(),
+            entity_type: ALERT_TOPOLOGY.to_string(),
+            protocol: "discovery".to_string(),
+            success: true,
+            latency_ms: None,
+            error: None,
+        });
+        // One that cannot be evaluated does not stop the rest
+        let mut failed = Ok(());
+        for check in &subjects {
+            for rule in rules.iter().filter(|r| applies(r, check)) {
+                if let Err(e) = self.evaluate(rule, check, now).await {
+                    let what = format!("rule {} of {}", rule.id, check.entity_id);
+                    failed = Err(e.context(what));
                 }
             }
         }
-
-        Ok(evaluations)
+        failed
     }
 
-    /// Evaluate a single rule against an entity by index
-    async fn evaluate_rule_by_index(
+    async fn evaluate(
         &mut self,
-        idx: usize,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        // Clone the rule to avoid borrowing issues
-        let rule = self.rules[idx].clone();
-        self.evaluate_rule(rule, entity_id, entity_type, protocol)
-            .await
+        rule: &AlertRule,
+        check: &LatestCheck,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let key = format!("{}:{}:{}", rule.id, check.entity_id, check.protocol);
+        let state = match self.states.get(&key) {
+            Some(state) => *state,
+            // The first time after a start, what it had already announced says how it was
+            None => RuleState {
+                firing: alert_announced(&self.pool, &format!("alert:{key}")).await?,
+                changed_at: None,
+            },
+        };
+        self.states.insert(key.clone(), state);
+        let cooldown =
+            Duration::seconds(i64::try_from(rule.cooldown_seconds).unwrap_or(i64::MAX / 1000));
+        if state.changed_at.is_some_and(|at| now - at < cooldown) {
+            return Ok(());
+        }
+        let Some(reading) = self.read(rule, check, now).await? else {
+            return Ok(());
+        };
+        if reading.met == state.firing {
+            return Ok(());
+        }
+        // With an error the state does not change: the next evaluation tries again
+        self.event_bus
+            .emit(event(rule, check, &reading, &key))
+            .await?;
+        self.states.insert(
+            key,
+            RuleState {
+                firing: reading.met,
+                changed_at: Some(now),
+            },
+        );
+        Ok(())
     }
 
-    /// Evaluate a single rule against an entity
-    async fn evaluate_rule(
-        &mut self,
-        rule: AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let alert_key = format!("{}:{}:{}", rule.id, entity_id, protocol);
-
-        match &rule.condition {
-            AlertCondition::Down => {
-                self.check_down(&rule, entity_id, entity_type, protocol, &alert_key)
-                    .await
-            }
-            AlertCondition::Up => {
-                self.check_up(&rule, entity_id, entity_type, protocol, &alert_key)
-                    .await
-            }
-            AlertCondition::LatencyThreshold { threshold_ms } => {
-                self.check_latency_threshold(
-                    &rule,
-                    entity_id,
-                    entity_type,
-                    protocol,
+    /// Looks at the condition of a rule. `None` if there is nothing that tells.
+    async fn read(
+        &self,
+        rule: &AlertRule,
+        check: &LatestCheck,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Reading>> {
+        let who = format!("{} ({})", check.entity_id, check.protocol);
+        Ok(match &rule.condition {
+            AlertCondition::Down => Some(Reading {
+                met: !check.success,
+                value: f64::from(u8::from(!check.success)),
+                threshold: 0.0,
+                message: match (check.success, &check.error) {
+                    (true, _) => format!("{who} works again"),
+                    (false, Some(error)) => format!("{who} is down: {error}"),
+                    (false, None) => format!("{who} is down"),
+                },
+            }),
+            AlertCondition::Up => Some(Reading {
+                met: check.success,
+                value: f64::from(u8::from(check.success)),
+                threshold: 0.0,
+                message: if check.success {
+                    format!("{who} answers and it should not")
+                } else {
+                    format!("{who} no longer answers")
+                },
+            }),
+            // A failed check has no latency: it says nothing about how fast the service is
+            AlertCondition::LatencyThreshold { threshold_ms } => check.success.then(|| {
+                over(
+                    format!("latency of {who}"),
+                    check.latency_ms.unwrap_or(0) as f64,
                     *threshold_ms,
-                    &alert_key,
+                    " ms",
                 )
-                .await
-            }
+            }),
             AlertCondition::LatencyPercentile {
                 percentile,
                 threshold_ms,
                 window_seconds,
             } => {
-                self.check_latency_percentile(
-                    &rule,
-                    entity_id,
-                    entity_type,
-                    protocol,
-                    *percentile,
-                    *threshold_ms,
-                    *window_seconds,
-                    &alert_key,
+                let latencies: Vec<i64> = sqlx::query_scalar(
+                    "SELECT latency_ms FROM check_results \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? \
+                       AND success = 1 AND latency_ms IS NOT NULL ORDER BY latency_ms",
                 )
-                .await
+                .bind(&check.entity_id)
+                .bind(&check.protocol)
+                .bind(since(now, *window_seconds))
+                .fetch_all(&self.pool)
+                .await?;
+                let latencies: Vec<f64> = latencies.into_iter().map(|ms| ms as f64).collect();
+                percentile_cont(&latencies, *percentile).map(|value| {
+                    over(
+                        format!("p{percentile} latency of {who} in {window_seconds} s"),
+                        value,
+                        *threshold_ms,
+                        " ms",
+                    )
+                })
             }
             AlertCondition::FailureRate {
                 threshold,
                 window_seconds,
             } => {
-                self.check_failure_rate(
-                    &rule,
-                    entity_id,
-                    entity_type,
-                    protocol,
-                    *threshold,
-                    *window_seconds,
-                    &alert_key,
+                let (checks, failed): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COUNT(CASE WHEN success = 0 THEN 1 END) \
+                     FROM check_results \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
                 )
-                .await
+                .bind(&check.entity_id)
+                .bind(&check.protocol)
+                .bind(since(now, *window_seconds))
+                .fetch_one(&self.pool)
+                .await?;
+                (checks > 0).then(|| {
+                    over(
+                        format!("failure rate of {who} in {window_seconds} s"),
+                        failed as f64 / checks as f64 * 100.0,
+                        threshold * 100.0,
+                        "%",
+                    )
+                })
             }
             AlertCondition::SustainedDegradation {
                 failure_count,
                 window_seconds,
             } => {
-                self.check_sustained_degradation(
-                    &rule,
-                    entity_id,
-                    entity_type,
-                    protocol,
-                    *failure_count,
-                    *window_seconds,
-                    &alert_key,
+                let results: Vec<bool> = sqlx::query_scalar(
+                    "SELECT success FROM check_results \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? \
+                     ORDER BY observed_at DESC LIMIT ?",
                 )
-                .await
-            }
-        }
-    }
-
-    /// Check if a check is down
-    async fn check_down(
-        &mut self,
-        rule: &AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-        alert_key: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let since = Utc::now() - Duration::seconds(60);
-        let observations = self
-            .storage
-            .get_observations(
-                entity_id,
-                &format!("{}_latency_ms", protocol),
-                since,
-                None,
-                Some(1),
-            )
-            .await?;
-
-        if let Some(obs) = observations.first() {
-            if obs.value == 0.0 {
-                // Check is down (no latency recorded = failure)
-                let eval = AlertEvaluation {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    entity_id: entity_id.to_string(),
-                    entity_type: entity_type.to_string(),
-                    protocol: protocol.to_string(),
-                    fired: true,
-                    severity: rule.severity.clone(),
+                .bind(&check.entity_id)
+                .bind(&check.protocol)
+                .bind(since(now, *window_seconds))
+                .bind(i64::from(*failure_count))
+                .fetch_all(&self.pool)
+                .await?;
+                let failures = results.iter().take_while(|success| !**success).count();
+                (!results.is_empty()).then(|| Reading {
+                    met: failures >= *failure_count as usize,
+                    value: failures as f64,
+                    threshold: f64::from(*failure_count),
                     message: format!(
-                        "Check {} for {} ({}) is down",
-                        protocol, entity_id, entity_type
+                        "{who}: {failures} failed checks in a row in {window_seconds} s \
+                         (threshold {failure_count})"
                     ),
-                    evidence: serde_json::json!({
-                        "condition": "down",
-                        "protocol": protocol,
-                        "entity_id": entity_id,
-                        "entity_type": entity_type,
-                    }),
-                    evaluated_at: Utc::now(),
-                };
-                self.maybe_emit_event(&eval, alert_key).await?;
-                return Ok(Some(eval));
+                })
             }
-        }
-
-        // Check if we had an active alert and it should be resolved
-        if let Some(active) = self.active_alerts.get(alert_key) {
-            if active.fired {
-                let eval = AlertEvaluation {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    entity_id: entity_id.to_string(),
-                    entity_type: entity_type.to_string(),
-                    protocol: protocol.to_string(),
-                    fired: false,
-                    severity: rule.severity.clone(),
-                    message: format!(
-                        "Check {} for {} ({}) recovered",
-                        protocol, entity_id, entity_type
+            AlertCondition::PacketLoss {
+                threshold_pct,
+                window_seconds,
+            } => {
+                let loss: Option<f64> = sqlx::query_scalar(
+                    "SELECT AVG(packet_loss_pct) FROM check_results \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
+                )
+                .bind(&check.entity_id)
+                .bind(&check.protocol)
+                .bind(since(now, *window_seconds))
+                .fetch_one(&self.pool)
+                .await?;
+                loss.map(|loss| {
+                    over(
+                        format!("packet loss of {who} in {window_seconds} s"),
+                        loss,
+                        *threshold_pct,
+                        "%",
+                    )
+                })
+            }
+            AlertCondition::TopologyChange { window_seconds } => {
+                // The first graph is not a change, nor are the neighbours that come and go
+                let changes: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT evidence, metadata FROM events_v2 \
+                     WHERE event_type = 'topology_changed' AND event_ts >= ? \
+                       AND json_extract(metadata, '$.initial') IS NOT 1 \
+                       AND json_extract(metadata, '$.only_neighbors') IS NOT 1 \
+                     ORDER BY event_ts DESC LIMIT 1000",
+                )
+                .bind(since(now, *window_seconds))
+                .fetch_all(&self.pool)
+                .await?;
+                let message = match changes.first() {
+                    Some((evidence, metadata)) => format!(
+                        "topology changes in {window_seconds} s: {}. The last one: {}",
+                        changes.len(),
+                        describe_change(evidence, metadata)
                     ),
-                    evidence: serde_json::json!({
-                        "condition": "recovered",
-                        "protocol": protocol,
-                        "entity_id": entity_id,
-                        "entity_type": entity_type,
-                    }),
-                    evaluated_at: Utc::now(),
+                    None => format!("no topology changes in {window_seconds} s"),
                 };
-                self.maybe_emit_event(&eval, alert_key).await?;
-                return Ok(Some(eval));
+                Some(Reading {
+                    met: !changes.is_empty(),
+                    value: changes.len() as f64,
+                    threshold: 0.0,
+                    message,
+                })
             }
-        }
-
-        Ok(None)
-    }
-
-    /// Check if a check is up (recovery)
-    async fn check_up(
-        &mut self,
-        rule: &AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-        alert_key: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let since = Utc::now() - Duration::seconds(60);
-        let observations = self
-            .storage
-            .get_observations(
-                entity_id,
-                &format!("{}_latency_ms", protocol),
-                since,
-                None,
-                Some(1),
-            )
-            .await?;
-
-        if let Some(obs) = observations.first() {
-            if obs.value > 0.0 {
-                // Check is up
-                if let Some(active) = self.active_alerts.get(alert_key) {
-                    if active.fired {
-                        let eval = AlertEvaluation {
-                            rule_id: rule.id.clone(),
-                            rule_name: rule.name.clone(),
-                            entity_id: entity_id.to_string(),
-                            entity_type: entity_type.to_string(),
-                            protocol: protocol.to_string(),
-                            fired: false,
-                            severity: rule.severity.clone(),
-                            message: format!(
-                                "Check {} for {} ({}) recovered",
-                                protocol, entity_id, entity_type
-                            ),
-                            evidence: serde_json::json!({
-                                "condition": "recovered",
-                                "protocol": protocol,
-                                "entity_id": entity_id,
-                                "entity_type": entity_type,
-                            }),
-                            evaluated_at: Utc::now(),
-                        };
-                        self.maybe_emit_event(&eval, alert_key).await?;
-                        return Ok(Some(eval));
-                    }
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Check latency threshold
-    async fn check_latency_threshold(
-        &mut self,
-        rule: &AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-        threshold_ms: f64,
-        alert_key: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let since = Utc::now() - Duration::seconds(60);
-        let observations = self
-            .storage
-            .get_observations(
-                entity_id,
-                &format!("{}_latency_ms", protocol),
-                since,
-                None,
-                Some(1),
-            )
-            .await?;
-
-        if let Some(obs) = observations.first() {
-            if obs.value > threshold_ms {
-                let eval = AlertEvaluation {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    entity_id: entity_id.to_string(),
-                    entity_type: entity_type.to_string(),
-                    protocol: protocol.to_string(),
-                    fired: true,
-                    severity: rule.severity.clone(),
-                    message: format!(
-                        "Latency for {} ({}) exceeded threshold: {:.2}ms > {:.2}ms",
-                        entity_id, protocol, obs.value, threshold_ms
-                    ),
-                    evidence: serde_json::json!({
-                        "condition": "latency_threshold",
-                        "protocol": protocol,
-                        "entity_id": entity_id,
-                        "entity_type": entity_type,
-                        "value": obs.value,
-                        "threshold": threshold_ms,
-                    }),
-                    evaluated_at: Utc::now(),
-                };
-                self.maybe_emit_event(&eval, alert_key).await?;
-                return Ok(Some(eval));
-            } else if let Some(active) = self.active_alerts.get(alert_key) {
-                if active.fired {
-                    let eval = AlertEvaluation {
-                        rule_id: rule.id.clone(),
-                        rule_name: rule.name.clone(),
-                        entity_id: entity_id.to_string(),
-                        entity_type: entity_type.to_string(),
-                        protocol: protocol.to_string(),
-                        fired: false,
-                        severity: rule.severity.clone(),
-                        message: format!(
-                            "Latency for {} ({}) recovered: {:.2}ms <= {:.2}ms",
-                            entity_id, protocol, obs.value, threshold_ms
-                        ),
-                        evidence: serde_json::json!({
-                            "condition": "latency_recovered",
-                            "protocol": protocol,
-                            "entity_id": entity_id,
-                            "entity_type": entity_type,
-                            "value": obs.value,
-                            "threshold": threshold_ms,
-                        }),
-                        evaluated_at: Utc::now(),
-                    };
-                    self.maybe_emit_event(&eval, alert_key).await?;
-                    return Ok(Some(eval));
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Check latency percentile
-    #[allow(clippy::too_many_arguments)]
-    async fn check_latency_percentile(
-        &mut self,
-        rule: &AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-        percentile: f64,
-        threshold_ms: f64,
-        window_seconds: i64,
-        alert_key: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let since = Utc::now() - Duration::seconds(window_seconds);
-        if let Some(percentile_value) = self
-            .storage
-            .compute_percentile(
-                entity_id,
-                &format!("{}_latency_ms", protocol),
-                percentile,
-                since,
-                None,
-            )
-            .await?
-        {
-            if percentile_value > threshold_ms {
-                let eval = AlertEvaluation {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    entity_id: entity_id.to_string(),
-                    entity_type: entity_type.to_string(),
-                    protocol: protocol.to_string(),
-                    fired: true,
-                    severity: rule.severity.clone(),
-                    message: format!(
-                        "Latency p{} for {} ({}) exceeded threshold: {:.2}ms > {:.2}ms",
-                        percentile, entity_id, protocol, percentile_value, threshold_ms
-                    ),
-                    evidence: serde_json::json!({
-                        "condition": "latency_percentile",
-                        "protocol": protocol,
-                        "entity_id": entity_id,
-                        "entity_type": entity_type,
-                        "percentile": percentile,
-                        "value": percentile_value,
-                        "threshold": threshold_ms,
-                        "window_seconds": window_seconds,
-                    }),
-                    evaluated_at: Utc::now(),
-                };
-                self.maybe_emit_event(&eval, alert_key).await?;
-                return Ok(Some(eval));
-            } else if let Some(active) = self.active_alerts.get(alert_key) {
-                if active.fired {
-                    let eval = AlertEvaluation {
-                        rule_id: rule.id.clone(),
-                        rule_name: rule.name.clone(),
-                        entity_id: entity_id.to_string(),
-                        entity_type: entity_type.to_string(),
-                        protocol: protocol.to_string(),
-                        fired: false,
-                        severity: rule.severity.clone(),
-                        message: format!(
-                            "Latency p{} for {} ({}) recovered: {:.2}ms <= {:.2}ms",
-                            percentile, entity_id, protocol, percentile_value, threshold_ms
-                        ),
-                        evidence: serde_json::json!({
-                            "condition": "latency_percentile_recovered",
-                            "protocol": protocol,
-                            "entity_id": entity_id,
-                            "entity_type": entity_type,
-                            "percentile": percentile,
-                            "value": percentile_value,
-                            "threshold": threshold_ms,
-                        }),
-                        evaluated_at: Utc::now(),
-                    };
-                    self.maybe_emit_event(&eval, alert_key).await?;
-                    return Ok(Some(eval));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Check failure rate
-    #[allow(clippy::too_many_arguments)]
-    async fn check_failure_rate(
-        &mut self,
-        rule: &AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-        threshold: f64,
-        window_seconds: i64,
-        alert_key: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let since = Utc::now() - Duration::seconds(window_seconds);
-        let stats = self
-            .storage
-            .get_availability_stats(entity_id, protocol, since, None)
-            .await?;
-
-        if stats.total_checks > 0 {
-            let failure_rate = 1.0 - (stats.successful_checks as f64 / stats.total_checks as f64);
-            if failure_rate > threshold {
-                let eval = AlertEvaluation {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    entity_id: entity_id.to_string(),
-                    entity_type: entity_type.to_string(),
-                    protocol: protocol.to_string(),
-                    fired: true,
-                    severity: rule.severity.clone(),
-                    message: format!(
-                        "Failure rate for {} ({}) exceeded threshold: {:.2}% > {:.2}%",
-                        entity_id,
-                        protocol,
-                        failure_rate * 100.0,
-                        threshold * 100.0
-                    ),
-                    evidence: serde_json::json!({
-                        "condition": "failure_rate",
-                        "protocol": protocol,
-                        "entity_id": entity_id,
-                        "entity_type": entity_type,
-                        "failure_rate": failure_rate,
-                        "threshold": threshold,
-                        "total_checks": stats.total_checks,
-                        "successful_checks": stats.successful_checks,
-                        "window_seconds": window_seconds,
-                    }),
-                    evaluated_at: Utc::now(),
-                };
-                self.maybe_emit_event(&eval, alert_key).await?;
-                return Ok(Some(eval));
-            } else if let Some(active) = self.active_alerts.get(alert_key) {
-                if active.fired {
-                    let eval = AlertEvaluation {
-                        rule_id: rule.id.clone(),
-                        rule_name: rule.name.clone(),
-                        entity_id: entity_id.to_string(),
-                        entity_type: entity_type.to_string(),
-                        protocol: protocol.to_string(),
-                        fired: false,
-                        severity: rule.severity.clone(),
-                        message: format!(
-                            "Failure rate for {} ({}) recovered: {:.2}% <= {:.2}%",
-                            entity_id,
-                            protocol,
-                            failure_rate * 100.0,
-                            threshold * 100.0
-                        ),
-                        evidence: serde_json::json!({
-                            "condition": "failure_rate_recovered",
-                            "protocol": protocol,
-                            "entity_id": entity_id,
-                            "entity_type": entity_type,
-                            "failure_rate": failure_rate,
-                            "threshold": threshold,
-                        }),
-                        evaluated_at: Utc::now(),
-                    };
-                    self.maybe_emit_event(&eval, alert_key).await?;
-                    return Ok(Some(eval));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Check sustained degradation (consecutive failures)
-    #[allow(clippy::too_many_arguments)]
-    async fn check_sustained_degradation(
-        &mut self,
-        rule: &AlertRule,
-        entity_id: &str,
-        entity_type: &str,
-        protocol: &str,
-        failure_count: u32,
-        window_seconds: i64,
-        alert_key: &str,
-    ) -> Result<Option<AlertEvaluation>> {
-        let since = Utc::now() - Duration::seconds(window_seconds);
-        let observations = self
-            .storage
-            .get_observations(
-                entity_id,
-                &format!("{}_latency_ms", protocol),
-                since,
-                None,
-                Some(failure_count as i64 + 10),
-            )
-            .await?;
-
-        let mut consecutive_failures = 0;
-        for obs in observations.iter().rev() {
-            if obs.value == 0.0 {
-                consecutive_failures += 1;
-                if consecutive_failures >= failure_count {
-                    let eval = AlertEvaluation {
-                        rule_id: rule.id.clone(),
-                        rule_name: rule.name.clone(),
-                        entity_id: entity_id.to_string(),
-                        entity_type: entity_type.to_string(),
-                        protocol: protocol.to_string(),
-                        fired: true,
-                        severity: rule.severity.clone(),
-                        message: format!(
-                            "Sustained degradation for {} ({}): {} consecutive failures",
-                            entity_id, protocol, consecutive_failures
-                        ),
-                        evidence: serde_json::json!({
-                            "condition": "sustained_degradation",
-                            "protocol": protocol,
-                            "entity_id": entity_id,
-                            "entity_type": entity_type,
-                            "consecutive_failures": consecutive_failures,
-                            "threshold": failure_count,
-                            "window_seconds": window_seconds,
-                        }),
-                        evaluated_at: Utc::now(),
-                    };
-                    self.maybe_emit_event(&eval, alert_key).await?;
-                    return Ok(Some(eval));
-                }
-            } else {
-                consecutive_failures = 0;
-            }
-        }
-
-        // Check for recovery
-        if let Some(active) = self.active_alerts.get(alert_key) {
-            if active.fired {
-                let eval = AlertEvaluation {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    entity_id: entity_id.to_string(),
-                    entity_type: entity_type.to_string(),
-                    protocol: protocol.to_string(),
-                    fired: false,
-                    severity: rule.severity.clone(),
-                    message: format!(
-                        "Sustained degradation for {} ({}) recovered",
-                        entity_id, protocol
-                    ),
-                    evidence: serde_json::json!({
-                        "condition": "sustained_degradation_recovered",
-                        "protocol": protocol,
-                        "entity_id": entity_id,
-                        "entity_type": entity_type,
-                    }),
-                    evaluated_at: Utc::now(),
-                };
-                self.maybe_emit_event(&eval, alert_key).await?;
-                return Ok(Some(eval));
-            }
-        }
-
-        Ok(None)
-    }
-
-    /// Emits `ThresholdBreached` when a rule starts firing and `ThresholdRecovered`
-    /// when it clears, both with the dedup key `alert:<rule>:<entity>:<protocol>`, so
-    /// the incident engine opens one incident per rule and entity and resolves it on
-    /// recovery. The state is compared before it is updated: removing the active alert
-    /// first (as the recovery paths used to) meant the recovery was never emitted.
-    async fn maybe_emit_event(&mut self, eval: &AlertEvaluation, alert_key: &str) -> Result<()> {
-        let was_firing = self.active_alerts.get(alert_key).is_some_and(|a| a.fired);
-        if was_firing == eval.fired {
-            return Ok(());
-        }
-        let event = alert_event(eval, alert_key);
-        if let Err(e) = self.event_bus.emit(event).await {
-            // State unchanged: the transition is emitted again on the next evaluation.
-            tracing::error!("Failed to emit alert event: {}", e);
-            return Ok(());
-        }
-        if eval.fired {
-            self.active_alerts
-                .insert(alert_key.to_string(), eval.clone());
-        } else {
-            self.active_alerts.remove(alert_key);
-        }
-        Ok(())
-    }
-
-    /// Run evaluation for all monitored entities: those with check results in the last
-    /// 5 minutes (with their stored entity type) plus legacy `observations` rows.
-    pub async fn run_evaluation(&mut self) -> Result<()> {
-        // observed_at is RFC3339: bind an RFC3339 cutoff (datetime('now', ...) has a
-        // different format and sorts before any timestamp of the same day).
-        let since = (Utc::now() - Duration::minutes(5)).to_rfc3339();
-        let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT entity_id, lower(entity_type) AS entity_type, protocol
-            FROM check_results WHERE observed_at >= ?
-            UNION
-            SELECT DISTINCT device_id, 'device', substr(metric, 1, length(metric) - 11)
-            FROM observations WHERE observed_at >= ? AND metric LIKE '%\_latency\_ms' ESCAPE '\'
-            "#,
-        )
-        .bind(&since)
-        .bind(&since)
-        .fetch_all(&self.storage.pool)
-        .await?;
-
-        for row in rows {
-            let entity_id: String = row.get("entity_id");
-            let entity_type: String = row.get("entity_type");
-            let protocol: String = row.get("protocol");
-            if let Err(e) = self
-                .evaluate_entity(&entity_id, &entity_type, &protocol)
-                .await
-            {
-                tracing::error!("Alert evaluation failed for {}: {}", entity_id, e);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Get active alerts
-    pub fn get_active_alerts(&self) -> Vec<AlertEvaluation> {
-        self.active_alerts.values().cloned().collect()
+        })
     }
 }
 
-/// Event for a rule transition (see [`AlertEngine::maybe_emit_event`]).
-fn alert_event(eval: &AlertEvaluation, alert_key: &str) -> Event {
-    let entity_type = match eval.entity_type.as_str() {
-        "interface" => EntityType::Interface,
+/// Most of the firing alerts that are listed: with more, it is the outage that has to be looked at.
+const MAX_FIRING: usize = 1000;
+
+/// A rule of the configuration and where it is firing.
+#[derive(Debug, Serialize)]
+pub struct RuleStatus {
+    #[serde(flatten)]
+    pub rule: AlertRule,
+    pub firing: Vec<Firing>,
+}
+
+/// An entity a rule is firing for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Firing {
+    pub entity_id: String,
+    pub protocol: String,
+    /// `open` or `acknowledged`, as its incident; `deferred` if it has none because a silence or
+    /// the outage of something else explains it
+    pub state: String,
+    pub since: String,
+    pub incident_id: Option<String>,
+}
+
+/// The rules and what each one has found, as [`alert_announced`] knows it, and whether the oldest
+/// alerts are missing because there are more than [`MAX_FIRING`].
+pub async fn status(pool: &SqlitePool, rules: &[AlertRule]) -> Result<(Vec<RuleStatus>, bool)> {
+    let mut announced: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT dedup_key, entity_id, state, created_at AS since, id FROM incidents \
+         WHERE state IN ('open', 'acknowledged') AND instr(dedup_key, 'alert:') = 1 \
+         UNION ALL \
+         SELECT dedup_key, entity_id, 'deferred', deferred_at, NULL FROM deferred_alerts \
+         WHERE instr(dedup_key, 'alert:') = 1 \
+         ORDER BY since DESC LIMIT ?",
+    )
+    .bind(MAX_FIRING as i64 + 1)
+    .fetch_all(pool)
+    .await?;
+    let truncated = announced.len() > MAX_FIRING;
+    announced.truncate(MAX_FIRING);
+    let firing = |rule: &AlertRule| {
+        let of_rule = announced
+            .iter()
+            .filter_map(|(key, entity, state, since, id)| {
+                // The ids may have a colon, and a protocol does not
+                let protocol = key.strip_prefix(&format!("alert:{}:{entity}:", rule.id))?;
+                (!protocol.contains(':')).then(|| Firing {
+                    entity_id: entity.clone(),
+                    protocol: protocol.to_string(),
+                    state: state.clone(),
+                    since: since.clone(),
+                    incident_id: id.clone(),
+                })
+            });
+        of_rule.collect()
+    };
+    let status = rules.iter().map(|rule| RuleStatus {
+        firing: firing(rule),
+        rule: rule.clone(),
+    });
+    Ok((status.collect(), truncated))
+}
+
+fn applies(rule: &AlertRule, check: &LatestCheck) -> bool {
+    rule.enabled
+        && rule.entity_type == check.entity_type
+        && rule.protocol.as_ref().is_none_or(|p| *p == check.protocol)
+}
+
+fn since(now: DateTime<Utc>, window_seconds: i64) -> String {
+    (now - Duration::seconds(window_seconds)).to_rfc3339()
+}
+
+/// A condition of the kind "`what` is above `threshold`".
+fn over(what: String, value: f64, threshold: f64, unit: &str) -> Reading {
+    let met = value > threshold;
+    let sign = if met { ">" } else { "<=" };
+    Reading {
+        met,
+        value,
+        threshold,
+        message: format!(
+            "{what}: {}{unit} {sign} {}{unit}",
+            rounded(value),
+            rounded(threshold)
+        ),
+    }
+}
+
+/// Two decimals at most, without the zeros.
+fn rounded(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn event(rule: &AlertRule, check: &LatestCheck, reading: &Reading, key: &str) -> Event {
+    let entity_type = match check.entity_type.as_str() {
         "service" => EntityType::Service,
         "gateway" => EntityType::Gateway,
+        ALERT_TOPOLOGY => EntityType::System,
         _ => EntityType::Device,
     };
-    let (event_type, severity) = if eval.fired {
-        let severity = match eval.severity {
+    let (event_type, severity, operator) = if reading.met {
+        let severity = match rule.severity {
             AlertSeverity::Info => Severity::Info,
             AlertSeverity::Warning => Severity::Warning,
             AlertSeverity::Critical => Severity::Critical,
         };
-        (EventType::ThresholdBreached, severity)
+        let at_least = matches!(rule.condition, AlertCondition::SustainedDegradation { .. });
+        let operator = if at_least { ">=" } else { ">" };
+        (EventType::ThresholdBreached, severity, operator)
     } else {
-        (EventType::ThresholdRecovered, Severity::Info)
-    };
-    let number = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|k| eval.evidence.get(*k).and_then(|v| v.as_f64()))
-            .unwrap_or(0.0)
-    };
-    let threshold = ThresholdEvidence {
-        metric: format!("{} ({})", eval.rule_name, eval.protocol),
-        value: number(&["value", "failure_rate", "consecutive_failures"]),
-        threshold: number(&["threshold"]),
-        operator: if eval.fired { ">" } else { "<=" }.to_string(),
+        (EventType::ThresholdRecovered, Severity::Info, "<=")
     };
     let mut event = Event::new(
         event_type,
-        eval.entity_id.clone(),
+        check.entity_id.clone(),
         entity_type,
         severity,
         "alert_engine".to_string(),
         EventEvidence {
-            threshold: Some(threshold),
-            raw: Some(eval.evidence.clone()),
+            threshold: Some(ThresholdEvidence {
+                metric: format!("{} ({})", rule.name, check.protocol),
+                value: reading.value,
+                threshold: reading.threshold,
+                operator: operator.to_string(),
+            }),
+            raw: Some(serde_json::json!({
+                "protocol": check.protocol,
+                "condition": rule.condition,
+            })),
             ..Default::default()
         },
     )
-    .with_metadata("rule_id".to_string(), serde_json::json!(eval.rule_id))
-    .with_metadata("message".to_string(), serde_json::json!(eval.message));
-    event.dedup_key = format!("alert:{}", alert_key);
-    event
-}
-
-/// Alert engine configuration
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AlertEngineConfig {
-    pub enabled: Option<bool>,
-    pub interval: Option<u64>,
-    pub rules: Vec<AlertRule>,
-}
-
-impl From<ConfigAlertConfig> for AlertEngineConfig {
-    fn from(cfg: ConfigAlertConfig) -> Self {
-        Self {
-            enabled: cfg.enabled,
-            interval: cfg.interval,
-            rules: cfg.rules,
-        }
+    .with_metadata("rule_id".to_string(), serde_json::json!(rule.id))
+    .with_metadata("message".to_string(), serde_json::json!(reading.message))
+    .with_metadata("labels".to_string(), serde_json::json!(rule.labels));
+    if let Some(seconds) = rule.condition.window_seconds() {
+        event = event.with_metadata("window_seconds".to_string(), serde_json::json!(seconds));
     }
+    event.dedup_key = format!("alert:{key}");
+    event
 }

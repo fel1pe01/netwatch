@@ -801,7 +801,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "1h and 6h burn rate >= 14.4",
+      "description": "1h and 6h burn rates >= fast_burn_rate (14.4 by default)",
       "id": 14,
       "title": "Objectives in fast burn",
       "type": "stat",
@@ -859,7 +859,7 @@
     },
     {
       "datasource": "Prometheus",
-      "description": "1h and 6h burn rate >= 6",
+      "description": "1h and 6h burn rates >= slow_burn_rate (6 by default)",
       "id": 15,
       "title": "Objectives in slow burn",
       "type": "stat",
@@ -1809,6 +1809,82 @@
     },
     {
       "datasource": "Prometheus",
+      "description": "Measured phases of http, https, tcp, tls and dns synthetic checks (http summed over redirects). A phase that did not happen (no DNS for an IP literal, no TLS for http, no TTFB for tls) has no series.",
+      "id": 33,
+      "title": "Check phases p95 (DNS / connect / TLS / TTFB)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "tooltip": false,
+              "viz": false,
+              "legend": false
+            },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "8.0.0",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(netwatch_synthetic_check_phase_duration_seconds_bucket[5m])) by (le, protocol, phase))",
+          "legendFormat": "{{protocol}} {{phase}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": "Prometheus",
       "description": "",
       "id": 31,
       "title": "Scheduler job runs per second",
@@ -1817,7 +1893,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {
@@ -1893,7 +1969,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 56
+        "y": 64
       },
       "fieldConfig": {
         "defaults": {

@@ -1,23 +1,23 @@
 //! Reproducible incident reports (Objective 15): JSON or Markdown, built only from persisted
 //! data (incident, events, check results, silences, topology). Secrets are redacted.
 
-use crate::incidents::{Incident, IncidentStore};
+use crate::incidents::{Incident, IncidentError, IncidentStore};
+use crate::root_cause::{self, Hypothesis};
 use crate::silences::{Silence, SilenceStore};
-use crate::storage::{
-    get_check_results, get_events, CheckResult, CheckResultsFilter, EventsFilter, Storage,
-};
+use crate::storage::{get_check_results, CheckResult, CheckResultsFilter, Storage};
+use crate::timeline::{self, Period, TimelineEntry};
 use crate::topology_store::TopologyStore;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 const PAGE: i64 = 500;
-/// Upper bound on rows loaded per section, so huge incidents cannot exhaust memory.
+/// Upper bound on rows loaded per section and origin, so huge incidents cannot exhaust memory.
 const MAX_ROWS: i64 = 5000;
 const REDACTED: &str = "[REDACTED]";
 
@@ -37,13 +37,6 @@ impl Default for ReportOptions {
             labels: crate::silences::EntityLabels::default(),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TimelineEntry {
-    pub timestamp: DateTime<Utc>,
-    pub kind: &'static str,
-    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -67,10 +60,22 @@ pub struct IncidentReport {
     pub measurements: Value,
     pub affected_entities: Vec<Value>,
     pub silences: Vec<Silence>,
-    pub probable_cause: Value,
+    pub probable_cause: ProbableCause,
     pub diagnostic_commands: Vec<String>,
     /// Sections that hit the row cap and may be incomplete.
     pub truncated: Vec<&'static str>,
+}
+
+/// What an operator decided about the root cause, and what the analysis says.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbableCause {
+    pub hypothesis_id: Option<String>,
+    pub confirmed_by_operator: bool,
+    pub confirmed_by: Option<String>,
+    pub confirmed_at: Option<DateTime<Utc>>,
+    /// The confirmed one first, or the surest
+    pub hypotheses: Vec<Hypothesis>,
+    pub note: &'static str,
 }
 
 fn secret_key_re() -> Option<&'static Regex> {
@@ -84,11 +89,19 @@ fn secret_key_re() -> Option<&'static Regex> {
     .as_ref()
 }
 
+/// What may be a secret, after what introduces it (the first group).
 fn secret_value_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        // Telegram bot tokens (123456:ABC...) and "Bearer <token>" fragments
-        Regex::new(r"(?i)\b\d{6,}:[A-Za-z0-9_-]{30,}\b|bearer\s+[A-Za-z0-9._~+/=-]{8,}").ok()
+        let secrets = [
+            // Telegram bot tokens (123456:ABC...) and "Bearer <token>" fragments
+            r"()\b\d{6,}:[A-Za-z0-9_-]{30,}\b",
+            r"()bearer\s+[A-Za-z0-9._~+/=-]{8,}",
+            // The user and the parameters of a URL
+            r"(\b[a-z][a-z0-9+.-]*://)[^\s/@]+@",
+            r"([?&][^\s=&#]+=)[^\s&#'\x22]+",
+        ];
+        Regex::new(&format!("(?i){}", secrets.join("|"))).ok()
     })
     .as_ref()
 }
@@ -111,9 +124,15 @@ pub fn redact(value: &mut Value) {
     }
 }
 
-fn redact_str(s: &str) -> String {
+pub(crate) fn redact_str(s: &str) -> String {
+    let hidden = |found: &Captures| {
+        let introduced = found.iter().skip(1).flatten().next();
+        let introduced = introduced.map_or("", |group| group.as_str());
+        let end = if introduced.ends_with("://") { "@" } else { "" };
+        format!("{introduced}{REDACTED}{end}")
+    };
     match secret_value_re() {
-        Some(re) => re.replace_all(s, REDACTED).into_owned(),
+        Some(re) => re.replace_all(s, hidden).into_owned(),
         None => s.to_string(),
     }
 }
@@ -244,86 +263,7 @@ async fn all_checks(
     }
 }
 
-/// Event types that describe a change of configuration or topology (not of the
-/// monitored entity), shown in the timeline whatever entity they concern.
-const CHANGE_EVENT_TYPES: [&str; 6] = [
-    "topology_changed",
-    "config_changed",
-    "interface_changed",
-    "route_changed",
-    "device_discovered",
-    "device_lost",
-];
-
-/// Changes recorded in the event history between `from` and `to`:
-/// (time, event type, human summary).
-async fn config_changes(
-    storage: &Storage,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Vec<(DateTime<Utc>, String, String)>> {
-    let placeholders = vec!["?"; CHANGE_EVENT_TYPES.len()].join(", ");
-    let sql = format!(
-        "SELECT event_ts, event_type, evidence, metadata FROM events_v2 \
-         WHERE event_type IN ({placeholders}) AND event_ts >= ? AND event_ts <= ? \
-         ORDER BY event_ts LIMIT ?"
-    );
-    // The IN list is built from the constant above; values are bound.
-    let mut q =
-        sqlx::query_as::<_, (String, String, String, String)>(sqlx::AssertSqlSafe(sql.as_str()));
-    for t in CHANGE_EVENT_TYPES {
-        q = q.bind(t);
-    }
-    let rows = q
-        .bind(from.to_rfc3339())
-        .bind(to.to_rfc3339())
-        .bind(PAGE)
-        .fetch_all(&storage.pool)
-        .await?;
-    let list = |v: &Value, key: &str| -> Option<String> {
-        let items: Vec<&str> = v
-            .get(key)?
-            .as_array()?
-            .iter()
-            .filter_map(|i| i.as_str())
-            .collect();
-        if items.is_empty() {
-            return None;
-        }
-        let shown = items.iter().take(5).copied().collect::<Vec<_>>().join(", ");
-        Some(if items.len() > 5 {
-            format!("{key}: {shown} (+{} more)", items.len() - 5)
-        } else {
-            format!("{key}: {shown}")
-        })
-    };
-    Ok(rows
-        .into_iter()
-        .filter_map(|(ts, event_type, evidence, metadata)| {
-            let at = ts.parse::<DateTime<Utc>>().ok()?;
-            let evidence: Value = serde_json::from_str(&evidence).unwrap_or(Value::Null);
-            let metadata: Value = serde_json::from_str(&metadata).unwrap_or(Value::Null);
-            let diff = evidence
-                .get("topology_diff")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let mut parts: Vec<String> = metadata
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .into_iter()
-                .collect();
-            parts.extend(
-                ["added_nodes", "removed_nodes"]
-                    .iter()
-                    .filter_map(|k| list(&diff, k)),
-            );
-            parts.extend(list(&metadata, "changed_nodes"));
-            Some((at, event_type, parts.join("; ")))
-        })
-        .collect())
-}
-
+/// The report of an incident. [`IncidentError::NotFound`] if there is no such incident.
 pub async fn build_report(
     storage: &Storage,
     incident_id: &str,
@@ -334,7 +274,7 @@ pub async fn build_report(
     let incident: Incident = store
         .find_by_id(incident_id)
         .await?
-        .ok_or_else(|| anyhow!("incident not found: {}", incident_id))?;
+        .ok_or_else(|| IncidentError::NotFound(incident_id.to_string()))?;
 
     let start = incident.created_at;
     let ended = incident.resolved_at.or(incident.closed_at);
@@ -349,124 +289,57 @@ pub async fn build_report(
         truncated.push("checks");
     }
 
-    let events = get_events(
+    let analysis = root_cause::of_incident(&storage.pool, &incident, now).await?;
+    let graph = TopologyStore::new(storage.pool.clone())
+        .graph_at(analysis.began)
+        .await?;
+    let mut affected = vec![json!({
+        "entity_id": incident.entity_id,
+        "entity_type": incident.entity_type,
+        "relation": "primary",
+    })];
+    for edge in &graph.1 {
+        let (other, relation) = if edge.source == incident.entity_id {
+            (&edge.target, format!("{} (outgoing)", edge.edge_type))
+        } else if edge.target == incident.entity_id {
+            (&edge.source, format!("{} (incoming)", edge.edge_type))
+        } else {
+            continue;
+        };
+        affected.push(json!({"entity_id": other, "relation": relation}));
+    }
+
+    // Its history, that of what it needs and the changes of the network
+    let about = timeline::about(
+        &options.labels,
+        &graph,
+        &incident.entity_id,
+        Some(&incident.entity_type),
+    );
+    let mut silences = SilenceStore::new(storage.pool.clone())
+        .list_overlapping(window_from, window_to)
+        .await?;
+    silences.retain(|silence| silence.matches_target(&about[0]));
+    for silence in &mut silences {
+        silence.reason = redact_str(&silence.reason);
+    }
+    let told = timeline::read(
         &storage.pool,
-        EventsFilter {
-            entity_id: Some(incident.entity_id.clone()),
-            since: Some(window_from),
-            until: Some(window_to),
-            limit: PAGE,
-            offset: 0,
-            ..Default::default()
+        &Period {
+            from: window_from,
+            to: window_to,
+            about: Some(&about),
+            except_incident: Some(&incident.id),
+            began: Some(start),
+            limit: MAX_ROWS,
+            names: true,
         },
     )
     .await?;
-    if events.total > events.items.len() as i64 {
-        truncated.push("events");
-    }
-
-    let silences: Vec<Silence> = SilenceStore::new(storage.pool.clone())
-        .list_overlapping(window_from, window_to)
-        .await?
-        .into_iter()
-        .filter(|s| {
-            s.matches_target(
-                &options
-                    .labels
-                    .target(&incident.entity_id, &incident.entity_type),
-            )
-        })
-        .collect();
-
-    let mut timeline = vec![TimelineEntry {
-        timestamp: incident.created_at,
-        kind: "incident",
-        summary: format!(
-            "Incident opened ({}): {}",
-            incident.severity,
-            redact_str(&incident.title)
-        ),
-    }];
-    for t in &incident.transitions {
-        timeline.push(TimelineEntry {
-            timestamp: t.timestamp,
-            kind: "transition",
-            summary: format!(
-                "{} -> {} by {}{}",
-                t.from,
-                t.to,
-                t.actor.as_deref().unwrap_or("unknown"),
-                t.reason
-                    .as_deref()
-                    .map(|r| format!(" ({})", redact_str(r)))
-                    .unwrap_or_default()
-            ),
-        });
-    }
-    for e in &events.items {
-        timeline.push(TimelineEntry {
-            timestamp: e.event_ts,
-            kind: "event",
-            summary: format!(
-                "{} [{}] state={} source={}",
-                e.event_type, e.severity, e.state, e.source
-            ),
-        });
-    }
-    for c in checks.iter().filter(|c| c.last_state_change) {
-        timeline.push(TimelineEntry {
-            timestamp: c.observed_at,
-            kind: "check_state_change",
-            summary: format!(
-                "{} check on {} {}{}",
-                c.protocol,
-                redact_str(&c.target),
-                if c.success { "recovered" } else { "failed" },
-                c.error
-                    .as_deref()
-                    .map(|e| format!(": {}", redact_str(e)))
-                    .unwrap_or_default()
-            ),
-        });
-    }
-    let changes = config_changes(storage, window_from, window_to).await?;
-    if changes.len() as i64 >= PAGE {
-        truncated.push("config_changes");
-    }
-    for (at, event_type, detail) in changes {
-        let minutes = (at - incident.created_at).num_minutes();
-        let offset = if minutes < 0 {
-            format!("T{}min", minutes)
-        } else {
-            format!("T+{}min", minutes)
-        };
-        timeline.push(TimelineEntry {
-            timestamp: at,
-            kind: "config_change",
-            summary: format!(
-                "Configuration change detected at {} ({}){}",
-                offset,
-                event_type,
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", redact_str(&detail))
-                }
-            ),
-        });
-    }
-    for s in &silences {
-        timeline.push(TimelineEntry {
-            timestamp: s.starts_at,
-            kind: "silence",
-            summary: format!(
-                "Maintenance silence started by {}: {}",
-                s.created_by,
-                redact_str(&s.reason)
-            ),
-        });
-    }
-    timeline.sort_by_key(|t| t.timestamp);
+    truncated.extend(told.truncated);
+    let mut timeline = timeline::told_incident(&incident, true);
+    timeline.extend(told.entries);
+    timeline.sort_by_key(|entry| entry.timestamp);
 
     let measurements = json!({
         "before": phase_stats(&checks, Some(window_from), Some(start)),
@@ -474,30 +347,24 @@ pub async fn build_report(
         "after": ended.map(|e| phase_stats(&checks, Some(e), Some(window_to))),
     });
 
-    let mut affected = vec![json!({
-        "entity_id": incident.entity_id,
-        "entity_type": incident.entity_type,
-        "relation": "primary",
-    })];
-    let topology = TopologyStore::new(storage.pool.clone());
-    for edge in topology.list_edges().await.unwrap_or_default() {
-        let (other, relation) = if edge.source == incident.entity_id {
-            (edge.target, format!("{} (outgoing)", edge.edge_type))
-        } else if edge.target == incident.entity_id {
-            (edge.source, format!("{} (incoming)", edge.edge_type))
-        } else {
-            continue;
-        };
-        affected.push(json!({"entity_id": other, "relation": relation}));
+    let mut hypotheses = analysis.hypotheses;
+    for hypothesis in &mut hypotheses {
+        for evidence in &mut hypothesis.evidence {
+            evidence.detail = redact_str(&evidence.detail);
+        }
+        for error in hypothesis.symptoms.iter_mut().flat_map(|s| &mut s.error) {
+            *error = redact_str(error);
+        }
     }
-
-    let probable_cause = json!({
-        "hypothesis_id": incident.root_cause_hypothesis_id,
-        "confirmed_by_operator": incident.root_cause_confirmed,
-        "confirmed_by": incident.root_cause_confirmed_by,
-        "confirmed_at": incident.root_cause_confirmed_at,
-        "note": "Correlation is not causation: a cause is only claimed when an operator confirmed it.",
-    });
+    let probable_cause = ProbableCause {
+        hypothesis_id: incident.root_cause_hypothesis_id.clone(),
+        confirmed_by_operator: incident.root_cause_confirmed,
+        confirmed_by: incident.root_cause_confirmed_by.clone(),
+        confirmed_at: incident.root_cause_confirmed_at,
+        hypotheses,
+        note:
+            "Correlation is not causation: a cause is only claimed when an operator confirmed it.",
+    };
 
     let mut incident_json = json!({
         "id": incident.id,
@@ -530,7 +397,10 @@ pub async fn build_report(
         affected_entities: affected,
         silences,
         probable_cause,
-        diagnostic_commands: diagnostic_commands(&checks),
+        diagnostic_commands: diagnostic_commands(&checks)
+            .iter()
+            .map(|command| redact_str(command))
+            .collect(),
         truncated,
     })
 }
@@ -562,6 +432,55 @@ fn fmt_phase(v: &Value) -> String {
     )
 }
 
+/// Text that is only that wherever it goes in the Markdown: what a device answers to a check, or
+/// the name it gives itself, must not become a link, an image or a table cell.
+pub(crate) fn plain(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' | '`' | '*' | '[' | '<' | '|' => escaped.extend(['\\', c]),
+            c if c.is_control() => escaped.push(' '),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn fmt_hypothesis(number: usize, hypothesis: &Hypothesis) -> String {
+    let by = hypothesis.confirmed_by.as_deref().map(|by| {
+        let decided = match hypothesis.confirmed {
+            true => "confirmed",
+            false => "rejected",
+        };
+        format!(", **{decided} by {}**", plain(by))
+    });
+    let mut md = format!(
+        "{number}. **{}** — confidence {:.0} % ({}){}\n",
+        plain(&hypothesis.summary),
+        hypothesis.confidence * 100.0,
+        hypothesis.basis.as_str(),
+        by.unwrap_or_default()
+    );
+    for evidence in &hypothesis.evidence {
+        md.push_str(&format!(
+            "   - {}: {} ({})\n",
+            evidence.kind,
+            plain(&evidence.detail),
+            fmt_ts(evidence.timestamp)
+        ));
+    }
+    let mut told = HashSet::new();
+    for symptom in &hypothesis.symptoms {
+        let mut path = vec![symptom.entity_id.as_str()];
+        let links = symptom.dependency_path.iter();
+        path.extend(links.map(|link| link.to_entity_id.as_str()));
+        if path.len() > 1 && told.insert(path.clone()) {
+            md.push_str(&format!("   - path: {}\n", plain(&path.join(" → "))));
+        }
+    }
+    md
+}
+
 impl IncidentReport {
     pub fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string_pretty(self)?)
@@ -570,10 +489,8 @@ impl IncidentReport {
     pub fn to_markdown(&self) -> String {
         let inc = &self.incident;
         let s = |k: &str| {
-            inc.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or("-")
-                .to_string()
+            let text = inc.get(k).and_then(Value::as_str);
+            text.map_or("-".to_string(), plain)
         };
         let mut md = String::new();
         md.push_str(&format!("# Incident report {}\n\n", s("id")));
@@ -595,13 +512,15 @@ impl IncidentReport {
             ));
         }
 
-        md.push_str("## Timeline\n\n| Time (UTC) | Kind | Detail |\n|---|---|---|\n");
+        md.push_str("## Timeline\n\n| Time (UTC) | Kind | Entity | Detail |\n|---|---|---|---|\n");
         for t in &self.timeline {
+            let entity = t.entity_id.as_deref().unwrap_or("-");
             md.push_str(&format!(
-                "| {} | {} | {} |\n",
+                "| {} | {} | {} | {} |\n",
                 fmt_ts(t.timestamp),
                 t.kind,
-                t.summary.replace('|', r"\|")
+                plain(entity),
+                plain(&t.summary)
             ));
         }
 
@@ -615,8 +534,8 @@ impl IncidentReport {
         md.push_str("\n## Affected entities\n\n");
         for e in &self.affected_entities {
             md.push_str(&format!(
-                "- `{}` — {}\n",
-                e["entity_id"].as_str().unwrap_or("-"),
+                "- {} — {}\n",
+                plain(e["entity_id"].as_str().unwrap_or("-")),
                 e["relation"].as_str().unwrap_or("-")
             ));
         }
@@ -630,23 +549,29 @@ impl IncidentReport {
                 "- {} → {} by {}: {}\n",
                 fmt_ts(s.starts_at),
                 fmt_ts(s.expires_at),
-                s.created_by,
-                redact_str(&s.reason)
+                plain(&s.created_by),
+                plain(&s.reason)
             ));
         }
 
         md.push_str("\n## Probable cause\n\n");
-        let pc = &self.probable_cause;
-        if pc["hypothesis_id"].is_null() {
-            md.push_str("No hypothesis recorded.\n");
-        } else {
+        let cause = &self.probable_cause;
+        if cause.hypotheses.is_empty() {
+            md.push_str("Nothing in the stored data points to one.\n");
+        }
+        for (i, hypothesis) in cause.hypotheses.iter().enumerate() {
+            md.push_str(&fmt_hypothesis(i + 1, hypothesis));
+        }
+        // Up to 2026-12-24 only the id of what was decided was kept
+        let known = |id: &String| cause.hypotheses.iter().any(|h| &h.id == id);
+        if let Some(id) = cause.hypothesis_id.as_ref().filter(|id| !known(id)) {
             md.push_str(&format!(
-                "Hypothesis `{}` — confirmed by operator: **{}**\n",
-                pc["hypothesis_id"].as_str().unwrap_or("-"),
-                pc["confirmed_by_operator"]
+                "\nHypothesis {} — confirmed by operator: **{}**\n",
+                plain(id),
+                cause.confirmed_by_operator
             ));
         }
-        md.push_str(&format!("\n_{}_\n", pc["note"].as_str().unwrap_or("")));
+        md.push_str(&format!("\n_{}_\n", cause.note));
 
         md.push_str("\n## Suggested diagnostics\n\n```bash\n");
         if self.diagnostic_commands.is_empty() {

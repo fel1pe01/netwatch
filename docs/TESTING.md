@@ -6,13 +6,23 @@ This guide covers the testing framework, how to run tests, and how to write new 
 
 Netwatch uses a multi-layered testing approach:
 
-| Layer | Location | Count | Purpose |
-|-------|----------|-------|---------|
-| Unit tests | `src/*_test.rs`, inline `#[cfg(test)]` | 105 | Module-level logic |
-| Integration tests | `tests/*.rs` (30 files) | 294 | API, database, workflows |
-| E2E smoke tests | `scripts/e2e_smoke.sh` | 57 checks | Full system validation |
+| Layer | Location | Purpose |
+|-------|----------|---------|
+| Unit tests | `#[cfg(test)]` in `src/` | Logic of each module |
+| Integration tests | `tests/*.rs` | API, database, jobs, and the binary itself |
+| Web UI tests | `tests/web_ui.test.cjs` | The pages, in a real browser with a mock API |
+| Script tests | `tests/*_test.py` | `scripts/`, the workflows and what the documentation cites |
+| E2E smoke test | `scripts/e2e_smoke.sh` | The release binary from outside |
+| Compose stack | `scripts/compose_smoke.sh` | The whole stack, with Docker |
 
-**Total: 399 automated Rust tests (measured 2026-12-23, `cargo test --locked --all-targets --all-features --no-fail-fast`: 399 passed, 0 failed, 0 ignored; the unit and integration counts above come from the same run) + 18 web UI tests + 9 Python script tests + 57 E2E checks (56 PASS, 0 FAIL, 1 NOT IMPLEMENTED; 2026-12-23) + `scripts/backup_restore_drill.sh` (also against the API with `NETWATCH_BIN`)**
+### Measuring the totals
+
+Totals written in a document expire. To know how many Rust tests there are:
+
+```bash
+cargo test --locked --all-targets --all-features --no-fail-fast 2>&1 \
+  | grep '^test result:' | awk '{p+=$4; f+=$6; i+=$8} END {print "passed="p, "failed="f, "ignored="i}'
+```
 
 ## Running Tests
 
@@ -33,6 +43,24 @@ temporary files, plus an end-to-end test that creates tokens, starts the
 release binary in a temporary directory (it loads that directory's `.env`)
 and checks them with `verify`. The end-to-end test is skipped if
 `target/release/netwatch` (or `NETWATCH_BIN`) does not exist.
+
+`tests/backup_stack_test.py` (only on Linux) runs `scripts/backup_stack.sh` and
+`scripts/restore_stack.sh` with a fake `docker` whose volumes are directories: what
+is backed up comes back, a damaged or encrypted archive is refused before the stack
+is touched, and `--keep` counts both kinds. With a real Docker it is
+`scripts/compose_smoke.sh` that tests them.
+
+`tests/release_test.py` checks what can be checked of the releases without GitHub:
+the version and `latest` that `scripts/release_version.sh` gives to a tag, that
+nothing is published without the checks or without a tag, that the jobs that publish
+use their actions by commit, and that the workflows, the `Dockerfile` and the scripts
+agree with each other. `tests/alertmanager_start_test.py` (only on Linux) runs
+`alertmanager/start.sh` with a fake Alertmanager: when it is told to send to Telegram
+that netwatch is down, that the token stays in a file that nobody else reads and out
+of its log, that why it does not start is in that log, and that the signals of Docker reach it.
+`tests/roadmap_test.py` fails if `docs/ROADMAP.md` cites a test
+that no longer exists, or if an objective has none. `tests/claude_config_test.py` does
+the same with what `.claude/` cites.
 
 ```bash
 python3 -m unittest discover -s tests -p '*_test.py' -v
@@ -58,8 +86,11 @@ is in `tests/web_ui.test.cjs`.
 `promtool check config` (Prometheus config and the rule files it loads),
 `promtool test rules prometheus/tests/netwatch_rules_test.yml` (alert unit
 tests: each alert fires with the expected labels and annotations, and not
-before its `for`) and `amtool check-config`. The CI docker job and
-`scripts/check.sh` (step `promtool`) run it.
+before its `for`) and `amtool check-config`, also of what `alertmanager/start.sh`
+makes of the configuration when there is a bot. The CI docker job and
+`scripts/check.sh` (step `promtool`) run it. They also run
+`./scripts/check_workflows.sh`, which passes `actionlint` to `.github/workflows/`.
+With `--skip-docker`, `check.sh` runs neither: after a change in those files, run them apart.
 
 ### Docker Compose stack
 
@@ -67,14 +98,25 @@ before its `for`) and `amtool check-config`. The CI docker job and
 it) and starts `--profile full` as an isolated copy: project `nwsmoke`, its own
 network, container names, volumes and ports (18185, 19190, 13100, 19193...;
 `SMOKE_*_PORT` to change), so a stack already running from the checkout is not
-touched. It checks that all six services run and netwatch is healthy, that
+touched. It adds a seventh service, `telegram-mock` (busybox `nc` running
+`scripts/compose_smoke/telegram_mock.sh`, a fake Bot API that records every
+`sendMessage`), and points netwatch at it with `TELEGRAM_API_BASE_URL` and a
+fake token. It checks that the seven services run and netwatch is healthy, that
 Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
 dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
-to Alertmanager reaches `/api/v1/alerts/webhook`, that SQLite, Prometheus and
-Grafana data survive `stop`/`start`, and that `down -v` + `up` starts clean. It
-always ends with `down -v`. Telegram credentials are emptied for the run.
-Not in CI (it pulls about 1 GB of images); run it after touching `compose.yaml`,
-`prometheus/`, `grafana/` or `alertmanager/`.
+to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to
+the mock Bot API (`telegram.forward_alertmanager`), that Alertmanager tells the mock
+on its own that netwatch is down when it is, that SQLite, Prometheus and
+Grafana data survive `stop`/`start`, that Prometheus keeps its samples after a
+`kill -9` (WAL), and that `down -v` + `up` starts clean. Then the stack drill
+of Objective 16: `scripts/restore_stack.sh` restores into that clean stack what
+`scripts/backup_stack.sh --keep 1` saved before (SQLite, Prometheus, Grafana and
+an Alertmanager silence must be back) and the script prints the RTO and the age
+of the newest restored Prometheus sample. It always ends with `down -v`. The
+real Telegram API is never called.
+The CI runs it every week and on demand (job `stack`), not for each change: it
+pulls about 1 GB of images. Run it after touching `compose.yaml`, `prometheus/`,
+`grafana/`, `alertmanager/`, `scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
 
 ### Telegram and Alertmanager tests
 
@@ -83,6 +125,15 @@ exercises `/api/v1/telegram/*` and `/api/v1/alerts/webhook` (roles,
 validation, escaping, error mapping without leaking the token, preview,
 forwarding). No real Telegram token or network access is needed;
 `src/alertmanager.rs` holds the formatter's unit tests.
+
+`tests/telegram_bot_tests.rs` (what the bot answers, what it does and to whom),
+`tests/telegram_assistant_tests.rs` (the model that answers) and
+`tests/telegram_digest_tests.rs` (what it tells by itself) share a fake Telegram,
+`tests/support/telegram.rs`. It behaves like the real one: it holds `getUpdates` until
+something happens, forgets what has been confirmed, and each message is refused if its HTML,
+its length or its buttons are not what Telegram accepts. `every_button_leads_somewhere`
+presses every button that can be reached. The Claude API is the mock of its SDK (`anthropic`,
+feature `test-util`): no test needs a key or spends anything.
 
 ### Unit & Integration Tests
 
@@ -201,28 +252,9 @@ Run: `cargo test --lib`
 
 ### Integration Tests (`tests/`)
 
-Each file is a separate crate:
-
-```
-tests/
-├── anomaly_tests.rs              # Anomaly detection
-├── capacity_tests.rs             # Capacity planning
-├── cli_tests.rs                  # CLI command tests
-├── config_file_test.rs           # Config parsing
-├── core_wiring_tests.rs          # Core wiring (scheduler, writer, retention)
-├── default_config_tests.rs       # Default config values
-├── discovery_persist_tests.rs    # Discovery persistence (writer actor, absence, pruning)
-├── discovery_tests.rs            # Network discovery
-├── drift_tests.rs                # Drift detection
-├── http_integration_tests.rs     # HTTP API tests
-├── incident_tests.rs             # Incident management
-├── integration_test.rs           # Core workflow tests
-├── inventory_endpoints_tests.rs  # Inventory endpoints (auth, pagination, filters, MAC visibility)
-├── metrics_cardinality_test.rs   # Metric label validation
-├── monitoring_tests.rs           # Health checks
-├── persistence_tests.rs          # Persistence (migrations, restart survival, pruning)
-└── root_cause_tests.rs           # Root cause analysis
-```
+Each file is a separate crate named after what it covers (`ls tests/`). Which of them check each
+objective is in [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). Some also run the binary
+(`cli_tests.rs`, `multisite_tests.rs`, `capture_tests.rs`, `flow_tests.rs`, `reload_tests.rs`).
 
 Run: `cargo test --tests`
 
@@ -236,9 +268,7 @@ Bash script that:
    (counters, histograms, bounded labels)
 3. Cleans up on exit (`E2E_KEEP_LOGS=1` keeps the logs)
 
-Result on 2026-12-22: **57 checks: 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED** (`/api/v1/vlans`,
-which still returns `[]`). `/api/v1/events` is not required to be empty: the first
-discovery records a `topology_changed` event.
+`/api/v1/events` is not required to be empty: the first discovery records a `topology_changed` event.
 
 ---
 
@@ -352,7 +382,7 @@ Migrations run automatically via `sqlx::migrate!("./migrations")`.
 ### Config File Tests
 
 ```rust
-// tests/config_file_test.rs
+// src/config_file_test.rs
 #[test]
 fn test_config_from_valid_file() {
     let dir = tempdir().unwrap();
@@ -425,20 +455,59 @@ cargo test --doc
 
 ## Continuous Integration
 
-The project uses GitHub Actions (`.github/workflows/ci.yml`):
+The project uses GitHub Actions (`.github/workflows/ci.yml`): format, web tests, clippy, Rust tests, doc tests, release build, script tests and
+backup drill; in other jobs, `cargo audit` and `cargo deny`, the E2E smoke test and the Docker build with the checks
+of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) runs every week and on demand.
 
-```yaml
-# Key steps
-- cargo fmt --all -- --check
-- cargo check --locked --all-targets --all-features
-- cargo test --locked --all-targets --all-features --no-fail-fast
-- cargo test --doc --all-features
-- cargo clippy --locked --all-targets --all-features -- -D warnings
-- cargo build --locked --release
-- cargo audit
-- cargo deny check advisories bans licenses sources
-- ./scripts/e2e_smoke.sh
-- docker build --pull -t netwatch:check .
+The job `systems` runs clippy, the Rust tests and those of the token manager on Windows and on macOS, and there also
+the backup drill and the E2E. What only one system has is only tested on it: packet captures and `SIGHUP`, for
+example, have no tests on Windows. Its steps do not wait for the previous one to go well, so that one run says
+all that fails there.
+
+`scripts/ci_run.py` goes before the commands that fail for a reason that has to be read. It leaves their output as
+it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
+test of `cargo test` that failed with what it said, or the last lines of anything else.
+
+### Checking Windows and macOS from Linux
+
+What each system prints is parsed by code that every system compiles, so its tests run everywhere. The rest can be
+seen without leaving Linux:
+
+```bash
+# Windows: MinGW compiles everything, tests included
+sudo apt install gcc-mingw-w64-x86-64 && rustup target add x86_64-pc-windows-gnu
+cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
+cargo test --locked --target x86_64-pc-windows-gnu --all-targets --all-features --no-run   # says where each .exe is
+
+# macOS: only the check. For the C of the dependencies, two scripts: `zig ar "$@"`, and `zig cc -target
+# aarch64-macos` without the options of Apple's (-arch, -isysroot, --target, -mmacosx-version-min, -gdwarf-*)
+rustup target add aarch64-apple-darwin
+SDKROOT=/tmp CC_aarch64_apple_darwin=/path/mac-cc AR_aarch64_apple_darwin=/path/mac-ar \
+  cargo clippy --locked --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
+```
+
+Under WSL, copy the `.exe` files to a folder of Windows and run them from the repository, where they look for
+`config.example.yaml` and the fixtures. `cli_tests` also needs to know where `netwatch.exe` is: set
+`CARGO_BIN_EXE_netwatch`, and `WSLENV=CARGO_BIN_EXE_netwatch` so that it gets there.
+
+Windows does not delete a file that is still open, so many tests leave their database in `%TEMP%`: 470 MB
+each time that all of them run. Set `TMP` to a folder of your own (and `WSLENV=CARGO_BIN_EXE_netwatch:TMP`), and
+delete it when you finish.
+
+### A test that fails only in the CI
+
+It may depend on how fast the disk is. The Mac of the CI makes two writes in the same millisecond, and its Windows
+can need more than 40 ms for each one. Linux can do both:
+
+```bash
+# As fast as that Mac: the databases in memory
+mkdir /dev/shm/netwatch
+TMPDIR=/dev/shm/netwatch cargo test --locked --all-targets --all-features --no-fail-fast
+
+# As slow as that Windows: 43 ms each time that SQLite waits for the disk. It takes ten minutes
+echo 'int usleep(unsigned); int fsync(int f) { return usleep(43000); } int fdatasync(int f) { return usleep(43000); }' |
+  cc -shared -fPIC -o /tmp/slow-disk.so -xc -
+LD_PRELOAD=/tmp/slow-disk.so cargo test --locked --all-targets --all-features --no-fail-fast
 ```
 
 ### Local CI Replica
@@ -449,7 +518,7 @@ The project uses GitHub Actions (`.github/workflows/ci.yml`):
 
 # Options
 ./scripts/check.sh --quick           # fmt, check, test, clippy only
-./scripts/check.sh --skip-docker     # Skip docker build
+./scripts/check.sh --skip-docker     # Skip the image, promtool and actionlint
 ./scripts/check.sh --skip-audit      # Skip cargo audit/deny
 ./scripts/check.sh --skip-e2e        # Skip e2e smoke test
 ./scripts/check.sh --fail-fast       # Stop on first failure
@@ -471,23 +540,11 @@ let db_path = dir.path().join("test.sqlite");
 
 ### Fixtures
 
-```rust
-// tests/fixtures.rs
-pub fn create_test_device(pool: &SqlitePool) -> String {
-    let id = "test-device";
-    sqlx::query(
-        r#"INSERT INTO devices (id, hostname, ip, ...) VALUES (?, ?, ?, ...)"#
-    )
-    .bind(id)
-    .bind("test-host")
-    .bind("192.168.1.1")
-    // ...
-    .execute(pool)
-    .await
-    .unwrap();
-    id.to_string()
-}
-```
+| Folder | Content |
+|--------|---------|
+| `tests/fixtures/capture/` | `tcpdump.sh`, a stand-in for tcpdump: capturing needs privileges the tests do not have |
+| `tests/fixtures/tls/` | Test PKI for the TLS and mTLS tests ([README](../tests/fixtures/tls/README.md)) |
+| `tests/fixtures/netflow/` | Datagrams of a real exporter in NetFlow v5, v9 and IPFIX, and the values nfdump reads in them ([README](../tests/fixtures/netflow/README.md)) |
 
 ### Mock Time
 

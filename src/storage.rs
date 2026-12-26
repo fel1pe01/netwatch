@@ -1,10 +1,12 @@
+use crate::scheduler::JOB_FAILING;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, AssertSqlSafe, FromRow, Row,
-    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
+    AssertSqlSafe, FromRow, Row, SqlitePool,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -110,44 +112,7 @@ impl Storage {
         Ok(())
     }
 
-    /// Get observations for a device/metric within a time window
-    pub async fn get_observations(
-        &self,
-        device_id: &str,
-        metric: &str,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-        limit: Option<i64>,
-    ) -> Result<Vec<Observation>> {
-        let mut query = String::from(
-            "SELECT * FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?",
-        );
-        let mut args: Vec<String> = vec![
-            device_id.to_string(),
-            metric.to_string(),
-            since.to_rfc3339(),
-        ];
-
-        if let Some(until) = until {
-            query.push_str(" AND observed_at <= ?");
-            args.push(until.to_rfc3339());
-        }
-        query.push_str(" ORDER BY observed_at DESC");
-        if let Some(limit) = limit {
-            query.push_str(" LIMIT ?");
-            args.push(limit.to_string());
-        }
-
-        // SQL fragments are literals; filter values are bound separately.
-        let mut q = sqlx::query_as::<_, ObservationRow>(AssertSqlSafe(query.as_str()));
-        for arg in args {
-            q = q.bind(arg);
-        }
-        let rows = q.fetch_all(&self.pool).await?;
-        rows.into_iter().map(|r| r.into_observation()).collect()
-    }
-
-    /// Get latency observations for percentile computation
+    /// Latencies of the successful checks of an entity, newest first
     pub async fn get_latency_observations(
         &self,
         device_id: &str,
@@ -217,96 +182,6 @@ impl Storage {
             })
             .collect()
     }
-
-    /// Compute percentile from observations (uses SQLite's percentile approximation via ORDER BY + LIMIT)
-    pub async fn compute_percentile(
-        &self,
-        device_id: &str,
-        metric: &str,
-        percentile: f64,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<Option<f64>> {
-        let values = self
-            .get_latency_observations(device_id, metric, since, until)
-            .await?;
-        if values.is_empty() {
-            return Ok(None);
-        }
-        let mut sorted = values;
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((percentile / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-        Ok(Some(sorted[idx.min(sorted.len() - 1)]))
-    }
-
-    /// Get availability stats for a device/protocol in a time window
-    pub async fn get_availability_stats(
-        &self,
-        device_id: &str,
-        protocol: &str,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<AvailabilityStats> {
-        let metric = format!("{}_latency_ms", protocol);
-        let mut query = String::from(
-            "SELECT COUNT(*) as total, SUM(CASE WHEN value > 0 THEN 1 ELSE 0 END) as successful FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
-        );
-        let mut args: Vec<String> = vec![device_id.to_string(), metric, since.to_rfc3339()];
-
-        if let Some(until) = until {
-            query.push_str(" AND observed_at <= ?");
-            args.push(until.to_rfc3339());
-        }
-
-        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
-        for arg in args {
-            q = q.bind(arg);
-        }
-        let row = q.fetch_one(&self.pool).await?;
-        let total: i64 = row.try_get("total")?;
-        // SUM() over no rows is NULL
-        let successful: i64 = row.try_get::<Option<i64>, _>("successful")?.unwrap_or(0);
-
-        Ok(AvailabilityStats {
-            total_checks: total as u64,
-            successful_checks: successful as u64,
-            availability_pct: if total > 0 {
-                (successful as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            },
-        })
-    }
-
-    /// Get observation count for a device/metric
-    pub async fn get_observation_count(
-        &self,
-        device_id: &str,
-        metric: &str,
-        since: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
-    ) -> Result<u64> {
-        let mut query = String::from(
-            "SELECT COUNT(*) as count FROM metric_observations WHERE device_id = ? AND metric = ? AND observed_at >= ?"
-        );
-        let mut args: Vec<String> = vec![
-            device_id.to_string(),
-            metric.to_string(),
-            since.to_rfc3339(),
-        ];
-
-        if let Some(until) = until {
-            query.push_str(" AND observed_at <= ?");
-            args.push(until.to_rfc3339());
-        }
-
-        let mut q = sqlx::query(AssertSqlSafe(query.as_str()));
-        for arg in args {
-            q = q.bind(arg);
-        }
-        let row = q.fetch_one(&self.pool).await?;
-        Ok(row.get::<i64, _>("count") as u64)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,22 +226,6 @@ impl ObservationRow {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AvailabilityStats {
-    pub total_checks: u64,
-    pub successful_checks: u64,
-    pub availability_pct: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PercentileResult {
-    pub percentile: f64,
-    pub value: f64,
-    pub sample_count: usize,
-    pub window_start: DateTime<Utc>,
-    pub window_end: DateTime<Utc>,
-}
-
 /// Check result for persistence (single-writer actor pattern)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
@@ -386,6 +245,8 @@ pub struct CheckResult {
     pub packet_loss_pct: Option<f64>,
     /// ICMP checks only: round-trip time deviation (ping `mdev`).
     pub jitter_ms: Option<f64>,
+    /// HTTP/HTTPS checks only: measured DNS, connect, TLS and TTFB durations.
+    pub phases: Option<crate::monitoring::CheckPhases>,
     pub observed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
 }
@@ -518,13 +379,27 @@ pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
 pub struct CheckResultWriter {
     pool: SqlitePool,
     rx: mpsc::Receiver<CheckResultMessage>,
+    /// Also queue every check result and event in `upstream_outbox` (agents,
+    /// `upstream.enabled`).
+    outbox: bool,
 }
 
 impl CheckResultWriter {
     pub fn new(pool: SqlitePool, buffer: usize) -> (Self, mpsc::Sender<CheckResultMessage>) {
         let (tx, rx) = mpsc::channel(buffer);
-        let writer = Self { pool, rx };
+        let writer = Self {
+            pool,
+            rx,
+            outbox: false,
+        };
         (writer, tx)
+    }
+
+    /// Queues each check result and event for the central in the same transaction that
+    /// stores it, so it is either in both tables or in neither.
+    pub fn with_outbox(mut self, enabled: bool) -> Self {
+        self.outbox = enabled;
+        self
     }
 
     pub async fn run(mut self) {
@@ -590,13 +465,15 @@ impl CheckResultWriter {
     }
 
     async fn write_check_result(&self, cr: &CheckResult) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO check_results (
                 id, entity_id, entity_type, target, protocol, success, latency_ms,
                 error, consecutive_failures, consecutive_successes, last_state_change,
-                previous_state, packet_loss_pct, jitter_ms, observed_at, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                previous_state, packet_loss_pct, jitter_ms, dns_ms, connect_ms, tls_ms,
+                ttfb_ms, observed_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&cr.id)
@@ -613,14 +490,24 @@ impl CheckResultWriter {
         .bind(cr.previous_state)
         .bind(cr.packet_loss_pct)
         .bind(cr.jitter_ms)
+        .bind(cr.phases.and_then(|p| p.dns_ms))
+        .bind(cr.phases.and_then(|p| p.connect_ms))
+        .bind(cr.phases.and_then(|p| p.tls_ms))
+        .bind(cr.phases.and_then(|p| p.ttfb_ms))
         .bind(cr.observed_at.to_rfc3339())
         .bind(cr.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if self.outbox {
+            let result = crate::multisite::RemoteResult::from_check(cr);
+            crate::upstream::enqueue(&mut tx, crate::upstream::Kind::Result, &result).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     async fn write_event(&self, ev: &EventV2) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO events_v2 (
@@ -646,8 +533,13 @@ impl CheckResultWriter {
         .bind(&ev.trace_id)
         .bind(&ev.metadata)
         .bind(ev.created_at.to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if self.outbox {
+            let event = crate::multisite::RemoteEvent::from_event(ev);
+            crate::upstream::enqueue(&mut tx, crate::upstream::Kind::Event, &event).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -755,6 +647,148 @@ pub async fn load_last_check_state(
     }
 }
 
+/// The last result of an entity.
+#[derive(Debug, Clone)]
+pub struct LatestCheck {
+    pub entity_id: String,
+    pub entity_type: String,
+    pub protocol: String,
+    pub target: String,
+    pub success: bool,
+    pub latency_ms: Option<i64>,
+    pub error: Option<String>,
+    pub consecutive_failures: i64,
+    pub observed_at: DateTime<Utc>,
+}
+
+impl LatestCheck {
+    fn read(row: &SqliteRow) -> Result<Self> {
+        let observed_at: String = row.try_get("observed_at")?;
+        Ok(Self {
+            entity_id: row.try_get("entity_id")?,
+            entity_type: row.try_get("entity_type")?,
+            protocol: row.try_get("protocol")?,
+            target: row.try_get("target")?,
+            success: row.try_get("success")?,
+            latency_ms: row.try_get("latency_ms")?,
+            error: row.try_get("error")?,
+            consecutive_failures: row.try_get("consecutive_failures")?,
+            observed_at: observed_at.parse()?,
+        })
+    }
+}
+
+/// The last result of every id that has any. It jumps from one id to the next one in the index: a
+/// `GROUP BY` would read every result there is. An id can be a check and an SNMP device at once:
+/// [`latest_check`] tells them apart.
+pub async fn latest_checks(pool: &SqlitePool) -> Result<Vec<LatestCheck>> {
+    let rows = sqlx::query(
+        "WITH RECURSIVE entities(id) AS ( \
+             SELECT MIN(entity_id) FROM check_results \
+             UNION ALL \
+             SELECT (SELECT MIN(entity_id) FROM check_results WHERE entity_id > entities.id) \
+             FROM entities WHERE id IS NOT NULL) \
+         SELECT c.entity_id, c.entity_type, c.protocol, c.target, c.success, c.latency_ms, \
+                c.error, c.consecutive_failures, c.observed_at \
+         FROM entities JOIN check_results c ON c.rowid = \
+             (SELECT rowid FROM check_results WHERE entity_id = entities.id \
+              ORDER BY observed_at DESC LIMIT 1)",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(LatestCheck::read).collect()
+}
+
+/// The last result of an entity of this type.
+pub async fn latest_check(
+    pool: &SqlitePool,
+    entity_id: &str,
+    entity_type: &str,
+) -> Result<Option<LatestCheck>> {
+    let row = sqlx::query(
+        "SELECT entity_id, entity_type, protocol, target, success, latency_ms, error, \
+                consecutive_failures, observed_at \
+         FROM check_results WHERE entity_id = ? AND entity_type = ? \
+         ORDER BY observed_at DESC LIMIT 1",
+    )
+    .bind(entity_id)
+    .bind(entity_type)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(LatestCheck::read).transpose()
+}
+
+/// Whether the outage of an entity is already known to the incident engine: its incident is
+/// still active, was opened and closed by hand since the last successful check, or waits for a
+/// silence to end. It is false for an outage whose event never reached the engine.
+pub async fn outage_announced(
+    pool: &SqlitePool,
+    entity_id: &str,
+    entity_type: &str,
+) -> Result<bool> {
+    let announced: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM incidents
+            WHERE dedup_key = ?1
+              AND (state IN ('open', 'acknowledged')
+                   OR created_at > COALESCE(
+                        (SELECT MAX(observed_at) FROM check_results
+                         WHERE entity_id = ?2 AND entity_type = ?3 AND success = 1), ''))
+        ) OR EXISTS (SELECT 1 FROM deferred_alerts WHERE dedup_key = ?1)
+        "#,
+    )
+    .bind(format!("check_failed:{}", entity_id))
+    .bind(entity_id)
+    .bind(entity_type)
+    .fetch_one(pool)
+    .await?;
+    Ok(announced)
+}
+
+/// Whether an alert is already known: its incident is active, or it waits for the end of a
+/// silence or of an outage. After a restart this tells what was firing before it.
+pub async fn alert_announced(pool: &SqlitePool, dedup_key: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM incidents \
+                        WHERE dedup_key = ?1 AND state IN ('open', 'acknowledged')) \
+             OR EXISTS (SELECT 1 FROM deferred_alerts WHERE dedup_key = ?1)",
+    )
+    .bind(dedup_key)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The jobs announced as failing that have not worked since.
+pub async fn failing_jobs(pool: &SqlitePool) -> Result<HashSet<String>> {
+    let keys = alerts_announced(pool, JOB_FAILING).await?;
+    let name = |key: String| key.strip_prefix(JOB_FAILING).map(str::to_string);
+    Ok(keys.into_iter().filter_map(name).collect())
+}
+
+/// The known alerts (see [`alert_announced`]) with a `dedup_key` that starts like this.
+pub async fn alerts_announced(pool: &SqlitePool, prefix: &str) -> Result<HashSet<String>> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT dedup_key FROM incidents \
+         WHERE instr(dedup_key, ?1) = 1 AND state IN ('open', 'acknowledged') \
+         UNION SELECT dedup_key FROM deferred_alerts WHERE instr(dedup_key, ?1) = 1",
+    )
+    .bind(prefix)
+    .fetch_all(pool)
+    .await?;
+    Ok(keys.into_iter().collect())
+}
+
+/// Whether an entity has passed a check at least once (within the retention period).
+pub async fn has_passed_a_check(pool: &SqlitePool, entity_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM check_results WHERE entity_id = ? AND success = 1)",
+    )
+    .bind(entity_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Prune old check_results and events_v2 based on retention config
 pub async fn prune_old_data(
     pool: &SqlitePool,
@@ -764,11 +798,22 @@ pub async fn prune_old_data(
     let check_cutoff = Utc::now() - chrono::Duration::days(check_results_retention_days as i64);
     let events_cutoff = Utc::now() - chrono::Duration::days(events_retention_days as i64);
 
-    let check_deleted = sqlx::query("DELETE FROM check_results WHERE observed_at < ?")
-        .bind(check_cutoff.to_rfc3339())
-        .execute(pool)
-        .await?
-        .rows_affected();
+    // When an outage that still lasts began is not forgotten, however long ago it was
+    let check_deleted = sqlx::query(
+        "DELETE FROM check_results WHERE observed_at < ?1 \
+           AND NOT (last_state_change = 1 AND success = 0 \
+                    AND EXISTS (SELECT 1 FROM check_results n \
+                                WHERE n.entity_id = check_results.entity_id \
+                                  AND n.observed_at >= ?1) \
+                    AND NOT EXISTS (SELECT 1 FROM check_results n \
+                                    WHERE n.entity_id = check_results.entity_id \
+                                      AND n.last_state_change = 1 \
+                                      AND n.observed_at > check_results.observed_at))",
+    )
+    .bind(check_cutoff.to_rfc3339())
+    .execute(pool)
+    .await?
+    .rows_affected();
 
     let events_deleted = sqlx::query("DELETE FROM events_v2 WHERE event_ts < ?")
         .bind(events_cutoff.to_rfc3339())
@@ -778,6 +823,9 @@ pub async fn prune_old_data(
 
     Ok((check_deleted, events_deleted))
 }
+
+/// Routes kept, the last ones seen: anyone in an IPv6 network can announce new ones all the time.
+const MAX_ROUTE_ROWS: i64 = 20_000;
 
 /// Prune absent interfaces and routes based on retention config
 /// Deletes interfaces and routes where last_seen is older than retention_days
@@ -792,12 +840,15 @@ pub async fn prune_absent_inventory(pool: &SqlitePool, retention_days: u32) -> R
             .await?
             .rows_affected();
 
-    let routes_deleted =
-        sqlx::query("DELETE FROM routes WHERE last_seen IS NOT NULL AND last_seen < ?")
-            .bind(&cutoff_str)
-            .execute(pool)
-            .await?
-            .rows_affected();
+    let routes_deleted = sqlx::query(
+        "DELETE FROM routes WHERE last_seen < ?1 OR rowid IN \
+         (SELECT rowid FROM routes ORDER BY last_seen DESC LIMIT -1 OFFSET ?2)",
+    )
+    .bind(&cutoff_str)
+    .bind(MAX_ROUTE_ROWS)
+    .execute(pool)
+    .await?
+    .rows_affected();
 
     Ok((interfaces_deleted, routes_deleted))
 }
@@ -837,7 +888,8 @@ pub async fn get_check_results(
     }
     if let Some(s) = filter.success {
         where_clauses.push("success = ?".to_string());
-        args.push(s.to_string());
+        // Bound as text, and the column has integers
+        args.push(i64::from(s).to_string());
     }
     if let Some(s) = filter.since {
         where_clauses.push("observed_at >= ?".to_string());
@@ -861,7 +913,7 @@ pub async fn get_check_results(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     // Get paginated results
     let limit = filter.limit.clamp(1, 500);
@@ -943,7 +995,7 @@ pub async fn get_events(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     // Get paginated results
     let limit = filter.limit.clamp(1, 500);
@@ -1053,7 +1105,7 @@ pub async fn get_devices(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     // Validate and clamp limit/offset
     let limit = filter.limit.clamp(1, 500);
@@ -1183,7 +1235,7 @@ pub async fn get_interfaces(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     let limit = filter.limit.clamp(1, 500);
     let offset = filter.offset.max(0);
@@ -1322,7 +1374,7 @@ pub async fn get_routes(
     for arg in &args {
         count_q = count_q.bind(arg);
     }
-    let total: i64 = count_q.fetch_one(pool).await.unwrap_or(0);
+    let total: i64 = count_q.fetch_one(pool).await?;
 
     let limit = filter.limit.clamp(1, 500);
     let offset = filter.offset.max(0);
@@ -1395,6 +1447,10 @@ pub struct CheckResultRow {
     pub previous_state: Option<bool>,
     pub packet_loss_pct: Option<f64>,
     pub jitter_ms: Option<f64>,
+    pub dns_ms: Option<f64>,
+    pub connect_ms: Option<f64>,
+    pub tls_ms: Option<f64>,
+    pub ttfb_ms: Option<f64>,
     pub observed_at: String,
     pub created_at: String,
 }
@@ -1416,6 +1472,15 @@ impl CheckResultRow {
             previous_state: self.previous_state,
             packet_loss_pct: self.packet_loss_pct,
             jitter_ms: self.jitter_ms,
+            phases: {
+                let phases = crate::monitoring::CheckPhases {
+                    dns_ms: self.dns_ms,
+                    connect_ms: self.connect_ms,
+                    tls_ms: self.tls_ms,
+                    ttfb_ms: self.ttfb_ms,
+                };
+                (!phases.is_empty()).then_some(phases)
+            },
             observed_at: self.observed_at.parse()?,
             created_at: self.created_at.parse()?,
         })

@@ -40,21 +40,21 @@
 | Prioridad | ID | Problema | Archivo/Módulo | Impacto | Estado |
 |-----------|----|----------|----------------|---------|--------|
 | **CRITICAL** | SEC-001 | Sin autenticación en API HTTP | `api.rs`, `main.rs` | Cualquier acceso a red expone endpoints de monitorización, configuración, métricas | **RESOLVED** (Bearer con roles administrator/operator/viewer, `src/auth.rs`; tests de API por rol, p. ej. `tests/incident_api_tests.rs`) |
-| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **OPEN, mitigado** (sin TLS propio: con TLS configurado el servidor no arranca; se publica tras un proxy HTTPS, `docs/AUTH.md`) |
+| **CRITICAL** | SEC-002 | Sin TLS/HTTPS en servidor | `main.rs` (TcpListener plano) | Tráfico en claro, credenciales SNMP/Telegram expuestas si se usan | **RESOLVED** (2026-12-23: `tls.enabled` sirve HTTPS con rustls en el mismo puerto, TLS 1.2/1.3, ALPN h2/http1.1 y mTLS opcional; si el certificado no carga, el servidor no arranca. `src/server.rs`, `tests/api_tls_tests.rs`, `tests/cli_tests.rs::cli_serve_https_when_tls_is_enabled`) |
 | **HIGH** | SEC-003 | SSRF - Sin validación de destinos | `monitoring/http.rs`, `monitoring/tls.rs` | Posible acceso a metadata cloud (169.254.169.254), localhost, redes privadas | **RESOLVED** (`SsrfPolicy` en los checks HTTP, DNS, TCP, TLS, ICMP y SNMP cuyo destino viene de la configuración o de la API; el job `service_check` la esquivaba hasta el 2026-12-22: `tests/cli_tests.rs::service_checks_respect_the_ssrf_policy`. Excepciones deliberadas: el ping a los gateways de la ruta por defecto, que es una dirección del kernel y no una entrada, y los comandos CLI `monitor ping\|tcp`, que lanza el usuario local) |
 | **HIGH** | SEC-004 | Secrets en config no expandidos | `config.rs`, `config.example.yaml` | `${SNMP_AUTH_PASSWORD}` etc. no se resuelven; credenciales en YAML | **RESOLVED** (`${VAR}` y `${VAR:-default}` en todo el YAML, `src/config.rs`; secretos por entorno o `.env`) |
 | **HIGH** | ARCH-001 | Health checks hardcoded a localhost | `main.rs` `register_monitoring_jobs()` | Solo self-monitoring; no monitorea red real sin inventory | **RESOLVED** (checks sintéticos desde la configuración; el ping a 127.0.0.1 solo se programa sin checks y con loopback permitido) |
 | **HIGH** | ARCH-002 | SNMP collector sin integración real | `snmp.rs`, `main.rs` job placeholder | Config sugiere funcionalidad que no existe | **RESOLVED** (sondeo SNMP v1/v2c/v3 por objetivo, con historial e inventario; `tests/snmp_tests.rs` contra un agente en proceso). Sin traps ni modelo de VLAN |
-| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED salvo `/vlans`** (`/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
-| **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **OPEN** |
+| **MEDIUM** | ARCH-003 | 5 endpoints API placeholder | `api.rs` líneas 305-308 | `/vlans`, `/subnets`, `/gateways`, `/events`, `/topology` devuelven `[]` | **RESOLVED** (2026-12-23: `/vlans` sirve las VLAN de Q-BRIDGE-MIB y del host; `/events`, `/topology`, `/subnets` y `/gateways` sirven datos reales; `/vlans` sigue devolviendo `[]`) |
+| **MEDIUM** | ARCH-004 | Sin config hot-reload | `config.rs` | Cambios requieren restart | **RESOLVED** (2026-12-23: `SIGHUP` aplica nivel de log, tokens, límite de peticiones y certificado TLS, o nada si el fichero no es válido. `src/reload.rs`, `tests/reload_tests.rs`). El resto de secciones sigue necesitando un reinicio, y el log las nombra |
 | **MEDIUM** | ARCH-005 | Scheduler metrics no instrumentadas | `scheduler.rs`, `metrics.rs` | `netwatch_scheduler_jobs_total` siempre en 0 | **RESOLVED** (`netwatch_scheduler_{jobs,errors,skipped}_total{job}`) |
 | **MEDIUM** | ARCH-006 | Discovery no incremental | `topology_builder.rs` | Full rebuild cada intervalo; ineficiente a escala | **RESOLVED** (reconciliación incremental; snapshot solo si hay cambios, `tests/topology_reconcile_tests.rs`) |
 | **MEDIUM** | SEC-005 | Rate limiting API ausente | `api.rs` | Sin protección DoS | **RESOLVED** (`src/rate_limit.rs`, sección `rate_limit`) |
 | **MEDIUM** | CODE-001 | Config muerta: `metrics.path`, `ports`, `scheduler.rate_limit` | `config.rs`, `config.example.yaml` | Confusión usuario, deuda técnica | **RESOLVED** (ninguna de esas claves existe ya en `config.rs` ni en `config.example.yaml`) |
 | **MEDIUM** | CODE-002 | `capacity/report` API documentada no implementada | `api.rs`, `ROADMAP.md`, `IMPLEMENTATION_STATUS.md` | 404 en endpoint documentado | **RESOLVED** (`GET /api/v1/capacity/report`) |
 | **MEDIUM** | CODE-003 | Alertmanager webhook: el endpoint existía pero esperaba claves snake_case y rechazaba el payload real (camelCase) de Alertmanager | `api.rs`, `alertmanager.rs`, `alertmanager/alertmanager.yml` | Webhooks fallaban con 422 | **RESOLVED** (2026-12-22, `tests/telegram_api_tests.rs`) |
-| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **OPEN** (quedan cifras viejas en `docs/DEVELOPMENT.md`, `docs/PROJECT_STRUCTURE.md` y las secciones antiguas de `docs/IMPLEMENTATION_STATUS.md`; `CLAUDE.md` las marca como históricas) |
-| **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **OPEN** |
+| **LOW** | DOC-001 | Contadores tests inconsistentes (91 vs 46+42) | `DEVELOPMENT.md`, `IMPLEMENTATION_STATUS.md` | Confusión cobertura | **RESOLVED** (2026-12-25: de los documentos vigentes solo el README lleva totales, con la fecha en que se midieron, y los de otra época lo dicen al principio) |
+| **LOW** | DOC-002 | Referencias a líneas de código desactualizadas | `IMPLEMENTATION_STATUS.md`, `ARCHITECTURE.md` | `main.rs:535` vs real `579` | **RESOLVED** (2026-12-25: ningún documento vigente señala líneas del código) |
 | **LOW** | DOC-003 | Documentos planificados ausentes | `ROADMAP.md` Obj 8 | CONFIGURATION.md, API.md, OPERATIONS.md, CONTRIBUTING.md, SECURITY.md | **RESOLVED** (`docs/CONFIGURATION.md`, `docs/API.md`, `docs/OPERATIONS.md`, `CONTRIBUTING.md`, `SECURITY.md`) |
 | **INFO** | DEP-001 | Dependencias duplicadas en Cargo.lock | `Cargo.lock` (base64, block-buffer, syn, etc.) | Normal en árbol grande; solo warnings | **ACKNOWLEDGED** |
 
@@ -127,11 +127,11 @@
 | **EventBus** | IMPLEMENTED | IMPLEMENTED | Broadcast channel (1000), typed events |
 | **Incident Engine** | IMPLEMENTED | IMPLEMENTED | State machine, dedup, cooldown, auto-resolve, correlation |
 | **Alert Engine** | IMPLEMENTED | IMPLEMENTED | 5 rule types, cooldown, dedup, ThresholdBreached/Recovered events |
-| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Total-duration metrics by protocol, scheduler integration (the per-phase metrics were estimates and were removed on 2026-12-22, see section M) |
+| **Synthetic Checks (HTTP/HTTPS/DNS/TCP/TLS)** | IMPLEMENTED | IMPLEMENTED | Total-duration metrics by protocol, scheduler integration; the per-phase metrics of 2026-12-22 were estimates and were removed, the measured HTTP phases exist since 2026-12-23 (section M.4) |
 | **Monitoring ICMP** | IMPLEMENTED | IMPLEMENTED | System `ping`, regex parsing |
 | **Monitoring TCP** | IMPLEMENTED | IMPLEMENTED | Tokio `TcpStream` + timeout |
 | **Monitoring DNS** | IMPLEMENTED | IMPLEMENTED | Hickory resolver, A/AAAA/CNAME/MX/TXT/NS |
-| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects; no phase timing (section M) |
+| **Monitoring HTTP** | IMPLEMENTED | IMPLEMENTED | Status, body match, headers, redirects validated hop by hop; measured DNS/connect/TLS/TTFB phases since 2026-12-23 (section M.4) |
 | **Monitoring TLS** | IMPLEMENTED | IMPLEMENTED | Cert expiry, chain, hostname verify, OCSP |
 | **Discovery (interfaces/routes)** | IMPLEMENTED | IMPLEMENTED | Linux `/sys/class/net`, `/proc/net/route` |
 | **Topology Builder** | IMPLEMENTED | IMPLEMENTED | Graph from discovery, Mermaid/DOT/JSON export |
@@ -147,7 +147,7 @@
 | **HTTP API Core** | IMPLEMENTED | IMPLEMENTED | `/health`, `/metrics`, `/interfaces`, `/routes`, `/monitor/*` |
 | **HTTP API Inventory** | PARTIAL | PARTIAL | `/devices` OK; 5 endpoints placeholder |
 | **SNMP Collector** | PLACEHOLDER | PLACEHOLDER | Estructuras + client OK; **sin polling job real** |
-| **Auth/TLS API** | NOT_IMPLEMENTED | **Auth: IMPLEMENTED / TLS: FAIL-CLOSED** | Token auth (Bearer) IMPLEMENTED with roles; TLS **fail-closed** — server refuses to start if TLS configured |
+| **Auth/TLS API** | NOT_IMPLEMENTED | **IMPLEMENTED** | Token auth (Bearer) with roles; HTTPS with optional mTLS since 2026-12-23 (fail-closed if the certificate cannot be loaded) |
 | **Config Hot-reload** | NOT_IMPLEMENTED | NOT_IMPLEMENTED | Requiere restart |
 | **SLA/SLO Calculations** | NOT_IMPLEMENTED | NOT_IMPLEMENTED | Availability/percentile queries OK; SLO config faltante |
 | **Maintenance/Silence Engine** | NOT_IMPLEMENTED | NOT_IMPLEMENTED | Campos existen; sin lógica |
@@ -163,10 +163,10 @@
 | ID | Vulnerabilidad | Severidad | Archivo | Estado |
 |----|----------------|-----------|---------|--------|
 | SEC-001 | Sin autenticación API | CRITICAL | `api.rs`, `main.rs` | **FIXED** — Token auth (Bearer) with roles implemented |
-| SEC-002 | Sin TLS/HTTPS | CRITICAL | `main.rs` | **FAIL-CLOSED** — Server refuses to start if TLS configured |
+| SEC-002 | Sin TLS/HTTPS | CRITICAL | `main.rs` | **FIXED** (2026-12-23) — HTTPS + optional mTLS, fail-closed if the certificate cannot be loaded |
 | SEC-003 | SSRF - sin validación destinos | HIGH | `monitoring/http.rs`, `monitoring/tls.rs` | **FIXED** — SSRF policy with allow/block lists implemented |
 | SEC-004 | Secrets `${VAR}` no expandidos | HIGH | `config.rs` | **FIXED** — `${VAR:-default}` expansion implemented |
-| SEC-005 | Sin rate limiting API | MEDIUM | `api.rs` | **FIXED** — IP-based rate limiter implemented |
+| SEC-005 | Sin rate limiting API | MEDIUM | `api.rs` | **FIXED** — rate limiter per client address (keyed on the TCP peer since 2026-12-23, SEC-009) |
 
 ### Riesgos Corregidos / Mitigados
 
@@ -452,6 +452,8 @@ cargo build --workspace --release
 
 ## M. Estado verificado a 2026-12-23
 
+> El estado posterior está en la sección N.
+
 Rama `feat/roadmap-completion` (WSL2, `rustc` 1.100.1, el mismo que fija la CI). Las cifras
 salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB y
 `compose_smoke.sh`, que son del 2026-12-22. Lo que no se pudo ejecutar está en M.3.
@@ -490,20 +492,98 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 ### M.3 Pendiente
 
 - **Sin implementar:**
-  - TLS en la API: con TLS configurado el servidor no arranca (SEC-002).
-  - Recarga en caliente de la configuración (ARCH-004).
-  - Latencia HTTP por fase.
-  - Objetivo 5: traps e informs SNMP, el modelo de VLAN (`/api/v1/vlans` devuelve una lista vacía) y UCD-SNMP-MIB.
-  - Objetivo 6: del análisis de tráfico solo existe el ranking SNMP.
-  - Objetivo 9: la monitorización distribuida y multi-sitio.
-  - Objetivo 14: el historial de CPU y memoria por SNMP. Solo se guarda el último valor, así que no hay tendencia.
   - Los dashboards de detalle de dispositivo y de topología.
 - **Sin verificar:**
-  - El envío a la API real de Telegram: solo se ha probado contra un mock.
-  - Telegram dentro del stack de Compose.
-  - La copia y la restauración de Prometheus y Grafana, que son manuales. El RPO de Prometheus no se ha medido.
+  - El envío a la API real de Telegram: solo se ha probado contra un mock (en proceso y, desde el 2026-12-23, dentro del stack de Compose: Alertmanager → `/api/v1/alerts/webhook` → mock de la Bot API, `scripts/compose_smoke.sh`).
+  - El simulacro de backup y restauración del stack (`scripts/backup_stack.sh`, `scripts/restore_stack.sh`) solo se ejecuta en `scripts/compose_smoke.sh`, fuera de la CI (2026-12-23).
   - El workflow de release (`.github/workflows/release.yml`, que se dispara con etiquetas `vX.Y.Z`): el repositorio no tiene ninguna etiqueta.
 - **Siguen abiertos:** DOC-001 y DOC-002, que corresponden a cifras y referencias de línea en documentos históricos.
+
+### M.4 Hallazgos de la rama `feat/pending-phases` (2026-12-23)
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-009 | El rate limiter tomaba la clave de `X-Forwarded-For`/`X-Real-IP` de cualquier cliente (cada petición con un valor inventado estrenaba cubo) y metía a todos los clientes sin esas cabeceras en un único cubo `ip:unknown`, de modo que uno solo podía dejar sin servicio al resto | 2026-12-23: la clave es el extremo TCP (`ConnectInfo`), `X-Forwarded-For` solo cuenta desde `rate_limit.trusted_proxies`, y `window_seconds: 0` (que hacía entrar en pánico la tarea de limpieza) se rechaza al arrancar. `src/rate_limit.rs`, `tests/api_tls_tests.rs::the_rate_limit_is_per_peer_and_ignores_forged_forwarded_for` |
+| SEC-010 | `SsrfPolicy` dejaba pasar las formas que llegan al propio host o a redes privadas sin ser las IPv4 de siempre: `::ffff:127.0.0.1` (IPv4 mapeada en IPv6), `0.0.0.0`/`::` (en Linux conectan con el host local) y las IPv6 privadas `fc00::/7` y `fec0::/10`. `allowed_cidrs`/`blocked_cidrs` solo admitían IPv4 | La IPv4 mapeada se juzga como la IPv4 que lleva, las no especificadas cuentan como loopback y las IPv6 privadas como privadas; los CIDR admiten IPv6 y direcciones sueltas. `src/ssrf.rs::tests::mapped_unspecified_and_unique_local_addresses_are_not_a_way_around` |
+| SEC-011 | Los checks HTTP/HTTPS dejaban la resolución a reqwest y la política SSRF solo veía el nombre y el puerto: las direcciones resueltas, y también una IP literal, no se comprobaban nunca (`http://127.0.0.1/` pasaba con loopback bloqueado). Las redirecciones solo se comprobaban por nombre | Sonda nueva (`src/monitoring/http.rs`, hyper + rustls): cada salto pasa nombre, puerto y cada dirección resuelta por la política, y la conexión va a una dirección comprobada, sin segunda resolución. `tests/http_probe_tests.rs::loopback_addresses_are_refused_by_the_default_policy` y `redirects_are_followed_and_each_hop_is_validated` |
+| OBS-003 | Objetivo 13: no se medía la latencia HTTP por fase (desde OBS-001 solo había total) | La sonda mide DNS, conexión TCP, handshake TLS y TTFB; se guardan en `check_results` (migración `20261223000000_check_result_phases.sql`), se sirven en `GET /api/v1/checks` (`phases`) y se exportan en `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (panel nuevo en `netwatch-operations`). `tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target` |
+| CODE-008 | Los checks de servicio HTTP/HTTPS (tabla `services`) pedían `http://device-<id>:<puerto>`, un nombre que nunca resuelve: no podían salir bien | Usan el id del dispositivo como host, igual que los de TCP e ICMP (`src/main.rs::run_service_checks`) |
+| CODE-009 | El check TLS cargaba el almacén de confianza del sistema en cada ejecución, dentro del tramo cronometrado: la latencia incluía leer y analizar `/etc/ssl/certs` | El almacén se lee una vez por proceso (`src/monitoring/trust.rs`) |
+| OBS-004 | La URL de la Bot API estaba fija (`https://api.telegram.org`): no se podía usar un servidor propio de la Bot API ni comprobar el reenvío a Telegram dentro del stack de Compose | `telegram.api_base_url` (y `TELEGRAM_API_BASE_URL`), validada al arrancar, vale para el notificador y el bot. `compose_smoke.sh` añade un mock de la Bot API y comprueba que una alerta de Alertmanager llega a él. `tests/notification_delivery_tests.rs::the_configured_api_base_url_is_used`, `tests/cli_tests.rs::cli_serve_refuses_an_invalid_telegram_api_base_url` |
+| SEC-012 | `POST /api/v1/incidents/{id}/hypothesis/confirm` no comprobaba el rol (un `viewer` podía confirmar o rechazar la causa raíz), tomaba el actor del cuerpo (cualquiera podía firmar en nombre de otro) y respondía 200 con `{"error": ...}` cuando el incidente no existía; el detalle de una hipótesis inexistente también daba 200 | 2026-12-23: exige `operator`, el actor es el usuario del token (el campo `actor` del cuerpo se ignora), 404/400/500 según el caso. `tests/incident_api_tests.rs::confirming_a_hypothesis_needs_an_operator_and_records_the_token_user` |
+| SEC-013 | `GET /api/v1/topology` devolvía las direcciones MAC (`properties.mac`) a cualquier token, también a los `viewer`, a los que el inventario se las oculta | 2026-12-23: la topología quita `mac` a quien no sea `operator` o `administrator`, igual que el inventario. `tests/inventory_endpoints_tests.rs::topology_mac_is_visible_only_for_admin_and_operator` |
+| DOC-003 | `docs/API.md` decía que `monitor/ping`, `monitor/tcp` y `capacity/report` exigían `operator`; el código acepta cualquier token válido, como ya decía `docs/AUTH.md` | `docs/API.md` describe el comportamiento real (y la confirmación de hipótesis, que ahora sí exige `operator`) |
+| CODE-010 | El check TLS, además de la verificación de rustls, comparaba el nombre con los SAN DNS por igualdad exacta: un certificado comodín (`*.example.com`) o un destino IP fallaban con `hostname verification failed` aunque el handshake los hubiera verificado; `verify_hostname: false` no cambiaba nada (rustls seguía comprobando el nombre) y los errores posteriores a la validación SSRF (conexión rechazada, emisor desconocido) se informaban como `SSRF validation failed` | La verificación del nombre queda en rustls; `verify_hostname: false` usa un verificador que solo acepta el error de nombre; los errores llevan su fase y la evidencia `tls_probe`. `tests/tls_check_tests.rs`, tests unitarios de `src/monitoring/tls.rs` |
+| OBS-005 | La descripción de los incidentes por anomalía era el nombre del tipo de evento (`AnomalyDetected`): la notificación de Telegram no decía qué se había medido, aunque el detector lo escribe | 2026-12-23: la descripción del incidente es la de la anomalía. `tests/incident_tests.rs::test_anomaly_detected_creates_incident` |
+| CODE-011 | **Un check que fallaba no abría ningún incidente.** `StateTracker` decidía bien la caída al llegar a `consecutive_failures_threshold`, pero `EventBus::emit_check_state_change` la volvía a filtrar comparando el resultado con el anterior: con un umbral mayor que 1 (por defecto 3) el fallo que lo alcanza siempre sigue a otro fallo, y el evento se descartaba. Afectaba a los checks sintéticos, a los gateways y a SNMP; solo avisaban las reglas de alerta. Los tests no lo veían porque pasaban a mano un estado anterior que producción nunca pasa, o usaban umbral 1. Al reiniciar, además, la caída se daba por anunciada con umbrales fijos (3 y 1), no con los configurados | 2026-12-23: un único camino para todo resultado (`src/check_recorder.rs`), donde solo decide `StateTracker`. Al arrancar, una caída cuenta como anunciada si tiene su incidente o su aviso aplazado; si no, la anuncia el siguiente fallo (también las que ya estaban en curso al actualizar). `tests/event_pipeline_tests.rs`, `tests/core_wiring_tests.rs::test_scheduler_executes_checks_persists_results` y dos comprobaciones nuevas del E2E con el binario |
+| CODE-012 | **La correlación perdía alertas y culpaba a quien no era.** Con el gateway caído, el motor descartaba el fallo de lo que hay detrás; como `CheckFailed` solo se emite una vez por caída, un servicio que seguía caído al volver el gateway no avisaba nunca. Solo miraba las dependencias directas. Un gateway que no contesta al ping (muchos routers y todos los de las nubes públicas) contaba como caído: abría un incidente falso y habría tapado los de todo lo demás. Si caía el enlace del propio equipo, desaparecía la ruta por defecto y con ella el gateway del grafo, así que nada explicaba los fallos. Un síntoma avisado antes que su causa quedaba marcado para siempre. Las alertas aplazadas se sacaban de la base antes de volver a evaluarlas, así que un error o un reinicio en ese momento las perdía | La alerta se guarda en `deferred_alerts` y se revisa cada 5 s; las dependencias son transitivas (`topology::Dependencies`); solo se culpa a quien pudo causarlo (`IncidentStore::can_break`); un gateway que nunca ha contestado no se registra; sin ruta por defecto, el último gateway que se comprueba se queda en el grafo. Índices nuevos en `check_results` (migración `20261223000008`): con 500 equipos detrás de un router, la revisión posterior a la caída pasó de 46 s a 68 ms, y una ráfaga de 1500 alertas de 37 s a 1,8 s, en binario release. Comprobado además con el binario release y un router real en espacios de red separados: la caída del router o del enlace del equipo abre un incidente, el servicio que no vuelve abre el suyo y un router que ignora los pings no abre ninguno |
+| CODE-013 | **Reglas de alerta que no hacían lo que decían.** `latency_percentile` buscaba la métrica `http_latency_ms_latency_ms` y no encontraba nunca datos; `up` no podía dispararse; `down` solo miraba el último minuto y se daba por recuperada si no había un resultado nuevo, así que con checks de más de 60 s abría y cerraba incidentes sin motivo; `sustained_degradation` contaba fallos anteriores a un acierto. El estado vivía solo en memoria: si la condición se arreglaba con el servidor parado, el incidente no se cerraba nunca. El incidente se describía como `ThresholdBreached`, las etiquetas de la regla se perdían y una regla con el tipo o el protocolo mal escritos no avisaba de nada. Comprobado con el binario anterior y el nuevo: con las mismas reglas, el anterior no disparó ni el percentil ni `up`, y dio por recuperado a los 62 s un puerto cerrado que no se había vuelto a comprobar | Motor nuevo (`src/alerts.rs`): sin datos no cambia nada, el estado se recupera de los incidentes y de las alertas aplazadas (también en `src/slo.rs`), el mensaje y las etiquetas llegan al incidente y `AlertConfig::validate` rechaza al arrancar las reglas que no podrían dispararse. `tests/alert_rule_tests.rs` |
+| CODE-014 | **El job `service_check` no tenía nada que hacer.** Leía la tabla `services`, que ningún código rellena fuera de los tests, y aun así figuraba como el modelo de «estado del servicio independiente del host» del objetivo 13. Los resultados que habría dado no pasaban por la histéresis ni por `check_results` | 2026-12-23: se retiran `src/service.rs`, el job y su test (SEC-006 y CODE-008 trataban de esa ruta). Lo que cumple el objetivo son los checks sintéticos: cada uno es una entidad `service` con su estado, sus resultados y sus incidentes. La tabla se queda, sin uso, porque las migraciones no se editan |
+| CODE-015 | **Checks TCP, DNS e ICMP.** Cualquier fallo salía como `SSRF validation failed`, también los de la red. El de ICMP pedía permiso para el puerto 0: con `ssrf.allowed_ports`, todos los pings se rechazaban. El de DNS resolvía antes el nombre con el sistema (fallaba si no tenía registro A o si la respuesta era privada, y la latencia era la de una caché recién llenada), pedía registros A cuando no conocía el tipo, y la comprobación de las direcciones esperadas que ROADMAP daba por hecha no se podía configurar | 2026-12-23: los tres usan la misma apertura de conexión que HTTP y TLS (`src/monitoring/connect.rs`) y se retira `validation.rs`. DNS: 10 tipos, `expected_answers`, `dns_server` y `dnssec`. TCP: saludo del servidor. TLS: `starttls`. Opciones validadas al arrancar. `tests/monitoring_tests.rs`, `tests/tls_check_tests.rs` y tests de `src/monitoring/`; comprobado también con servidores públicos. `dnssec` añade tres dependencias pequeñas (`lru-cache`, `linked-hash-map` y `untrusted` 0.7); `cargo deny` no tiene avisos |
+| CODE-016 | **Un job que dejaba de funcionar no avisaba a nadie.** Los de topología, anomalías, SLO, capacidad, métricas de estado, limpieza e inventario registraban el error y devolvían `Ok`: ni la métrica `netwatch_scheduler_errors_total` lo contaba. `CollectorError` existía, pero nadie lo emitía, y un pánico fuera del futuro del job paraba el planificador entero. Faltaban además las reglas de pérdida de paquetes y de cambio de topología que ROADMAP pide en el objetivo 3 | 2026-12-23: los jobs devuelven sus errores; tras `scheduler.consecutive_failures_threshold` fallos seguidos (o pánicos) se abre un incidente del job, que se resuelve cuando vuelve a funcionar, también después de un reinicio. Condiciones `packet_loss` y `topology_change`. `tests/alert_rule_tests.rs`, `tests/event_pipeline_tests.rs`, `tests/discovery_persist_tests.rs` y tests de `src/scheduler.rs` |
+| SEC-014 | `POST /api/v1/monitor/ping` y `/monitor/tcp` aceptaban cualquier `timeout_ms`: un `viewer` podía dejar procesos `ping` y conexiones abiertas durante el tiempo que quisiera | 2026-12-23: de 1 a 60000 ms; fuera de ahí, `400` |
+
+---
+
+## N. Estado verificado a 2026-12-26
+
+Rama `feat/bot-and-platforms`, que contiene `feat/pending-phases` (WSL2 con Docker Desktop, y un Windows 10).
+Sustituye a M.1 y M.3.
+
+### N.1 Comprobaciones
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 796 pasan, 0 fallan, 0 ignorados |
+| Los mismos tests en un Windows 10, compilados con MinGW (2026-12-25) | 767 pasan, 0 fallan (los demás son de lo que Windows no tiene) |
+| CI de GitHub (`5d63155`): `check`, `security`, `e2e`, `docker` y `systems` en un Windows Server 2025 | correctos |
+| CI de GitHub: `systems` en un macOS 15 (tests, E2E y simulacro de backup) | la primera vez falló, y de ahí salieron CODE-028 y CODE-029; lo que da con cada cambio, en la página de la ejecución |
+| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings` (también para Windows y macOS), `cargo build --locked --release` | correctos |
+| `npm run test:web` | 33 pasan |
+| Tests de scripts Python | 54 pasan |
+| `./scripts/e2e_smoke.sh` | 90 pasan, 0 fallan, 0 sin implementar |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
+| `./scripts/compose_smoke.sh --no-build`, con el binario compilado fuera de la imagen | correcto |
+| `Dockerfile` (amd64) y el mismo stack con esa imagen (2026-12-25) | correctos. El DNS de Docker Desktop no respondía: las imágenes de base se cargaron aparte y las direcciones de los servidores se dieron con `--add-host` |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; los mismos 2 avisos de crates sin mantenimiento |
+
+### N.2 Hallazgos nuevos, corregidos en esta rama
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-015 | Un `viewer` leía direcciones MAC en las variables de los traps SNMP | `0fde7f0`: un `viewer` no recibe variables, y el evento no las lleva para nadie |
+| SEC-016 | En la interfaz web, al conectar con otro token seguía en la página lo mostrado con el anterior: MAC de un nodo, filtro y motivo de una captura | 2026-12-25: se borra; `tests/web_ui.test.cjs` |
+| CODE-017 | El filtro `success` de `/api/v1/checks` no encontraba nunca nada (los «checks fallidos» de la web eran siempre cero), un `since` o `until` incorrecto se ignoraba y un recuento fallido daba un total de 0 | `7df99c0` |
+| CODE-018 | Un incidente abierto absorbía lo que empeoraba (de aviso a crítico) sin avisar, y el motor y la API podían pisarse los cambios, por ejemplo un reconocimiento | `b24f730` |
+| CODE-019 | El límite de envíos a Telegram usaba el reloj de pared: si la hora retrocedía, las notificaciones esperaban hasta alcanzarla | `20e4aae` |
+| CODE-020 | `grep -q` con `pipefail` podía dar por fallida una comprobación correcta en los scripts | `313905a` |
+| OBS-006 | Las gráficas de latencia de la web contaban la de un check fallido en la línea, el máximo y la media, y no mostraban los fallidos sin latencia | 2026-12-25: marca aparte, fuera del máximo y de la media; `tests/web_ui.test.cjs` |
+| DOC-004 | `docs/IMPLEMENTATION_STATUS.md`, `docs/PROJECT_STRUCTURE.md` y parte de `docs/ARCHITECTURE.md` describían un proyecto que no es este (módulos inexistentes, objetivos hechos como pendientes) | 2026-12-25: reescritos, sin totales que caduquen |
+| SEC-017 | La URL de un check HTTP se guardaba tal cual: su contraseña y los parámetros con tokens estaban en los resultados, los eventos y la topología, que lee cualquier `viewer` | `b3f8027`: `[REDACTED]` en su lugar. Las filas anteriores lo conservan hasta que se podan |
+| SEC-018 | `/metrics` seguía abierta a cualquiera después de quitarla de `auth.public_paths`, y sin límite de peticiones | `788e977`. Quien la quitó tiene que dar a Prometheus el token de un `viewer` |
+| SEC-019 | Los errores de una configuración mal escrita citaban el fichero: con un rol mal puesto, el log llevaba el token entero de la API; con una URL incorrecta, su contraseña | `f4310fc`: dicen la opción, la línea y lo que debería haber |
+| SEC-020 | El puerto de Alertmanager, que no pide contraseña, se publicaba en todas las interfaces: cualquiera de la red podía silenciar avisos | `3b2bc42`: solo en `127.0.0.1`, salvo `ALERTMANAGER_BIND` |
+| CODE-021 | Un dispositivo SNMP y un check con el mismo id comparten incidente, y el primero que respondía lo cerraba con el otro todavía caído | `7c7437f` |
+| CODE-022 | Sin conexión con Telegram, un aviso se perdía tras tres intentos, justo cuando la que falla es la red | `836b512`: espera hasta 24 h, con la alerta `NetwatchNotificationsWaiting` |
+| CODE-023 | Si la primera dirección de un nombre no contestaba (una IPv6 que no lleva a nada), el check gastaba en ella todo su tiempo y daba por caído el servicio | `098b76b`: prueba la siguiente a los 250 ms |
+| CODE-024 | `api.enabled` y `metrics.enabled` no hacían nada, una opción mal escrita se ignoraba en silencio y un intervalo de 0 paraba su job | `788e977` y `f4310fc`; `netwatch config validate` |
+| CODE-025 | Consultas que leían de más: la métrica de checks vigilados, todos los resultados guardados cada 30 s; los SLO, hasta dos días más que su ventana cada minuto | `3f7e176` y `f6a4d01` |
+| CODE-026 | Con un servidor lento, las consultas de la interfaz web se acumulaban y ninguna de más de 15 s llegaba a verse | `2e875c1` |
+| CODE-027 | En Windows, Netwatch arrancaba en `127.0.0.1:8080` aunque otro programa tuviera ese puerto en todas las direcciones, y se quedaba con sus conexiones locales. En cualquier sistema, con el puerto ocupado abría y migraba la base de datos antes de darse cuenta | `2e4c648`: el puerto es lo primero que toma, y no arranca si alguien contesta en él |
+| CODE-028 | En macOS, cerrar la terminal no terminaba Netwatch, que seguía en segundo plano, y `nohup` no lo dejaba en marcha. Salió al fallar la CI la primera vez que se ejecutó en ese sistema | `8c7accd`: pregunta al sistema de una forma que vale también allí |
+| CODE-029 | En macOS, el motivo de un ping fallido a una IPv6 salía como `ping: ping6: …` | `d21af06` |
+| OBS-007 | Nadie avisaba de que el propio Netwatch había dejado de responder: Alertmanager se lo mandaba a él | `3b2bc42`: Alertmanager avisa en el mismo chat de Telegram |
+| OBS-008 | Grafana no arrancaba sin Internet, por un plugin que ningún dashboard usa | `76c0598` |
+| OBS-009 | Con Telegram configurado, si Alertmanager no arrancaba, su log podía quedarse vacío: el contenedor terminaba antes que el filtro que le quita el token | `40081b3`: espera a que salga todo |
+
+### N.3 Pendiente
+
+- **Sin verificar, porque hace falta un Mac, GitHub, una cuenta o un equipo real:**
+  - macOS fuera de la CI: las capturas como root, el permiso para la red local y una red con vecinos y VLAN.
+  - El job semanal de la CI con el stack de Compose, que solo se ejecuta desde `main` o a mano.
+  - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
+  - El workflow de release: el repositorio no tiene ninguna etiqueta. Antes de la primera hay que crear en GitHub la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»). La imagen de arm64 solo se ha probado sin Docker.
+  - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
 
 ---
 

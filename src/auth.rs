@@ -11,6 +11,9 @@ pub enum Role {
     Administrator,
     Operator,
     Viewer,
+    /// A remote agent (multi-site): it may only register, send heartbeats and
+    /// forward results (`multisite::agent_may_call`), and reads nothing.
+    Agent,
 }
 
 impl Role {
@@ -22,6 +25,7 @@ impl Role {
                 | (Role::Operator, Role::Operator)
                 | (Role::Operator, Role::Viewer)
                 | (Role::Viewer, Role::Viewer)
+                | (Role::Agent, Role::Agent)
         )
     }
 
@@ -36,6 +40,7 @@ impl Role {
             ],
             Role::Operator => vec![Permission::Read, Permission::Write],
             Role::Viewer => vec![Permission::Read],
+            Role::Agent => vec![],
         }
     }
 }
@@ -137,6 +142,11 @@ impl AuthState {
         Self {
             config: Arc::new(RwLock::new(config)),
         }
+    }
+
+    /// Takes a new configuration: from now on only its tokens are valid.
+    pub async fn replace(&self, config: AuthConfig) {
+        *self.config.write().await = config;
     }
 
     /// Validate a token and return the associated user

@@ -5,14 +5,18 @@
 # recuento de filas contra MANIFEST.json. Si ya existe una base en destino, la
 # conserva como <destino>.pre-restore-<UTC> (salvo --no-keep-old).
 set -euo pipefail
+# shellcheck source=scripts/backup_crypto.sh
+. "$(dirname "${BASH_SOURCE[0]}")/backup_crypto.sh"
 
 usage() {
   cat <<'EOF'
-Uso: scripts/restore.sh <archivo.tar.gz> [opciones]
+Uso: scripts/restore.sh <archivo.tar.gz | archivo.tar.gz.gpg> [opciones]
 
   --db <ruta>     Base SQLite destino (por defecto $NETWATCH_STORAGE_PATH o netwatch.sqlite)
   --force         Sobrescribe el destino si existe (sin --force se niega)
   --no-keep-old   No conserva la base anterior (solo con --force)
+  --passphrase-file <ruta>
+                  Frase con la que se cifró un .gpg (por defecto $BACKUP_PASSPHRASE_FILE)
   -h, --help      Esta ayuda
 
 Detén netwatch antes de restaurar. Código 0 = restauración verificada.
@@ -23,11 +27,13 @@ ARCHIVE=""
 DB="${NETWATCH_STORAGE_PATH:-netwatch.sqlite}"
 FORCE=0
 KEEP_OLD=1
+PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --db) DB="${2:?falta valor para --db}"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --no-keep-old) KEEP_OLD=0; shift ;;
+    --passphrase-file) PASSPHRASE_FILE="${2:?falta valor para --passphrase-file}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "Opción desconocida: $1" >&2; usage >&2; exit 2 ;;
     *) [ -z "$ARCHIVE" ] || { echo "Solo se admite un archivo" >&2; exit 2; }; ARCHIVE="$1"; shift ;;
@@ -45,6 +51,14 @@ fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+case "$ARCHIVE" in
+  *.gpg)
+    [ -n "$PASSPHRASE_FILE" ] || { echo "El backup está cifrado: falta --passphrase-file" >&2; exit 1; }
+    check_passphrase_file "$PASSPHRASE_FILE"
+    decrypt "$PASSPHRASE_FILE" "$ARCHIVE" "$WORK/archive.tar.gz"
+    ARCHIVE="$WORK/archive.tar.gz" ;;
+esac
 
 # Solo se extraen los dos ficheros esperados (sin rutas ni enlaces del archivo).
 tar -xzf "$ARCHIVE" -C "$WORK" --no-same-owner netwatch.sqlite MANIFEST.json
@@ -77,6 +91,5 @@ if [ -e "$DB" ] && [ "$KEEP_OLD" -eq 1 ]; then
 fi
 # Elimina restos WAL/SHM de la base anterior: no corresponden a la restaurada.
 rm -f -- "$DB" "$DB-wal" "$DB-shm"
-cp -- "$WORK/netwatch.sqlite" "$DB"
-chmod 600 "$DB"
+(umask 077; cp -- "$WORK/netwatch.sqlite" "$DB")
 echo "Restaurado en: $DB"

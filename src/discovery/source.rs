@@ -2,6 +2,7 @@ use crate::discovery::interfaces::LocalInterface;
 use crate::discovery::routing::RouteEntry;
 use anyhow::Result;
 use async_trait::async_trait;
+use std::net::IpAddr;
 
 /// Trait for discovery source abstraction (allows mocking in tests)
 #[async_trait]
@@ -11,9 +12,20 @@ pub trait DiscoverySource: Send + Sync {
 
     /// Discover routes
     async fn discover_routes(&self) -> Result<Vec<RouteEntry>>;
+
+    /// Every address of each interface: `discover_interfaces` only gives one of each family
+    async fn discover_addresses(&self) -> Result<Vec<(String, IpAddr)>> {
+        let mut addresses = Vec::new();
+        for interface in self.discover_interfaces().await? {
+            for address in [&interface.ipv4, &interface.ipv6].into_iter().flatten() {
+                addresses.push((interface.name.clone(), address.parse()?));
+            }
+        }
+        Ok(addresses)
+    }
 }
 
-/// Production implementation using system files
+/// Production implementation: what this system says
 pub struct SystemDiscoverySource;
 
 #[async_trait]
@@ -24,6 +36,10 @@ impl DiscoverySource for SystemDiscoverySource {
 
     async fn discover_routes(&self) -> Result<Vec<RouteEntry>> {
         crate::discovery::routing::discover_routes().await
+    }
+
+    async fn discover_addresses(&self) -> Result<Vec<(String, IpAddr)>> {
+        crate::discovery::interfaces::discover_addresses().await
     }
 }
 

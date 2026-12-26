@@ -1,3 +1,7 @@
+//! TLS for the API server (rustls): certificate loading, minimum version, ALPN and
+//! optional client certificate authentication (mTLS). The server loop is in
+//! `server.rs`.
+
 use anyhow::{Context, Result};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
@@ -10,17 +14,17 @@ use std::sync::Arc;
 pub struct TlsConfig {
     /// Enable TLS (default: false)
     pub enabled: bool,
-    /// Path to certificate file (PEM format)
+    /// Path to certificate file (PEM format): leaf first, then intermediates
     pub cert_file: Option<String>,
-    /// Path to private key file (PEM format)
+    /// Path to private key file (PEM format: PKCS#8, PKCS#1 RSA or SEC1 EC)
     pub key_file: Option<String>,
-    /// Minimum TLS version (default: "1.2")
+    /// Minimum TLS version: "1.2" (default) or "1.3"
     #[serde(default = "default_min_version")]
     pub min_version: String,
     /// Whether to require client certificate authentication (mTLS)
     #[serde(default)]
     pub require_client_auth: bool,
-    /// Path to CA certificate file for client verification (PEM format)
+    /// CA bundle (PEM) that client certificates must chain to (mTLS)
     pub ca_file: Option<String>,
 }
 
@@ -41,12 +45,19 @@ impl Default for TlsConfig {
     }
 }
 
+/// ALPN offered by the server: the server loop speaks HTTP/2 and HTTP/1.1.
+const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
 impl TlsConfig {
-    /// Load and validate TLS configuration, returning a ServerConfig if enabled
+    /// Load and validate TLS configuration, returning a ServerConfig if enabled.
+    /// Any problem (missing or unreadable files, a key that does not match the
+    /// certificate, an unknown `min_version`) is an error: the server never falls back
+    /// to plain HTTP when TLS was asked for.
     pub fn load_server_config(&self) -> Result<Option<Arc<ServerConfig>>> {
         if !self.enabled {
             return Ok(None);
         }
+        self.validate()?;
 
         let cert_file = self
             .cert_file
@@ -57,53 +68,47 @@ impl TlsConfig {
             .as_ref()
             .context("TLS enabled but key_file not configured")?;
 
-        // Load certificate chain
         let cert_chain = load_certs(cert_file)
             .with_context(|| format!("Failed to load certificates from {}", cert_file))?;
-
-        // Load private key
         let private_key = load_private_key(key_file)
             .with_context(|| format!("Failed to load private key from {}", key_file))?;
 
-        // Build server config
-        let mut config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain.clone(), private_key.clone_key())
-            .context("Failed to create TLS server config with certificate")?;
+        let versions: &[&'static rustls::SupportedProtocolVersion] = match self.min_version.as_str()
+        {
+            "1.3" => &[&rustls::version::TLS13],
+            _ => &[&rustls::version::TLS13, &rustls::version::TLS12],
+        };
+        let builder = ServerConfig::builder_with_protocol_versions(versions);
 
-        // Configure minimum TLS version
-        config.max_early_data_size = 0;
-
-        // Set ALPN protocols for HTTP/2 and HTTP/1.1
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-        // Configure client auth if required
-        if self.require_client_auth {
+        let mut config = if self.require_client_auth {
             let ca_file = self
                 .ca_file
                 .as_ref()
                 .context("mTLS enabled but ca_file not configured")?;
             let ca_certs = load_certs(ca_file)
                 .with_context(|| format!("Failed to load CA certificates from {}", ca_file))?;
-
             let mut root_store = rustls::RootCertStore::empty();
             for cert in ca_certs {
                 root_store
                     .add(cert)
                     .context("Failed to add CA certificate to root store")?;
             }
-
             let client_auth = rustls::server::WebPkiClientVerifier::builder(root_store.into())
                 .build()
                 .context("Failed to build client verifier")?;
-
-            // Rebuild ServerConfig with client auth using the same cert_chain and private_key
-            config = ServerConfig::builder()
+            builder
                 .with_client_cert_verifier(client_auth)
                 .with_single_cert(cert_chain, private_key)
-                .context("Failed to create TLS server config with client auth")?;
-        }
+                .context("Failed to create TLS server config with client auth")?
+        } else {
+            builder
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, private_key)
+                .context("Failed to create TLS server config with certificate")?
+        };
 
+        config.max_early_data_size = 0;
+        config.alpn_protocols = ALPN.iter().map(|p| p.to_vec()).collect();
         Ok(Some(Arc::new(config)))
     }
 
@@ -112,7 +117,6 @@ impl TlsConfig {
         if !self.enabled {
             return Ok(());
         }
-
         if self.cert_file.is_none() {
             anyhow::bail!("TLS enabled but cert_file not configured");
         }
@@ -122,13 +126,18 @@ impl TlsConfig {
         if self.require_client_auth && self.ca_file.is_none() {
             anyhow::bail!("mTLS enabled but ca_file not configured");
         }
-
+        if !matches!(self.min_version.as_str(), "1.2" | "1.3") {
+            anyhow::bail!(
+                "tls.min_version must be \"1.2\" or \"1.3\", got {:?}",
+                self.min_version
+            );
+        }
         Ok(())
     }
 }
 
 /// Load certificates from a PEM file
-fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     let content =
         fs::read(path).with_context(|| format!("Failed to read certificate file: {}", path))?;
 
@@ -143,31 +152,19 @@ fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-/// Load private key from a PEM file (supports PKCS#8 and PKCS#1)
+/// Load private key from a PEM file (supports PKCS#8, PKCS#1 and SEC1)
 fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
     let content =
         fs::read(path).with_context(|| format!("Failed to read private key file: {}", path))?;
 
-    // Try PKCS#8 first
+    // Any of PKCS#8, PKCS#1 (RSA) and SEC1 (EC), whichever comes first in the file
     let mut reader = content.as_slice();
     if let Ok(Some(key)) = rustls_pemfile::private_key(&mut reader) {
         return Ok(key);
     }
 
-    // Try PKCS#1 (RSA) - rustls-pemfile 2.x returns iterator
-    let mut reader = content.as_slice();
-    if let Some(key) = rustls_pemfile::rsa_private_keys(&mut reader).next() {
-        return Ok(key?.into());
-    }
-
-    // Try PKCS#1 (EC) - rustls-pemfile 2.x returns iterator
-    let mut reader = content.as_slice();
-    if let Some(key) = rustls_pemfile::ec_private_keys(&mut reader).next() {
-        return Ok(key?.into());
-    }
-
     anyhow::bail!(
-        "Failed to parse private key from {} (tried PKCS#8, PKCS#1 RSA, PKCS#1 EC)",
+        "Failed to parse private key from {} (tried PKCS#8, PKCS#1 RSA, SEC1 EC)",
         path
     )
 }
@@ -176,6 +173,19 @@ fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
 mod tests {
     use super::*;
 
+    fn fixture(name: &str) -> String {
+        format!("{}/tests/fixtures/tls/{}", env!("CARGO_MANIFEST_DIR"), name)
+    }
+
+    fn enabled() -> TlsConfig {
+        TlsConfig {
+            enabled: true,
+            cert_file: Some(fixture("server.pem")),
+            key_file: Some(fixture("server.key")),
+            ..TlsConfig::default()
+        }
+    }
+
     #[test]
     fn test_tls_config_default() {
         let config = TlsConfig::default();
@@ -183,6 +193,7 @@ mod tests {
         assert!(config.cert_file.is_none());
         assert!(config.key_file.is_none());
         assert!(!config.require_client_auth);
+        assert!(config.load_server_config().unwrap().is_none());
     }
 
     #[test]
@@ -194,12 +205,8 @@ mod tests {
     #[test]
     fn test_tls_config_validation_missing_cert() {
         let config = TlsConfig {
-            enabled: true,
             cert_file: None,
-            key_file: Some("key.pem".to_string()),
-            min_version: "1.2".to_string(),
-            require_client_auth: false,
-            ca_file: None,
+            ..enabled()
         };
         assert!(config.validate().is_err());
     }
@@ -207,30 +214,67 @@ mod tests {
     #[test]
     fn test_tls_config_validation_missing_key() {
         let config = TlsConfig {
-            enabled: true,
-            cert_file: Some("cert.pem".to_string()),
             key_file: None,
-            min_version: "1.2".to_string(),
-            require_client_auth: false,
-            ca_file: None,
+            ..enabled()
         };
         assert!(config.validate().is_err());
     }
 
     #[test]
-    fn test_tls_load_server_config_fail_closed() {
-        // Test that load_server_config returns an error when TLS is enabled
-        // but TlsListener is not available (the fail-closed behavior)
+    fn unreadable_files_fail_instead_of_falling_back_to_plain_http() {
         let config = TlsConfig {
-            enabled: true,
             cert_file: Some("/nonexistent/cert.pem".to_string()),
             key_file: Some("/nonexistent/key.pem".to_string()),
-            min_version: "1.2".to_string(),
-            require_client_auth: false,
-            ca_file: None,
+            ..enabled()
         };
-        let result = config.load_server_config();
-        // Should fail because cert/key files don't exist
-        assert!(result.is_err());
+        assert!(config.load_server_config().is_err());
+        // A key that does not belong to the certificate is refused too
+        let mismatched = TlsConfig {
+            key_file: Some(fixture("client.key")),
+            ..enabled()
+        };
+        assert!(mismatched.load_server_config().is_err());
+    }
+
+    #[test]
+    fn loads_the_fixture_certificate_with_alpn() {
+        let config = enabled().load_server_config().unwrap().unwrap();
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+    }
+
+    #[test]
+    fn mtls_keeps_alpn_and_needs_a_ca_file() {
+        let without_ca = TlsConfig {
+            require_client_auth: true,
+            ..enabled()
+        };
+        assert!(without_ca.validate().is_err());
+        let with_ca = TlsConfig {
+            require_client_auth: true,
+            ca_file: Some(fixture("ca.pem")),
+            ..enabled()
+        };
+        let config = with_ca.load_server_config().unwrap().unwrap();
+        assert_eq!(config.alpn_protocols.len(), 2);
+    }
+
+    #[test]
+    fn min_version_is_validated() {
+        for ok in ["1.2", "1.3"] {
+            let config = TlsConfig {
+                min_version: ok.to_string(),
+                ..enabled()
+            };
+            assert!(config.load_server_config().unwrap().is_some(), "{ok}");
+        }
+        let bad = TlsConfig {
+            min_version: "1.1".to_string(),
+            ..enabled()
+        };
+        assert!(bad.validate().is_err());
+        assert!(bad.load_server_config().is_err());
     }
 }

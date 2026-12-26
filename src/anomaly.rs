@@ -1,227 +1,530 @@
+//! Latencies that are not the usual ones (Objective 7). Each detector compares the last checks
+//! of an entity with what was normal before them:
+//!
+//! - `spike`: one of the last checks is far from the previous ones.
+//! - `drift`: nearly all of the last ones are to the same side, although none is that far.
+//! - `pattern_break`: the mean or the spread of a whole window is another one than in the
+//!   window before.
+//!
+//! An anomaly is stored and announced once. While it lasts it is compared with what was usual
+//! when it began: what came later would soon make it look normal. It ends when the latencies are
+//! as they were, or after a day: that is the usual now. Without checks that pass nobody knows,
+//! and it stays, but not for more than a day either. If an operator says that it was a false
+//! positive it ends too, and one like it, or smaller, is not announced again for [`REMEMBERED`].
+
+use crate::config::{AnomalyConfig, AnomalyRule};
+use crate::events::{
+    AnomalyEvidence, EntityType, Event, EventBus, EventEvidence, EventType, Severity,
+};
+use crate::silences::EntityLabels;
+use crate::storage::{alerts_announced, Storage};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
-use std::collections::HashMap;
+use sqlx::SqlitePool;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::config::AnomalyConfig as ConfigAnomalyConfig;
-use crate::events::{AnomalyEvidence as EventAnomalyEvidence, EntityType, EventBus};
-use crate::storage::Storage;
+/// What the feedback of operators applies to.
+pub const REMEMBERED: Duration = Duration::days(30);
+const SPIKE_WINDOW: Duration = Duration::minutes(5);
+/// Or the last [`DRIFT_SAMPLES`] checks, if they take longer.
+const DRIFT_WINDOW: Duration = Duration::minutes(10);
+const DRIFT_SAMPLES: usize = 5;
+/// The part of them that has to agree, and that it takes to go on.
+const DRIFT_SHARE: f64 = 0.8;
+const DRIFT_SHARE_TO_GO_ON: f64 = 0.5;
+/// After this long, or two windows if they are longer, it is the usual.
+const ACCEPTED: Duration = Duration::hours(24);
+/// Of the `dedup_key` of the events.
+const PREFIX: &str = "anomaly:";
 
-/// Anomaly detection configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnomalyConfig {
-    /// Minimum number of samples required before anomaly detection runs
-    pub min_samples: usize,
-    /// Lookback window for baseline computation
-    pub lookback_window_seconds: i64,
-    /// Sensitivity multiplier for z-score threshold (higher = less sensitive)
-    pub sensitivity: f64,
-    /// Minimum z-score to trigger anomaly (default 3.0 for 99.7% confidence)
-    pub min_z_score: f64,
-    /// Enable spike detection
-    pub enable_spike_detection: bool,
-    /// Enable gradual drift detection
-    pub enable_drift_detection: bool,
-    /// Enable pattern break detection
-    pub enable_pattern_break_detection: bool,
-    /// Cooldown period in seconds to prevent duplicate anomaly events for the same entity/metric
-    pub anomaly_cooldown_seconds: i64,
-    /// Minimum absolute change for constant series (zero stddev) spike detection
-    pub min_absolute_change: f64,
-}
-
-impl Default for AnomalyConfig {
-    fn default() -> Self {
-        Self {
-            min_samples: 10,
-            lookback_window_seconds: 3600, // 1 hour
-            sensitivity: 1.0,
-            min_z_score: 3.0,
-            enable_spike_detection: true,
-            enable_drift_detection: true,
-            enable_pattern_break_detection: false,
-            anomaly_cooldown_seconds: 300, // 5 minutes
-            min_absolute_change: 10.0,     // 10ms default for latency
-        }
-    }
-}
-
-impl From<ConfigAnomalyConfig> for AnomalyConfig {
-    fn from(cfg: ConfigAnomalyConfig) -> Self {
-        Self {
-            min_samples: cfg.min_samples.unwrap_or(10),
-            lookback_window_seconds: cfg.lookback_window_seconds.unwrap_or(3600),
-            sensitivity: cfg.sensitivity.unwrap_or(1.0),
-            min_z_score: cfg.min_z_score.unwrap_or(3.0),
-            enable_spike_detection: cfg.enable_spike_detection.unwrap_or(true),
-            enable_drift_detection: cfg.enable_drift_detection.unwrap_or(true),
-            enable_pattern_break_detection: cfg.enable_pattern_break_detection.unwrap_or(false),
-            anomaly_cooldown_seconds: cfg.anomaly_cooldown_seconds.unwrap_or(300),
-            min_absolute_change: cfg.min_absolute_change.unwrap_or(10.0),
-        }
-    }
-}
-
-/// Anomaly types
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
-pub enum AnomalyType {
-    /// Sudden spike in value
+pub enum AnomalyKind {
     Spike,
-    /// Gradual drift from baseline
     Drift,
-    /// Pattern break (e.g., periodicity change)
     PatternBreak,
 }
 
-impl std::fmt::Display for AnomalyType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl AnomalyKind {
+    pub fn as_str(self) -> &'static str {
         match self {
-            AnomalyType::Spike => write!(f, "spike"),
-            AnomalyType::Drift => write!(f, "drift"),
-            AnomalyType::PatternBreak => write!(f, "pattern_break"),
+            AnomalyKind::Spike => "spike",
+            AnomalyKind::Drift => "drift",
+            AnomalyKind::PatternBreak => "pattern_break",
         }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Spike, Self::Drift, Self::PatternBreak]
+            .into_iter()
+            .find(|kind| kind.as_str() == text)
     }
 }
 
-/// Anomaly severity
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum AnomalySeverity {
-    Info,
-    Warning,
-    Critical,
+/// What applies to an entity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub detectors: BTreeSet<AnomalyKind>,
+    pub min_samples: usize,
+    pub lookback: Duration,
+    /// As usual for this long, and in two looks at least, it is over
+    pub cooldown: Duration,
+    /// Every check is looked at, however far apart the looks are
+    pub spike_window: Duration,
+    /// Standard deviations that make a spike
+    pub threshold: f64,
+    /// Milliseconds: a smaller difference is not an anomaly, however unusual
+    pub min_change: f64,
+    pub pattern_mean_change: f64,
+    pub pattern_stddev_change: f64,
 }
 
-impl std::fmt::Display for AnomalySeverity {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AnomalySeverity::Info => write!(f, "info"),
-            AnomalySeverity::Warning => write!(f, "warning"),
-            AnomalySeverity::Critical => write!(f, "critical"),
-        }
-    }
-}
-
-/// Anomaly evidence
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnomalyEvidence {
-    /// The entity being monitored
-    pub entity_id: String,
-    /// The metric being analyzed
-    pub metric: String,
-    /// The protocol (icmp, tcp, dns, http, tls)
-    pub protocol: String,
-    /// Current value that triggered the anomaly
-    pub current_value: f64,
-    /// Baseline mean
-    pub baseline_mean: f64,
-    /// Baseline standard deviation
-    pub baseline_stddev: f64,
-    /// Z-score of current value
-    pub z_score: f64,
-    /// Number of samples in baseline
-    pub sample_count: usize,
-    /// Time window of baseline
-    pub window_start: DateTime<Utc>,
-    pub window_end: DateTime<Utc>,
-    /// Anomaly type
-    pub anomaly_type: AnomalyType,
-}
-
-/// Anomaly event
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnomalyEvent {
-    pub id: String,
-    pub rule_id: String,
-    pub entity_id: String,
-    pub entity_type: String,
-    pub metric: String,
-    pub protocol: String,
-    pub anomaly_type: AnomalyType,
-    pub severity: AnomalySeverity,
-    pub evidence: AnomalyEvidence,
-    pub detected_at: DateTime<Utc>,
-    pub confidence: f64,
-    pub description: String,
-    pub correlation_id: Option<String>,
-}
-
-impl AnomalyEvent {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        rule_id: String,
-        entity_id: String,
-        entity_type: String,
-        metric: String,
-        protocol: String,
-        anomaly_type: AnomalyType,
-        severity: AnomalySeverity,
-        evidence: AnomalyEvidence,
-        confidence: f64,
-        description: String,
-    ) -> Self {
+impl Settings {
+    pub fn new(config: &AnomalyConfig) -> Self {
+        let detectors = [
+            (AnomalyKind::Spike, config.enable_spike_detection, true),
+            (AnomalyKind::Drift, config.enable_drift_detection, true),
+            (
+                AnomalyKind::PatternBreak,
+                config.enable_pattern_break_detection,
+                false,
+            ),
+        ];
+        let on = detectors
+            .into_iter()
+            .filter(|(_, on, default)| on.unwrap_or(*default));
+        let sensitivity = config.sensitivity.unwrap_or(1.0);
+        let interval = Duration::seconds(config.interval.unwrap_or(300).try_into().unwrap_or(300));
         Self {
-            id: Uuid::new_v4().to_string(),
-            rule_id,
-            entity_id,
-            entity_type,
-            metric,
-            protocol,
-            anomaly_type,
-            severity,
-            evidence,
-            detected_at: Utc::now(),
-            confidence,
-            description,
-            correlation_id: None,
+            detectors: on.map(|(kind, ..)| kind).collect(),
+            min_samples: config.min_samples.unwrap_or(10),
+            lookback: Duration::seconds(config.lookback_window_seconds.unwrap_or(3600)),
+            cooldown: Duration::seconds(config.anomaly_cooldown_seconds.unwrap_or(300)),
+            spike_window: SPIKE_WINDOW.max(interval),
+            threshold: config.min_z_score.unwrap_or(3.0) * sensitivity,
+            min_change: config.min_absolute_change.unwrap_or(10.0),
+            pattern_mean_change: config.pattern_mean_change.unwrap_or(0.5),
+            pattern_stddev_change: config.pattern_stddev_change.unwrap_or(1.0),
         }
     }
 
-    pub fn with_correlation_id(mut self, correlation_id: String) -> Self {
-        self.correlation_id = Some(correlation_id);
-        self
+    /// With what the first rule that names the entity changes.
+    pub fn of(config: &AnomalyConfig, labels: &EntityLabels, entity: &str) -> Self {
+        let tags = labels.target(entity, "").tags;
+        let names = |rule: &&AnomalyRule| {
+            rule.entities.iter().any(|id| id == entity)
+                || rule
+                    .tags
+                    .iter()
+                    .any(|tag| tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+        };
+        let mut config = config.clone();
+        let rule = config.rules.iter().find(names).cloned();
+        let Some(rule) = rule else {
+            return Self::new(&config);
+        };
+        config.sensitivity = rule.sensitivity.or(config.sensitivity);
+        config.min_absolute_change = rule.min_absolute_change.or(config.min_absolute_change);
+        let mut settings = Self::new(&config);
+        if let Some(detectors) = rule.detectors {
+            settings.detectors = detectors.into_iter().collect();
+        }
+        settings
+    }
+
+    /// What the detectors look at: two windows, or a window before what is recent.
+    fn history(&self) -> Duration {
+        self.lookback + self.lookback.max(self.spike_window)
+    }
+
+    /// How long an anomaly can last.
+    fn accepted(&self) -> Duration {
+        ACCEPTED.max(self.lookback * 2)
     }
 }
 
-/// Baseline statistics
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Baseline {
-    pub entity_id: String,
-    pub metric: String,
-    pub protocol: String,
     pub mean: f64,
     pub stddev: f64,
-    pub min: f64,
-    pub max: f64,
-    pub sample_count: usize,
-    pub window_start: DateTime<Utc>,
-    pub window_end: DateTime<Utc>,
-    pub computed_at: DateTime<Utc>,
+    pub samples: usize,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
 }
 
+/// What a detector says of the last checks.
+#[derive(Debug, Clone, PartialEq)]
+enum Look {
+    /// The most unusual first
+    Found(Vec<Found>),
+    Usual,
+    /// There are too few checks to tell
+    Unknown,
+}
+
+type Point = (DateTime<Utc>, f64);
+
 impl Baseline {
-    pub fn z_score(&self, value: f64) -> f64 {
-        if self.stddev > 0.0 {
-            (value - self.mean) / self.stddev
-        } else {
-            0.0
+    fn of(series: &[Point], from: DateTime<Utc>, to: DateTime<Utc>) -> Self {
+        let values = within(series, from, to);
+        let count = values.len().max(1) as f64;
+        let mean = values.iter().sum::<f64>() / count;
+        let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count;
+        Self {
+            mean,
+            stddev: variance.sqrt(),
+            samples: values.len(),
+            from,
+            to,
         }
     }
 }
 
-/// Anomaly detector
+/// Values from a moment, included, until another, not included.
+fn within(series: &[Point], from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<f64> {
+    let inside = series.iter().filter(|(at, _)| (from..to).contains(at));
+    inside.map(|(_, value)| *value).collect()
+}
+
+/// Something found in a series.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub kind: AnomalyKind,
+    pub severity: Severity,
+    pub value: f64,
+    pub baseline: Baseline,
+    /// Standard deviations or, for a pattern break, how much it changed (1 = 100 %)
+    pub score: f64,
+    /// Milliseconds more or less than usual, of the value and of the spread; 0 if that is not
+    /// what is unusual
+    pub change: f64,
+    pub spread_change: f64,
+    pub confidence: f64,
+    pub description: String,
+}
+
+impl Found {
+    /// Whether it is like one that is known, or smaller: it changes to the same side, no more
+    /// and up to no further. A tenth more is still the same.
+    fn is_like(&self, known: &Anomaly) -> bool {
+        let like = |usual: f64, change: f64, known_usual: f64, known_change: f64| {
+            let (now, then) = (usual + change, known_usual + known_change);
+            let further = match change > 0.0 {
+                true => now > then * 1.1,
+                false => now < then / 1.1,
+            };
+            let more = change.abs() > known_change.abs() * 1.1;
+            change == 0.0 || same_side(change, known_change) && !more && !further
+        };
+        let (usual, then) = (&self.baseline, known);
+        like(usual.mean, self.change, then.baseline_mean, then.change)
+            && like(
+                usual.stddev,
+                self.spread_change,
+                then.baseline_stddev,
+                then.spread_change,
+            )
+    }
+
+    /// Whether it can be how a known one goes on: what went up and is now below the usual is
+    /// another thing.
+    fn follows(&self, known: &Anomaly) -> bool {
+        let opposite = |new: f64, known: f64| new * known < 0.0;
+        !opposite(self.change, known.change) && !opposite(self.spread_change, known.spread_change)
+    }
+}
+
+fn same_side(one: f64, other: f64) -> bool {
+    one * other > 0.0
+}
+
+/// What the detectors find in the latencies of an entity until `now`, in milliseconds.
+pub fn detect(series: &[Point], settings: &Settings, now: DateTime<Utc>) -> Vec<Found> {
+    let looks = settings.detectors.iter();
+    looks
+        .flat_map(|kind| match look(*kind, series, settings, now, None) {
+            Look::Found(found) => found,
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// `known`: what was usual when the anomaly that is being followed began.
+fn look(
+    kind: AnomalyKind,
+    series: &[Point],
+    settings: &Settings,
+    now: DateTime<Utc>,
+    known: Option<&Baseline>,
+) -> Look {
+    let detector = match kind {
+        AnomalyKind::Spike => spike,
+        AnomalyKind::Drift => drift,
+        AnomalyKind::PatternBreak => pattern_break,
+    };
+    // What is measured at this very moment counts
+    let end = now + Duration::milliseconds(1);
+    detector(series, settings, now, end, known)
+}
+
+/// What was usual in the window that ends at `until`, if it is known.
+fn usual(
+    series: &[Point],
+    settings: &Settings,
+    until: DateTime<Utc>,
+    known: Option<&Baseline>,
+) -> Option<Baseline> {
+    if let Some(known) = known {
+        return Some(known.clone());
+    }
+    let baseline = Baseline::of(series, until - settings.lookback, until);
+    (baseline.samples >= settings.min_samples).then_some(baseline)
+}
+
+fn direction(change: f64) -> &'static str {
+    match change > 0.0 {
+        true => "increase",
+        false => "decrease",
+    }
+}
+
+/// How unusual a change is, in standard deviations.
+fn score(change: f64, baseline: &Baseline, settings: &Settings) -> f64 {
+    if baseline.stddev >= f64::EPSILON {
+        return change / baseline.stddev;
+    }
+    // Where nothing ever changed, any real change is unusual
+    let real = match settings.min_change > 0.0 {
+        true => settings.min_change,
+        false => 1.0,
+    };
+    settings.threshold * change / real
+}
+
+fn spike(
+    series: &[Point],
+    settings: &Settings,
+    now: DateTime<Utc>,
+    end: DateTime<Utc>,
+    known: Option<&Baseline>,
+) -> Look {
+    let start = now - settings.spike_window;
+    let Some(baseline) = usual(series, settings, start, known) else {
+        return Look::Unknown;
+    };
+    let recent = within(series, start, end);
+    let highest = recent.iter().copied().max_by(f64::total_cmp);
+    let lowest = recent.iter().copied().min_by(f64::total_cmp);
+    let (Some(highest), Some(lowest)) = (highest, lowest) else {
+        return Look::Unknown;
+    };
+    let unusual = |value: f64| {
+        let change = value - baseline.mean;
+        let score = score(change, &baseline, settings);
+        if change.abs() < settings.min_change || score.abs() < settings.threshold {
+            return None;
+        }
+        let severity = match score >= 2.0 * settings.threshold {
+            true => Severity::Critical,
+            false => Severity::Warning,
+        };
+        Some(Found {
+            kind: AnomalyKind::Spike,
+            severity,
+            value,
+            score,
+            change,
+            spread_change: 0.0,
+            confidence: (score.abs() / (2.0 * settings.threshold)).min(1.0),
+            description: format!(
+                "Sudden {} of latency: {value:.1} ms, usually {:.1} ± {:.1} ms",
+                direction(change),
+                baseline.mean,
+                baseline.stddev
+            ),
+            baseline: baseline.clone(),
+        })
+    };
+    // The farthest to each side
+    let above = unusual(highest).filter(|found| found.change > 0.0);
+    let below = unusual(lowest).filter(|found| found.change < 0.0);
+    let mut found: Vec<Found> = above.into_iter().chain(below).collect();
+    if found.is_empty() {
+        return Look::Usual;
+    }
+    found.sort_by(|a, b| b.score.abs().total_cmp(&a.score.abs()));
+    Look::Found(found)
+}
+
+fn drift(
+    series: &[Point],
+    settings: &Settings,
+    now: DateTime<Utc>,
+    end: DateTime<Utc>,
+    known: Option<&Baseline>,
+) -> Look {
+    // With few checks, the last ones, but not those of a window ago
+    let last = series.iter().rev().nth(DRIFT_SAMPLES - 1);
+    let start = last.map_or(now, |(at, _)| *at).min(now - DRIFT_WINDOW);
+    let start = start.max(now - settings.lookback);
+    let Some(baseline) = usual(series, settings, start, known) else {
+        return Look::Unknown;
+    };
+    let recent = within(series, start, end);
+    if recent.len() < DRIFT_SAMPLES {
+        return Look::Unknown;
+    }
+    // Half of what makes a spike, but nearly always
+    let far = (settings.threshold / 2.0 * baseline.stddev).max(settings.min_change);
+    let beyond = |change: f64| change >= far && change > 0.0;
+    let above = recent
+        .iter()
+        .filter(|v| beyond(**v - baseline.mean))
+        .count();
+    let below = recent
+        .iter()
+        .filter(|v| beyond(baseline.mean - **v))
+        .count();
+    let agree = above.max(below);
+    let share = agree as f64 / recent.len() as f64;
+    let enough = match known {
+        Some(_) => DRIFT_SHARE_TO_GO_ON,
+        None => DRIFT_SHARE,
+    };
+    if share < enough {
+        return Look::Usual;
+    }
+    let value = recent.iter().sum::<f64>() / recent.len() as f64;
+    let change = value - baseline.mean;
+    Look::Found(vec![Found {
+        kind: AnomalyKind::Drift,
+        severity: Severity::Warning,
+        value,
+        score: score(change, &baseline, settings),
+        change,
+        spread_change: 0.0,
+        confidence: share.min(0.9),
+        description: format!(
+            "Sustained {} of latency: {agree} of the last {} checks, {value:.1} ms on average, \
+             usually {:.1} ± {:.1} ms",
+            direction(change),
+            recent.len(),
+            baseline.mean,
+            baseline.stddev
+        ),
+        baseline,
+    }])
+}
+
+fn pattern_break(
+    series: &[Point],
+    settings: &Settings,
+    now: DateTime<Utc>,
+    end: DateTime<Utc>,
+    known: Option<&Baseline>,
+) -> Look {
+    let start = now - settings.lookback;
+    let recent = Baseline::of(series, start, end);
+    let Some(before) = usual(series, settings, start, known) else {
+        return Look::Unknown;
+    };
+    if recent.samples < settings.min_samples {
+        return Look::Unknown;
+    }
+    // What it changed, if it is enough
+    let changed = |new: f64, old: f64, limit: f64| {
+        let change = new - old;
+        let enough = change.abs() >= settings.min_change && change.abs() >= limit * old;
+        match enough && change.abs() > f64::EPSILON {
+            true => change,
+            false => 0.0,
+        }
+    };
+    let change = changed(recent.mean, before.mean, settings.pattern_mean_change);
+    let spread_change = changed(recent.stddev, before.stddev, settings.pattern_stddev_change);
+    let what = match (change != 0.0, spread_change != 0.0) {
+        (true, true) => "mean and spread",
+        (true, false) => "mean",
+        (false, true) => "spread",
+        (false, false) => return Look::Usual,
+    };
+    // From no spread at all the ratio is endless
+    let ratio = |change: f64, old: f64| (change.abs() / old.max(f64::EPSILON)).min(100.0);
+    let score = ratio(change, before.mean).max(ratio(spread_change, before.stddev));
+    Look::Found(vec![Found {
+        kind: AnomalyKind::PatternBreak,
+        severity: Severity::Warning,
+        value: recent.mean,
+        score,
+        change,
+        spread_change,
+        confidence: (0.5 + score / 10.0).min(0.9),
+        description: format!(
+            "The latency has another {what}: {:.1} ± {:.1} ms, and before {:.1} ± {:.1} ms",
+            recent.mean, recent.stddev, before.mean, before.stddev
+        ),
+        baseline: before,
+    }])
+}
+
+/// A stored anomaly.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Anomaly {
+    pub id: String,
+    pub entity_id: String,
+    pub entity_type: String,
+    pub protocol: String,
+    pub kind: String,
+    pub severity: String,
+    pub value: f64,
+    pub baseline_mean: f64,
+    pub baseline_stddev: f64,
+    pub score: f64,
+    pub description: String,
+    #[serde(skip)]
+    change: f64,
+    #[serde(skip)]
+    spread_change: f64,
+    /// That of its event, which can have to be sent again
+    #[serde(skip)]
+    evidence: String,
+    pub started_at: String,
+    pub last_seen_at: String,
+    #[serde(skip)]
+    usual_since: Option<String>,
+    #[serde(skip)]
+    delivered: bool,
+    pub ended_at: Option<String>,
+    pub false_positive: Option<bool>,
+    pub feedback_by: Option<String>,
+    pub feedback_at: Option<String>,
+}
+
+impl Anomaly {
+    /// What was usual when it began.
+    fn baseline(&self) -> Result<Baseline> {
+        let began: DateTime<Utc> = self.started_at.parse()?;
+        Ok(Baseline {
+            mean: self.baseline_mean,
+            stddev: self.baseline_stddev,
+            samples: 0,
+            from: began,
+            to: began,
+        })
+    }
+
+    fn dedup_key(&self) -> String {
+        format!("{PREFIX}{}:{}:{}", self.entity_id, self.protocol, self.kind)
+    }
+}
+
 pub struct AnomalyDetector {
     storage: Arc<Storage>,
     config: AnomalyConfig,
-    baselines: HashMap<String, Baseline>,
-    /// Cache of recently emitted anomalies for deduplication
-    /// Key: "entity_id:metric:protocol:anomaly_type", Value: timestamp of last emission
-    recent_anomalies: HashMap<String, DateTime<Utc>>,
-    enabled: bool,
+    labels: EntityLabels,
 }
 
 impl AnomalyDetector {
@@ -229,707 +532,505 @@ impl AnomalyDetector {
         Self {
             storage,
             config,
-            baselines: HashMap::new(),
-            recent_anomalies: HashMap::new(),
-            enabled: true,
+            labels: EntityLabels::default(),
         }
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
+    /// Tags of the entities, for the rules.
+    pub fn with_labels(mut self, labels: EntityLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn set_config(&mut self, config: AnomalyConfig) {
-        self.config = config;
-    }
-
-    pub fn get_config(&self) -> &AnomalyConfig {
-        &self.config
-    }
-
-    /// Compute baseline for an entity/metric/protocol combination
-    pub async fn compute_baseline(
-        &mut self,
-        entity_id: &str,
-        metric: &str,
-        protocol: &str,
-    ) -> Result<Option<Baseline>> {
-        let key = format!("{}:{}:{}", entity_id, metric, protocol);
-        let window_end = Utc::now();
-        let window_start = window_end - Duration::seconds(self.config.lookback_window_seconds);
-
-        let values = self
-            .storage
-            .get_latency_observations(entity_id, protocol, window_start, Some(window_end))
+    /// Looks at everything that has been checked lately, and at what was unusual. One entity
+    /// that fails does not stop the others.
+    pub async fn analyze(&self, bus: &EventBus, now: DateTime<Utc>) -> Result<()> {
+        self.repeat_lost_ends(bus).await?;
+        let pool = &self.storage.pool;
+        let mut by_series: BTreeMap<(String, String), Vec<Anomaly>> = BTreeMap::new();
+        if self.is_enabled() {
+            let window = Settings::new(&self.config).spike_window;
+            let series: Vec<(String, String)> = sqlx::query_as(
+                "SELECT DISTINCT device_id, metric FROM metric_observations \
+                 WHERE observed_at >= ?",
+            )
+            .bind((now - window.max(Duration::hours(1))).to_rfc3339())
+            .fetch_all(pool)
             .await?;
-
-        if values.len() < self.config.min_samples {
-            return Ok(None);
-        }
-
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
-        let stddev = variance.sqrt();
-        let min = values.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-        let max = values.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-
-        let baseline = Baseline {
-            entity_id: entity_id.to_string(),
-            metric: metric.to_string(),
-            protocol: protocol.to_string(),
-            mean,
-            stddev,
-            min,
-            max,
-            sample_count: values.len(),
-            window_start,
-            window_end,
-            computed_at: Utc::now(),
-        };
-
-        self.baselines.insert(key, baseline.clone());
-        Ok(Some(baseline))
-    }
-
-    /// Get cached baseline or compute if not present
-    pub async fn get_or_compute_baseline(
-        &mut self,
-        entity_id: &str,
-        metric: &str,
-        protocol: &str,
-    ) -> Result<Option<Baseline>> {
-        let key = format!("{}:{}:{}", entity_id, metric, protocol);
-        if let Some(baseline) = self.baselines.get(&key) {
-            // Check if baseline is still fresh (within lookback window)
-            let age = Utc::now() - baseline.computed_at;
-            if age < Duration::seconds(self.config.lookback_window_seconds) {
-                return Ok(Some(baseline.clone()));
-            }
-        }
-        self.compute_baseline(entity_id, metric, protocol).await
-    }
-
-    /// Check for anomalies in a new observation
-    #[allow(clippy::too_many_arguments)]
-    pub async fn check_observation(
-        &mut self,
-        entity_id: &str,
-        metric: &str,
-        protocol: &str,
-        value: f64,
-        entity_type: &str,
-    ) -> Result<Vec<AnomalyEvent>> {
-        if !self.enabled {
-            return Ok(vec![]);
-        }
-
-        let baseline = match self
-            .get_or_compute_baseline(entity_id, metric, protocol)
-            .await?
-        {
-            Some(b) => b,
-            None => return Ok(vec![]), // Not enough data
-        };
-
-        let mut anomalies = Vec::new();
-
-        // Spike detection
-        if self.config.enable_spike_detection {
-            if let Some(anomaly) = self
-                .check_spike(entity_id, entity_type, metric, protocol, value, &baseline)
-                .await?
-            {
-                anomalies.push(anomaly);
-            }
-        }
-
-        // Drift detection
-        if self.config.enable_drift_detection {
-            if let Some(anomaly) = self
-                .check_drift(entity_id, entity_type, metric, protocol, value, &baseline)
-                .await?
-            {
-                anomalies.push(anomaly);
-            }
-        }
-
-        Ok(anomalies)
-    }
-
-    /// Check for sudden spike anomaly
-    async fn check_spike(
-        &self,
-        entity_id: &str,
-        entity_type: &str,
-        metric: &str,
-        protocol: &str,
-        value: f64,
-        baseline: &Baseline,
-    ) -> Result<Option<AnomalyEvent>> {
-        let z_score = baseline.z_score(value);
-        let threshold = self.config.min_z_score * self.config.sensitivity;
-
-        // Handle constant series (zero or near-zero stddev)
-        // Use absolute change threshold instead of z-score
-        let is_constant_series = baseline.stddev < f64::EPSILON;
-        let abs_change = (value - baseline.mean).abs();
-
-        let (_is_anomaly, effective_z_score, severity, _direction, description) =
-            if is_constant_series {
-                // For constant series, use absolute change threshold
-                if abs_change >= self.config.min_absolute_change {
-                    let direction = if value > baseline.mean {
-                        "increase"
-                    } else {
-                        "decrease"
-                    };
-                    let desc = format!(
-                    "Sudden {} in {} ({}): absolute change {:.2} (threshold {:.2}), value {:.2} vs constant baseline {:.2}",
-                    direction, metric, protocol, abs_change, self.config.min_absolute_change, value, baseline.mean
-                );
-                    (
-                        true,
-                        abs_change / self.config.min_absolute_change,
-                        AnomalySeverity::Warning,
-                        direction,
-                        desc,
-                    )
-                } else {
-                    return Ok(None);
+            for (entity, metric) in series {
+                // Other metrics are not latencies
+                if let Some(protocol) = metric.strip_suffix("_latency_ms") {
+                    by_series.insert((entity, protocol.to_string()), Vec::new());
                 }
-            } else if z_score.abs() >= threshold {
-                let severity = if z_score.abs() >= threshold * 2.0 {
-                    AnomalySeverity::Critical
-                } else if z_score.abs() >= threshold * 1.5 {
-                    AnomalySeverity::Warning
-                } else {
-                    AnomalySeverity::Info
-                };
-                let direction = if z_score > 0.0 {
-                    "increase"
-                } else {
-                    "decrease"
-                };
-                let desc = format!(
-                "Sudden {} in {} ({}): z-score {:.2} (threshold {:.2}), value {:.2} vs baseline {:.2}±{:.2}",
-                direction, metric, protocol, z_score.abs(), threshold, value, baseline.mean, baseline.stddev
-            );
-                (true, z_score, severity, direction, desc)
-            } else {
-                return Ok(None);
-            };
-
-        let evidence = AnomalyEvidence {
-            entity_id: entity_id.to_string(),
-            metric: metric.to_string(),
-            protocol: protocol.to_string(),
-            current_value: value,
-            baseline_mean: baseline.mean,
-            baseline_stddev: baseline.stddev,
-            z_score: effective_z_score,
-            sample_count: baseline.sample_count,
-            window_start: baseline.window_start,
-            window_end: baseline.window_end,
-            anomaly_type: AnomalyType::Spike,
-        };
-
-        let rule_id = format!("spike_{}_{}", metric, protocol);
-
-        Ok(Some(AnomalyEvent::new(
-            rule_id,
-            entity_id.to_string(),
-            entity_type.to_string(),
-            metric.to_string(),
-            protocol.to_string(),
-            AnomalyType::Spike,
-            severity,
-            evidence,
-            (effective_z_score.abs() / threshold).min(1.0),
-            description,
-        )))
-    }
-
-    /// Check for gradual drift anomaly
-    /// Uses a separate recent window (last 10 minutes) that does not overlap with the baseline window
-    async fn check_drift(
-        &self,
-        entity_id: &str,
-        entity_type: &str,
-        metric: &str,
-        protocol: &str,
-        value: f64,
-        baseline: &Baseline,
-    ) -> Result<Option<AnomalyEvent>> {
-        // Skip drift detection for constant series
-        if baseline.stddev < f64::EPSILON {
-            return Ok(None);
-        }
-
-        let z_score = baseline.z_score(value);
-        let threshold = self.config.min_z_score * self.config.sensitivity * 0.5; // Lower threshold for drift
-
-        // Use a recent window that ENDS at the baseline window_start to avoid contamination
-        // Baseline covers [window_start, window_end], so recent window should be before window_start
-        let recent_end = baseline.window_start;
-        let recent_start = recent_end - Duration::minutes(10);
-
-        let recent_values = self
-            .storage
-            .get_latency_observations(entity_id, protocol, recent_start, Some(recent_end))
-            .await?;
-
-        if recent_values.len() < 5 {
-            return Ok(None);
-        }
-
-        // Check if recent values consistently deviate in the same direction from baseline
-        let deviations: Vec<f64> = recent_values.iter().map(|v| baseline.z_score(*v)).collect();
-        let positive_count = deviations.iter().filter(|d| **d > threshold).count();
-        let negative_count = deviations.iter().filter(|d| **d < -threshold).count();
-
-        if positive_count >= 4 || negative_count >= 4 {
-            let severity = if positive_count >= 4 && negative_count >= 4 {
-                AnomalySeverity::Critical
-            } else {
-                AnomalySeverity::Warning
-            };
-
-            let direction = if positive_count > negative_count {
-                "upward"
-            } else {
-                "downward"
-            };
-            let description = format!(
-                "Gradual {} drift in {} ({}): {}/{} recent samples deviate consistently (z-score threshold {:.2}), current z-score {:.2}",
-                direction, metric, protocol, positive_count.max(negative_count), recent_values.len(), threshold, z_score
-            );
-
-            let evidence = AnomalyEvidence {
-                entity_id: entity_id.to_string(),
-                metric: metric.to_string(),
-                protocol: protocol.to_string(),
-                current_value: value,
-                baseline_mean: baseline.mean,
-                baseline_stddev: baseline.stddev,
-                z_score,
-                sample_count: baseline.sample_count,
-                window_start: baseline.window_start,
-                window_end: baseline.window_end,
-                anomaly_type: AnomalyType::Drift,
-            };
-
-            let rule_id = format!("drift_{}_{}", metric, protocol);
-
-            Ok(Some(AnomalyEvent::new(
-                rule_id,
-                entity_id.to_string(),
-                entity_type.to_string(),
-                metric.to_string(),
-                protocol.to_string(),
-                AnomalyType::Drift,
-                severity,
-                evidence,
-                0.8,
-                description,
-            )))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Clear cached baselines (call periodically to force recomputation)
-    pub fn clear_baselines(&mut self) {
-        self.baselines.clear();
-    }
-
-    /// Clear the anomaly deduplication cache
-    pub fn clear_anomaly_cache(&mut self) {
-        self.recent_anomalies.clear();
-    }
-
-    /// Clean up expired entries from the anomaly deduplication cache
-    fn cleanup_anomaly_cache(&mut self) {
-        let now = Utc::now();
-        let cooldown = Duration::seconds(self.config.anomaly_cooldown_seconds);
-        self.recent_anomalies
-            .retain(|_, &mut ts| now - ts < cooldown);
-    }
-
-    /// Check if an anomaly was recently emitted (for deduplication)
-    pub fn is_recent_anomaly(
-        &self,
-        entity_id: &str,
-        metric: &str,
-        protocol: &str,
-        anomaly_type: &AnomalyType,
-    ) -> bool {
-        let key = format!("{}:{}:{}:{}", entity_id, metric, protocol, anomaly_type);
-        if let Some(&last_emitted) = self.recent_anomalies.get(&key) {
-            let cooldown = Duration::seconds(self.config.anomaly_cooldown_seconds);
-            Utc::now() - last_emitted < cooldown
-        } else {
-            false
-        }
-    }
-
-    /// Record an anomaly emission for deduplication
-    fn record_anomaly_emission(
-        &mut self,
-        entity_id: &str,
-        metric: &str,
-        protocol: &str,
-        anomaly_type: &AnomalyType,
-    ) {
-        let key = format!("{}:{}:{}:{}", entity_id, metric, protocol, anomaly_type);
-        self.recent_anomalies.insert(key, Utc::now());
-    }
-
-    /// Check for pattern break anomaly (e.g., sudden change in periodicity or trend)
-    /// Compares recent trend with historical trend
-    pub async fn check_pattern_break(
-        &self,
-        entity_id: &str,
-        entity_type: &str,
-        metric: &str,
-        protocol: &str,
-        baseline: &Baseline,
-    ) -> Result<Option<AnomalyEvent>> {
-        // Need at least 2 windows of data for pattern comparison
-        let window_duration = Duration::seconds(self.config.lookback_window_seconds);
-        let recent_end = baseline.window_start;
-        let recent_start = recent_end - window_duration;
-
-        // Get historical window (before recent window)
-        let historical_end = recent_start;
-        let historical_start = historical_end - window_duration;
-
-        let recent_values = self
-            .storage
-            .get_latency_observations(entity_id, protocol, recent_start, Some(recent_end))
-            .await?;
-
-        let historical_values = self
-            .storage
-            .get_latency_observations(entity_id, protocol, historical_start, Some(historical_end))
-            .await?;
-
-        if recent_values.len() < self.config.min_samples
-            || historical_values.len() < self.config.min_samples
-        {
-            return Ok(None);
-        }
-
-        // Compute statistics for both windows
-        let recent_mean = recent_values.iter().sum::<f64>() / recent_values.len() as f64;
-        let historical_mean =
-            historical_values.iter().sum::<f64>() / historical_values.len() as f64;
-
-        let recent_stddev = {
-            let variance = recent_values
-                .iter()
-                .map(|v| (v - recent_mean).powi(2))
-                .sum::<f64>()
-                / recent_values.len() as f64;
-            variance.sqrt()
-        };
-        let historical_stddev = {
-            let variance = historical_values
-                .iter()
-                .map(|v| (v - historical_mean).powi(2))
-                .sum::<f64>()
-                / historical_values.len() as f64;
-            variance.sqrt()
-        };
-
-        // Detect significant change in mean or variance
-        let mean_change_ratio = if historical_mean != 0.0 {
-            (recent_mean - historical_mean).abs() / historical_mean.abs()
-        } else {
-            0.0
-        };
-
-        let stddev_change_ratio = if historical_stddev > 0.0 {
-            (recent_stddev - historical_stddev).abs() / historical_stddev
-        } else {
-            0.0
-        };
-
-        // Threshold for pattern break: 50% change in mean or 100% change in stddev
-        const MEAN_CHANGE_THRESHOLD: f64 = 0.5;
-        const STDDEV_CHANGE_THRESHOLD: f64 = 1.0;
-
-        if mean_change_ratio >= MEAN_CHANGE_THRESHOLD
-            || stddev_change_ratio >= STDDEV_CHANGE_THRESHOLD
-        {
-            let change_type = if mean_change_ratio >= MEAN_CHANGE_THRESHOLD
-                && stddev_change_ratio >= STDDEV_CHANGE_THRESHOLD
-            {
-                "mean and variance"
-            } else if mean_change_ratio >= MEAN_CHANGE_THRESHOLD {
-                "mean"
-            } else {
-                "variance"
-            };
-
-            let direction = if recent_mean > historical_mean {
-                "increase"
-            } else {
-                "decrease"
-            };
-            let description = format!(
-                "Pattern break detected in {} ({}): significant change in {} ({} change, {:.1}% mean change, {:.1}% stddev change)",
-                metric, protocol, change_type, direction, mean_change_ratio * 100.0, stddev_change_ratio * 100.0
-            );
-
-            let evidence = AnomalyEvidence {
-                entity_id: entity_id.to_string(),
-                metric: metric.to_string(),
-                protocol: protocol.to_string(),
-                current_value: recent_mean,
-                baseline_mean: historical_mean,
-                baseline_stddev: historical_stddev,
-                z_score: mean_change_ratio.max(stddev_change_ratio),
-                sample_count: recent_values.len() + historical_values.len(),
-                window_start: historical_start,
-                window_end: recent_end,
-                anomaly_type: AnomalyType::PatternBreak,
-            };
-
-            let rule_id = format!("pattern_break_{}_{}", metric, protocol);
-
-            Ok(Some(AnomalyEvent::new(
-                rule_id,
-                entity_id.to_string(),
-                entity_type.to_string(),
-                metric.to_string(),
-                protocol.to_string(),
-                AnomalyType::PatternBreak,
-                AnomalySeverity::Warning,
-                evidence,
-                (mean_change_ratio.max(stddev_change_ratio)).min(1.0),
-                description,
-            )))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Convert AnomalyEvent to EventBus AnomalyEvidence
-    fn anomaly_event_to_evidence(&self, event: &AnomalyEvent) -> EventAnomalyEvidence {
-        EventAnomalyEvidence {
-            entity_id: event.entity_id.clone(),
-            entity_type: event.entity_type.clone(),
-            metric: event.metric.clone(),
-            protocol: event.protocol.clone(),
-            anomaly_type: event.anomaly_type.to_string(),
-            severity: event.severity.to_string(),
-            current_value: event.evidence.current_value,
-            baseline_mean: event.evidence.baseline_mean,
-            baseline_stddev: event.evidence.baseline_stddev,
-            z_score: event.evidence.z_score,
-            sample_count: event.evidence.sample_count,
-            window_start: event.evidence.window_start.to_rfc3339(),
-            window_end: event.evidence.window_end.to_rfc3339(),
-            rule_id: event.rule_id.clone(),
-            confidence: event.confidence,
-            description: event.description.clone(),
-        }
-    }
-
-    /// Get all entity/protocol combinations that have observations
-    async fn get_monitored_entities(&self) -> Result<Vec<(String, String)>> {
-        // observed_at is RFC3339 ("...T..."): compare with a bound RFC3339 cutoff, not
-        // datetime('now'), whose "YYYY-MM-DD HH:MM:SS" form sorts before any time of day.
-        let since = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        let rows = sqlx::query(
-            "SELECT DISTINCT device_id, metric FROM metric_observations WHERE observed_at >= ?",
-        )
-        .bind(since)
-        .fetch_all(&self.storage.pool)
-        .await?;
-
-        let mut entities = Vec::new();
-        for row in rows {
-            let device_id: String = row.get("device_id");
-            let metric: String = row.get("metric");
-            // Extract protocol from metric (e.g., "icmp_latency_ms" -> "icmp")
-            if let Some(protocol) = metric.strip_suffix("_latency_ms") {
-                entities.push((device_id, protocol.to_string()));
             }
         }
-        Ok(entities)
+        let open: Vec<Anomaly> =
+            sqlx::query_as("SELECT * FROM anomalies WHERE ended_at IS NULL ORDER BY started_at")
+                .fetch_all(pool)
+                .await?;
+        for anomaly in open {
+            let series = (anomaly.entity_id.clone(), anomaly.protocol.clone());
+            by_series.entry(series).or_default().push(anomaly);
+        }
+        let mut outcomes = Vec::new();
+        for ((entity, protocol), open) in by_series {
+            let looked = self.look_at(bus, &entity, &protocol, open, now).await;
+            outcomes.push(looked.map_err(|e| e.context(format!("{entity} ({protocol})"))));
+        }
+        crate::scheduler::all_of(outcomes)
     }
 
-    /// Run anomaly analysis on all monitored entities and emit events
-    pub async fn analyze_and_emit(&mut self, event_bus: &EventBus) -> Result<()> {
-        if !self.enabled {
+    fn is_enabled(&self) -> bool {
+        self.config.enabled.unwrap_or(true)
+    }
+
+    async fn look_at(
+        &self,
+        bus: &EventBus,
+        entity: &str,
+        protocol: &str,
+        open: Vec<Anomaly>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut settings = Settings::of(&self.config, &self.labels, entity);
+        if !self.is_enabled() {
+            settings.detectors.clear();
+        }
+        let mut lasting: BTreeMap<AnomalyKind, Anomaly> = BTreeMap::new();
+        for anomaly in open {
+            let kind = AnomalyKind::parse(&anomaly.kind);
+            let kind = kind.filter(|kind| settings.detectors.contains(kind));
+            let over = match kind {
+                None => "nobody looks for this any more",
+                _ if anomaly.false_positive == Some(true) => "it was a false positive",
+                Some(kind) => {
+                    lasting.insert(kind, anomaly);
+                    continue;
+                }
+            };
+            self.end(bus, &anomaly, over, now).await?;
+        }
+        if settings.detectors.is_empty() {
             return Ok(());
         }
-
-        // Clean up expired anomaly cache entries
-        self.cleanup_anomaly_cache();
-
-        let entities = self.get_monitored_entities().await?;
-        let now = Utc::now();
-
-        for (entity_id, protocol) in entities {
-            let metric = format!("{}_latency_ms", protocol);
-
-            // Compute baseline from the lookback window (excluding the most recent 5 minutes)
-            // Baseline window: [now - lookback_window, now - 5min]
-            let baseline_end = now - Duration::minutes(5);
-            let baseline_start =
-                baseline_end - Duration::seconds(self.config.lookback_window_seconds);
-
-            // Check window: [now - 5min, now]
-            let check_start = now - Duration::minutes(5);
-            let check_end = now;
-
-            // Get baseline observations
-            let baseline_obs = self
-                .storage
-                .get_latency_observations_with_timestamps(
-                    &entity_id,
-                    &protocol,
-                    baseline_start,
-                    Some(baseline_end),
-                )
-                .await?;
-
-            let baseline_values: Vec<f64> = baseline_obs.iter().map(|o| o.value).collect();
-
-            if baseline_values.len() < self.config.min_samples {
-                continue;
-            }
-
-            // Compute baseline statistics
-            let mean = baseline_values.iter().sum::<f64>() / baseline_values.len() as f64;
-            let variance = baseline_values
-                .iter()
-                .map(|v| (v - mean).powi(2))
-                .sum::<f64>()
-                / baseline_values.len() as f64;
-            let stddev = variance.sqrt();
-            let min = baseline_values.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-            let max = baseline_values
-                .iter()
-                .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-
-            let baseline = Baseline {
-                entity_id: entity_id.clone(),
-                metric: metric.clone(),
-                protocol: protocol.clone(),
-                mean,
-                stddev,
-                min,
-                max,
-                sample_count: baseline_values.len(),
-                window_start: baseline_start,
-                window_end: baseline_end,
-                computed_at: Utc::now(),
+        let since = now - settings.history();
+        let observed = self
+            .storage
+            .get_latency_observations_with_timestamps(entity, protocol, since, Some(now))
+            .await?;
+        let series: Vec<Point> = observed.iter().map(|o| (o.observed_at, o.value)).collect();
+        for kind in &settings.detectors {
+            let known = lasting.get(kind);
+            let baseline = known.map(Anomaly::baseline).transpose()?;
+            let looked = look(*kind, &series, &settings, now, baseline.as_ref());
+            let new = match (known, looked) {
+                (Some(known), looked) => self.follow(bus, known, looked, &settings, now).await?,
+                (None, Look::Found(found)) => found,
+                (None, _) => Vec::new(),
             };
-
-            // Cache the baseline
-            let key = format!("{}:{}:{}", entity_id, metric, protocol);
-            self.baselines.insert(key, baseline.clone());
-
-            // Get recent observations to check
-            let recent_values = self
-                .storage
-                .get_latency_observations(&entity_id, &protocol, check_start, Some(check_end))
-                .await?;
-
-            if recent_values.is_empty() {
+            if new.is_empty() {
                 continue;
             }
-
-            // Check each recent observation for anomalies
-            for value in recent_values {
-                let mut anomalies = Vec::new();
-
-                // Spike detection
-                if self.config.enable_spike_detection {
-                    if let Some(anomaly) = self
-                        .check_spike(&entity_id, "device", &metric, &protocol, value, &baseline)
-                        .await?
-                    {
-                        // Deduplication check
-                        if !self.is_recent_anomaly(
-                            &entity_id,
-                            &metric,
-                            &protocol,
-                            &AnomalyType::Spike,
-                        ) {
-                            anomalies.push(anomaly);
-                        }
-                    }
-                }
-
-                // Drift detection
-                if self.config.enable_drift_detection {
-                    if let Some(anomaly) = self
-                        .check_drift(&entity_id, "device", &metric, &protocol, value, &baseline)
-                        .await?
-                    {
-                        if !self.is_recent_anomaly(
-                            &entity_id,
-                            &metric,
-                            &protocol,
-                            &AnomalyType::Drift,
-                        ) {
-                            anomalies.push(anomaly);
-                        }
-                    }
-                }
-
-                // Pattern break detection (run once per entity, not per observation)
-                if self.config.enable_pattern_break_detection {
-                    if let Some(anomaly) = self
-                        .check_pattern_break(&entity_id, "device", &metric, &protocol, &baseline)
-                        .await?
-                    {
-                        if !self.is_recent_anomaly(
-                            &entity_id,
-                            &metric,
-                            &protocol,
-                            &AnomalyType::PatternBreak,
-                        ) {
-                            anomalies.push(anomaly);
-                        }
-                    }
-                }
-
-                // Emit events for each anomaly
-                for anomaly in anomalies {
-                    let evidence = self.anomaly_event_to_evidence(&anomaly);
-                    let entity_type = match anomaly.entity_type.as_str() {
-                        "device" => EntityType::Device,
-                        "interface" => EntityType::Interface,
-                        "service" => EntityType::Service,
-                        _ => EntityType::Device,
-                    };
-                    // Record emission for deduplication
-                    self.record_anomaly_emission(
-                        &anomaly.entity_id,
-                        &anomaly.metric,
-                        &anomaly.protocol,
-                        &anomaly.anomaly_type,
-                    );
-
-                    if let Err(e) = event_bus
-                        .emit_anomaly_detected(anomaly.entity_id.clone(), entity_type, evidence)
-                        .await
-                    {
-                        tracing::error!("Failed to emit anomaly event: {}", e);
-                    }
-                }
+            let known_false = self.known_false(entity, protocol, *kind, now).await?;
+            let mut new = new.into_iter();
+            if let Some(found) = new.find(|found| !known_false.iter().any(|k| found.is_like(k))) {
+                self.start(bus, entity, protocol, found, now).await?;
             }
         }
-
         Ok(())
     }
+
+    /// What the last checks say of an anomaly that lasts. If it is over because something else
+    /// happens now, returns that.
+    async fn follow(
+        &self,
+        bus: &EventBus,
+        known: &Anomaly,
+        looked: Look,
+        settings: &Settings,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Found>> {
+        let ago = |moment: &str| Ok::<_, anyhow::Error>(now - moment.parse::<DateTime<Utc>>()?);
+        let (mut new, mut worse) = (Vec::new(), None);
+        let over = match looked {
+            Look::Found(found) => match found.iter().find(|found| found.follows(known)) {
+                None => {
+                    new = found;
+                    Some("the latency has gone to the other side")
+                }
+                Some(_) if ago(&known.started_at)? > settings.accepted() => {
+                    Some("it has been so long like this that it is the usual now")
+                }
+                Some(found) => {
+                    worse = self.go_on(known, found, now).await?;
+                    None
+                }
+            },
+            Look::Usual => match &known.usual_since {
+                None => {
+                    self.looks_usual(known, now).await?;
+                    None
+                }
+                Some(since) => {
+                    (ago(since)? >= settings.cooldown).then_some("the latency is as usual again")
+                }
+            },
+            // Its target fails, or nobody checks it now
+            Look::Unknown => (ago(&known.last_seen_at)? > settings.accepted())
+                .then_some("for a long time there have been no checks to tell"),
+        };
+        match over {
+            Some(why) => self.end(bus, known, why, now).await?,
+            None => {
+                let current = worse.as_ref().unwrap_or(known);
+                self.make_sure_it_arrives(bus, current).await?;
+            }
+        }
+        Ok(new)
+    }
+
+    /// What an operator said that was a false positive.
+    async fn known_false(
+        &self,
+        entity: &str,
+        protocol: &str,
+        kind: AnomalyKind,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Anomaly>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM anomalies \
+             WHERE entity_id = ? AND protocol = ? AND kind = ? AND false_positive = 1 \
+               AND feedback_at >= ?",
+        )
+        .bind(entity)
+        .bind(protocol)
+        .bind(kind.as_str())
+        .bind((now - REMEMBERED).to_rfc3339())
+        .fetch_all(&self.storage.pool)
+        .await?)
+    }
+
+    /// The process could stop just after storing it, or the engine could fail: until there is
+    /// an incident as serious as it is, or it waits for the end of a silence or of an outage, it
+    /// is sent again. An incident that somebody closed later counts, but not those of the
+    /// previous anomalies.
+    async fn make_sure_it_arrives(&self, bus: &EventBus, anomaly: &Anomaly) -> Result<()> {
+        if anomaly.delivered {
+            return Ok(());
+        }
+        let pool = &self.storage.pool;
+        let arrived: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM incidents \
+                            WHERE dedup_key = ?1 AND (?3 <> 'critical' OR severity = ?3) \
+                              AND (state IN ('open', 'acknowledged') OR created_at >= ?2)) \
+                 OR EXISTS (SELECT 1 FROM deferred_alerts \
+                            WHERE dedup_key = ?1 AND (?3 <> 'critical' \
+                              OR json_extract(event_json, '$.severity') = ?3))",
+        )
+        .bind(anomaly.dedup_key())
+        .bind(&anomaly.started_at)
+        .bind(&anomaly.severity)
+        .fetch_one(pool)
+        .await?;
+        if !arrived {
+            return Ok(bus.emit(detected(anomaly)?).await?);
+        }
+        sqlx::query("UPDATE anomalies SET delivered = 1 WHERE id = ?")
+            .bind(&anomaly.id)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The same with the end: an incident whose anomaly is over would stay open for ever.
+    async fn repeat_lost_ends(&self, bus: &EventBus) -> Result<()> {
+        let pool = &self.storage.pool;
+        for key in alerts_announced(pool, PREFIX).await? {
+            // The id of an entity can have colons
+            let mut parts = key[PREFIX.len()..].rsplitn(3, ':');
+            let (kind, protocol, entity) = (parts.next(), parts.next(), parts.next());
+            let last: Option<Anomaly> = sqlx::query_as(
+                "SELECT * FROM anomalies WHERE entity_id = ? AND protocol = ? AND kind = ? \
+                 ORDER BY started_at DESC LIMIT 1",
+            )
+            .bind(entity)
+            .bind(protocol)
+            .bind(kind)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(over) = last.filter(|last| last.ended_at.is_some()) {
+                bus.emit(ended(&over, "it ended some time ago")).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start(
+        &self,
+        bus: &EventBus,
+        entity: &str,
+        protocol: &str,
+        found: Found,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let pool = &self.storage.pool;
+        let entity_type: Option<String> = sqlx::query_scalar(
+            "SELECT entity_type FROM check_results WHERE entity_id = ? \
+             ORDER BY observed_at DESC LIMIT 1",
+        )
+        .bind(entity)
+        .fetch_optional(pool)
+        .await?;
+        let entity_type = parse_type(entity_type.as_deref().unwrap_or_default());
+        let entity_type = format!("{entity_type:?}").to_lowercase();
+        let kind = found.kind.as_str();
+        let severity = name_of(&found.severity)?;
+        let evidence = evidence_of(entity, &entity_type, protocol, &found)?;
+        let stored: Anomaly = sqlx::query_as(
+            "INSERT INTO anomalies (id, entity_id, entity_type, protocol, kind, severity, value, \
+               baseline_mean, baseline_stddev, score, change, spread_change, description, \
+               evidence, started_at, last_seen_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15) \
+             RETURNING *",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(entity)
+        .bind(entity_type)
+        .bind(protocol)
+        .bind(kind)
+        .bind(severity)
+        .bind(found.value)
+        .bind(found.baseline.mean)
+        .bind(found.baseline.stddev)
+        .bind(found.score)
+        .bind(found.change)
+        .bind(found.spread_change)
+        .bind(found.description)
+        .bind(evidence)
+        .bind(now.to_rfc3339())
+        .fetch_one(pool)
+        .await?;
+        Ok(bus.emit(detected(&stored)?).await?)
+    }
+
+    /// Its worst moment is what is kept, and what the feedback is about: returns it if it is
+    /// this one. When it becomes critical its event has not arrived yet: the incident has to
+    /// know.
+    async fn go_on(
+        &self,
+        known: &Anomaly,
+        found: &Found,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Anomaly>> {
+        let pool = &self.storage.pool;
+        sqlx::query("UPDATE anomalies SET last_seen_at = ?, usual_since = NULL WHERE id = ?")
+            .bind(now.to_rfc3339())
+            .bind(&known.id)
+            .execute(pool)
+            .await?;
+        if found.score.abs() <= known.score.abs() {
+            return Ok(None);
+        }
+        let evidence = evidence_of(&known.entity_id, &known.entity_type, &known.protocol, found)?;
+        // Not if somebody has just said something about what it was
+        Ok(sqlx::query_as(
+            "UPDATE anomalies SET delivered = (delivered AND severity = ?1), severity = ?1, \
+               value = ?2, score = ?3, change = ?4, spread_change = ?5, description = ?6, \
+               evidence = ?7 \
+             WHERE id = ?8 AND false_positive IS NOT 1 RETURNING *",
+        )
+        .bind(name_of(&found.severity)?)
+        .bind(found.value)
+        .bind(found.score)
+        .bind(found.change)
+        .bind(found.spread_change)
+        .bind(&found.description)
+        .bind(evidence)
+        .bind(&known.id)
+        .fetch_optional(pool)
+        .await?)
+    }
+
+    async fn looks_usual(&self, known: &Anomaly, now: DateTime<Utc>) -> Result<()> {
+        sqlx::query("UPDATE anomalies SET usual_since = ? WHERE id = ?")
+            .bind(now.to_rfc3339())
+            .bind(&known.id)
+            .execute(&self.storage.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Stored before it is told: see [`AnomalyDetector::repeat_lost_ends`].
+    async fn end(
+        &self,
+        bus: &EventBus,
+        anomaly: &Anomaly,
+        why: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE anomalies SET ended_at = ? WHERE id = ?")
+            .bind(now.to_rfc3339())
+            .bind(&anomaly.id)
+            .execute(&self.storage.pool)
+            .await?;
+        Ok(bus.emit(ended(anomaly, why)).await?)
+    }
+}
+
+/// Whether some anomaly has not ended, or its incident has not: they have to, also when the
+/// detection is turned off.
+pub async fn pending(pool: &SqlitePool) -> Result<bool> {
+    let lasts: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM anomalies WHERE ended_at IS NULL)")
+            .fetch_one(pool)
+            .await?;
+    Ok(lasts || !alerts_announced(pool, PREFIX).await?.is_empty())
+}
+
+/// JSON of what its event says.
+fn evidence_of(entity: &str, entity_type: &str, protocol: &str, found: &Found) -> Result<String> {
+    let kind = found.kind.as_str();
+    Ok(serde_json::to_string(&AnomalyEvidence {
+        entity_id: entity.to_string(),
+        entity_type: entity_type.to_string(),
+        metric: "latency_ms".to_string(),
+        protocol: protocol.to_string(),
+        anomaly_type: kind.to_string(),
+        severity: name_of(&found.severity)?,
+        current_value: found.value,
+        baseline_mean: found.baseline.mean,
+        baseline_stddev: found.baseline.stddev,
+        z_score: found.score,
+        sample_count: found.baseline.samples,
+        window_start: found.baseline.from.to_rfc3339(),
+        window_end: found.baseline.to.to_rfc3339(),
+        rule_id: kind.to_string(),
+        confidence: found.confidence,
+        description: found.description.clone(),
+    })?)
+}
+
+fn detected(anomaly: &Anomaly) -> Result<Event> {
+    let evidence = EventEvidence {
+        anomaly: Some(serde_json::from_str(&anomaly.evidence)?),
+        ..Default::default()
+    };
+    let severity = serde_json::from_value(anomaly.severity.as_str().into())?;
+    Ok(event(
+        EventType::AnomalyDetected,
+        anomaly,
+        severity,
+        evidence,
+    ))
+}
+
+fn ended(anomaly: &Anomaly, why: &str) -> Event {
+    let message = format!("{}: {} over, {why}", anomaly.entity_id, anomaly.kind);
+    event(
+        EventType::ThresholdRecovered,
+        anomaly,
+        Severity::Info,
+        EventEvidence::default(),
+    )
+    .with_metadata("message".to_string(), message.into())
+}
+
+fn event(
+    event_type: EventType,
+    anomaly: &Anomaly,
+    severity: Severity,
+    evidence: EventEvidence,
+) -> Event {
+    let mut event = Event::new(
+        event_type,
+        anomaly.entity_id.clone(),
+        parse_type(&anomaly.entity_type),
+        severity,
+        "anomaly_detector".to_string(),
+        evidence,
+    )
+    .with_metadata("anomaly_id".to_string(), anomaly.id.as_str().into());
+    event.dedup_key = anomaly.dedup_key();
+    event
+}
+
+fn parse_type(text: &str) -> EntityType {
+    serde_json::from_value(text.to_lowercase().into()).unwrap_or(EntityType::Device)
+}
+
+fn name_of(severity: &Severity) -> Result<String> {
+    Ok(serde_json::from_value(serde_json::to_value(severity)?)?)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct AnomalyFilter {
+    pub entity_id: Option<String>,
+    pub kind: Option<AnomalyKind>,
+    pub active: Option<bool>,
+    pub false_positive: Option<bool>,
+}
+
+/// The last ones first, and how many there are.
+pub async fn list(
+    pool: &SqlitePool,
+    filter: &AnomalyFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Anomaly>, i64)> {
+    const MATCHING: &str = "FROM anomalies WHERE (?1 IS NULL OR entity_id = ?1) \
+                            AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR (ended_at IS NULL) = ?3) \
+                            AND (?4 IS NULL OR false_positive = ?4)";
+    let kind = filter.kind.map(AnomalyKind::as_str);
+    let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {MATCHING}")))
+        .bind(&filter.entity_id)
+        .bind(kind)
+        .bind(filter.active)
+        .bind(filter.false_positive)
+        .fetch_one(pool)
+        .await?;
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT * {MATCHING} ORDER BY started_at DESC, id LIMIT ?5 OFFSET ?6"
+    )))
+    .bind(&filter.entity_id)
+    .bind(kind)
+    .bind(filter.active)
+    .bind(filter.false_positive)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+/// Records what an operator says about an anomaly; `None` if there is no such one.
+pub async fn give_feedback(
+    pool: &SqlitePool,
+    id: &str,
+    false_positive: bool,
+    actor: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<Anomaly>> {
+    Ok(sqlx::query_as(
+        "UPDATE anomalies SET false_positive = ?, feedback_by = ?, feedback_at = ? \
+         WHERE id = ? RETURNING *",
+    )
+    .bind(false_positive)
+    .bind(actor)
+    .bind(now.to_rfc3339())
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Deletes the ones that ended before `days` ago, unless their feedback still counts.
+pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>, days: u32) -> Result<u64> {
+    let deleted = sqlx::query(
+        "DELETE FROM anomalies WHERE ended_at < ?1 \
+           AND (feedback_at IS NULL OR feedback_at < ?2)",
+    )
+    .bind((now - Duration::days(days.into())).to_rfc3339())
+    .bind((now - REMEMBERED).to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
 }

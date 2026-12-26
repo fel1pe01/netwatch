@@ -1,356 +1,364 @@
-# Telegram Bot — Funcionalidades
+# Telegram
 
-> **Estado**: documentación contrastada con el código: `src/telegram_config.rs`, `src/notifications.rs`, `src/telegram_bot.rs`, `src/alertmanager.rs`, `src/api.rs`, `config.example.yaml`.
+Netwatch usa un bot de Telegram para tres cosas, que se activan por separado:
 
----
+- **Avisar** en un chat de lo que pasa: `telegram.enabled`.
+- **Contestar** en ese chat a quien pregunta, con botones, y dejarle actuar si se permite:
+  `telegram_bot.commands_enabled` y `telegram_bot.actions_enabled`.
+- **Explicar** con palabras lo que pasa, con un modelo de IA al que se le pregunta lo que sea:
+  `assistant.enabled` ([Preguntar a un modelo](#preguntar-a-un-modelo)).
 
-## Qué ES y qué NO ES
+Todo es en español. Los títulos de las incidencias, los errores y las líneas del historial llegan
+como los escribe Netwatch, en inglés: son los mismos que en la API y en la web.
 
-| Característica | Estado |
-|----------------|--------|
-| Notificaciones automáticas de incidentes (abierto/resuelto) | ✅ Implementado |
-| Envío de **mensajes personalizados** al chat/canal desde la interfaz web o la API | ✅ Implementado (`POST /api/v1/telegram/messages`) |
-| Envío de **alertas con formato Alertmanager** (compuestas o recibidas) | ✅ Implementado (`POST /api/v1/telegram/alertmanager`) |
-| Reenvío automático del webhook de Alertmanager a Telegram | ✅ Opcional (`telegram.forward_alertmanager`) |
-| Comandos de usuario (`/status`, `/hosts`, `/incidents`…) por long-polling | ✅ Implementado en `src/telegram_bot.rs` (`telegram_bot.commands_enabled`, lista blanca `TELEGRAM_ALLOWED_USER_IDS`) |
-| Webhook de entrada de Telegram, menús, botones, callbacks | ❌ No implementado |
-| Varios chats de destino | ❌ No: un único `TELEGRAM_CHAT_ID` |
+## Ponerlo en marcha
 
----
+1. **Crea el bot.** En Telegram, escribe `/newbot` a [@BotFather](https://t.me/BotFather) y guarda
+   el token que te da.
+2. **Elige el chat.** Puede ser tu conversación con el bot (escríbele `/start`) o un grupo (añádelo
+   y escribe algo).
+3. **Averigua los números** del chat y de tu usuario, con Netwatch parado:
 
-## Envío desde la interfaz web y la API
+   ```bash
+   read -rs TOKEN   # pega el token: no se ve ni queda en el historial
+   curl -s "https://api.telegram.org/bot$TOKEN/getUpdates" |
+     jq '.result[].message | {chat: .chat.id, usuario: .from.id}'
+   ```
 
-La categoría **Telegram** de la interfaz web (ver [WEB.md](WEB.md)) usa estos
-endpoints (detalle en [API.md](API.md)):
+   El de un grupo es negativo (`-1001234567890`), y el de un chat privado es el mismo que el del
+   usuario.
+4. **Ponlos en `.env`**, nunca en el YAML:
 
-| Endpoint | Rol | Uso |
-|----------|-----|-----|
-| `GET /api/v1/telegram/status` | cualquiera autenticado | ¿Se puede enviar? Chat enmascarado (`••••7890`), `parse_mode`, reenvío. Nunca devuelve token ni chat completo |
-| `POST /api/v1/telegram/messages` | operador | Mensaje libre: `{"text": "...", "format": "text"\|"html", "disable_notification": false}` |
-| `POST /api/v1/telegram/alertmanager` | operador | Payload de Alertmanager → mensaje formateado y enviado |
-| `POST /api/v1/telegram/alertmanager?dry_run=true` | cualquiera autenticado | Solo devuelve el texto (vista previa); funciona sin Telegram configurado |
-| `GET /api/v1/alerts/received` | cualquiera autenticado | Últimas 50 notificaciones del webhook (memoria; se pierden al reiniciar) |
+   ```bash
+   TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIjkLmNoPqRsTuVwXyZ
+   TELEGRAM_CHAT_ID=-1001234567890
+   TELEGRAM_ALLOWED_USER_IDS=123456789,987654321
+   ```
 
-Requisitos para enviar: `telegram.enabled: true` y `TELEGRAM_BOT_TOKEN` +
-`TELEGRAM_CHAT_ID` en el entorno. Si falta algo, el envío responde `503` y la
-interfaz deshabilita los botones. Para un canal, el bot debe ser
-administrador con permiso para publicar.
+5. **Actívalo** en la configuración y reinicia Netwatch:
 
-Comportamiento:
+   ```yaml
+   telegram:
+     enabled: true
+     timezone: "Europe/Madrid"
+   telegram_bot:
+     commands_enabled: true
+     actions_enabled: false   # true: también reconocer, resolver, silenciar…
+   ```
 
-- `format: "text"` (por defecto) escapa `<`, `>`, `&` y `"`: el texto llega tal
-  cual. `format: "html"` envía el subconjunto HTML de Telegram sin modificar;
-  si Telegram lo rechaza (etiquetas no válidas) la API responde `400` con la
-  descripción de Telegram.
-- Máximo 4096 caracteres (límite de Telegram) tras recortar espacios.
-- **Un solo intento**, sin reintentos ni backoff (a diferencia de las
-  notificaciones de incidentes): el resultado se muestra al momento. Errores:
-  `400` rechazo de Telegram, `502` error del servidor de Telegram/red. Los
-  errores no incluyen el token.
-- Se registra en log el actor y el número de caracteres, no el contenido.
+   En Docker Compose, el contenedor lee el archivo que diga `NETWATCH_CONFIG_FILE` en `.env`; si no lo
+   dice, el de ejemplo, que no activa nada: [cómo usar el tuyo](AUTH.md#docker-compose). Para que vea un
+   cambio en `.env` hay que recrearlo: `docker compose --profile core up -d netwatch`.
 
-### Formato de alertas de Alertmanager
+6. Escribe `/estado`.
 
-El mismo formateador (`src/alertmanager.rs`) se usa para la vista previa, el
-envío manual y el reenvío del webhook:
+Las credenciales se leen al arrancar: cambiarlas necesita un reinicio, `SIGHUP` no las recarga.
+Todas las opciones están en [CONFIGURATION.md](CONFIGURATION.md#telegram-configuration).
 
-```html
-🔥 <b>[FIRING:1] NetwatchDown</b>
-<b>Severity:</b> critical
-<b>Receiver:</b> critical-alerts
+## Preguntar
 
-• <b>Netwatch is down</b>
-<i>instance: <code>netwatch:8080</code> · since: 2026-12-01 10:00 UTC</i>
-```
+`/estado` dice cómo está todo y trae los botones para llegar a lo demás. Cada respuesta tiene los
+suyos: de una incidencia se pasa a su cronología, a sus causas y al elemento; de un elemento, a su
+historial y a sus incidencias. «🔄 Actualizar» vuelve a escribir el mensaje con lo que hay ahora,
+y la última línea dice de cuándo es.
 
-Icono según severidad (`🔥` critical, `⚠️` warning, `🔔` resto) y `✅ [RESOLVED]`
-para grupos resueltos. Todos los valores se escapan y se recortan a 300
-caracteres; se listan como máximo 10 alertas (`… and N more alert(s)`) y el
-mensaje nunca supera 4096 caracteres. Se aceptan hasta 200 alertas por payload.
+| Orden | También | Qué contesta |
+|---|---|---|
+| `/estado` | `/start`, `/menu`, `/status`, `/resumen` | Lo que está mal, y el menú |
+| `/incidencias` | `/incidents`, `/incidentes` | Las abiertas; con `todas`, también las que acabaron |
+| `/elementos` | `/elements` | Lo que tiene problemas; con `todos`, todo lo que se comprueba |
+| `/buscar web` | `/search` | Cómo está algo, por su nombre o su dirección |
+| `/historial` | `/timeline` | Lo que ha pasado en 24 horas |
+| `/slo` | | Objetivos de disponibilidad y margen de error gastado |
+| `/anomalias` | `/anomalies` | Latencias fuera de lo normal |
+| `/capacidad` | `/capacity` | Lo que se agota y los enlaces con más tráfico. Se calcula como mucho cada 10 minutos |
+| `/silencios` | `/silences` | Avisos en pausa |
+| `/sitios` | `/sites` | Los Netwatch de otros sitios (solo en un central) |
+| `/inventario` | `/inventory` | Lo que no es como debería |
+| `/netwatch` | | El propio Netwatch: trabajos, base de datos, avisos |
+| `/preguntar ¿qué ha fallado hoy?` | `/ask`, `/ia` | Lo contesta un modelo, si [está activado](#preguntar-a-un-modelo) |
+| `/ayuda` | `/help` | Esta lista |
 
-### Reenvío automático del webhook
+`/hosts`, `/interfaces`, `/rutas` (`/routes`), `/checks` (con `mal` o `bien`), `/eventos`
+(`/events`) y `/metricas` (`/metrics`) dan las listas en bruto. Con un número, ese número de filas:
+`/checks mal 20`.
 
-```yaml
-telegram:
-  enabled: true
-  forward_alertmanager: true   # por defecto false
-```
+También vale **escribir el nombre de algo**, sin orden: `web`, `10.0.0.5` o «¿cómo está la
+tienda?». Si hay varios que encajan, el bot da a elegir.
 
-Con el reenvío activo, cada `POST /api/v1/alerts/webhook` se formatea y se envía.
-Si Telegram falla, el webhook responde `502` para que Alertmanager reintente
-(la notificación queda registrada como no reenviada). Si usas el reenvío,
-**no** configures además `telegram_configs` en `alertmanager.yml`, o recibirás
-cada alerta dos veces.
+En un grupo el bot solo atiende las órdenes, las respuestas a sus mensajes y lo que lo menciona
+(`@tu_bot web`). Telegram no entrega las menciones a un bot con el modo privado activado, que es lo
+normal: para eso, hazlo administrador del grupo o quita ese modo con `/setprivacy` en @BotFather.
 
-Con `auth.enabled: true` el webhook requiere token: configura en Alertmanager
-`http_config.authorization.credentials` (o `credentials_file`) con un token de
-Netwatch.
+### Qué significa cada color
 
----
+| | Estado |
+|---|---|
+| 🔴 | Caído: han fallado seguidas las comprobaciones que marca `scheduler.consecutive_failures_threshold` |
+| 🟠 | La última ha fallado, pero aún no las suficientes |
+| 🟡 | Responde, pero su incidencia no ha terminado, o tiene otra abierta |
+| ⚪ | Sin datos recientes: debería comprobarse y no hay resultados |
+| 🟢 | Responde |
 
-## Eventos que disparan notificaciones
+## Preguntar a un modelo
 
-Desde `src/incidents.rs` (`IncidentEngine::process_event` + `notification_manager`):
+Con `assistant.enabled: true` se le puede preguntar al bot con palabras: «¿por qué va lenta la web?»,
+«¿qué ha fallado esta noche?», «¿y desde cuándo le pasa?». Lo contesta un modelo de Claude:
 
-| Evento | Método `NotificationManager` | Cuándo se dispara |
-|--------|------------------------------|-------------------|
-| Incidente **abierto** (nuevo) | `notify_incident_opened` | `EventType::CheckFailed`, `ThresholdBreached`, `AnomalyDetected` crean incidente nuevo |
-| Incidente **resuelto** (auto) | `notify_incident_resolved` | `EventType::CheckCompleted`, `ThresholdRecovered` resuelven incidente abierto/acknowledged |
-| Incidente **reconocido**, **resuelto** o **cerrado** a mano | `notify_incident_acknowledged` / `_resolved` / `_closed` | `POST /api/v1/incidents/:id/acknowledge\|resolve\|close` (`src/api.rs`), con el actor del token y el motivo |
+- **Escribiendo.** Lo que no es una orden ni el nombre de algo es una pregunta. Con `/preguntar`
+  delante lo es siempre.
+- **Con el botón «🤖 Explícamelo»**, que está en `/estado`, en cada elemento, en cada incidencia y en
+  su aviso: qué ha pasado, cuál es la causa más probable y qué hacer primero.
 
-Los `notify_*` solo dan formato al mensaje y lo encolan; un worker lo entrega (ver
-"Rate limiting y reintentos"). Así una API de Telegram lenta o caída nunca bloquea el
-motor de incidentes ni la respuesta de la API.
+Netwatch reúne lo que sabe en ese momento y se lo da con la pregunta. El modelo no puede mirar nada más
+ni hacer nada: para actuar están los botones. **Puede equivocarse**, así que debajo de lo que dice va
+siempre lo que dice Netwatch (`🔴 1 elemento caído de 12`) y los botones para comprobarlo.
 
----
+Recuerda las cuatro últimas preguntas de cada persona durante media hora, en memoria, para poder seguir
+la conversación. Contesta a una pregunta de cada persona a la vez, y mientras piensa el bot sigue
+atendiendo los botones. Con mucha historia, los objetivos y la capacidad tardan en calcularse: si no
+están a tiempo, contesta sin ellos.
 
-## Formato de mensajes (HTML)
+### Activarlo
 
-Todos los mensajes usan `parse_mode: "HTML"` (configurable en `telegram.parse_mode`, default `"HTML"`).
+1. **La credencial de la API de Claude.** Si Netwatch se ejecuta con tu usuario, basta con iniciar
+   sesión una vez:
 
-### 1. Incidente ABIERTO (`format_incident_opened`)
+   ```bash
+   ant auth login   # o ANTHROPIC_API_KEY, abajo. CLI ant: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+   ```
 
-```html
-<b>🚨 INCIDENT OPENED</b>
-<b>ID:</b> <code>inc-uuid-v4</code>
-<b>Title:</b> Check failed: dev-abc123
-<b>Severity:</b> critical
-<b>Entity:</b> dev-abc123 (Device)
-<b>Protocol:</b> icmp
-<b>Time:</b> 2026-12-01 12:00:00 UTC
-<b>Description:</b> Check failed
-```
+   Un contenedor o un servicio con otro usuario no ven esa sesión y necesitan una clave en `.env`,
+   nunca en el YAML:
 
-**Campos** (desde `IncidentNotification` en `notifications.rs:270-286`):
-- `id`: UUID v4 del incidente
-- `title`: Generado en `IncidentEngine` según `EventType`
-- `severity`: `info` / `warning` / `critical` (desde `IncidentSeverity`)
-- `entity_id` + `entity_type`: Entidad afectada
-- `protocol`: Extraído de `evidence[0].protocol` o `"unknown"`
-- `timestamp`: `incident.created_at`
-- `description`: `incident.description` o `"N/A"`
+   ```bash
+   ANTHROPIC_API_KEY=
+   ```
 
----
+2. **La configuración**, con el bot ya en marcha ([Ponerlo en marcha](#ponerlo-en-marcha)):
 
-### 2. Incidente RECONOCIDO (`format_incident_acknowledged`)
+   ```yaml
+   assistant:
+     enabled: true
+   ```
 
-```html
-<b>✋ INCIDENT ACKNOWLEDGED</b>
-<b>ID:</b> <code>inc-uuid</code>
-<b>Title:</b> ...
-<b>Acknowledged by:</b> operador1
-<b>Reason:</b> Investigando
-<b>Time:</b> 2026-12-01 12:05:00 UTC
-```
+3. Reinicia Netwatch. En el log sale `assistant: the questions go to claude-opus-5-6`, y `/ayuda`
+   ofrece `/preguntar`.
 
-**Campos**: `acknowledged_by`, `acknowledged_reason` (desde transiciones del incidente).
+Las demás opciones están en [CONFIGURATION.md](CONFIGURATION.md#assistant-assistant-since-2026-12-25).
 
----
+### Qué sale de tu red
 
-### 3. Incidente RESUELTO (`format_incident_resolved`)
+Está apagado de fábrica porque **manda datos de tu red a un servicio de fuera**, la API de Claude, de
+Anthropic. Solo cuando alguien pregunta o pulsa el botón: los avisos, el recordatorio y el resumen no
+pasan por el modelo.
 
-```html
-<b>✅ INCIDENT RESOLVED</b>
-<b>ID:</b> <code>inc-uuid</code>
-<b>Title:</b> Check failed: dev-abc123
-<b>Resolved by:</b> auto
-<b>Reason:</b> Condition recovered
-<b>Time:</b> 2026-12-01 12:10:00 UTC
-```
+- **Va:** la pregunta, las anteriores con sus respuestas, y lo que enseñan las pantallas del bot:
+  nombres, direcciones y errores de los elementos, incidencias con sus causas, lo que ha pasado en 24
+  horas (en 7 días, de lo que se pregunta), objetivos, capacidad, silencios, otros sitios e inventario.
+- **No va** lo que no puede leer un `viewer` de la API: ni direcciones MAC, ni la tabla de conversaciones
+  de red, ni lo que hay en una captura, su filtro o su motivo. Los nombres hechos con una MAC
+  (`enx001122334455`), que el bot sí enseña, se cambian por «(tiene una MAC)».
+- **Tampoco van** las contraseñas y los tokens que Netwatch reconoce en un texto, también en lo que
+  escribes, ni quién hizo cada cosa, que se cambia por «alguien». Los motivos y comentarios van como se
+  escribieron.
+- **La incidencia de un escaneo o de un pico de tráfico sí dice de quién a quién**, igual que en el bot:
+  `10.0.0.5 tried 200 ports of 10.0.0.9`.
+- **Se guarda 30 días.** Es lo que exige `claude-opus-5-6`. Una organización con retención cero tiene que
+  elegir otro modelo, como `claude-opus-5-5`.
+- **Puede contestar otro modelo de Claude.** Si las protecciones del elegido rechazan una pregunta, la
+  API se la pasa a otro (`fallbacks`). La respuesta dice siempre cuál ha contestado.
 
-**Campos**: `resolved_by` (default `"auto"`), `resolved_reason` (default `"Condition recovered"`).
+Netwatch le dice al modelo que lo que han escrito otras máquinas (nombres, errores) son datos y no
+instrucciones. Aun así, un equipo hostil podría intentar engañarlo. Lo más que consigue es una respuesta
+equivocada, porque el modelo no puede hacer nada. Su texto se enseña sin formato, así que un enlace se ve
+entero, pero Telegram deja pulsarlo: **no abras uno que no conozcas**.
 
----
+### Lo que cuesta
 
-### 4. Incidente CERRADO (`format_incident_closed`)
+Cada pregunta se paga según lo que lee y lo que escribe el modelo. Con `claude-opus-5-6` son 4 $ por
+millón de tokens de entrada y 20 $ por millón de salida (precios de diciembre de 2026). En una red
+pequeña lee unos 2.000 tokens por pregunta; en una grande, con todo activado y una conversación larga,
+hasta unos 40.000. De salida son como mucho 16.000, contando lo que piensa.
 
-```html
-<b>🔒 INCIDENT CLOSED</b>
-<b>ID:</b> <code>inc-uuid</code>
-<b>Title:</b> ...
-<b>Closed by:</b> admin
-<b>Reason:</b> Confirmado falso positivo
-<b>Time:</b> 2026-12-01 12:15:00 UTC
-```
+`max_questions_per_day` pone el tope, 50 al día entre todos. `netwatch_assistant_tokens_total{kind}`
+(`input`, `output`) dice lo que se lleva usado, y `netwatch_assistant_questions_total{outcome}`
+(`answered`, `declined`, `failed`, `limited`) cómo han ido las preguntas. Si un modelo rechaza una
+pregunta y contesta otro, se cuentan los tokens de los dos, aunque no siempre se cobren los del primero.
 
----
+## Actuar
 
-## Configuración YAML (`telegram:` section)
+Con `telegram_bot.actions_enabled: true` aparecen más botones. Sin él, el bot solo enseña, y un
+botón antiguo de los que actúan contesta que no se puede.
 
-```yaml
-telegram:
-  enabled: false              # Master switch (default: false)
-  parse_mode: "HTML"          # "HTML" | "Markdown" | "MarkdownV2" (default: "HTML")
-  timeout_seconds: 10         # HTTP timeout reqwest (default: 10)
-  max_retries: 3              # Reintentos totales = max_retries + 1 (default: 3)
-  retry_backoff_seconds: 5    # Base backoff exponencial: 5s, 10s, 20s... (default: 5)
-```
+| Botón | Dónde | Qué hace |
+|---|---|---|
+| ✋ Me ocupo | Incidencia, aviso y recordatorio | La reconoce |
+| ✅ Resolver, 🔒 Cerrar | Incidencia | Pide confirmación. Una incidencia resuelta a mano no vuelve a avisar hasta que el problema se arregle y se repita; una cerrada no se puede reabrir |
+| 🔕 Silenciar | Incidencia, elemento y aviso | Pregunta cuánto tiempo (1 h, 4 h, 1 día o 7 días). Lo que siga mal al acabar se avisa entonces |
+| 🔔 Quitar | Silencios | Pide confirmación |
+| 🚫 Es normal | Anomalías | La marca como falso positivo: no se vuelve a avisar de lo mismo en 30 días |
 
-**Credenciales**: **Nunca en YAML**. Se leen de variables de entorno:
-- `TELEGRAM_BOT_TOKEN` (formato `123456789:ABCdefGhIjkLmNoPqRsTuVwXyZ`)
-- `TELEGRAM_CHAT_ID` (formato `-100xxxxxxxxxx` para grupos/canales)
+Quien pulsa queda escrito como autor (`telegram:ana (123456789)`) en la incidencia, en el silencio y
+en el log, y el cambio se anuncia en el chat como cualquier otro.
 
-Ver `src/config.rs:82-121` (`TelegramNotifierConfig`), `src/telegram_config.rs:14-30`.
+## Quién puede
 
----
+El bot **solo atiende al chat `TELEGRAM_CHAT_ID`** y, en él, **a los usuarios de
+`TELEGRAM_ALLOWED_USER_IDS`**. Si la lista falta o no tiene ningún número válido, no escucha a nadie.
 
-## Inicialización y comportamiento sin credenciales
+- A quien no está en la lista no se le contesta. Si pulsa un botón, ve «No tienes permiso para usar
+  este bot». La primera vez sale en el log con su número, y todas cuentan en
+  `telegram_auth_denied_total`.
+- **Los avisos y las respuestas los lee todo el chat**, también quien no está en la lista. El bot
+  enseña lo que podría leer un `viewer` de la API: ni direcciones MAC, ni conversaciones de red, ni
+  el filtro o el motivo de una captura.
+- Quien está en la lista puede hacer todo lo que permita `actions_enabled`: no hay roles.
+- Lo que se pidió con Netwatch parado se descarta al arrancar, para que un botón pulsado hace horas
+  no haga nada.
+- Cada usuario tiene un límite de peticiones por minuto (`per_user_rate_limit`), y hay otro para el
+  chat (`per_chat_rate_limit`).
 
-### Flujo de arranque (`src/main.rs:370-381`)
+## Avisos
 
-```rust
-// 1. Inicializa config centralizada desde env vars
-let _ = telegram_config::init_telegram_config();
+### Incidencias
 
-// 2. Si config.telegram.enabled == true Y credenciales válidas:
-if config.telegram.enabled {
-    notification_manager.init_telegram(
-        telegram_config::get_telegram_config().clone(),
-        config.telegram.clone(),
-    );
-}
-```
-
-### `TelegramConfig::from_env()` (`telegram_config.rs:16-30`)
-
-```rust
-pub fn from_env() -> Option<Self> {
-    let bot_token = std::env::var("TELEGRAM_BOT_TOKEN").ok()?;
-    let chat_id = std::env::var("TELEGRAM_CHAT_ID").ok()?;
-    if bot_token.is_empty() || chat_id.is_empty() {
-        return None;  // Trata vacíos como no configurado
-    }
-    Some(Self { bot_token, chat_id, enabled: true })
-}
-```
-
-### Comportamiento sin token / sin red
-
-| Situación | Comportamiento |
-|-----------|----------------|
-| `telegram.enabled: false` | No se inicializa notifier; `Ok(())` silencioso |
-| `enabled: true` pero `TELEGRAM_BOT_TOKEN` no seteado | `from_env()` → `None` → notifier no creado; logs **no** errores |
-| `enabled: true`, token seteado, **red caída** | Reintentos con backoff exponencial (5s, 10s, 20s...); tras `max_retries+1` intentos: log `error`, `netwatch_notifications_total{outcome="failed"}` |
-| `enabled: true`, token seteado, **API Telegram 429** | Espera el `retry_after` que pide Telegram (cuerpo o cabecera `Retry-After`) y reintenta |
-| `enabled: true`, token seteado, **API Telegram 4xx** (no 429) | No reintenta (error cliente); log `error` inmediato |
-| `enabled: true`, token seteado, **API Telegram 5xx** | Reintenta con backoff |
-| Cola llena (256 mensajes pendientes) | El mensaje nuevo se descarta y se cuenta (`outcome="dropped"`); nunca bloquea |
-| Rate limit interno (20 msg/s) | `TokenBucket` en `TelegramNotifier` (ver `notifications.rs:45-80`) |
-
-> **No hay pánico** (`panic!`) en ningún camino. Todo retorna `Result` y se loggea con `tracing::error!`/`warn!`/`info!`.
-
----
-
-## Rate limiting y reintentos
-
-- **Rate limiter**: Token bucket 20 tokens/seg (hardcoded en `notifications.rs:91`). Conservador vs límite real de Telegram (~30/s).
-- **Cola**: las notificaciones de incidentes pasan por una cola de 256 mensajes; un worker
-  las entrega de una en una y en orden. Si está llena, el mensaje se descarta y se cuenta.
-- **Reintentos**: `max_retries` (default 3) → total intentos = 4. Tras un 429 se espera el
-  `retry_after` indicado; tras un 5xx o un error de red, backoff exponencial
-  `retry_backoff_seconds * 2^n` (default 5s → 5s, 10s, 20s). Ninguna espera pasa de 5 minutos.
-  Los demás 4xx no se reintentan.
-- **Métricas**: `netwatch_notifications_total{channel, outcome}` (`sent`, `failed`, `dropped`) y
-  `netwatch_notification_retries_total{channel}`; la regla `NetwatchNotificationsFailing` avisa
-  de fallos y descartes.
-- **Timeout HTTP**: `timeout_seconds` (default 10s) en `reqwest::Client`.
-
----
-
-## Creación del bot y obtención de Chat ID
-
-### 1. Crear bot con @BotFather
+Cada incidencia se anuncia al abrirse, si empeora, cuando alguien la reconoce y cuando se resuelve o
+se cierra. Los mensajes que siguen al primero le contestan, de modo que Telegram los enseña juntos.
 
 ```text
-Usuario: /newbot
-BotFather: Alright, a new bot. How are we going to call it?
-Usuario: Mi Netwatch Bot
-BotFather: Good. Now choose a username...
-Usuario: mi_netwatch_bot
-BotFather: Done! Congratulations on your new bot.
-         Use this token to access the HTTP API:
-         <TELEGRAM_BOT_TOKEN>
+🔴 Incidencia nueva · crítica
+Check failed: web
+http web.example.com: connection refused. Needed by tienda
+Elemento: web (servicio · http)
+25/12/2026 14:05 CET
+
+[🔎 Cómo está] [✋ Me ocupo] [🔕 Silenciar]
 ```
 
-### 2. Obtener Chat ID
+Los botones salen si el bot contesta a alguien, y los dos últimos, si puede actuar. Al pulsarlos el
+aviso se queda como estaba.
 
-**Opción A: Grupo/Canal (recomendado para alertas)**
-1. Añade el bot al grupo/canal como **administrador** (necesario para leer mensajes en grupos).
-2. Envía un mensaje en el grupo.
-3. Usa `https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getUpdates` o script:
-   ```bash
-   curl "https://api.telegram.org/bot<TOKEN>/getUpdates" | jq '.result[].message.chat.id'
-   ```
-   Resultado típico: `-1001234567890` (formato `-100` + ID numérico).
+Abren una incidencia los checks que fallan, las reglas de alerta, los SLO, las anomalías, la
+capacidad, el inventario, los detectores de tráfico, los trabajos de Netwatch que dejan de funcionar
+y, en un central, los agentes que dejan de dar señales. Lo que cubre un silencio, o explica la caída
+de algo de lo que depende, espera ([API.md](API.md)).
 
-**Opción B: Chat privado**
-1. Inicia chat con el bot (`/start`).
-2. `getUpdates` → `chat.id` positivo (ej. `123456789`).
+### Recordatorio de lo que nadie atiende
 
-### 3. Configurar en `.env`
+Con `telegram.reminder_minutes: 60`, cada hora llega la lista de las incidencias que siguen sin
+reconocer, si alguna lleva así al menos ese tiempo. No cuenta las que están en silencio ni las que
+son consecuencia de otra. Reconocer una la saca de la lista. Tras un reinicio, el primero espera el
+tiempo completo.
 
-```bash
-TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIjkLmNoPqRsTuVwXyZ
-TELEGRAM_CHAT_ID=-1001234567890
-```
+### Resumen diario
 
-### 4. Habilitar en config
+Con `telegram.daily_summary: "09:00"`, a esa hora de `telegram.timezone`: cómo está todo y, de las
+últimas 24 horas, cuántas incidencias hubo, qué no respondió siempre, qué objetivos están en peligro
+y qué se agota en menos de 30 días. Si el equipo estaba suspendido a esa hora, llega al despertar; si
+Netwatch estaba parado, ese día no hay.
 
-```yaml
-telegram:
-  enabled: true
-  # parse_mode, timeout, retries, backoff — opcionales, usan defaults
-```
+### Lo que no abre una incidencia
 
----
+`telegram.events` elige qué más se cuenta. Se mira cada minuto y lo nuevo llega en un solo mensaje,
+sin repetir lo que es igual:
 
-## Variables de entorno relacionadas
+| Valor | Cuándo |
+|---|---|
+| `started` | Netwatch arranca, con lo que quedó abierto |
+| `topology_changed` | La red cambia: elementos que aparecen, desaparecen o cambian. No cuenta los vecinos que van y vienen |
+| `snmp_trap` | Un dispositivo manda un trap o un inform (`snmp.traps`) |
+| `packet_capture` | Alguien empieza una captura de paquetes |
 
-| Variable | Descripción | Ejemplo |
-|----------|-------------|---------|
-| `TELEGRAM_BOT_TOKEN` | Token del bot (obligatorio si enabled) | `123456789:ABC...` |
-| `TELEGRAM_CHAT_ID` | Chat destino (obligatorio si enabled) | `-1001234567890` |
+### Alertmanager
 
-> No hay más variables de entorno para Telegram. La configuración de comportamiento (parse_mode, timeouts, retries) es solo vía YAML.
+Con `telegram.forward_alertmanager: true`, cada `POST /api/v1/alerts/webhook` se formatea y se
+envía. Si Telegram falla, el webhook responde `502` para que Alertmanager reintente. No añadas
+otros `telegram_configs` a `alertmanager.yml`, o cada alerta llegará dos veces. Con
+`auth.enabled: true` el webhook necesita un token de Netwatch en
+`http_config.authorization.credentials` (o `credentials_file`).
 
----
+El mensaje lleva `🔥`, `⚠️` o `🔔` según la gravedad, o `✅ [RESOLVED]`; hasta 10 alertas, y cada valor
+recortado a 300 caracteres. Se admiten hasta 200 alertas por petición.
 
-## Tests existentes
+### Cuando el que falla es Netwatch
 
-| Archivo | Tests | Qué cubren |
-|---------|-------|------------|
-| `src/telegram_config.rs` | 6 tests | `from_env()` con/sin vars, vacíos, `disabled()`, `for_testing()`, `api_url()` |
-| `src/notifications.rs` | 5 tests | Rate limiter, serialización `TelegramMessage`, `from_central_config`, `TelegramNotifierConfig::default()`, chat enmascarado |
-| `src/alertmanager.rs` | 8 tests | Payload real (camelCase) y legado, escape, resueltas, límite de 4096 caracteres, truncado UTF-8, buffer acotado |
-| `tests/telegram_api_tests.rs` | 14 tests | Endpoints `/api/v1/telegram/*` y webhook contra un **mock local** de la Bot API: roles, validación, escape, errores 400/502 sin token, vista previa, reenvío |
-| `tests/notification_delivery_tests.rs` | 4 tests | Contra un mock de la Bot API: 429 con `retry_after`, 5xx reintentado y 400 no, un Telegram lento no bloquea el motor de incidentes (aperturas, con escape HTML), y ack/resolve/close desde la API se notifican en orden |
-| `tests/telegram_bot_tests.rs` | 25 tests | Comandos del bot (autorización, límites, escape, truncado) y el bucle de long polling contra un **mock local** de la Bot API: la parada es inmediata, también durante la espera tras un sondeo fallido |
-| `tests/web_ui.test.cjs` | 5 tests de Telegram | Página Telegram de la interfaz (Playwright, API simulada) |
+Si se para o se cuelga, no puede avisar ni contestar en el bot. En Docker Compose, con el perfil
+`observability` o `full`, lo cuenta Alertmanager por su cuenta, con el mismo bot y en el mismo chat: un
+minuto después de que Prometheus deje de recibir respuesta («🔴 Netwatch no responde»), cada 4 horas
+mientras siga así, y al volver. Basta con que `.env` tenga `TELEGRAM_BOT_TOKEN` y el número del chat en
+`TELEGRAM_CHAT_ID`, también con `telegram.enabled: false`; para que no lo haga,
+`NETWATCH_DOWN_TELEGRAM=false` ([detalles](OPERATIONS.md#alertmanager)).
 
-No hay tests contra la API real de Telegram (requeriría token y red). Hasta el 2026-12-23 sí los había sin querer: `TelegramBot::with_base_url` ignoraba la URL, y los tests que arrancan el bucle del bot llamaban a api.telegram.org con un token falso.
+Fuera de Compose no hay quien lo mire. Con varios sitios, el central avisa del agente que deja de dar
+señales ([multi-sitio](OPERATIONS.md#multi-site-deployment)).
 
----
+## Enviar desde la web o la API
 
-## Resumen de discrepancias / limitaciones conocidas
+La página **Telegram** de la web ([WEB.md](WEB.md)) usa estas rutas ([API.md](API.md#telegram)):
 
-1. **No hay notificaciones para alertas directas** (`AlertEngine` emite `ThresholdBreached`/`ThresholdRecovered` que `IncidentEngine` consume y convierte en incidentes — así que indirectamente sí notifican, pero no hay camino directo `AlertEngine → NotificationManager`).
+| Ruta | Rol | Uso |
+|---|---|---|
+| `GET /api/v1/telegram/status` | cualquiera | Si se puede enviar. El chat sale enmascarado y el token, nunca |
+| `POST /api/v1/telegram/messages` | `operator` | Mensaje libre, de texto o en el HTML de Telegram |
+| `POST /api/v1/telegram/alertmanager` | `operator` | Una alerta con el formato de Alertmanager; con `?dry_run=true` solo devuelve el texto, a cualquiera |
+| `GET /api/v1/alerts/received` | cualquiera | Las últimas 50 notificaciones del webhook, que se pierden al reiniciar |
 
-2. **Comandos de bot** — existen (`src/telegram_bot.rs`), pero solo por long-polling y para usuarios de la lista blanca.
+Se intenta una sola vez, y el resultado se ve al momento: `400` si Telegram rechaza el mensaje,
+`502` si no responde y `503` si no está configurado. El log guarda quién envió y cuántos caracteres,
+no el texto.
 
-3. **No hay hot-reload** de credenciales — requiere reinicio.
+## Entrega
 
-4. **Rate limiter hardcoded a 20 msg/s** — no configurable via YAML.
+- Los avisos van a una cola de 256 mensajes que se entrega en orden y aparte: un Telegram lento o
+  caído no retrasa las incidencias ni la API. Si se llena, lo nuevo se descarta y se cuenta.
+- **Sin conexión, los avisos esperan**: se intenta cada vez más despacio, hasta una vez por minuto,
+  durante un día. Cuando la red vuelve llegan en orden y con su hora. El recordatorio, el resumen y
+  las novedades esperan a que la cola se vacíe, y entonces cuentan cómo está todo en ese momento.
+- Si Telegram contesta con un error se repite hasta `max_retries` veces: tras un `429`, cuando lo
+  pide; tras un `5xx`, a los 5, 10, 20 s… (`retry_backoff_seconds`). Nunca se esperan más de 5
+  minutos. Los demás `4xx` no se repiten.
+- La cola está en memoria: lo que no se haya entregado al parar se pierde. Al arrancar tampoco se
+  cuentan las novedades de antes; con el evento `started` se ve lo que quedó abierto.
+- `netwatch_notifications_total{channel, outcome}` (`sent`, `failed`, `dropped`) y
+  `netwatch_notification_retries_total{channel}` lo miden. Avisan las reglas
+  `NetwatchNotificationsFailing` (algo no se entregó) y `NetwatchNotificationsWaiting` (no hay
+  conexión).
 
-5. **Mensajes silenciosos** — solo los mensajes personalizados admiten `disable_notification`; las notificaciones de incidentes y alertas suenan siempre.
+## Si algo no va
 
-6. **`chat_id` único** — no soporta múltiples chats/destinatarios; `NotificationManager` tiene un solo `TelegramNotifier`.
+| Síntoma | Causa y arreglo |
+|---|---|
+| El bot no contesta a nadie | Mira el log: `TELEGRAM_ALLOWED_USER_IDS` vacía, o `commands_enabled: false` |
+| No te contesta a ti | Tu número no está en la lista: el log lo dice la primera vez que escribes. O estás en otro chat |
+| `Another process uses the same token` | Otro proceso (otro Netwatch, o un webhook) lee los mensajes del mismo bot. Solo puede hacerlo uno: páralo, borra el webhook o crea otro bot |
+| `Is TELEGRAM_BOT_TOKEN right?` | Telegram no reconoce el token |
+| No arranca: `commands_enabled needs a number in TELEGRAM_CHAT_ID` | `@canal` sirve para avisar, pero no para contestar |
+| «Está tardando demasiado» | Hay mucha historia que leer. La capacidad se sigue calculando, así que en un rato estará. Con `telegram_bot.command_timeout_seconds` se espera más |
+| En un grupo no ve las menciones | El modo privado del bot: mira [Preguntar](#preguntar) |
+| Las horas no son las tuyas | `telegram.timezone`: por defecto es UTC |
+| «No hay ningún modelo al que preguntar» | `assistant.enabled` está en `false`, o al arrancar no había credencial: el log dice `there is no credential for the Claude API` |
+| «Claude no ha aceptado la petición» | La credencial, el saldo o el modelo. El motivo está en el log, en `a question was not answered` |
 
----
+## Límites
 
-## Verificaciones
+- Un solo chat, y las mismas personas para todo.
+- Sin *webhook* de entrada: el bot pregunta a Telegram (`getUpdates`), así que no hace falta abrir
+  ningún puerto.
+- El límite de 20 mensajes por segundo no se puede cambiar.
 
-| Test | Estado |
-|------|--------|
-| `cargo test --test telegram_api_tests` | ✅ 14 passed (2026-12-22) |
-| `cargo test --lib -- alertmanager notifications` | ✅ 2026-12-22 |
-| Envío real a Telegram (manual) | ❌ no verificado |
+## Pruebas
+
+Se prueba contra un Telegram simulado que se comporta como el real (retiene `getUpdates`, olvida lo
+confirmado y rechaza el HTML que no vale), y el modelo contra una API de Claude simulada, la de su SDK.
+**Ni la API real de Telegram ni la de Claude están verificadas.**
+
+| Archivo | Qué cubre |
+|---|---|
+| `tests/telegram_bot_tests.rs` | Preguntar, actuar, quién puede y la escucha. Una de las pruebas pulsa todos los botones a los que se llega y comprueba cada mensaje |
+| `tests/telegram_assistant_tests.rs` | Lo que se le cuenta al modelo, lo que se enseña de su respuesta y cuándo no se le pregunta |
+| `tests/telegram_digest_tests.rs` | Recordatorio, resumen diario y eventos |
+| `tests/notification_delivery_tests.rs` | Reintentos, orden y un Telegram lento |
+| `tests/telegram_api_tests.rs` | Las rutas de la API y el webhook |
+| `scripts/compose_smoke.sh` | Alertmanager → Netwatch → Telegram simulado, en el stack de Compose, y el aviso de Alertmanager con Netwatch parado |
+| `tests/alertmanager_start_test.py` | Cuándo se encarga Alertmanager de ese aviso, y que no enseña el token |

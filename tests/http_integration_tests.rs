@@ -1,7 +1,6 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::AuthState;
 use netwatch::config::Config;
-use netwatch::metrics::AppMetrics;
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
@@ -41,15 +40,10 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -197,6 +191,19 @@ async fn http_monitor_ping_endpoint() {
     assert!(body["latency_ms"].is_number());
     assert_eq!(body["evidence"], "icmp");
     assert_eq!(body["timeout_ms"], 2000);
+    assert!(body.get("quality").is_none());
+
+    // With `count`, the check is the burst
+    let resp = client
+        .post(format!("{}/api/v1/monitor/ping", base_url))
+        .json(&json!({"target": "localhost", "count": 3}))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["success"], true, "{body}");
+    assert_eq!(body["quality"]["sent"], 3);
+    assert_eq!(body["quality"]["packet_loss_percent"], 0.0);
 }
 
 #[tokio::test]
@@ -339,7 +346,7 @@ async fn http_placeholder_endpoints() {
     let (base_url, _handle) = spawn_test_server().await;
     let client = Client::new();
 
-    // Still a placeholder: empty array
+    // VLANs from SNMP (none in an empty database) plus this host's VLAN interfaces, if any
     let resp = client
         .get(format!("{}/api/v1/vlans", base_url))
         .send()
@@ -347,7 +354,9 @@ async fn http_placeholder_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body, serde_json::json!([]));
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(body["total"], items.len());
+    assert!(items.iter().all(|i| i["devices"] == serde_json::json!([])));
 
     // Served from the topology: { items, total }, empty before any discovery run
     for endpoint in ["/api/v1/subnets", "/api/v1/gateways"] {

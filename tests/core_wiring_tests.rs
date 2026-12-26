@@ -3,7 +3,6 @@ use netwatch::auth::AuthState;
 use netwatch::config::{
     Config, SchedulerConfig, SyntheticCheck, SyntheticCheckType, SyntheticChecksConfig,
 };
-use netwatch::metrics::AppMetrics;
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig as SsrfConfigStruct, SsrfState};
 use netwatch::state_tracker::{EventType as StEventType, StateTracker, StateTrackerConfig};
@@ -51,13 +50,7 @@ async fn spawn_default_config_server(
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         axum::serve(listener, app.into_make_service())
@@ -103,13 +96,7 @@ async fn spawn_relaxed_config_server(
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
         axum::serve(listener, app.into_make_service())
@@ -136,16 +123,8 @@ fn create_test_config_with_checks() -> Config {
                 target: "127.0.0.1".to_string(),
                 port: Some(9999), // Unlikely to have a server here
                 timeout_ms: Some(500),
-                expected_status: None,
-                expected_body: None,
-                headers: None,
-                record_type: None,
-                check_expiry_days: None,
-                verify_hostname: None,
                 enabled: true,
-                count: None,
-                depends_on: None,
-                tags: vec![],
+                ..Default::default()
             },
             SyntheticCheck {
                 id: "test-tcp-success".to_string(),
@@ -154,16 +133,8 @@ fn create_test_config_with_checks() -> Config {
                 target: "127.0.0.1".to_string(),
                 port: Some(8080), // Will fail but we can test the logic
                 timeout_ms: Some(500),
-                expected_status: None,
-                expected_body: None,
-                headers: None,
-                record_type: None,
-                check_expiry_days: None,
-                verify_hostname: None,
                 enabled: true,
-                count: None,
-                depends_on: None,
-                tags: vec![],
+                ..Default::default()
             },
         ],
     };
@@ -325,6 +296,7 @@ async fn test_state_tracker_startup_with_down_no_false_transition() {
         Some(false), // last was down
         3,           // at threshold
         0,
+        true, // and its down event was emitted
     ));
 
     let fail_evidence = netwatch::events::CheckEvidence {
@@ -379,6 +351,7 @@ async fn test_writer_actor_persists_check_results_and_events() {
         previous_state: Some(false),
         packet_loss_pct: None,
         jitter_ms: None,
+        phases: None,
         observed_at: chrono::Utc::now(),
         created_at: chrono::Utc::now(),
     };
@@ -472,6 +445,7 @@ async fn test_retention_pruning_removes_old_rows_only() {
             previous_state: Some(false),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: old_time,
             created_at: old_time,
         };
@@ -498,6 +472,7 @@ async fn test_retention_pruning_removes_old_rows_only() {
             previous_state: Some(false),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: now,
             created_at: now,
         };
@@ -688,6 +663,7 @@ async fn test_scheduler_executes_checks_persists_results() {
 
     // Initialize event bus and check result writer
     let event_bus = Arc::new(netwatch::events::EventBus::new());
+    let mut events = event_bus.subscribe();
     let (writer, check_result_tx) =
         netwatch::storage::CheckResultWriter::new(storage.pool.clone(), 100);
     let _writer_handle = tokio::spawn(async move { writer.run().await });
@@ -740,6 +716,17 @@ async fn test_scheduler_executes_checks_persists_results() {
     let check_ids: Vec<String> = results.items.iter().map(|r| r.entity_id.clone()).collect();
     assert!(check_ids.contains(&"test-tcp-local".to_string()));
     assert!(check_ids.contains(&"test-tcp-success".to_string()));
+
+    // Nothing listens on that port: the second failure in a row (the threshold of this
+    // configuration) announces the outage, once.
+    let mut outages = 0;
+    while let Ok(event) = events.try_recv() {
+        if event.entity_id == "test-tcp-local" {
+            assert_eq!(event.event_type, netwatch::events::EventType::CheckFailed);
+            outages += 1;
+        }
+    }
+    assert_eq!(outages, 1);
 }
 
 #[tokio::test]
@@ -754,7 +741,7 @@ async fn test_api_reads_checks_paginated() {
 
     // Insert some test data via writer
     let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     for i in 0..15 {
         let check_result = netwatch::storage::CheckResult {
@@ -772,6 +759,7 @@ async fn test_api_reads_checks_paginated() {
             previous_state: Some(false),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: chrono::Utc::now(),
             created_at: chrono::Utc::now(),
         };
@@ -780,7 +768,7 @@ async fn test_api_reads_checks_paginated() {
             .unwrap();
     }
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     // Test pagination - first page
     let resp = client
@@ -837,7 +825,7 @@ async fn test_api_reads_events_paginated() {
 
     // Insert some test events
     let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     for i in 0..15 {
         let event = netwatch::storage::EventV2 {
@@ -863,7 +851,7 @@ async fn test_api_reads_events_paginated() {
             .unwrap();
     }
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     // Test pagination
     let resp = client
@@ -878,37 +866,6 @@ async fn test_api_reads_events_paginated() {
     assert_eq!(body["total"], 15);
     assert_eq!(body["limit"], 5);
     assert_eq!(body["offset"], 0);
-}
-
-#[tokio::test]
-async fn test_icmp_check_without_ping_binary_fails_explicitly() {
-    // This test verifies that ICMP checks fail explicitly when ping is not available
-    // In our test environment, ping IS available, so we verify the check runs
-    // and produces a proper result (success or failure, not a false success)
-
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("test.sqlite");
-    let _storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
-
-    // Use main SSRF policy which allows loopback in relaxed config
-    let ssrf_config = netwatch::ssrf::SsrfConfig {
-        allow_loopback: true,
-        ..Default::default()
-    };
-    let policy = netwatch::ssrf::SsrfPolicy::new(ssrf_config).unwrap();
-
-    // Run ICMP check against loopback
-    let result = netwatch::monitoring::icmp::ping_with_ssrf(&policy, "127.0.0.1", 2000).await;
-
-    // Should complete (success or failure) but not hang
-    assert!(result.is_ok());
-    let check_result = result.unwrap();
-    // Either success (if ping works) or failure with proper error
-    if !check_result.success {
-        assert!(check_result.error.is_some());
-        // Error should not be "SSRF validation failed"
-        assert!(!check_result.error.as_ref().unwrap().contains("SSRF"));
-    }
 }
 
 #[tokio::test]
@@ -970,6 +927,29 @@ async fn test_api_negative_cases() {
         .as_str()
         .unwrap()
         .contains("limit must be between 1 and 500"));
+
+    // A probe lasts as long as its timeout: nobody can ask for one without end
+    for timeout_ms in [0, 60_001, u64::MAX] {
+        for (path, target) in [
+            (
+                "ping",
+                json!({"target": "192.0.2.1", "timeout_ms": timeout_ms}),
+            ),
+            (
+                "tcp",
+                json!({"host": "192.0.2.1", "port": 80, "timeout_ms": timeout_ms}),
+            ),
+        ] {
+            let resp = client
+                .post(format!("{}/api/v1/monitor/{}", base_url, path))
+                .header("Authorization", format!("Bearer {}", token))
+                .json(&target)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{path} {timeout_ms}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -987,18 +967,10 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         name: "Loopback ICMP".to_string(),
         check_type: SyntheticCheckType::Icmp,
         target: "127.0.0.1".to_string(),
-        port: None,
         timeout_ms: Some(1000),
-        expected_status: None,
-        expected_body: None,
-        headers: None,
-        record_type: None,
-        check_expiry_days: None,
-        verify_hostname: None,
         enabled: true,
         count: Some(3),
-        depends_on: None,
-        tags: vec![],
+        ..Default::default()
     }];
     let event_bus = Arc::new(netwatch::events::EventBus::new());
     let (writer, check_result_tx) =

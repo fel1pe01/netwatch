@@ -1,9 +1,5 @@
 global:
   resolve_timeout: 5m
-  # Telegram configuration (credentials from environment variables TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
-  # telegram_api_url: "https://api.telegram.org"
-  # telegram_bot_token: "${TELEGRAM_BOT_TOKEN}"
-  # telegram_chat_id: "${TELEGRAM_CHAT_ID}"
 
 route:
   group_by: ['alertname', 'job', 'severity']
@@ -12,6 +8,13 @@ route:
   repeat_interval: 4h
   receiver: 'default'
   routes:
+    # Netwatch cannot tell that it is down. With the credentials of the bot, start.sh takes
+    # the "#telegram#" out of these lines and fills them in: Alertmanager does not read variables
+    #telegram# - match:
+    #telegram#     alertname: NetwatchDown
+    #telegram#   receiver: 'telegram'
+    #telegram#   group_wait: 0s
+    #telegram#   group_interval: 1m
     - match:
         severity: critical
       receiver: 'critical-alerts'
@@ -31,8 +34,8 @@ route:
 receivers:
   # Netwatch stores these notifications (GET /api/v1/alerts/received) and, with
   # telegram.forward_alertmanager: true in netwatch's config, forwards them to
-  # Telegram. In that case do NOT also enable telegram_configs below
-  # (duplicates). With auth.enabled in netwatch, add to each webhook_configs:
+  # Telegram: a telegram_configs here would send them twice. With auth.enabled in
+  # netwatch, add to each webhook_configs:
   #   http_config:
   #     authorization:
   #       credentials_file: /etc/alertmanager/netwatch_token
@@ -46,18 +49,6 @@ receivers:
     webhook_configs:
       - url: 'http://netwatch:8080/api/v1/alerts/webhook'
         send_resolved: true
-    # Telegram integration (uncomment and configure)
-    # telegram_configs:
-    #   - chat_id: "${TELEGRAM_CHAT_ID}"
-    #     parse_mode: "HTML"
-    #     message: |
-    #       <b>🚨 CRITICAL: {{ .GroupLabels.alertname }}</b>
-    #       {{ range .Alerts }}
-    #       <b>Summary:</b> {{ .Annotations.summary }}
-    #       <b>Description:</b> {{ .Annotations.description }}
-    #       <b>Severity:</b> {{ .Labels.severity }}
-    #       <b>Instance:</b> {{ .Labels.instance }}
-    #       {{ end }}
 
   - name: 'warning-alerts'
     webhook_configs:
@@ -68,6 +59,26 @@ receivers:
     webhook_configs:
       - url: 'http://netwatch:8080/api/v1/alerts/webhook'
         send_resolved: true
+
+  # Only for NetwatchDown (see the route)
+  #telegram# - name: 'telegram'
+  #telegram#   telegram_configs:
+  #telegram#     - api_url: '${TELEGRAM_API_BASE_URL}'
+  #telegram#       bot_token_file: '${TELEGRAM_TOKEN_FILE}'
+  #telegram#       chat_id: ${TELEGRAM_CHAT_ID}
+  #telegram#       parse_mode: HTML
+  #telegram#       message: |-
+  #telegram#         {{ if eq .Status "firing" -}}
+  #telegram#         🔴 <b>Netwatch no responde</b>
+  #telegram#         Prometheus lleva más de un minuto sin poder leerlo. Mientras siga así, nadie vigila la red ni contesta en este bot.
+  #telegram#         Qué le pasa: <code>docker compose logs --tail 50 netwatch</code>
+  #telegram#         Reiniciarlo: <code>docker compose restart netwatch</code>
+  #telegram#         {{- else -}}
+  #telegram#         🟢 <b>Netwatch vuelve a responder</b>
+  #telegram#         {{- with index .Alerts.Resolved 0 }}
+  #telegram#         Ha estado al menos {{ (.EndsAt.Sub .StartsAt).Truncate 1000000000 }} sin hacerlo. Lo que pasara en la red mientras tanto puede no estar registrado.
+  #telegram#         {{- end }}
+  #telegram#         {{- end }}
 
 inhibit_rules:
   - source_match:

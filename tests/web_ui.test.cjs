@@ -28,7 +28,94 @@ const receivedFixture = {
   }],
   total: 1, limit: 20, offset: 0,
 };
-const mock = { telegramConfigured: true, failSend: false, sent: [], observability: null };
+// Three sites check the same target; nobody reaches the other one.
+const siteRow = (target, site_id, up, scope, avg, diff, availability) => ({
+  target, protocol: "icmp", site_id, up, scope, agents: 1, samples: 20, availability_pct: availability,
+  availability_diff_pct: availability - 100, avg_latency_ms: avg, latency_diff_ms: diff,
+  p95_latency_ms: avg === null ? null : Math.round(avg) + 1, last_observed_at: "2026-01-01T00:00:00Z",
+});
+const compareFixture = {
+  window: "1h", since: "2026-01-01T00:00:00Z", targets: 2, total: 5, limit: 500, offset: 0,
+  items: [
+    siteRow("192.0.2.10", "madrid", true, "partial", 10, 0, 100),
+    siteRow("192.0.2.10", "lisboa", true, "partial", 25, 15, 100),
+    siteRow("192.0.2.10", "<b>paris</b>", false, "partial", 60.07, 50.07, 75),
+    siteRow("192.0.2.99", "lisboa", false, "down", null, null, 0),
+    siteRow("192.0.2.99", "madrid", false, "down", null, null, 0),
+  ],
+};
+const agentsFixture = {
+  total: 2, stale_after_seconds: 120, items: [
+    { agent_id: "agent-madrid", site_id: "madrid", status: "online", version: "0.1.0", buffered: 0, results_received: 40, events_received: 1, topology_nodes: 1, last_seen_at: "2026-01-01T00:00:00Z" },
+    { agent_id: "agent-paris", site_id: "paris", status: "stale", version: "0.1.0", buffered: 12, results_received: 20, events_received: 0, topology_nodes: null, last_seen_at: "2026-01-01T00:00:00Z" },
+  ],
+};
+// One answer per resource whose items hold others, as the server returns them.
+const nestedFixtures = {
+  "/api/v1/subnets": { total: 1, items: [{ id: "subnet-1", cidr: "192.0.2.0/24", evidence: "routing_table", confidence: 1, interfaces: ["iface-eth0", "iface-eth1"], observed_at: "2026-01-01T00:00:00Z" }] },
+  "/api/v1/gateways": { total: 1, items: [{ id: "gateway-192.0.2.1", ip: "192.0.2.1", interface: "eth0", default: true, state: "online", serves: ["device-eth0"], dependents: [], observed_at: "2026-01-01T00:00:00Z", last_check: { success: true, latency_ms: 3, packet_loss_pct: 0, observed_at: "2026-01-01T00:00:00Z" } }] },
+  "/api/v1/vlans": { total: 2, items: [{ vlan_id: 10, names: ["users"], devices: [{ target_id: "core-sw-1", name: "users", egress_if_indexes: [2, 7], untagged_if_indexes: [2], pvid_if_indexes: [2], observed_at: "2026-01-01T00:00:00Z" }], local_interfaces: [{ interface: "eth0.10", parent: "eth0" }] }, { vlan_id: 30, names: [], devices: [], local_interfaces: [{ interface: "moved", parent: null }] }] },
+  "/api/v1/inventory/drift": { compared_at: "2026-01-01T00:00:00Z", enabled: true, listed: 1, as_expected: 0, summary: { different: 1 }, truncated: false, failures: [], items: [{ kind: "different", entity_type: "interface", name: "eth0", entity_id: "iface-eth0", field: "mtu", expected: "1500", actual: "1400", detail: null, since: null, confirmed: false }] },
+  "/api/v1/anomalies": { total: 1, limit: 50, offset: 0, items: [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "web", protocol: "http", description: "Sudden increase of latency", started_at: "2026-01-01T00:00:00Z", ended_at: null, false_positive: null, feedback_by: null }] },
+  "/api/v1/neighbors": { total: 1, limit: 50, offset: 0, items: [{ interface: "eth0", address: "192.0.2.9", mac: null, previous_mac: null, mac_changed_at: "2026-01-01T00:00:00Z", router: false, reachable: true, first_seen: "2026-01-01T00:00:00Z", last_seen: "2026-01-01T00:00:00Z", present: true }] },
+  "/api/v1/incidents/hypotheses": { total: 2, limit: 50, offset: 0, since: "2026-01-01T00:00:00Z", hypotheses: [
+    { id: "h1", basis: "observed", entity_id: "gw", entity_type: "gateway", entity_label: "gw", summary: "gw is down, and so are the 2 that need it", confidence: 0.8333, evidence: [], symptoms: [{ entity_id: "web" }, { entity_id: "<i>db</i>" }, { entity_id: "web" }], started_at: "2026-01-01T00:00:00Z", ended_at: null, confirmed: true, confirmed_by: "ops", confirmed_at: "2026-01-01T00:00:00Z" },
+    { id: "h2", basis: "correlated", entity_id: "switch", entity_type: "device", entity_label: "switch", summary: "switch may be down", confidence: 0.4, evidence: [], symptoms: [], started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T01:00:00Z", confirmed: false, confirmed_by: null, confirmed_at: null },
+  ] },
+  "/api/v1/alerts/rules": { enabled: false, interval: 60, total: 2, items: [
+    { id: "slow", name: "<b>Lento</b>", description: null, enabled: true, entity_type: "service", protocol: "http", condition: { type: "failure_rate", threshold: 0.125, window_seconds: 300 }, severity: "warning", cooldown_seconds: 60, labels: {}, firing: [
+      { entity_id: "web", protocol: "http", state: "open", since: "2026-01-01T00:00:00Z", incident_id: "i-1" }, { entity_id: "db", protocol: "http", state: "deferred", since: "2026-01-01T00:00:00Z", incident_id: null },
+    ] },
+    { id: "new", name: "De una versión posterior", description: null, enabled: false, entity_type: "device", protocol: null, condition: { type: "something_else" }, severity: "critical", cooldown_seconds: 0, labels: {}, firing: [] },
+  ], truncated: true },
+  "/api/v1/timeline": { since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z", limit: 100, truncated: false, items: [{ timestamp: "2026-01-01T00:00:00Z", kind: "anomaly", entity_id: "web", summary: "Anomaly: <b>latency</b> spike" }] },
+  "/api/v1/topology/snapshots": { total: 1, limit: 50, offset: 0, items: [{ id: "version-1", timestamp: "2026-01-01T00:00:00Z", nodes: 7, edges: 6 }] },
+  "/api/v1/snmp/neighbors": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", local_port_num: 7, remote_index: 1, local_if_index: 7, local_port: "Gi1/0/7", chassis_id: null, port_id: "eth0", port_descr: null, sys_name: "server-1", sys_descr: null, observed_at: "2026-01-01T00:00:00Z" }] },
+  "/api/v1/capacity/devices": { window: "7d", items: [{ target_id: "core-sw-1", device_name: "core", resources: [
+    { resource: "cpu", threshold_pct: 80, status: "growing", buckets: 100, current_pct: 61.23456, headroom_pct: 18.76544, last_24h_pct: 60.5, fit: { model: "weekly", n: 100, slope_per_day: 1.5, intercept: 50, r2: 0.98, slope_se_per_day: 0.1 }, time_to_threshold: { days: 12.51, days_low: 11, days_high: null } },
+    { resource: "memory", threshold_pct: 85, status: "insufficient_data", buckets: 3, current_pct: null, headroom_pct: null, fit: null, time_to_threshold: null },
+  ] }] },
+  "/api/v1/snmp/devices/history": { total: 1, limit: 200, items: [{ observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
+  "/api/v1/flows/top": { enabled: false, window: "1h", group: "src", by: "bytes", total: { bytes: 2e6, packets: 10, flows: 2 }, other: { bytes: 0, packets: 0, flows: 0 }, items: [{ src: "192.0.2.10", bytes: 1500000, packets: 9, flows: 1, share_pct: 75, avg_bps: 3333, last_seen_at: "2026-01-01T00:00:00Z" }] },
+};
+// What is known of a switch: checks of two protocols, the last ones first, and one of each failed.
+const switchCheck = (minute, protocol, latency_ms, error = null) => ({
+  id: `${protocol}-${minute}`, entity_id: "core-sw-1", entity_type: "Device", target: "192.0.2.10", protocol, success: error === null, latency_ms, error,
+  packet_loss_pct: protocol === "icmp" ? 0 : null, jitter_ms: null, observed_at: `2026-01-01T00:0${minute}:00Z`,
+});
+const detailFixtures = {
+  "/api/v1/topology": {
+    nodes: [
+      { id: "core-sw-1", label: "core", node_type: "device", state: "degraded", properties: { vendor: "<b>Example</b>", tags: ["core", "rack4"], ports: 48 } },
+      { id: "gateway-192.0.2.1", label: "192.0.2.1", node_type: "gateway", state: "online", properties: {} },
+      { id: "web/shop", label: "Shop", node_type: "service", state: "offline", properties: {} },
+    ],
+    edges: [
+      { source: "core-sw-1", target: "gateway-192.0.2.1", edge_type: "depends_on", provenance: "routing_table" },
+      { source: "web/shop", target: "core-sw-1", edge_type: "depends_on", provenance: "config" },
+      { source: "web/shop", target: "gateway-192.0.2.1", edge_type: "depends_on", provenance: "routing_table" },
+    ],
+  },
+  "/api/v1/checks": { total: 9, limit: 200, offset: 0, items: [
+    switchCheck(6, "snmp", 12), switchCheck(5, "snmp", 10), switchCheck(4, "icmp", 1), switchCheck(4, "snmp", null, "timeout <i>after</i> 2 tries"), switchCheck(3, "icmp", 40, "3 of 5 lost"),
+    switchCheck(3, "snmp", 8), switchCheck(2, "icmp", 3), switchCheck(2, "snmp", 10), switchCheck(1, "icmp", 1),
+  ] },
+  "/api/v1/slo": { window: "24h", report: { entity_id: "core-sw-1", total_checks: 100000, successful_checks: 99999, status: "ok", availability: 0.99999, latency_ms: { p50: 9, p95: 12, p99: 48.3 }, packet_loss_pct: 2.5, jitter_ms: 0.2 }, burn: {} },
+  "/api/v1/incidents": { total: 7, limit: 50, offset: 0, items: [{ id: "i-1", title: "Check failed: core", severity: "critical", state: "open", created_at: "2026-01-01T00:04:00Z", resolved_at: null }, { id: "i-2", title: "Old one", severity: "warning", state: "closed", created_at: "2026-01-01T00:00:00Z", resolved_at: "2026-01-01T00:01:00Z" }, { id: "i-3", title: "Seen", severity: "warning", state: "acknowledged", created_at: "2026-01-01T00:00:00Z", resolved_at: null }] },
+  "/api/v1/anomalies": { total: 1, limit: 50, offset: 0, items: [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "core-sw-1", protocol: "icmp", description: "Sudden increase of latency", started_at: "2026-01-01T00:03:00Z", ended_at: "2026-01-01T00:04:00Z" }] },
+  "/api/v1/timeline": { truncated: false, limit: 50, items: [{ timestamp: "2026-01-01T00:04:00Z", kind: "incident", entity_id: "core-sw-1", summary: "Incident opened (critical): Check failed: core" }] },
+  "/api/v1/snmp/devices/history": { total: 2, limit: 200, items: [{ observed_at: "2026-01-01T00:05:00Z", cpu_load_percent: 60, memory_used_bytes: 8e9, memory_total_bytes: 16e9 }, { observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
+  "/api/v1/snmp/interfaces": { items: [{ target_id: "core-sw-1", if_index: 7, if_name: "Gi1/0/7", speed_bps: 1e9, in_bps: 1500000 }] },
+};
+const PCAP = Buffer.from([0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0xff, 0x00]);
+const captureRow = (id, state, more = {}) => ({
+  id, state, interface: "eth0", filter: "tcp and port 443", payload: false, duration_seconds: 30, max_bytes: 10485760, reason: `motivo ${id}`, requested_by: "root",
+  started_at: "2026-01-01T00:00:00Z", ended_at: null, stopped_by: null, packets: 0, bytes: 0, error: null, expires_at: null, deleted_at: null, deleted_by: null, ...more,
+});
+const capturesView = (items, more = {}) => ({
+  enabled: true, interfaces: ["eth0", "any"], max_duration_seconds: 300, max_bytes: 10485760, allow_payload: false, retention_hours: 24, items, total: items.length, limit: 50, offset: 0, ...more,
+});
+const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [] };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -50,7 +137,7 @@ function reply(res, status, data) {
 }
 
 before(async () => {
-  server = createServer((req, res) => {
+  server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (assets[url.pathname]) {
       const [type, name] = assets[url.pathname];
@@ -68,13 +155,52 @@ before(async () => {
     }
     if (url.pathname === "/health") return reply(res, 200, { status: "ok" });
     if (req.headers.authorization !== `Bearer ${token}`) return reply(res, 401, { error: "Unauthorized" });
+    if (mock.detail) mock.asked.push(url);
+    if (mock.slow && url.pathname === mock.slow.path) {
+      const { givenUp, until } = mock.slow;
+      res.on("close", () => { if (!res.writableEnded) givenUp?.(); });
+      await until;
+    }
+    if (url.pathname === mock.broken) return reply(res, 503, { error: "Internal server error" });
+    const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
+    if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
+    if (about === "core-sw-2" && mock.second?.[url.pathname]) return reply(res, 200, mock.second[url.pathname]);
+    if (mock.detail && about) return reply(res, 200, { items: [], total: 0, limit: 50, offset: 0 });
+    if (url.pathname === "/api/v1/agents/results") return reply(res, 200, { total: 1, limit: 50, offset: 0, items: [{ agent_id: "agent-madrid", site_id: "madrid", entity_id: "web", success: true }] });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
+    if (url.pathname === "/api/v1/agents") return reply(res, 200, mock.agents);
+    if (url.pathname === "/api/v1/agents/topology" && url.searchParams.get("agent_id") === "agent-madrid") {
+      return reply(res, 200, { agent_id: "agent-madrid", site_id: "madrid", received_at: "2026-01-01T00:00:00Z", nodes: [{ id: "remote", label: "eth-madrid", node_type: "interface", state: "online", properties: {} }], edges: [] });
+    }
+    if (url.pathname === "/api/v1/sites/compare" && url.searchParams.get("window") === "1h") return reply(res, 200, compareFixture);
     if (url.pathname === "/api/v1/telegram/status") {
       return reply(res, 200, mock.telegramConfigured
         ? { configured: true, chat: "••••7890", parse_mode: "HTML", forward_alertmanager: false, max_chars: 4096 }
         : { configured: false, forward_alertmanager: false, max_chars: 4096 });
     }
     if (url.pathname === "/api/v1/alerts/received") return reply(res, 200, receivedFixture);
+    if (nestedFixtures[url.pathname]) return reply(res, 200, nestedFixtures[url.pathname]);
+    if (url.pathname.startsWith("/api/v1/captures")) {
+      if (!mock.captures) return reply(res, 403, { error: "Insufficient permissions" });
+      const [, id, action] = /^\/api\/v1\/captures(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname);
+      if (req.method === "GET" && !id) return reply(res, 200, mock.captures);
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        mock.captureCalls.push({ method: req.method, path: url.pathname, body: raw ? JSON.parse(raw) : null });
+        const row = mock.captures.items.find((item) => item.id === id);
+        if (action === "pcap") {
+          if (row.packets === 1) return reply(res, 409, { error: "this capture has no file" });
+          res.writeHead(200, { "content-type": "application/vnd.tcpdump.pcap" });
+          return res.end(PCAP);
+        }
+        if (action === "stop") Object.assign(row, { state: "completed", stopped_by: "request", packets: 5, bytes: 480 });
+        if (req.method === "DELETE") Object.assign(row, { state: "deleted", deleted_by: "root" });
+        if (!id) mock.captures.items.unshift(captureRow("new", "running", { started_at: new Date().toISOString() }));
+        return reply(res, id ? 200 : 202, row || mock.captures.items[0]);
+      });
+      return;
+    }
     if (url.pathname === "/api/v1/observability") return reply(res, 200, mock.observability);
     if (url.pathname.startsWith("/api/v1/telegram/") && req.method === "POST") {
       let raw = "";
@@ -149,6 +275,302 @@ test("topology renders relationships, keyboard selection and untrusted labels sa
   await page.getByRole("button", { name: "Router (device)" }).focus();
   await page.keyboard.press("Enter");
   assert.match(await page.locator("#topology-detail").textContent(), /"id": "router"/);
+  await page.getByRole("link", { name: "Ver el detalle" }).click();
+  await page.getByText("device · router").waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail/router");
+});
+
+test("the topology of a remote agent can be chosen when there is one", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Topología", exact: true }).click();
+  await page.locator("#topology-graph g.node").first().waitFor();
+  assert.equal(await page.locator("#topology-source-label").isHidden(), true);
+  mock.agents = agentsFixture;
+  t.after(() => { mock.agents = { total: 0, items: [] }; });
+  await page.locator("#refresh").click();
+  await page.locator("#topology-source-label").waitFor();
+  // Only agents that sent a topology
+  assert.deepEqual(await page.locator("#topology-source option").allTextContents(), ["Esta instancia", "agent-madrid (madrid)"]);
+  await page.locator("#topology-source").selectOption("agent-madrid");
+  await page.getByRole("button", { name: "eth-madrid (interface)" }).waitFor();
+  assert.equal(await page.locator("#topology-graph g.node").count(), 1);
+  // Its ids are of its network: here they have no detail
+  await page.getByRole("button", { name: "eth-madrid (interface)" }).click();
+  assert.match(await page.locator("#topology-detail").textContent(), /"id": "remote"/);
+  assert.equal(await page.locator("#topology-open").isVisible(), false);
+  await page.locator("#refresh").click();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await page.locator("#topology-source").inputValue(), "agent-madrid", "a refresh keeps the choice");
+});
+
+async function openDetail(t, hash) {
+  mock.detail = true;
+  mock.asked = [];
+  t.after(() => { mock.detail = false; mock.broken = null; });
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.goto(`${base}/${hash}`);
+  await connect(page);
+  return page;
+}
+
+const rowTexts = (page, table) => page.locator(`${table} tbody tr`).evaluateAll((all) => all.map((row) => [...row.cells].map((cell) => cell.textContent)));
+
+test("the detail of an entity joins what is known of it", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  assert.equal(await page.locator("#detail-name").textContent(), "core");
+  assert.equal(await page.locator("#detail-kind").textContent(), "device · core-sw-1");
+  assert.equal(await page.title(), "Netwatch | core-sw-1");
+  const cards = await page.locator("#detail-summary .metric").evaluateAll((all) => all.map((card) => [...card.children].map((part) => part.textContent).join(" | ")));
+  assert.deepEqual(cards, [
+    "Estado | degraded | Según la topología",
+    "Disponibilidad | 99.99 % | 99999 de 100000 checks", // one failed: it is not 100 %
+    "Latencia p95 | 12 ms | p50 9 ms · p99 48.3 ms",
+    "Pérdida de paquetes | 2.5 % | Jitter 0.2 ms",
+    "Incidentes en curso | 2 | 7 en total",
+    "Anomalías en curso | 0 | 1 en total",
+  ]);
+  assert.deepEqual(await rowTexts(page, "#detail-relations"), [
+    ["depends_on →", "gateway-192.0.2.1", "192.0.2.1", "online", "routing_table"],
+    ["depends_on ←", "web/shop", "Shop", "offline", "config"],
+  ]);
+  assert.deepEqual(await rowTexts(page, "#detail-properties"), [["vendor", "<b>Example</b>"], ["tags", "core, rack4"], ["ports", "48"]]);
+  assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
+  assert.equal((await rowTexts(page, "#detail-incidents")).length, 3);
+  assert.equal((await rowTexts(page, "#detail-anomalies")).length, 1);
+  assert.match((await rowTexts(page, "#detail-timeline"))[0].join(), /Incident opened \(critical\): Check failed: core$/);
+  // It answers by SNMP: its resources and its ports too
+  await page.locator("#detail-interfaces").getByText("1.5 Mbps").waitFor();
+  assert.deepEqual(await page.locator("#detail-resources svg text").filter({ hasText: "Máx." }).allTextContents(), ["Máx. 60.00 % · media 50.00 % · 2 muestras", "Máx. 50.00 % · media 37.50 % · 2 muestras"]);
+
+  // The period counts for the availability and for what happened
+  const last = (path) => mock.asked.filter((url) => url.pathname === path).at(-1).searchParams;
+  assert.equal(last("/api/v1/slo").get("window"), "24h");
+  mock.asked = [];
+  await page.locator("#detail-window").selectOption("7d");
+  await page.waitForResponse((response) => response.url().includes("/snmp/interfaces"));
+  assert.equal(last("/api/v1/slo").get("window"), "7d");
+  const days = (Date.now() - new Date(last("/api/v1/timeline").get("since"))) / 86400000;
+  assert.ok(Math.abs(days - 7) < 0.01, `${days}`);
+  assert.ok(mock.asked.every((url) => url.pathname === "/api/v1/topology" || ["entity_id", "target_id"].some((key) => url.searchParams.get(key) === "core-sw-1")));
+
+  // From one entity to another, and back
+  await page.locator("#detail-relations a", { hasText: "web/shop" }).click();
+  await page.getByText("service · web/shop").waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail/web%2Fshop");
+  assert.equal(await page.locator("#detail-snmp").isVisible(), false);
+  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  await page.goBack();
+  await page.getByText("device · core-sw-1").waitFor();
+  assert.equal(await page.locator("#detail-entity").inputValue(), "core-sw-1");
+});
+
+test("the checks that failed are seen in the chart, and each point explains itself", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  assert.deepEqual(await page.locator("#detail-latency figcaption").allTextContents(), ["Latencia icmp", "Latencia snmp"]);
+  const chart = (name) => page.getByRole("img", { name: `Latencia ${name} (ms)` });
+  const icmp = page.locator("#detail-latency figure").nth(0), snmp = page.locator("#detail-latency figure").nth(1);
+  assert.match(await snmp.locator("svg text").first().textContent(), /^Máx\. 12\.00 ms · media 10\.00 ms · 5 muestras · 1 con error$/);
+  assert.equal(await snmp.locator("path.failed").count(), 1);
+  assert.equal(await snmp.locator("circle").count(), 4);
+  assert.equal(await snmp.locator("polyline").count(), 2, "the failure breaks the line");
+  // The latency of a check that failed is not one of the service
+  assert.match(await icmp.locator("svg text").first().textContent(), /^Máx\. 3\.00 ms · media 1\.67 ms · 4 muestras · 1 con error$/);
+
+  const tip = snmp.locator(".tip");
+  assert.equal(await tip.isVisible(), false);
+  await chart("snmp").scrollIntoViewIfNeeded();
+  const box = await chart("snmp").boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + 20); // the third of five
+  assert.match(await tip.textContent(), /^Falló.* · timeout <i>after<\/i> 2 tries$/);
+  await page.mouse.move(box.x + box.width - 5, box.y + 20);
+  assert.match(await tip.textContent(), /^12\.00 ms.* · 192\.0\.2\.10$/);
+  const bounds = await tip.boundingBox();
+  assert.ok(bounds.x >= box.x && bounds.x + bounds.width <= box.x + box.width, "the tip does not leave the chart");
+  await page.mouse.move(0, 0);
+  assert.equal(await tip.isVisible(), false);
+  // With the keyboard, from the last one
+  await chart("icmp").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await icmp.locator(".tip").textContent(), /^1\.00 ms/);
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await icmp.locator(".tip").textContent(), /^Falló \(40\.00 ms\).* · 3 of 5 lost$/);
+});
+
+test("an entity is reached from a table or by its name, and without one there is a list", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Multi-sitio", exact: true }).click();
+  await page.locator("#resource").selectOption({ label: "Resultados remotos" });
+  await page.locator("#data-result").getByText("agent-madrid").waitFor();
+  assert.equal(await page.locator("#data-result a").count(), 0, "web is there one of the agent, not ours");
+  await page.getByRole("button", { name: "Monitorización", exact: true }).click();
+  await page.locator("#data-result a", { hasText: "router" }).click();
+  await page.getByText("device · router").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Detalle", exact: true }).getAttribute("aria-current"), "page");
+
+  await page.locator("#detail-entity").fill("");
+  await page.getByRole("button", { name: "Ver", exact: true }).click();
+  await page.getByText("Elige una entidad").waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail");
+  assert.deepEqual(await rowTexts(page, "#detail-known"), [["router", "Router", "device", "online"], ["interface", "<img src=x onerror=alert(1)>", "interface", "offline"]]);
+  assert.deepEqual(await page.locator("#detail-entities option").evaluateAll((all) => all.map((item) => item.value)), ["router", "interface"]);
+  await page.locator("#detail-entity").fill(" nobody/here ");
+  await page.keyboard.press("Enter");
+  await page.getByText("nobody/here", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).hash, "#detail/nobody%2Fhere");
+});
+
+test("the detail shows what it could read, and says what it could not", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  mock.broken = "/api/v1/slo";
+  await page.locator("#refresh").click();
+  await page.getByText(/No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
+  assert.equal((await rowTexts(page, "#detail-interfaces")).length, 1);
+});
+
+test("the ports of one device are never shown under the name of another", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  await page.locator("#detail-interfaces").getByText("Gi1/0/7").waitFor();
+  const { nodes } = detailFixtures["/api/v1/topology"];
+  nodes.push({ id: "core-sw-2", label: "second", node_type: "device", state: "online", properties: {} });
+  let answer;
+  mock.second = { "/api/v1/checks": { total: 1, limit: 200, offset: 0, items: [{ ...switchCheck(1, "snmp", 5), entity_id: "core-sw-2" }] } };
+  mock.slow = { path: "/api/v1/snmp/interfaces", until: new Promise((resolve) => { answer = resolve; }) };
+  t.after(() => { answer(); nodes.pop(); mock.slow = null; mock.second = null; });
+  await page.evaluate(() => { location.hash = "#detail/core-sw-2"; });
+  await page.getByText("device · core-sw-2").waitFor();
+  assert.equal(await page.locator("#detail-snmp").isVisible(), true);
+  assert.equal(await page.locator("#detail-interfaces").textContent(), "");
+  assert.equal(await page.locator("#detail-resources").textContent(), "");
+});
+
+// What is asked for there (the list of devices) is not answered until `answer()`
+function slow(t, path = "/api/v1/devices") {
+  let answer, givenUp;
+  const until = new Promise((resolve) => { answer = resolve; });
+  const abandoned = new Promise((resolve) => { givenUp = resolve; });
+  mock.slow = { path, until, givenUp };
+  t.after(() => { answer(); mock.slow = null; });
+  return { answer, abandoned };
+}
+
+test("what a page was asking for is given up when another takes its place", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  const { abandoned } = slow(t);
+  const asked = page.waitForRequest(/\/api\/v1\/devices/);
+  await page.evaluate(() => { location.hash = "#inventory"; });
+  await asked;
+  await page.evaluate(() => { location.hash = "#topology"; });
+  await abandoned;
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Router (device)" }).waitFor();
+  assert.equal(await page.locator("#notice").isHidden(), true);
+});
+
+test("the automatic query does not cut short the one that takes long", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.clock.install();
+  await page.goto(base);
+  await connect(page);
+  const { answer, abandoned } = slow(t);
+  let asked = 0, cut = false;
+  abandoned.then(() => { cut = true; });
+  page.on("request", (request) => { if (request.url().includes("/api/v1/devices")) asked++; });
+  const first = page.waitForRequest(/\/api\/v1\/devices/);
+  await page.evaluate(() => { location.hash = "#inventory"; });
+  await first;
+  await page.clock.runFor(46000);
+  assert.deepEqual({ asked, cut }, { asked: 1, cut: false });
+  answer();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  const next = page.waitForRequest(/\/api\/v1\/devices/);
+  await page.clock.runFor(16000);
+  await next;
+  assert.equal(asked, 2);
+});
+
+test("another token does not see what the previous one left on the screen", async (t) => {
+  const page = await openDetail(t, "#topology");
+  await page.getByRole("button", { name: "core (device)" }).click();
+  assert.match(await page.locator("#topology-detail").textContent(), /rack4/);
+  await page.getByRole("link", { name: "Ver el detalle" }).click();
+  await page.locator("#detail-properties").getByText("rack4").waitFor();
+  // The answer to an operation comes when the token has already changed
+  const path = "/api/v1/incidents/i-1", { answer } = slow(t, path);
+  const result = page.locator("#action-result"), empty = await result.textContent();
+  await page.getByRole("button", { name: "Operaciones", exact: true }).click();
+  await page.locator("#action").selectOption({ label: "Detalle de incidente" });
+  await page.locator("#action-id").fill("i-1");
+  const answered = page.waitForResponse((response) => response.url().endsWith(path));
+  await page.locator("#action-form").getByRole("button").click();
+  await page.locator("#token").fill("of-someone-else");
+  await page.locator("#connect").click();
+  answer();
+  await (await answered).finished();
+  await page.getByRole("button", { name: "Resumen", exact: true }).click();
+  await page.getByText(/HTTP 401/).waitFor();
+  assert.equal(await result.textContent(), empty);
+  for (const id of ["topology-detail", "topology-graph", "detail-body", "summary"]) {
+    assert.doesNotMatch(await page.locator(`#${id}`).textContent(), /rack4|Example|Gi1/, id);
+  }
+  assert.equal(await page.locator("#topology-open").getAttribute("hidden"), "");
+});
+
+test("an address written by hand does not break the page", async (t) => {
+  for (const [hash, title] of [["#%", "Resumen"], ["#nothing/%E0%A4", "Resumen"], ["#detail/%", "Detalle"], ["#detail/%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E", "Detalle"]]) {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(`${base}/${hash}`);
+    await connect(page);
+    assert.equal(await page.locator("#page-title").textContent(), title, hash);
+    assert.equal(await page.locator("main img").count(), 0, hash);
+    assert.deepEqual(errors, [], hash);
+  }
+});
+
+test("the same target is compared across three sites", async (t) => {
+  mock.agents = agentsFixture;
+  t.after(() => { mock.agents = { total: 0, items: [] }; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Multi-sitio", exact: true }).click();
+  const panels = page.locator("#compare-chart .compare");
+  await panels.first().waitFor();
+  assert.equal(await panels.count(), 2);
+  const first = panels.first();
+  assert.match(await first.locator("h3").textContent(), /192\.0\.2\.10 · icmp.*caído en parte de los sitios/);
+  assert.deepEqual(await first.locator(".value").allTextContents().then((v) => v.map((s) => s.replace(",", "."))), ["10 ms", "25 ms", "60.1 ms"]);
+  // Lengths follow the latency
+  const widths = await first.locator(".bar").evaluateAll((bars) => bars.map((bar) => bar.getBoundingClientRect().width));
+  assert.ok(Math.abs(widths[1] / widths[0] - 2.5) < 0.05, `${widths}`);
+  assert.ok(Math.abs(widths[2] / widths[0] - 6) < 0.1, `${widths}`);
+  // Names come from the agents: they are text
+  assert.equal(await page.locator("#compare-chart b").count(), 0);
+  assert.match(await first.locator("li").nth(2).textContent(), /<b>paris<\/b>caído/);
+  // The details, with the keyboard too
+  assert.equal(await first.locator(".tip").nth(1).isVisible(), false);
+  await first.locator("li").nth(1).focus();
+  assert.match(await first.locator(".tip").nth(1).textContent(), /p95 26 ms · 15 ms más que madrid · 100 % disponible · 20 muestras/);
+  assert.equal(await first.locator(".tip").nth(1).isVisible(), true);
+  // Nobody reaches the second one: no bars
+  assert.equal(await panels.nth(1).locator(".bar").count(), 0);
+  assert.match(await panels.nth(1).textContent(), /caído en todos los sitios/);
+  // The same numbers are in the table
+  assert.equal(await page.locator("#data-result tbody tr").count(), 5);
+  assert.equal(await page.locator("#data-result thead th").first().textContent(), "target");
+
+  await page.locator("#resource").selectOption({ label: "Agentes" });
+  await page.locator("#data-result").getByText("agent-paris").waitFor();
+  assert.equal(await panels.count(), 0);
+  assert.equal(await page.locator("#data-result .badge.warn").textContent(), "stale");
 });
 
 test("resource queries display rows and SNMP history chart", async (t) => {
@@ -158,10 +580,135 @@ test("resource queries display rows and SNMP history chart", async (t) => {
   await page.locator("#resource").selectOption({ label: "Histórico de interfaz" });
   await page.locator("#query").fill("target_id=router&if_index=2");
   await page.getByRole("button", { name: "Consultar" }).click();
-  await page.locator("#history-chart svg").waitFor();
+  await page.getByRole("img", { name: "Tráfico de salida (bps)" }).waitFor();
   assert.match(await page.locator("#data-result").textContent(), /42/);
   assert.match(await page.locator("#data-result").textContent(), /24/);
-  assert.equal(await page.locator("#history-chart svg circle").count(), 1);
+  assert.deepEqual(await page.locator("#history-chart figcaption").allTextContents(), ["Tráfico de entrada", "Tráfico de salida"]);
+  assert.equal(await page.locator("#history-chart svg circle").count(), 2);
+  assert.match(await page.locator("#history-chart svg text").first().textContent(), /^Máx\. 42 bps · media 42 bps · 1 muestras$/);
+
+  await page.locator("#resource").selectOption({ label: "Histórico de CPU y memoria" });
+  await page.getByText("Memoria usada").waitFor();
+  assert.deepEqual(await page.locator("#history-chart svg text").allTextContents(), ["Máx. 40.00 % · media 40.00 % · 1 muestras", "Máx. 25.00 % · media 25.00 % · 1 muestras"]);
+  // A percentage is drawn against 100: the lower one is lower
+  const heights = await page.locator("#history-chart svg circle").evaluateAll((dots) => dots.map((dot) => Number(dot.getAttribute("cy"))));
+  assert.ok(heights[0] < heights[1] && heights[0] > 30, `${heights}`);
+});
+
+test("answers with items inside others are shown as plain rows", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  const rows = async (category, resource) => {
+    await page.getByRole("button", { name: category, exact: true }).click();
+    await page.locator("#resource").selectOption({ label: resource });
+    await page.locator("#data-result tbody tr").first().waitFor();
+    return page.locator("#data-result tbody tr").evaluateAll((all) => all.map((row) => [...row.cells].map((cell) => cell.textContent)));
+  };
+  const text = async (...where) => (await rows(...where)).map((row) => row.join(" | "));
+  assert.match((await text("Inventario", "Subredes"))[0], /^192\.0\.2\.0\/24 \| iface-eth0, iface-eth1 \| routing_table \| 1 \| /);
+  assert.match((await text("Inventario", "Gateways"))[0], /^192\.0\.2\.1 \| eth0 \| sí \| online \| 3 \| 0 \| .+ \| device-eth0 \| — \| /);
+  const vlans = await text("Inventario", "VLAN");
+  assert.match(vlans[0], /^10 \| users \| core-sw-1 \| 2 \| 2, 7 \| 2 \| /);
+  assert.equal(vlans[1], "10 | eth0.10 | este equipo (eth0) | — | — | — | —");
+  assert.equal(vlans[2], "30 | moved | este equipo | — | — | — | —");
+  assert.match((await text("Inventario", "Vecinos"))[0], /^192\.0\.2\.9 \| eth0 \| — \| — \| .+ \| no \| sí \| sí \| /);
+  assert.match((await text("Inventario", "Versiones de la topología"))[0], / \| 7 \| 6 \| version-1$/);
+  const causes = await text("Incidentes", "Causas probables");
+  assert.match(causes[0], /^gw is down, and so are the 2 that need it \| 83 \| observed \| web, <i>db<\/i> \| .+ \| — \| confirmada por ops \| h1$/);
+  assert.match(causes[1], /^switch may be down \| 40 \| correlated \| — \| .+ \| .+ \| — \| h2$/);
+  assert.deepEqual(await text("Incidentes", "Reglas de alerta"), [
+    "<b>Lento</b> | sí | web (http), db (http, aplazada) | falla más del 12.5 % en 300 s | service | http | warning | 60 | — | slow",
+    "De una versión posterior | no | — | something_else | device | — | critical | 0 | — | new",
+  ]);
+  assert.equal(await page.locator("#data-meta").textContent(), "2 filas. Desactivado en la configuración. Hay más, que no caben aquí.");
+  assert.match((await text("Incidentes", "Cronología"))[0], / \| anomaly \| web \| Anomaly: <b>latency<\/b> spike$/);
+  assert.equal(await page.locator("#data-result b").count(), 0);
+  assert.match((await text("SNMP y tráfico", "Vecinos LLDP"))[0], /^core-sw-1 \| Gi1\/0\/7 \| server-1 \| — \| eth0 \| — \| — \| /);
+  const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
+  assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 60.5 | 80 | 18.77 | 12.51 | 11 | — | 1.5 | weekly | 0.98 | 100");
+  assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| insufficient_data \| — \| 85 /);
+  // Amounts are readable, and exact on hover
+  assert.match((await text("Flujos", "Quién usa la red"))[0], /^192\.0\.2\.10 \| 1\.5 MB \| 9 \| 1 \| 75 \| 3\.3 kbps \| /);
+  assert.equal(await page.locator("#data-result td").nth(1).getAttribute("title"), "1500000");
+  assert.match(await page.locator("#data-meta").textContent(), /^1 filas\. Desactivado en la configuración\.$/);
+});
+
+async function openCaptures(t, view) {
+  mock.captures = view;
+  mock.captureCalls.length = 0;
+  t.after(() => { mock.captures = null; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Capturas", exact: true }).click();
+  return page;
+}
+
+test("captures are started, stopped, downloaded and deleted", async (t) => {
+  const page = await openCaptures(t, capturesView([
+    captureRow("old", "completed", { packets: 38, bytes: 3648, filter: null, reason: "<b>lenta</b>" }),
+    captureRow("bad", "failed", { error: "eth0: You don't have permission" }),
+  ]));
+  await page.getByText("Activadas", { exact: true }).waitFor();
+  assert.match(await page.locator("#cap-text").textContent(), /^Hasta 300 s y 10\.5 MB por captura; los archivos se borran a las 24 h\. Se guardan solo las cabeceras, sin el contenido\.$/);
+  assert.equal(await page.locator("#cap-payload-label").isHidden(), true);
+  const list = page.locator("#cap-list tbody tr");
+  assert.match(await list.nth(1).textContent(), /fallida.*You don't have permission/);
+  assert.equal(await list.nth(1).getByRole("button").count(), 0);
+  assert.equal(await page.locator("#cap-list b").count(), 0);
+
+  // The token goes in a header, so the file comes through the page
+  const waiting = page.waitForEvent("download");
+  await page.getByRole("button", { name: /^Descargar la captura/ }).click();
+  const download = await waiting;
+  assert.equal(download.suggestedFilename(), "netwatch-eth0-old.pcap");
+  assert.deepEqual(readFileSync(await download.path()), PCAP);
+
+  // Only what was filled in is sent
+  await page.locator("#cap-protocol").selectOption("tcp");
+  await page.locator("#cap-port").fill("443");
+  await page.locator("#cap-reason").fill("  web lenta ");
+  await page.getByRole("button", { name: "Capturar" }).click();
+  await list.first().getByText("en marcha").waitFor();
+  assert.deepEqual(mock.captureCalls.at(-1), { method: "POST", path: "/api/v1/captures", body: { interface: "eth0", duration_seconds: 30, reason: "web lenta", protocol: "tcp", port: 443 } });
+  await page.getByRole("button", { name: "Parar la captura «motivo new»" }).click();
+  await list.first().getByText("terminada").waitFor();
+  assert.equal(mock.captureCalls.at(-1).path, "/api/v1/captures/new/stop");
+
+  // Deleting cannot be undone: it asks
+  const remove = page.getByRole("button", { name: "Borrar la captura «motivo new»" });
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await remove.click();
+  assert.equal(mock.captureCalls.at(-1).method, "POST");
+  page.once("dialog", (dialog) => dialog.accept());
+  await remove.click();
+  await list.first().getByText("borrada").waitFor();
+  assert.equal(await list.first().getByRole("button").count(), 0);
+});
+
+test("captures ask before keeping the content and explain what fails", async (t) => {
+  const page = await openCaptures(t, capturesView([captureRow("gone", "completed", { packets: 1 })], { allow_payload: true }));
+  await page.locator("#cap-payload").check();
+  await page.locator("#cap-reason").fill("handshake");
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Capturar" }).click();
+  assert.equal(mock.captureCalls.length, 0);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Capturar" }).click();
+  await page.locator("#cap-list").getByText("en marcha").waitFor();
+  assert.equal(mock.captureCalls[0].body.payload, true);
+  await page.getByRole("button", { name: "Descargar la captura «motivo gone»" }).click();
+  await page.getByText("HTTP 409: this capture has no file").waitFor();
+});
+
+test("captures that are off can only be read, and need an administrator", async (t) => {
+  const page = await openCaptures(t, capturesView([captureRow("old", "completed")], { enabled: false, interfaces: [] }));
+  await page.getByText("Desactivadas", { exact: true }).waitFor();
+  assert.equal(await page.locator("#cap-form").isHidden(), true);
+  assert.equal(await page.locator("#cap-list tbody tr").count(), 1);
+  assert.equal(await page.locator("#cap-list button").count(), 0);
+  mock.captures = null;
+  await page.locator("#refresh").click();
+  await page.getByText(/HTTP 403: Insufficient permissions/).waitFor();
 });
 
 test("category navigation presents each available resource and empty results", async (t) => {
@@ -172,6 +719,8 @@ test("category navigation presents each available resource and empty results", a
     ["Monitorización", "Checks"],
     ["Incidentes", "Incidentes"],
     ["SNMP y tráfico", "Dispositivos SNMP"],
+    ["Flujos", "Quién usa la red"],
+    ["Multi-sitio", "Comparar sitios"],
     ["Capacidad y SLO", "Capacidad de interfaces"],
   ]) {
     await page.getByRole("button", { name: category, exact: true }).click();

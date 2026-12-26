@@ -6,24 +6,26 @@ This document maps the 16 strategic objectives to implementation phases, depende
 
 | Phase | Theme | Objectives | Status | Target |
 |-------|-------|------------|--------|--------|
-| P0 | Foundation | 8, 1 | ✅ Complete | Core wiring: config, storage, scheduler, basic monitoring persistence |
-| P1 | Operational Observability | 3, 4, 13 | ⚠️ **Almost complete** | Events/incidents ✅, synthetic checks ✅; stack validated (`compose_smoke.sh`); missing: device-detail/topology dashboards, Telegram checked only against a mock |
-| P2 | Infrastructure Visibility | 2, 5 | 🔄 In Progress | Live topology ✅; SNMP polling and inventory ✅; missing: SNMP traps, VLAN model, UCD-SNMP MIB |
-| P3 | Operational Reliability | 11, 12, 15, 16 | ⚠️ **Almost complete** | Drift detection ✅; Silences/maintenance ✅ (subnet/tag selectors, weekly/monthly calendars in any time zone); Incident reports ✅; Disaster recovery ⚠️ SQLite verified end to end (API after restore, RTO measured), Prometheus restore manual |
+| P0 | Foundation | 8, 1 | ✅ Complete, but the release workflow has never run | Core wiring: config, storage, scheduler, basic monitoring persistence |
+| P1 | Operational Observability | 3, 4, 13 | ✅ **Complete** | Events and incidents, synthetic checks, stack (`compose_smoke.sh`, Alertmanager → netwatch → mock Bot API; the real Telegram API is not verified) |
+| P2 | Infrastructure Visibility | 2, 5 | ✅ **Complete** | Live topology ✅; SNMP polling and inventory ✅; SNMP traps/informs v1/v2c/v3, VLAN model and UCD-SNMP MIB ✅ (2026-12-23) |
+| P3 | Operational Reliability | 11, 12, 15, 16 | ✅ **Complete** | Drift against the expected inventory, silences and calendars, incident reports, disaster recovery of SQLite and of the whole stack, with optional encryption |
 | P4 | Intelligence & Capacity | 7, 10, 14 | ✅ **Complete** | Anomaly detection ✅, root cause ✅, capacity planning ✅ |
-| P5 | Scale & Advanced Analysis | 9, 6 | Planned (not started) | Distributed agents, traffic analysis (only the SNMP-based ranking exists) |
+| P5 | Scale & Advanced Analysis | 9, 6 | ✅ **Complete** | Multi-site agents and collector ✅ (2026-12-23); traffic analysis: SNMP ranking, NetFlow/IPFIX collector, scan detectors and on-demand PCAP captures ✅ (2026-12-23) |
 
 **Objective 8 (Engineering Quality) is transversal** — CI/CD, testing, security, documentation apply to every phase.
 
 Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see note) · `[ ]` not done.
+**Tests** names some of the automated tests that check the criteria of each objective, not all of
+them; `tests/roadmap_test.py` fails if one of them no longer exists.
 
 ### Phase Status Summary
-- **P0**: ✅ Complete — Core wiring complete (config, storage, scheduler, monitoring persistence)
-- **P1**: ⚠️ **Almost complete** — Events, incidents, alerts, synthetic checks (total duration by protocol) ✅; Incident correlation & auto-resolve ✅; Telegram notifications on open/ack/resolve/close with retries and a queue (tested against a mock Bot API, not the real one); Alertmanager → webhook verified in the stack; 14 Prometheus rules unit-tested with promtool; Docker/Compose stack validated with `scripts/compose_smoke.sh` (2026-12-22). Missing: device-detail and topology dashboards; per-phase HTTP latency (DNS/TCP/TLS/TTFB)
-- **P2**: 🔄 In Progress — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅. Pending: traps/informs, VLAN model (`/api/v1/vlans` still returns `[]`), UCD-SNMP MIB
-- **P3**: ⚠️ **Almost complete** — Drift detection ✅; Maintenance silences ✅ (API + engine + SLO exclusion; entity/type/subnet/tag selectors; weekly, monthly and n-th weekday calendars in IANA time zones); Incident reports ✅ (`netwatch incident report`, with the topology change timeline); Disaster recovery ⚠️ (SQLite backup/restore verified against the API in CI, RTO measured; Prometheus/Grafana restore manual)
-- **P4**: ✅ **Complete** — Anomaly detection (spike/drift/pattern break detection complete, EventBus integration complete, IncidentEngine integration complete, deduplication cache, constant-series handling, unit tests passing); Root cause analysis (RootCauseAnalyzer, Hypothesis model, operator confirmation API implemented, 8/8 tests passing); Capacity planning (linear regression complete with timestamps, time-to-saturation, markdown/JSON reports, scheduler integration complete, CLI/API exposed, unit tests passing)
-- **P5**: Planned, not started — distributed agents (objective 9) and NetFlow/PCAP/scan detection (objective 6) need their own design (agent protocol and ingest auth; collector and capture privileges)
+- **P0**: ✅ Complete — config, storage, scheduler and monitoring persistence. Of objective 8, the release workflow is written and reviewed, but it has never run on GitHub
+- **P1**: ✅ **Complete** — events, incidents, alerts, correlation and auto-resolve; synthetic checks with the latency of each phase; Telegram notifications with retries and a queue (tested against a mock Bot API, not the real one); Prometheus rules unit-tested with promtool; stack validated with `scripts/compose_smoke.sh`. The detail of a device and the topology are pages of the web UI instead of Grafana dashboards (2026-12-25)
+- **P2**: ✅ **Complete** — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅; traps/informs v1/v2c/v3, VLAN model and UCD-SNMP MIB ✅ (2026-12-23)
+- **P3**: ✅ **Complete** — drift against the inventory of the configuration, with incidents for what lasts (2026-12-24); maintenance silences (selectors by entity, type, subnet and tag; weekly, monthly and n-th weekday calendars in IANA time zones); incident reports with the topology changes; backup and restore of SQLite (drill in the CI) and of the whole stack (weekly drill in the CI), with optional encryption
+- **P4**: ✅ **Complete** — anomalies (spike, drift, pattern break) stored from start to end, with false positives marked by an operator; probable causes that group what fails at the same time; capacity: growth with confidence interval and a warning days before something runs out
+- **P5**: ✅ **Complete** — Multi-site monitoring (objective 9) ✅ since 2026-12-23: agents with a local outbox, collector with per-agent tokens, comparison of sites. Traffic analysis (objective 6): NetFlow v5/v9 and IPFIX collector, top talkers by host and service, deterministic scan/spike detectors and on-demand PCAP captures ✅ since 2026-12-23
 
 ---
 
@@ -32,6 +34,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P0 (foundation) → P1 (SLO calculations)
 **Dependencies:** P0 storage, scheduler, monitoring persistence
+**Tests:** `tests/slo_tests.rs::a_simulated_day_produces_the_expected_slo_values`, `tests/slo_tests.rs::maintenance_window_is_excluded_when_requested`, `tests/core_wiring_tests.rs::test_scheduled_icmp_check_persists_loss_and_jitter`
 
 ### Required Features
 - Per-device/service availability tracking (24h, 7d, 30d rolling windows)
@@ -50,14 +53,14 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] p50/p95/p99 computed via `percentile_cont` or equivalent on raw latency_ms (`Storage::compute_percentile`)
 - [x] Packet loss & jitter measurement: synthetic check type `icmp` (`count` echo requests per run) stores `packet_loss_pct` / `jitter_ms` in `check_results`; `GET /api/v1/slo` reports their mean and latency p50/p95/p99 per window (`test_scheduled_icmp_check_persists_loss_and_jitter`, loopback). Ad-hoc bursts: `netwatch monitor ping --count N`, `POST /api/v1/monitor/ping`
 - [x] Error budget: `consumed = (1 - availability) / (1 - target)` (standard SRE form; the older `1 - actual/target` formula was dropped because it is not a budget ratio) — `src/slo.rs`, `GET /api/v1/slo`
-- [x] Burn rate alert fires when budget consumed faster than threshold (`slo.objectives` config, `SloMonitor` emits `ThresholdBreached`/`ThresholdRecovered`; thresholds are fixed at 14.4 / 6)
+- [x] Burn rate alert fires when budget consumed faster than threshold (`slo.objectives` config, `SloMonitor` emits `ThresholdBreached`/`ThresholdRecovered`; thresholds 14.4 / 6 by default, and since 2026-12-24 configurable for all of them and for each one)
 - [x] Planned maintenance windows exclude checks from SLO math (`exclude_maintenance`, default true; cancelled silences only count until cancellation)
 - [x] Unit tests with synthetic data verify all formulas (`src/slo.rs` tests, `tests/slo_tests.rs`)
 - [x] Integration test: 24h simulated run produces correct SLO dashboard values (`a_simulated_day_produces_the_expected_slo_values`: 1440 checks through the writer, outage, maintenance exclusion, ongoing degradation; availability, budget, burn 1h/6h, percentiles, loss and jitter checked against hand-computed values)
 
 ### Risks
 - High-frequency observations → SQLite write contention; consider batching or separate metrics DB
-- Percentile computation on large datasets — may need materialized views or streaming approx (tdigest)
+- Percentile computation on large datasets — measured on 2026-12-25, and there is no need of materialized views or approximations (tdigest): the 30 days of an entity with one check a minute take 0.3 s, and 1.2 s with one every 15 s. Since that day only the checks of the window are read, one by one: the last 24 h take a quarter of what they took, and the server less than half the memory
 
 ---
 
@@ -66,6 +69,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P2
 **Dependencies:** P0 storage, discovery, Objective 5 (SNMP neighbor data)
+**Tests:** `tests/topology_reconcile_tests.rs::a_second_run_with_the_same_data_changes_nothing`, `tests/topology_reconcile_tests.rs::polled_devices_and_what_is_plugged_to_them_are_in_the_graph`, `tests/topology_export_tests.rs::mermaid_export_matches_golden_output`
 
 ### Required Features
 - Graph: devices, interfaces, IPs, MACs, subnets, gateways
@@ -99,6 +103,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 storage, scheduler, monitoring, Objective 4 (Alertmanager/Telegram)
+**Tests:** `tests/alert_rule_tests.rs::every_condition_fires_once_and_clears`, `tests/event_pipeline_tests.rs::an_outage_opens_one_incident_and_what_outlives_it_opens_its_own`, `tests/notification_delivery_tests.rs::a_429_is_retried_after_the_requested_delay`
 
 ### Required Features
 - **Event schema** (versioned): id, type, version, event_ts, observed_ts, entity, severity, state, source, evidence, dedup_key, correlation_id, trace_id, secure_metadata
@@ -115,9 +120,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Acceptance Criteria
 - [x] Event struct serialized to JSON matches schema v1
 - [x] Incident state machine enforces valid transitions (tested)
-- [x] Deduplication: same dedup_key within cooldown → no new incident
-- [x] Correlation: gateway failure suppresses downstream device/service incidents via topology `DependsOn`/`GatewayOf` edges (tested)
+- [x] Deduplication: same dedup_key within cooldown → no new incident. If the repeated alert is more serious, the severity of the incident goes up and that is told, since 2026-12-24 (`tests/notification_delivery_tests.rs::an_incident_that_gets_worse_is_told_again`)
+- [x] What the engine and an operator change at the same moment is not lost (`tests/incident_tests.rs::what_several_change_at_once_is_not_lost`, since 2026-12-24)
+- [x] Alert rules for each condition of the list, up to the incident they open and resolve (`tests/alert_rule_tests.rs`); the loss threshold and the topology change exist since 2026-12-23. Collector failure needs no rule: a job that keeps failing opens an incident until it works again (`tests/event_pipeline_tests.rs::a_job_that_stops_working_opens_an_incident_until_it_works_again`)
+- [x] Correlation: the outage of a gateway opens one incident and holds back those of what depends on it, also through others, via topology `DependsOn`/`GatewayOf` edges; what is still failing after it alerts then — `tests/event_pipeline_tests.rs::an_outage_opens_one_incident_and_what_outlives_it_opens_its_own`, `a_gateway_that_fails_while_the_rest_works_is_not_to_blame`
 - [x] Telegram: message sent on open/ack/resolve; retry on 429/5xx; no blocking on failure — against a mock Bot API in `tests/notification_delivery_tests.rs`: `a_429_is_retried_after_the_requested_delay`, `server_errors_are_retried_and_bad_requests_are_not`, `a_slow_telegram_does_not_block_the_incident_engine` (opened incidents), `api_transitions_are_notified` (acknowledge/resolve/close). Not verified against the real Telegram API
+- [x] The whole state can be followed from the chat, since 2026-12-25: buttons to every incident, element and report (`tests/telegram_bot_tests.rs::every_button_leads_somewhere`), actions with who did them (`an_incident_is_attended_from_the_chat`), and a reminder of what nobody attends, a daily summary and other events (`tests/telegram_digest_tests.rs`)
+- [x] A model answers questions in the chat with what netwatch knows, and explains an incident, since 2026-12-25 (`assistant.enabled`, off by default; `tests/telegram_assistant_tests.rs`). Not verified against the real Claude API
 - [x] No silent event loss: broadcast channel bounded, backpressure handled — the broadcast channel holds 1000 events; a subscriber that falls behind loses the oldest ones, and the loss is counted (`netwatch_eventbus_dropped_events_total{subscriber}`, `tests/event_pipeline_tests.rs::events_lost_by_a_slow_subscriber_are_counted`) and alerted (`NetwatchEventsDropped`). Writes to SQLite go through a bounded queue whose producers wait when it is full (`the_writer_keeps_every_row_while_the_database_is_locked`)
 - [x] Unit tests for state machine, dedup, correlation logic
 - [x] HTTP API: list/get incidents, acknowledge/resolve/close (operator role, actor from token, 409 on invalid transition) — `tests/incident_api_tests.rs`
@@ -134,6 +143,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 Dockerfile, docker-compose
+**Tests:** `tests/observability_assets_tests.rs::dashboards_and_rules_only_use_exported_metrics`, `tests/telegram_api_tests.rs::webhook_forwards_to_telegram_when_enabled`
 
 ### Required Features
 - **Dockerfile**: multi-stage Rust build, non-root user, distroless/scratch final, healthcheck, no build tools in final
@@ -154,8 +164,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] `docker compose --profile observability up` → Prometheus scrapes netwatch, Grafana loads dashboards — verified 2026-12-22 with `./scripts/compose_smoke.sh` (isolated copy, `--profile full`: netwatch itself is in the `core`/`full` profiles): target `netwatch` up, 14 rules loaded, 2/2 dashboards provisioned, Grafana queries Prometheus
 - [x] `docker compose --profile full up` → all services healthy, Kafka optional for core — 6/6 running, netwatch healthy; netwatch has no Kafka code at all. The Kafka scrape job was removed: neither the broker nor kafka-ui exposes Prometheus metrics (needs a JMX exporter)
 - [x] Stop/start containers → Prometheus/Grafana/SQLite data intact — `compose_smoke.sh`: a silence, the pre-stop Prometheus samples and a Grafana folder survive
-- [~] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) are provisioned in Grafana 11.1.0 (`compose_smoke.sh`); a test checks that every metric they use is exported. Device-detail and topology dashboards do not exist: a per-device dashboard needs per-device series, which the cardinality policy rules out, and Grafana has no data source for the topology API; both views are in the web UI and the API
-- [~] Alertmanager routes netwatch alerts to Telegram (test with mock) — in the stack an alert posted to Alertmanager reaches `/api/v1/alerts/webhook` (`compose_smoke.sh`; the webhook needs a token in `credentials_file` or the path in `auth.public_paths`); the forward to Telegram is tested against a mock only in process (`tests/telegram_api_tests.rs`), since the Telegram API base cannot be configured. Rules (incidents, SNMP, SLO burn, storage, event loss, notifications) pass `promtool check` and the unit tests in `prometheus/tests/netwatch_rules_test.yml` (`scripts/check_observability.sh`, CI docker job)
+- [x] Dashboards provisioned (no manual import): `netwatch-overview` and `netwatch-operations` (incidents, silences, SLO burn, SNMP, synthetic checks, scheduler) are provisioned in Grafana 11.1.0 (`compose_smoke.sh`); a test checks that every metric they use is exported. The detail of a device and the topology are pages of the web UI (**Detalle**, since 2026-12-25, and **Topología**; `tests/web_ui.test.cjs`) and not Grafana dashboards: those need per-device series, which the cardinality policy rules out, and Grafana has no data source for the topology API
+- [x] Alertmanager routes netwatch alerts to Telegram (test with mock) — in the stack an alert posted to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to a mock Bot API (`compose_smoke.sh` since 2026-12-23, through `telegram.api_base_url`/`TELEGRAM_API_BASE_URL`; the webhook needs a token in `credentials_file` or the path in `auth.public_paths`); also in process in `tests/telegram_api_tests.rs`. That netwatch itself is down (`NetwatchDown`) is told to Telegram by Alertmanager, since 2026-12-25 (`alertmanager/start.sh`, `tests/alertmanager_start_test.py`, `compose_smoke.sh`). The real Telegram API is not verified. Rules (incidents, SNMP, SLO burn, storage, event loss, notifications) pass `promtool check` and the unit tests in `prometheus/tests/netwatch_rules_test.yml` (`scripts/check_observability.sh`, CI docker job)
 - [x] `docker compose down -v` → volumes removed; `up` → clean slate — `compose_smoke.sh`
 - [x] Resource limits defined (CPU/memory) for each service — `deploy.resources` limits and reservations for all six services in `compose.yaml`
 
@@ -163,7 +173,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Kafka adds significant resource overhead; keep optional
 - Grafana provisioning requires writable volume for dashboard updates
 
-> **Note:** the Docker/Compose stack was validated locally on 2026-12-22 with `scripts/compose_smoke.sh`; the CI docker job builds the image and validates the Prometheus and Alertmanager configuration (`scripts/check_observability.sh`), it does not start the stack. Objective 3 (Event & Incident Engine) is complete; Objective 13 (Synthetic Service Monitoring) lacks per-phase HTTP latency.
+> **Note:** the Docker/Compose stack was validated locally on 2026-12-22 with `scripts/compose_smoke.sh`, and again on 2026-12-25; the CI docker job builds the image and validates the Prometheus and Alertmanager configuration (`scripts/check_observability.sh`), it does not start the stack. Objective 3 (Event & Incident Engine) is complete; Objective 13 (Synthetic Service Monitoring) measures per-phase HTTP latency since 2026-12-23.
 
 ---
 
@@ -172,6 +182,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P2
 **Dependencies:** P0 storage, discovery, scheduler
+**Tests:** `tests/snmp_tests.rs::polls_system_and_interfaces_from_a_device`, `tests/snmp_tests.rs::snmpv3_auth_priv_works_and_wrong_secret_fails`, `tests/snmp_trap_tests.rs::traps_and_informs_are_stored_announced_and_trigger_a_poll`
 
 ### Required Features
 - **Inventory**: routers, switches, printers, APs, servers, generic; site/network/VLAN/tags
@@ -193,12 +204,15 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - [x] Integration test with a mock agent (no `snmpsim` needed)
 - [x] No community strings in logs or API output (Debug masks secrets; config/API tests)
 - [x] Targets come only from `snmp.targets` and must pass the SSRF policy (no scanning)
-- [x] Inventory: devices upserted into `devices`, `site`/`device_type`/`tags` metadata, vendor from the sysObjectID enterprise number (17 vendors; no model)
+- [x] Inventory: devices upserted into `devices`, `site`/`device_type`/`tags` metadata, vendor from the sysObjectID enterprise number (17 vendors), and model, serial number and software version from ENTITY-MIB (2026-12-23, `the_model_comes_from_the_first_chassis_of_entity_mib`)
 - [x] CPU/memory from HOST-RESOURCES-MIB; SNMPv1; SNMPv3 authNoPriv and noAuthNoPriv (tested against the mock agent)
-- [ ] SNMP traps/informs; VLAN model; UCD-SNMP MIB
+- [x] UCD-SNMP-MIB for CPU (`ssCpuIdle`) and memory (`memTotalReal`, `memAvailReal`, `memBuffer`, `memCached`) when HOST-RESOURCES-MIB lacks them (2026-12-23, `ucd_snmp_mib_fills_in_what_host_resources_lacks`)
+- [x] VLAN model: 802.1Q VLANs per device from Q-BRIDGE-MIB (`dot1qVlanStaticTable` names, egress and untagged ports translated to ifIndex, `dot1qPvid` per interface) in `snmp_vlans`, plus the host's VLAN interfaces (netlink), served on `GET /api/v1/vlans` (2026-12-23, `vlans_and_port_vlan_ids_come_from_q_bridge_mib`, `vlans_are_stored_replaced_and_served_by_the_api`)
+- [x] SNMP traps/informs: v1/v2c traps and v2c informs (`snmp.traps`): community allowlist from the environment, allowed sources (default: the targets), global rate limit, bounded storage in `snmp_traps` with retention, `snmp_trap` events, `GET /api/v1/snmp/traps`, and an immediate poll of the target on linkDown/linkUp (2026-12-23, `tests/snmp_trap_tests.rs`, `link_traps_trigger_an_immediate_debounced_poll`)
+- [x] SNMPv3 traps and informs (`snmp.traps.users`): authentication required and encryption by default, engine ID kept in SQLite, refusals counted by reason (2026-12-23, `v3_notifications_need_the_credentials_of_a_user`, `informs_arrive_after_a_restart`; checked with net-snmp 5.9.1)
 
 ### Risks
-- SNMPv3 engine ID discovery adds complexity; start with pre-configured
+- [x] SNMPv3 engine IDs: discovered in both directions, nothing to configure
 - Vendor MIB variations; use standard IF-MIB + HOST-RESOURCES-MIB first
 
 ---
@@ -207,9 +221,10 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 **Priority:** Medium-High
 **Phase:** P5
-**Dependencies:** Objective 5 (SNMP interface counters), optional NetFlow/sFlow collector
+**Dependencies:** Objective 5 (SNMP interface counters); routers or hosts that export NetFlow/IPFIX
+**Tests:** `tests/flow_tests.rs::what_an_exporter_sends_is_ranked_by_the_api`, `tests/flow_tests.rs::a_scan_opens_an_incident_that_ends_with_it`, `tests/capture_tests.rs::a_capture_keeps_the_headers_and_who_asked_for_it`
 
-> **Status 2026-12-18:** only the SNMP-based ranking exists. NetFlow/sFlow/IPFIX ingestion, protocol breakdown, scan detectors and PCAP capture are **not implemented** and need an external collector or privileges that were out of scope.
+> **Status 2026-12-23:** SNMP-based ranking, NetFlow v5/v9 and IPFIX collector, breakdown by host, service, protocol and interface, deterministic detectors and on-demand PCAP captures are implemented. sFlow is out of scope: it samples packets instead of counting flows, so scans go unnoticed.
 
 ### Required Features
 - Top talkers by interface/device (bytes, packets, flows)
@@ -224,15 +239,16 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] SNMP-based interface ranking works without external collectors (`GET /api/v1/traffic/top`: avg / peak / p95 / volume per interface; `tests/traffic_tests.rs`)
-- [ ] NetFlow ingestion (if enabled) populates protocol/service stats
-- [ ] PCAP capture requires explicit CLI/API call with TTL/size limits
-- [ ] Scan detector: evidence = flow records, threshold = new destinations/min
-- [ ] All detectors have: rule ID, data source, threshold, false-positive tunable
-- [ ] Detector can be disabled without code change
+- [x] NetFlow ingestion (if enabled) populates protocol/service stats (`flows`, `GET /api/v1/flows/top`; `src/netflow.rs` against datagrams of a real exporter, `tests/flow_tests.rs::what_an_exporter_sends_is_ranked_by_the_api`)
+- [x] PCAP capture requires explicit CLI/API call with TTL/size limits (`netwatch capture`, `POST /api/v1/captures`; administrators only, headers only unless allowed and asked for; `tests/capture_tests.rs`)
+- [x] Scan detector: evidence = flow records, threshold = new destinations/min (rule type `new_destinations`; also `port_scan`, `connection_rate` and `volume`; a finding opens an incident and its end resolves it: `a_scan_opens_an_incident_that_ends_with_it`)
+- [x] All detectors have: rule ID, data source, threshold, false-positive tunable (`GET /api/v1/flows/rules`; `ignore_sources`, `ignore_destinations`, `ignore_ports`, `factor`)
+- [x] Detector can be disabled without code change (`enabled: false` in the rule, `rules: []` for all)
 
 ### Risks
-- NetFlow/sFlow requires separate collector (nfdump, goflow2); integrate via API not reimplement
-- PCAP needs CAP_NET_ADMIN; document privilege requirements
+- [x] The original plan was an external collector (nfdump, goflow2) read through its API. Decided on 2026-12-23: a small decoder in the binary instead. It needs no other service to deploy, back up and secure, the formats are public standards, and what it reads was compared with nfdump
+- Flow export has no authentication and records are personal data: allowlist of exporters, operator-only API, short retention (`docs/OPERATIONS.md`)
+- [x] PCAP needs privileges: `CAP_NET_RAW` (not `CAP_NET_ADMIN`, because captures are not promiscuous). tcpdump gets it, not netwatch; how to grant it is in `docs/OPERATIONS.md`
 
 ---
 
@@ -241,6 +257,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P4
 **Dependencies:** Objective 1 (historical baselines), Objective 3 (events)
+**Tests:** `tests/anomaly_tests.rs::one_check_far_from_the_usual_is_a_spike`, `tests/anomaly_tests.rs::an_anomaly_is_announced_once_and_its_incident_ends_with_it`, `tests/anomaly_tests.rs::a_false_positive_ends_and_does_not_hide_a_bigger_one`
 
 ### Required Features
 - Baselines: rolling p50/p95/p99 latency, volume, check frequency per entity
@@ -253,29 +270,19 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - False positive tracking: operator feedback loop
 
 ### Acceptance Criteria
-- [x] Baseline computed from last N observations (configurable) — `AnomalyDetector::compute_baseline` in `anomaly.rs:241-300`
-- [x] Anomaly event includes: rule, entity, baseline stats, current value, evidence — `AnomalyEvent` + `AnomalyEvidence` in `anomaly.rs:125-141`, `events.rs:124-142`
-- [x] Unit test: synthetic baseline + injected spike → anomaly fired with correct evidence — `tests/anomaly_tests.rs` (13 tests passing)
-- [x] Correlation: anomaly during known change window → linked in incident timeline — AnomalyDetected events consumed by IncidentEngine
-- [x] No ML dependency in core; optional model behind feature flag — No ML deps
-- [x] Constant-series spike detection (zero stddev) using `min_absolute_change` threshold
-- [x] Anomaly deduplication cache with configurable cooldown (`anomaly_cooldown_seconds`)
-- [x] Pattern break detection comparing recent vs historical windows (mean/variance change)
-- [x] Drift detection uses non-overlapping recent window (ends at baseline window_start)
-- [x] Separate baseline window (excl. last 5 min) and check window (last 5 min)
-
-### Additional Implemented Features (Checkpoint 2026-11-22)
-- [x] Constant-series spike detection (zero stddev) using `min_absolute_change` threshold
-- [x] Anomaly deduplication cache with configurable cooldown (`anomaly_cooldown_seconds`)
-- [x] Pattern break detection comparing recent vs historical windows (mean/variance change)
-- [x] Drift detection uses non-overlapping recent window (ends at baseline window_start)
-- [x] Separate baseline window (excl. last 5 min) and check window (last 5 min)
+- [x] Baseline computed from the checks of a configurable window, that does not include what is compared with it (`detect` in `src/anomaly.rs`)
+- [x] Anomaly event includes: detector, entity, baseline stats, current value, evidence (`AnomalyEvidence`)
+- [x] Unit test: synthetic baseline + injected spike → anomaly fired with correct evidence (`tests/anomaly_tests.rs`)
+- [x] Each one is stored, announced once (also after a restart) and ends when the latencies are as they were when it began: its incident is resolved. Until 2026-12-24 none ended
+- [x] Drift looks at the last 10 minutes. Until 2026-12-24 it looked at the ones before the baseline, so it told what was already over
+- [x] Detectors enabled per entity or tag (`anomaly.rules`), and the thresholds of the pattern break in the configuration
+- [x] False positives: an operator marks them and the ones like them are not announced for 30 days (`POST /api/v1/anomalies/{id}/feedback`)
+- [x] Correlation: anomalies are in the timeline and in the incident reports, with the changes
+- [x] No ML dependency in core
 
 ### Risks
-- Seasonal patterns (daily/weekly) need sufficient history; start with simple rolling window
-- Alert fatigue: tune cooldowns, require sustained deviation
-- Pattern break thresholds hardcoded (50% mean, 100% stddev); no config exposure yet
-- False positive rate unknown for pattern break; no feedback loop implemented
+- Seasonal patterns (daily/weekly) are not modelled: what changes every night at the same time is told every night, until it is marked as a false positive or a rule leaves it out
+- Only latencies are analysed; traffic has its own detectors (`flows.rules`)
 
 ---
 
@@ -284,6 +291,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Critical (transversal)
 **Phase:** All
 **Dependencies:** None (applies to all code)
+**Tests:** `tests/persistence_tests.rs::test_migrations_on_existing_database`, `tests/event_pipeline_tests.rs::the_writer_keeps_every_row_while_the_database_is_locked`, `tests/release_test.py::test_nothing_is_published_without_the_checks_nor_without_a_tag`
 
 ### Required Features
 - **CI (PR)**: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, `cargo build --release`, migration tests, API contract tests, metrics cardinality tests, config validation, Dockerfile/Compose validation, dependency vuln scan, secret detection
@@ -296,12 +304,12 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] GitHub Actions workflow blocks PR on any failed check
-- [~] Release workflow publishes to GHCR with `X.Y.Z`, `X.Y`, `sha-<short>`, `latest` (`.github/workflows/release.yml`, multi-arch, keyless cosign signature) — **written but never run**
-- [~] SBOM (SPDX via syft/anchore) attached to the release and attested to the image — same workflow, **never run**
+- [~] Release workflow publishes to GHCR with `X.Y.Z`, `X.Y`, `sha-<short>`, `latest` (`.github/workflows/release.yml`, amd64 and arm64, keyless cosign signature) — **it has never run on GitHub**: that takes a tag. On 2026-12-24 it was reviewed: it passes the whole CI before publishing, refuses a tag that is not the version of `Cargo.toml`, has a rehearsal that publishes nothing (Run workflow), and cross-compiles for arm64 instead of emulating the compiler, which takes hours. `actionlint` 1.7.12 has nothing to say about it, and the steps of the `Dockerfile` were run on the real base images without Docker: the arm64 binary answered `/health` under QEMU. On 2026-12-25 the image for amd64 was built with Docker, and the whole stack works with it (`compose_smoke.sh`). Since that day it also builds the binaries of Windows and macOS (job `binaries`)
+- [~] SBOM (SPDX, by the scanner of BuildKit, which is syft) of each architecture, in the image and beside the binaries of the release — same workflow, **never run**. The binaries carry the list of their crates (`cargo-auditable`), which a scan does not see otherwise
 - [x] Load test: 1000 concurrent checks, <100ms p99 API latency, <500MB RSS — `./scripts/load_test.sh` (manual, not in CI): 1000 TCP checks every 10 s (50 at a time) and 16 API clients for 60 s; on 2026-12-22 (i7-9750H, WSL2) p99 17.5 ms over 160 012 requests, 0 errors, peak RSS 39.3 MB, 0 skipped runs. The target was local; slow targets need a larger `scheduler.concurrency` (`docs/TESTING.md`)
 - [x] Resilience test: kill DB → scheduler pauses, resumes on recovery; no data loss — `tests/event_pipeline_tests.rs::the_writer_keeps_every_row_while_the_database_is_locked`: another connection holds the write lock, the writer retries (`netwatch_storage_write_retries_total`), producers block on the bounded queue, and after the lock is released every row is written. A blocked job never overlaps with itself, its ticks are skipped (`scheduler::tests::a_slow_job_never_overlaps_with_itself`). Not covered: a deleted database file or a full disk
-- [~] `cargo audit` / `cargo deny` clean on main — clean on the `feat/roadmap-completion` branch on 2026-12-22: `cargo audit` exit 0 (no vulnerabilities; 2 warnings, `chrono` and `rustls-pemfile` unmaintained, which `cargo audit` reports without failing and `.cargo/deny.toml` ignores with a comment), `cargo deny check advisories bans licenses sources` ok; main gets it when the branch is merged (the CI security job checks it)
-- [ ] All 16 objectives have at least one automated test verifying acceptance criteria — objectives 6 (only the SNMP ranking exists) and 9 have no implementation and so no tests
+- [~] `cargo audit` / `cargo deny` clean on main — clean on the `feat/bot-and-platforms` branch on 2026-12-25: `cargo audit` exit 0 (no vulnerabilities; 2 warnings, `chrono` and `rustls-pemfile` unmaintained, which `.cargo/deny.toml` ignores with a comment) and `cargo deny check advisories bans licenses sources` ok. Main gets it when the branch is merged; the CI security job checks it
+- [x] All 16 objectives have at least one automated test verifying acceptance criteria — the line **Tests** of each one (`tests/roadmap_test.py`, since 2026-12-24)
 
 ### Risks
 - CI time: parallelize, cache cargo target
@@ -314,6 +322,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High (long-term)
 **Phase:** P5
 **Dependencies:** Objective 4 (stack), Objective 8 (auth/comms)
+**Tests:** `tests/multisite_tests.rs::the_binary_registers_and_forwards_what_it_measures`, `tests/multisite_tests.rs::the_same_target_is_compared_across_three_sites`, `tests/multisite_tests.rs::an_agent_restarted_while_the_central_is_down_loses_nothing`
 
 ### Required Features
 - Agent registration with site/location metadata
@@ -325,15 +334,20 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Comparative views: latency diff, availability diff per site
 
 ### Acceptance Criteria
-- [ ] Agent binary registers with central API on startup
-- [ ] Central API distinguishes observations by `agent_id` + `site_id`
-- [ ] Dashboard shows same target from 3 sites with latency comparison
-- [ ] Agent restart → no observation loss (local SQLite buffer)
-- [ ] mTLS or token auth enforced on ingest endpoint
+- [x] Agent binary registers with central API on startup (`upstream.enabled`; retried with a growing pause while the central is away) — `tests/multisite_tests.rs::the_binary_registers_and_forwards_what_it_measures` runs both binaries, the agent first
+- [x] Central API distinguishes observations by `agent_id` + `site_id` — `GET /api/v1/agents`, `/agents/results`, `/agents/events`, `/agents/topology`; `the_same_target_is_compared_across_three_sites`, `a_batch_sent_again_is_not_stored_twice` (the same ids from another agent are its own results)
+- [x] Dashboard shows same target from 3 sites with latency comparison — "Multi-sitio" in the web UI over `GET /api/v1/sites/compare` (mean and p95 latency, difference from the fastest site, availability difference, `scope` of a failure); `tests/web_ui.test.cjs` "the same target is compared across three sites". Not a Grafana dashboard: site ids are not metric labels
+- [x] Agent restart → no observation loss (local SQLite buffer) — `upstream_outbox`, written in the transaction that stores the result; `an_agent_restarted_while_the_central_is_down_loses_nothing` (750 results, restarted halfway, delivered exactly once)
+- [x] mTLS or token auth enforced on ingest endpoint — both: a token per agent (role `agent`, username = agent id, no other access) always, mTLS when the central requires it; `https` is mandatory unless `allow_http`. `only_the_agent_a_token_names_can_send`, `agents_reach_the_central_over_mutual_tls`
+
+### Decisions (2026-12-23)
+- Agents push over HTTPS to the API port of the central; no extra broker or port. Delivery is at-least-once and the central deduplicates by `(agent_id, id)`.
+- Remote results stay in their own tables: they do not feed the central's incidents, SLO or alerts, since each agent already runs its own.
+- The central tells a stale agent from a failed target: `status` in `/api/v1/agents`, `netwatch_collector_agents{status}`, the `NetwatchAgentStale` rule and, since 2026-12-25, an incident until the agent is back (`src/agent_watch.rs`).
 
 ### Risks
-- Clock sync: require NTP/chrony on agents; use observed_at from agent
-- Schema evolution: versioned event contracts, backward compatibility
+- Clock sync: require NTP/chrony on agents; use observed_at from agent (the collector rejects results more than 5 minutes in the future)
+- Schema evolution: versioned contract (`schema: 1`; unknown fields ignored, unknown versions refused with 400)
 
 ---
 
@@ -342,6 +356,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P4
 **Dependencies:** Objective 2 (topology dependencies), Objective 3 (incidents), Objective 11 (change history)
+**Tests:** `tests/root_cause_tests.rs::a_gateway_explains_the_five_devices_behind_it`, `tests/root_cause_tests.rs::the_decision_of_an_operator_outlives_the_checks`
 
 ### Required Features
 - Dependency graph: service → host → gateway → uplink
@@ -352,16 +367,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Timeline: changes + anomalies + checks + incidents merged
 
 ### Acceptance Criteria
-- [x] Given gateway failure + 5 device failures → hypothesis "gateway" with confidence > 0.8 — DependsOn edges from service checks to devices; GatewayOf edges from routes; tested in `tests/root_cause_tests.rs`
-- [x] Hypothesis includes: evidence checks, topology path, time correlation — `Hypothesis` struct in `root_cause.rs:13-34`
-- [x] Operator can mark hypothesis as confirmed; stored in incident — `Incident` model + `confirm_root_cause` API in `api.rs`
-- [x] No hypothesis presented as fact without evidence — `Hypothesis.confidence` + `evidence` fields enforced
-- [x] Unit test: topology fixture + check results → correct hypothesis ranked first — 8/8 tests passing in `tests/root_cause_tests.rs`
-
-### Current State (Checkpoint 2026-11-22)
-- **Implemented:** RootCauseAnalyzer with evidence weighting, Hypothesis model with dependency_path/time_window/confidence, operator confirmation API, `Hypothesis.is_root()` method
-- **Complete:** Dependency graph — GatewayOf edges exist; DependsOn edges from service checks to devices added; service→host→gateway chain functional
-- **All 8 unit tests passing**
+- [x] Given gateway failure + 5 device failures → hypothesis "gateway" with confidence > 0.8 (`tests/root_cause_tests.rs`; the graph says who needs whom, `topology::Dependencies`)
+- [x] Hypothesis includes: evidence checks, topology path, time correlation (`Hypothesis` in `src/root_cause.rs`: evidence, and for each symptom its dependency path)
+- [x] Failing checks that share a dependency are one problem, also when nobody checks what they share or when it works and the problem is beyond it
+- [x] Operator can confirm or reject a hypothesis; it is stored with the incident as it was then, with who and when (`POST /api/v1/incidents/{id}/hypothesis/confirm`)
+- [x] No hypothesis presented as fact without evidence: `basis` says whether it was observed, correlated or is only a change near in time, and each one has its own range of confidence
+- [x] Timeline of changes, anomalies, alerts, checks, incidents and silences in one list (`src/timeline.rs`, `GET /api/v1/timeline`, incident reports, web UI)
+- [x] Unit test: topology fixture + check results → correct hypothesis ranked first (`tests/root_cause_tests.rs`, through the real `CheckRecorder`)
 
 ### Risks
 - Correlation ≠ causation: always label as "probable cause", store confidence
@@ -374,6 +386,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P3
 **Dependencies:** Objective 2 (topology history), Objective 5 (inventory)
+**Tests:** `tests/drift_tests.rs::a_difference_that_lasts_opens_an_incident_until_it_ends`, `tests/drift_tests.rs::what_there_is_now_can_be_exported_and_differs_in_nothing`
 
 ### Required Features
 - History: interface IP/MAC changes, route changes, device appearance/disappearance
@@ -385,12 +398,13 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 ### Acceptance Criteria
 - [x] Discovery runs record every interface/route/device with timestamp
 - [x] Diff between two discovery snapshots shows all changes
-- [x] Drift detection: expected inventory (from config) vs. discovered → report
-- [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`/`config_changed`/`route_changed`... events of the window, any entity; `timeline_includes_configuration_changes_before_the_incident`)
+- [x] Drift detection: expected inventory (from config) vs. discovered → report (`inventory`, `src/drift.rs`, `GET /api/v1/inventory/drift`, `netwatch inventory drift`; `tests/drift_tests.rs`). Until 2026-12-24 the comparison existed but nothing used it
+- [x] What differs and lasts opens an incident, and it is a possible cause of the others (`inventory_drift`, `inventory_restored`)
+- [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`, `route_changed` and `inventory_drift` events; `timeline_includes_configuration_changes_before_the_incident`)
 - [x] Export produces valid JSON + human-readable Markdown
 
 ### Risks
-- Churn: frequent DHCP changes create noise; filter by confidence/persistence
+- Churn: frequent DHCP changes create noise: only what lasts `inventory.confirm_after_seconds` is announced
 
 ---
 
@@ -399,6 +413,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium-High
 **Phase:** P3
 **Dependencies:** Objective 3 (silences), Objective 4 (Alertmanager)
+**Tests:** `tests/silence_tests.rs::silenced_event_creates_no_incident_until_silence_ends`, `tests/silence_tests.rs::recurrences_follow_their_time_zone_across_dst`
 
 ### Required Features
 - Maintenance calendars (recurring, one-off)
@@ -425,6 +440,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 scheduler, monitoring, storage
+**Tests:** `tests/http_probe_tests.rs::measures_dns_connect_and_time_to_first_byte`, `tests/tls_check_tests.rs::the_expiry_threshold_fails_the_check`, `tests/monitoring_tests.rs::the_greeting_of_the_server_can_be_checked`
 
 ### Required Features
 - HTTP/HTTPS: status code, body match, cert validation, redirect chain
@@ -437,10 +453,17 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 
 ### Acceptance Criteria
 - [x] HTTP check validates status 200 + body contains "OK"
-- [x] DNS check resolves A record, verifies IP in expected range
+- [x] DNS check resolves the record and verifies the answers: addresses or networks, names, texts (`expected_answers`); until 2026-12-23 the scheduled checks could not say what they expected
+- [x] DNS record types A, AAAA, CAA, CNAME, MX, NS, PTR, SOA, SRV and TXT, against the servers of the system or a given one, and DNSSEC validation from the root keys (2026-12-23, tests in `src/monitoring/dns.rs`)
+- [x] TCP check reads the greeting of the server (2026-12-23, `the_greeting_of_the_server_can_be_checked`)
+- [x] STARTTLS for SMTP, IMAP, POP3 and FTP (2026-12-23, `starttls_reaches_the_certificate_of_a_mail_server`; checked with a public mail server)
+- Closed without implementing: OCSP (rustls does not evaluate it and the authorities are retiring it) and a cipher suite policy (rustls only negotiates TLS 1.2 and 1.3 with authenticated encryption)
 - [x] TLS check warns 30/14/7 days before expiry
-- [~] Metrics: `netwatch_synthetic_check_total_duration_seconds` histogram and `netwatch_synthetic_checks_total` counter, labelled by `protocol` — until 2026-12-22 the histograms used `target`, which exported every configured host/URL (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`). **Per-phase latency is not measured:** until 2026-12-22 the HTTP check also exported DNS/TCP/TLS/TTFB histograms, but their values were fixed fractions of the total (10/15/35/40 % for HTTPS), not measurements, so they were removed. Measuring them needs an HTTP client that exposes connection phases; reqwest does not. For DNS, TCP and TLS checks the total is the duration of that operation
-- [x] Service status decoupled from host: `Service` model with independent status tracking (up/down/degraded/unknown), last check time, latency
+- [x] Metrics: `netwatch_synthetic_check_total_duration_seconds` histogram and `netwatch_synthetic_checks_total` counter, labelled by `protocol` — until 2026-12-22 the histograms used `target`, which exported every configured host/URL (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`)
+- [x] Per-phase latency of HTTP/HTTPS checks (since 2026-12-23): the probe opens the connection itself (hyper + rustls) and measures DNS resolution, TCP connect, TLS handshake and time to first byte, summed over redirects; stored in `check_results` (`dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`, `phases` in `GET /api/v1/checks`) and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (`tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`). The DNS/TCP/TLS/TTFB histograms exported until 2026-12-22 were fixed fractions of the total and were removed then. DNS, TCP and TLS checks store and export their phases too
+- [x] Redirect chain: followed up to `ssrf.max_redirects`, every hop validated by the SSRF policy (host, port and each resolved address); credentials are not sent to another origin
+- [x] CA bundle handling: system store read once, plus a per-check `ca_file` for internal CAs
+- [x] Service status decoupled from host: every synthetic check is an entity of its own (type `service`) with its state, results and incidents
 - [x] Integrated with scheduler via config `synthetic_checks`
 
 ### Risks
@@ -454,6 +477,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium
 **Phase:** P4
 **Dependencies:** Objective 1 (historicals), Objective 5 (SNMP utilization)
+**Tests:** `tests/capacity_tests.rs::what_is_running_out_is_told_in_advance_until_it_no_longer_is`, `tests/capacity_tests.rs::after_a_jump_only_the_new_level_counts`, `tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`
 
 ### Required Features
 - Traffic/utilization trends (linear, exponential fit)
@@ -463,26 +487,26 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Report: available headroom, projected exhaustion date
 
 ### Acceptance Criteria
-- [x] Trend computed from last 30d of utilization samples — Using latency data; SNMP utilization pending Objective 5
-- [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs:60-92`
+- [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23)
+- [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs`
 - [x] Report generated via CLI **and API** (`/api/v1/capacity/report`), includes uncertainty disclaimer — markdown/JSON
-- [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs` (11 tests passing)
+- [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs`
 
 ### Additional Implemented Features (Checkpoint 2026-11-22)
 - [x] Linear regression uses actual timestamps (seconds since window_start) not sequential indices
 - [x] Saturation threshold uses configurable percentage of max observed (or nominal_capacity if set)
 - [x] `capacity_source` field tracks "nominal_capacity" vs "max_observed_proxy"
-- [x] Denominator zero check for identical timestamps
+- [x] Regression over hourly averages, so that many checks in an hour do not make the interval narrower than it is
 - [x] Reports include capacity source and uncertainty disclaimer
-- [x] Scheduler integration complete (runs at configured interval)
+- [x] The `capacity_planning` job opens an incident before an interface, a CPU or a memory reaches its threshold (`capacity.warn_within_days`). Until 2026-12-24 it computed the report and threw it away. What it has to remember between two looks (a growth is told when it has lasted two days) is in the table `capacity_watch`, so that a restart every night does not hide anything (`tests/capacity_tests.rs::what_is_running_out_is_told_in_advance_until_it_no_longer_is`)
 
 ### Gaps Remaining
-- [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error; the older latency-based planner still has no intervals and its `confidence_level` config is unused)
+- [x] Confidence intervals for time-to-saturation of **interfaces** (`GET /api/v1/capacity/interfaces`, 95 % from the slope standard error) and, since 2026-12-24, of the latencies of the report (`capacity.confidence_level`)
 - [x] Exponential fit alternative to linear regression — `fit_exponential` in `capacity_planning.rs`; chosen (`model: exponential`) only when it at least halves the squared error of the line; `tests/capacity_tests.rs::exponential_growth_uses_the_exponential_model` (projection within 10 %)
-- [~] SNMP utilization data: interface utilization trends done; CPU/memory are only stored as latest values (no history), so no CPU/memory trend
+- [x] SNMP utilization data: interface utilization trends, and since 2026-12-23 CPU/memory history per device (`snmp_device_history`) with its trend and time to the roadmap thresholds (CPU 80 %, memory 85 %) in `GET /api/v1/capacity/devices` (`tests/traffic_tests.rs::device_cpu_and_memory_trends_report_time_to_threshold`)
 
 ### Risks
-- Non-linear growth (step changes): detect and segment
+- Non-linear growth: a jump of the level is detected, and the trend is the one since then; with two weeks of history each day is compared with the same one of the week before, so that the rhythm of the week is not a growth (2026-12-24)
 - Max-observed proxy underestimates true capacity; nominal_capacity config mitigates but requires manual input
 
 ---
@@ -492,6 +516,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** Medium
 **Phase:** P3
 **Dependencies:** Objective 3 (incident history), Objective 1 (metrics), Objective 11 (changes)
+**Tests:** `tests/incident_report_tests.rs::report_has_timeline_measurements_and_diagnostics`, `tests/incident_report_tests.rs::report_never_contains_secrets`
 
 ### Required Features
 - Output: JSON + Markdown
@@ -521,6 +546,7 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 **Priority:** High
 **Phase:** P3
 **Dependencies:** Objective 4 (persistent volumes), Objective 8 (backup docs)
+**Tests:** `tests/backup_stack_test.py::test_an_encrypted_backup_needs_its_passphrase`, `scripts/backup_restore_drill.sh`, `scripts/compose_smoke.sh`
 
 ### Required Features
 - Backup: SQLite (`.backup`), Prometheus (snapshot), Grafana (dashboard JSON + DB), Kafka (if used)
@@ -532,11 +558,12 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 - Encryption at rest for backups (optional, documented)
 
 ### Acceptance Criteria
-- [~] `scripts/backup.sh` produces timestamped, verified archives — **SQLite only**; Prometheus/Grafana/Kafka are manual (see `docs/OPERATIONS.md`)
-- [~] `scripts/restore.sh <archive>` restores and verifies SQLite (sha256, integrity, row counts); it does not bring up a stack (the drill with `NETWATCH_BIN` starts netwatch on the restored database)
-- [~] Post-restore: API serves data, Prometheus has metrics, Grafana has dashboards — API verified: `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` (CI e2e job, `check.sh`) lets netwatch write check results, creates a silence through the API, backs up hot, deletes the database, restores and checks that the API serves both. Grafana dashboards are provisioned from `grafana/`, so a fresh start has them (`compose_smoke.sh`: `down -v` → `up`). Restoring the Prometheus TSDB is neither scripted nor verified
+- [x] `scripts/backup.sh` produces timestamped, verified archives (SQLite); since 2026-12-23 `scripts/backup_stack.sh` adds the Compose stack: Prometheus TSDB snapshot, Grafana data, Alertmanager silences, sha256 of everything in `MANIFEST.json`, `--keep N`. Kafka is not backed up: netwatch does not use it
+- [x] `scripts/restore.sh <archive>` restores and verifies SQLite (sha256, integrity, row counts); `scripts/restore_stack.sh <dir> --force` (2026-12-23) verifies every file and restores the four components into a running stack
+- [x] Post-restore: API serves data, Prometheus has metrics, Grafana has dashboards — `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` (CI e2e job, `check.sh`) for the binary, and since 2026-12-23 `compose_smoke.sh` for the stack: backup, `down -v`, `up`, restore, then the netwatch silence, the Prometheus samples of the hour before the backup, a Grafana folder and an Alertmanager silence are back; the provisioned dashboards are checked at start. The stack drill needs Docker and 1 GB of images: the CI runs it every week and on demand (job `stack`, written on 2026-12-24, **never run**) and, for each change, `tests/backup_stack_test.py` runs both scripts against a fake `docker`
 - [x] CI includes restore test for SQLite (`scripts/backup_restore_drill.sh`, run by `check.sh` and CI)
-- [~] RPO ≤ 1h for SQLite, ≤ 15m for Prometheus (WAL), RTO ≤ 10min — SQLite RTO measured on 2026-12-22 (WSL2): 9.9 s for a 342 MB database with 1 000 001 check results (restore 9.8 s, start 0.1 s, first API answer immediate); the backup took 17.7 s (94 MB archive). The drill prints the RTO of its small database on every run. SQLite RPO is the interval between backups: hourly cron gives ≤ 1 h (`docs/OPERATIONS.md`). Prometheus RPO/RTO not measured
+- [x] Encrypted backups (`--passphrase-file`, GnuPG with AES-256, since 2026-12-24): what does not have the passphrase, or has changed, is refused before anything is touched (`backup_restore_drill.sh`, `tests/backup_stack_test.py::test_an_encrypted_backup_needs_its_passphrase`)
+- [x] RPO ≤ 1h for SQLite, ≤ 15m for Prometheus (WAL), RTO ≤ 10min — SQLite RTO measured on 2026-12-22 (WSL2): 9.9 s for a 342 MB database with 1 000 001 check results (restore 9.8 s, start 0.1 s, first API answer immediate); the backup took 17.7 s (94 MB archive). SQLite RPO is the interval between backups: hourly cron gives ≤ 1 h. Prometheus, measured on 2026-12-23 (`compose_smoke.sh`, three runs): after `kill -9` the WAL kept the samples up to one scrape (14-16 s) before the kill; after losing the volume the RPO is the backup interval plus the age of the newest snapshot sample (21-23 s), so ≤ 15 min needs a backup every 15 min; whole-stack RTO 9.2-11.8 s with the small data of the drill (`docs/OPERATIONS.md`)
 
 ### Risks
 - Kafka restore complex; document as optional component

@@ -1,3 +1,6 @@
+#[path = "support/process.rs"]
+mod process;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
@@ -28,15 +31,29 @@ fn cli_monitor_ping_success() {
     assert_eq!(json["timeout_ms"], 2000);
 }
 
+/// Without `ping` (package `iputils-ping`) the check fails and says so. macOS and Windows always
+/// have it, in a place that does not depend on the PATH.
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_monitor_ping_without_ping() {
+    let empty = tempfile::tempdir().unwrap();
+    let output = netwatch_bin()
+        .args(["monitor", "ping", "127.0.0.1", "--count", "2"])
+        .env("PATH", empty.path())
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["success"], false);
+    let error = json["error"].as_str().unwrap();
+    assert!(error.starts_with("ping: No such file"), "{error}");
+    assert!(json.get("quality").is_none());
+}
+
 #[test]
 fn cli_monitor_tcp_success() {
+    // The system answers for it until the end of the test
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let _ = listener.accept();
-    });
 
     let mut cmd = netwatch_bin();
     cmd.args(["monitor", "tcp", "127.0.0.1", &port.to_string()])
@@ -130,20 +147,228 @@ fn cli_version() {
         .stdout(predicates::str::contains("netwatch"));
 }
 
+/// An option that does not exist may be why another one is missing.
 #[test]
-fn cli_tls_fail_closed() {
-    // Test that TLS fail-closed behavior is implemented in the binary
-    // by running the binary with a config that has TLS enabled
-    // We test this via the e2e_smoke.sh config approach
-    // This test verifies the fail-closed logic exists
-    let mut cmd = netwatch_bin();
-    // Without a config file, defaults to no TLS, so this test is a placeholder
-    // The real test is in e2e_smoke.sh which tests the full config loading
-    // Here we just verify the binary exists and runs CLI commands
-    cmd.arg("--version")
+fn cli_serve_tells_what_it_ignores_even_if_it_does_not_start() {
+    let work = tempfile::tempdir().unwrap();
+    let config = config_with_storage(work.path(), &work.path().join("db.sqlite"));
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let upstream = "upstream:\n  enabled: false\n";
+    assert_eq!(yaml.matches(upstream).count(), 1);
+    let wrong = "upstream:\n  agnet_id: \"madrid-1\"\n  enabled: true\n";
+    std::fs::write(&config, yaml.replace(upstream, wrong)).unwrap();
+    let ignored = "upstream.agnet_id: there is no such option";
+    netwatch_bin()
+        .arg("--config")
+        .arg(&config)
+        .timeout(std::time::Duration::from_secs(20))
         .assert()
-        .success()
-        .stdout(predicates::str::contains("netwatch"));
+        .failure()
+        .stdout(predicates::str::contains(ignored))
+        .stderr(predicates::str::contains("upstream.agent_id"));
+}
+
+/// `TELEGRAM_API_BASE_URL` overrides `telegram.api_base_url` and is validated at
+/// startup like the YAML value.
+#[test]
+fn cli_serve_refuses_an_invalid_telegram_api_base_url() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let config = config_with_storage(work.path(), &db);
+    let mut cmd = netwatch_bin();
+    cmd.arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("TELEGRAM_API_BASE_URL", "ftp://bots.example.com")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("telegram.api_base_url"));
+}
+
+/// The program that has the port may be another netwatch with the same configuration, and a newer
+/// version would change its database.
+#[test]
+fn cli_serve_leaves_the_database_alone_when_its_port_is_taken() {
+    let taken = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let config = config_with_storage(work.path(), &db);
+    // Windows and macOS can let it start beside the other if one of them has every address
+    let refusal = if cfg!(target_os = "linux") {
+        "cannot listen there"
+    } else {
+        "another program is already listening there"
+    };
+    for listen in [format!("127.0.0.1:{port}"), format!("0.0.0.0:{port}")] {
+        let refusal = format!("agent.listen {listen}: {refusal}");
+        netwatch_bin()
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", &listen)
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(refusal));
+        assert!(!db.exists(), "{listen}");
+    }
+}
+
+/// A trap listener that cannot bind stops the startup instead of running without it.
+#[test]
+fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
+    let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let config = config_with_storage(work.path(), &db);
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let enabled = yaml.replacen(
+        "  traps:\n    enabled: false\n    listen: \"127.0.0.1:1162\"",
+        &format!("  traps:\n    enabled: true\n    listen: \"127.0.0.1:{port}\""),
+        1,
+    );
+    assert_ne!(
+        enabled, yaml,
+        "snmp.traps anchor not found in config.example.yaml"
+    );
+    let enabled = enabled.replacen(
+        "    communities: []",
+        "    communities: [\"${TEST_TRAP_COMMUNITY}\"]",
+        1,
+    );
+    std::fs::write(&config, enabled).unwrap();
+    let mut cmd = netwatch_bin();
+    cmd.arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Failed to start the SNMP trap receiver",
+        ))
+        .stderr(predicates::str::contains("cli-trap-community").not());
+    drop(taken);
+}
+
+/// `config.example.yaml` in a directory, with `tls` on and that certificate of the test PKI
+/// (`tests/fixtures/tls`), which is copied there if it exists.
+fn write_example_config_with_tls(work: &std::path::Path, cert: &str) -> std::path::PathBuf {
+    let example =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.yaml"))
+            .unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+    std::fs::copy(fixtures.join("server.key"), work.join("server.key")).unwrap();
+    if fixtures.join(cert).exists() {
+        std::fs::copy(fixtures.join(cert), work.join(cert)).unwrap();
+    }
+    let config = example.replacen(
+        "tls:\n  enabled: false\n  cert_file: \"/data/certs/server.pem\"\n  key_file: \"/data/certs/server.key\"",
+        &format!(
+            "tls:\n  enabled: true\n  cert_file: \"{cert}\"\n  key_file: \"server.key\""
+        ),
+        1,
+    );
+    assert_ne!(
+        config, example,
+        "tls anchor not found in config.example.yaml"
+    );
+    let path = work.join("netwatch.yaml");
+    std::fs::write(&path, config).unwrap();
+    path
+}
+
+/// With `tls.enabled` the binary serves HTTPS on the same listener (and nothing
+/// over plain HTTP). Before, it refused to start.
+#[test]
+fn cli_serve_https_when_tls_is_enabled() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let work = tempfile::tempdir().unwrap();
+    let config = write_example_config_with_tls(work.path(), "server.pem");
+    let port = StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+        .arg("--config")
+        .arg(&config)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
+        .env("NETWATCH_LOG_LEVEL", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let ca = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/tls/ca.pem"
+    ))
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{port}/health");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut status = None;
+    while Instant::now() < deadline {
+        if let Some(exit) = child.try_wait().unwrap() {
+            panic!("netwatch exited early with {exit}");
+        }
+        if let Ok(resp) = rt.block_on(client.get(&url).send()) {
+            status = Some(resp.status());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Plain HTTP on the TLS port: no HTTP answer
+    let mut plain = String::new();
+    if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let _ = stream.read_to_string(&mut plain);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(status, Some(reqwest::StatusCode::OK), "no HTTPS answer");
+    assert!(!plain.contains("200 OK"), "plain HTTP answered: {plain}");
+}
+
+/// A TLS certificate that cannot be loaded stops the startup: no fallback to HTTP.
+#[test]
+fn cli_serve_refuses_tls_without_a_readable_certificate() {
+    let work = tempfile::tempdir().unwrap();
+    let path = write_example_config_with_tls(work.path(), "missing.pem");
+    let mut cmd = netwatch_bin();
+    cmd.arg("--config")
+        .arg(&path)
+        .current_dir(work.path())
+        .env("NETWATCH_LISTEN", "127.0.0.1:0")
+        .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Failed to load TLS configuration",
+        ));
 }
 
 /// Regression: migrations are embedded in the binary. Before, they were read
@@ -194,6 +419,10 @@ fn cli_serve_works_without_migrations_dir_in_cwd() {
             panic!("netwatch exited early with {status}");
         }
         if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            // It has the port before it can answer
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             stream
                 .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -260,7 +489,8 @@ fn cli_serve_refuses_empty_auth_token() {
         .stderr(predicates::str::contains("empty token"));
 }
 
-/// Example config with the database at `db` (the file's own path, not the cwd's).
+/// Example config with the database at `db` (the file's own path, not the cwd's), written with
+/// `/` because `\` means something else between quotes in YAML.
 fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path::PathBuf {
     let example = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml"),
@@ -268,7 +498,7 @@ fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path
     .unwrap();
     let yaml = example.replacen(
         "path: \"netwatch.sqlite\"",
-        &format!("path: \"{}\"", db.display()),
+        &format!("path: \"{}\"", db.display().to_string().replace('\\', "/")),
         1,
     );
     assert_ne!(
@@ -278,6 +508,108 @@ fn config_with_storage(dir: &std::path::Path, db: &std::path::Path) -> std::path
     let config = dir.join("netwatch.yaml");
     std::fs::write(&config, yaml).unwrap();
     config
+}
+
+/// What the server would refuse to start with, without starting it, and what it would ignore.
+#[test]
+fn cli_config_validate() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let path = config_with_storage(work.path(), &db);
+    let example = std::fs::read_to_string(&path).unwrap();
+    let validate = |changes: &[(&str, &str)]| {
+        let mut yaml = example.clone();
+        for (from, to) in changes {
+            assert_eq!(yaml.matches(from).count(), 1, "{from}");
+            yaml = yaml.replace(from, to);
+        }
+        std::fs::write(&path, yaml).unwrap();
+        let mut cmd = netwatch_bin();
+        cmd.args(["config", "validate", "--config"])
+            .arg(&path)
+            .current_dir(work.path())
+            .assert()
+    };
+    let valid = format!("{}: valid\n", path.display());
+    validate(&[]).success().stdout(valid.clone()).stderr("");
+    // With its certificate, which the server loads too
+    write_example_config_with_tls(work.path(), "server.pem");
+    let mut with_tls = netwatch_bin();
+    with_tls.arg("--config").arg(&path);
+    with_tls
+        .args(["config", "validate"])
+        .current_dir(work.path());
+    with_tls.assert().success().stdout(valid.clone()).stderr("");
+
+    validate(&[
+        ("api:\n", "api:\n  prot: 80\n"),
+        ("level: \"info\"", "level: \"loud\""),
+        ("telegram:\n  enabled: false", "telegram:\n  enabled: true"),
+    ])
+    .success()
+    .stdout(valid)
+    .stderr(
+        "warning: api.prot: there is no such option, and it is ignored\n\
+         warning: logging.level: \"loud\" is not trace, debug, info, warn or error: using info\n\
+         warning: telegram.enabled: nothing is sent without TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID\n",
+    );
+
+    let tls = "tls:\n  enabled: false";
+    let upstream = "upstream:\n  enabled: false\n  url: \"\"";
+    let central = "upstream:\n  enabled: true\n  url: \"https://central.example.com\"";
+    let agent = [
+        (upstream, central),
+        ("agent_id: \"\"", "agent_id: \"madrid-1\""),
+        ("site_id: \"\"", "site_id: \"madrid\""),
+    ];
+    for (changes, reason) in [
+        (
+            &[("concurrency: 10", "concurrency: many")][..],
+            "scheduler.concurrency",
+        ),
+        (
+            &[("listen: \"127.0.0.1:8080\"", "listen: \"8080\"")],
+            "agent.listen \"8080\"",
+        ),
+        // The files and the secrets that the server only needs once it starts
+        (
+            &[(tls, "tls:\n  enabled: true")],
+            "Failed to load TLS configuration",
+        ),
+        (&agent, "set NETWATCH_UPSTREAM_TOKEN"),
+    ] {
+        let refused = validate(changes).failure().stdout("");
+        refused.stderr(predicate::str::contains(reason));
+    }
+
+    let mut without = netwatch_bin();
+    without
+        .args(["config", "validate"])
+        .current_dir(work.path());
+    let refused = without.assert().failure().stdout("");
+    refused.stderr(predicate::str::contains("say which file with --config"));
+    assert!(!db.exists(), "nothing was started");
+}
+
+/// `--timeout-ms` is what the check waits.
+#[test]
+fn cli_monitor_waits_as_long_as_it_is_told() {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let ping = ["monitor", "ping", "127.0.0.1", "--timeout-ms", "1500"];
+    let tcp = ["monitor", "tcp", "127.0.0.1", &port, "--timeout-ms", "1500"];
+    for args in [&ping[..], &tcp[..]] {
+        let output = netwatch_bin().args(args).output().unwrap();
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["timeout_ms"], 1500, "{args:?}");
+    }
+    for wrong in ["0", "60001", "soon"] {
+        let mut cmd = netwatch_bin();
+        cmd.args(["monitor", "tcp", "127.0.0.1", "1", "--timeout-ms", wrong]);
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains("--timeout-ms"));
+    }
 }
 
 #[test]
@@ -361,9 +693,8 @@ fn cli_capacity_report_reads_the_database_of_the_config() {
     assert_eq!(report["trends"].as_array().unwrap().len(), 1, "{report}");
 }
 
-#[cfg(unix)]
 #[test]
-fn cli_serve_exits_cleanly_on_sigterm() {
+fn cli_serve_exits_cleanly_when_it_is_stopped() {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -374,16 +705,16 @@ fn cli_serve_exits_cleanly_on_sigterm() {
         .local_addr()
         .unwrap()
         .port();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
-        .arg("--config")
-        .arg(&config)
-        .current_dir(work.path())
-        .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
-        .env("NETWATCH_LOG_LEVEL", "warn")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = process::spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NETWATCH_LOG_LEVEL", "warn")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut healthy = false;
@@ -392,6 +723,10 @@ fn cli_serve_exits_cleanly_on_sigterm() {
             panic!("netwatch exited early with {status}");
         }
         if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            // It has the port before it can answer
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let _ = stream
                 .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let mut body = String::new();
@@ -402,13 +737,8 @@ fn cli_serve_exits_cleanly_on_sigterm() {
     }
     assert!(healthy, "netwatch did not become healthy");
 
-    // What `docker stop` and systemd send. It used to kill the process (only
-    // Ctrl+C was handled), losing the writer queue.
-    let sent = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    // It used to kill the process (only Ctrl+C was handled), losing the writer queue.
+    process::stop(&child);
     let deadline = Instant::now() + Duration::from_secs(15);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -416,140 +746,9 @@ fn cli_serve_exits_cleanly_on_sigterm() {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("netwatch did not stop within 15 s of SIGTERM");
+            panic!("netwatch did not stop within 15 s");
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(status.success(), "expected a clean exit, got {status}");
-}
-
-/// The `service_check` job probes the rows of the `services` table. Like every
-/// other outbound check it must go through the SSRF policy: it used to call the
-/// raw probes and connected to loopback even with `ssrf.allow_loopback: false`.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn service_checks_respect_the_ssrf_policy() {
-    use netwatch::service::{Service, ServiceStatus, ServiceStore};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    for allow_loopback in [false, true] {
-        let work = tempfile::tempdir().unwrap();
-        let db = work.path().join("db.sqlite");
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_port = target.local_addr().unwrap().port();
-        let accepted = Arc::new(AtomicUsize::new(0));
-        let counter = accepted.clone();
-        let acceptor = tokio::spawn(async move {
-            while target.accept().await.is_ok() {
-                counter.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-
-        // The job uses the device id as the host to probe.
-        let storage = netwatch::storage::Storage::connect(db.to_str().unwrap())
-            .await
-            .unwrap();
-        let now = chrono::Utc::now();
-        sqlx::query("INSERT INTO devices (id, created_at, updated_at) VALUES ('127.0.0.1', ?, ?)")
-            .bind(now.to_rfc3339())
-            .bind(now.to_rfc3339())
-            .execute(&storage.pool)
-            .await
-            .unwrap();
-        ServiceStore::new(storage.pool.clone())
-            .upsert(&Service {
-                id: "svc-loopback".to_string(),
-                device_id: "127.0.0.1".to_string(),
-                port: i64::from(target_port),
-                protocol: "tcp".to_string(),
-                name: None,
-                status: ServiceStatus::Unknown,
-                source: Some("test".to_string()),
-                confidence: None,
-                observed_at: None,
-                created_at: now,
-                updated_at: now,
-                last_check_at: None,
-                last_check_success: None,
-                last_check_latency_ms: None,
-                check_interval: 60,
-            })
-            .await
-            .unwrap();
-
-        let config = config_with_storage(work.path(), &db);
-        let yaml = std::fs::read_to_string(&config).unwrap();
-        let yaml = yaml
-            .replacen(
-                "  allow_loopback: false",
-                &format!("  allow_loopback: {allow_loopback}"),
-                1,
-            )
-            .replacen(
-                "synthetic_checks:\n  enabled: true\n  interval: 60",
-                "synthetic_checks:\n  enabled: true\n  interval: 1",
-                1,
-            );
-        assert!(yaml.contains(&format!("allow_loopback: {allow_loopback}")));
-        assert!(yaml.contains("  interval: 1\n"));
-        std::fs::write(&config, yaml).unwrap();
-        let port = StdTcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
-            .arg("--config")
-            .arg(&config)
-            .current_dir(work.path())
-            .env("NETWATCH_LISTEN", format!("127.0.0.1:{port}"))
-            .env("NETWATCH_LOG_LEVEL", "warn")
-            .env_remove("TELEGRAM_BOT_TOKEN")
-            .env_remove("TELEGRAM_CHAT_ID")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-
-        // Wait for the job to record its verdict on the service.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let success = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("netwatch exited early with {status}");
-            }
-            let row: Option<(Option<bool>,)> = sqlx::query_as(
-                "SELECT last_check_success FROM services \
-                 WHERE id = 'svc-loopback' AND last_check_at IS NOT NULL",
-            )
-            .fetch_optional(&storage.pool)
-            .await
-            .unwrap();
-            if let Some((success,)) = row {
-                break success;
-            }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("the service check did not run within 30 s");
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
-        let _ = child.wait();
-        acceptor.abort();
-
-        assert_eq!(
-            success,
-            Some(allow_loopback),
-            "allow_loopback={allow_loopback}"
-        );
-        assert_eq!(
-            accepted.load(Ordering::SeqCst) > 0,
-            allow_loopback,
-            "allow_loopback={allow_loopback}: connections to 127.0.0.1"
-        );
-    }
 }

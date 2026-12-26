@@ -1,15 +1,13 @@
 use crate::auth::{extract_bearer_token, AuthState};
 use crate::auth::{AuthUser, Role};
-use crate::capacity_planning::{CapacityConfig, CapacityPlanner};
+use crate::capacity_planning::CapacityPlanner;
 use crate::config::Config;
-use crate::incidents::{confirm_root_cause, IncidentStore};
-use crate::monitoring::metrics::{
-    HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-};
-use crate::monitoring::validation::validation_error_result;
-use crate::monitoring::HealthCheckResult;
+use crate::incident_api;
+use crate::incidents::IncidentStore;
+use crate::mac;
+use crate::metrics::AppMetrics;
+use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
-use crate::root_cause::RootCauseAnalyzer;
 use crate::ssrf::SsrfState;
 use crate::storage::{
     get_check_results, get_devices, get_events, get_interfaces, get_routes, CheckResult,
@@ -61,10 +59,12 @@ pub struct InterfaceResponse {
 }
 
 fn filter_device_row(row: DeviceRow, role: &Role) -> DeviceResponse {
-    let show_mac = matches!(role, Role::Administrator | Role::Operator);
+    let show_mac = mac::visible_to(*role);
     DeviceResponse {
         id: row.id,
-        hostname: row.hostname,
+        hostname: row
+            .hostname
+            .filter(|name| show_mac || !mac::reveals_mac(name)),
         ip: row.ip,
         mac: if show_mac { row.mac } else { None },
         device_type: row.device_type,
@@ -81,7 +81,7 @@ fn filter_interface_row(
     role: &Role,
     absence_threshold_seconds: i64,
 ) -> InterfaceResponse {
-    let show_mac = matches!(role, Role::Administrator | Role::Operator);
+    let show_mac = mac::visible_to(*role);
     // Compute present based on last_seen and absence threshold
     let present = row
         .last_seen
@@ -107,14 +107,14 @@ fn filter_interface_row(
         present,
     }
 }
-use crate::alertmanager::{
-    format_telegram_message, AlertmanagerPayload, ReceivedAlerts, TELEGRAM_MAX_CHARS,
-};
-use crate::notifications::{SendOptions, TelegramNotifier, TelegramSendError};
+use crate::alertmanager::{format_telegram_message, AlertmanagerPayload, ReceivedAlerts};
+use crate::notifications::TelegramNotifier;
+use crate::telegram_api::{self, Message, MAX_TEXT_UNITS};
+use crate::topology_api;
 use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
-    extract::{Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     response::Response,
     routing::{get, post},
     Json, Router,
@@ -142,6 +142,10 @@ pub struct AppState {
     pub observability_client: Option<reqwest::Client>,
     /// Incident notifications for transitions made through the API (ack/resolve/close).
     pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
+    /// Packet captures (`None` unless `capture.enabled`).
+    pub captures: Option<crate::capture::Captures>,
+    /// What `/metrics` says of this process: since when it runs.
+    pub metrics: Arc<AppMetrics>,
 }
 
 impl AppState {
@@ -164,7 +168,21 @@ impl AppState {
                 .map_err(|e| tracing::warn!("observability probe client unavailable: {e}"))
                 .ok(),
             notifications: None,
+            captures: None,
+            metrics: Arc::new(AppMetrics::new()),
         }
+    }
+
+    /// Attaches the metrics of the process, which began before its server.
+    pub fn with_metrics(mut self, metrics: Arc<AppMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Attaches the packet captures.
+    pub fn with_captures(mut self, captures: Option<crate::capture::Captures>) -> Self {
+        self.captures = captures;
+        self
     }
 
     /// Attaches the notification manager used for incident transitions.
@@ -279,9 +297,59 @@ pub async fn devices_handler(
     Ok(Json(filtered))
 }
 
-/// Empty handler for placeholder endpoints
-async fn empty_handler() -> Json<Value> {
-    Json(json!([]))
+/// GET /api/v1/vlans - 802.1Q VLANs reported by SNMP devices (Q-BRIDGE-MIB) and the VLAN
+/// interfaces of this host, grouped by VLAN id (Viewer)
+pub async fn vlans_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let devices = crate::snmp_store::list_vlans(&state.storage.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to list VLANs: {}", e);
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+        })?;
+    let local = crate::discovery::vlans::discover_local_vlans()
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("Failed to read the local VLAN interfaces: {}", e);
+            Vec::new()
+        });
+    let mut by_id: std::collections::BTreeMap<u16, (Vec<Value>, Vec<Value>)> =
+        std::collections::BTreeMap::new();
+    let mut names: std::collections::BTreeMap<u16, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for vlan in devices {
+        if !vlan.name.is_empty() {
+            names
+                .entry(vlan.vlan_id)
+                .or_default()
+                .insert(vlan.name.clone());
+        }
+        by_id.entry(vlan.vlan_id).or_default().0.push(json!({
+            "target_id": vlan.target_id,
+            "name": vlan.name,
+            "egress_if_indexes": vlan.egress_if_indexes,
+            "untagged_if_indexes": vlan.untagged_if_indexes,
+            "pvid_if_indexes": vlan.pvid_if_indexes,
+            "observed_at": vlan.observed_at,
+        }));
+    }
+    for vlan in local {
+        by_id.entry(vlan.vlan_id).or_default().1.push(json!({
+            "interface": vlan.interface,
+            "parent": vlan.parent,
+        }));
+    }
+    let items: Vec<Value> = by_id
+        .into_iter()
+        .map(|(vlan_id, (devices, local_interfaces))| {
+            json!({
+                "vlan_id": vlan_id,
+                "names": names.remove(&vlan_id).unwrap_or_default(),
+                "devices": devices,
+                "local_interfaces": local_interfaces,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "total": items.len(), "items": items })))
 }
 
 /// Topology nodes of one type with the edges that touch them (subnets, gateways).
@@ -300,15 +368,9 @@ async fn topology_items(
         tracing::error!("Failed to load topology: {}", e);
         api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
     };
-    let mut nodes: Vec<_> = store
-        .list_nodes()
-        .await
-        .map_err(unavailable)?
-        .into_iter()
-        .filter(|n| n.node_type == node_type)
-        .collect();
+    let (mut nodes, edges) = store.graph().await.map_err(unavailable)?;
+    nodes.retain(|n| n.node_type == node_type);
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    let edges = store.list_edges().await.map_err(unavailable)?;
     Ok((nodes, edges))
 }
 
@@ -418,26 +480,7 @@ pub async fn interfaces_handler(
         ));
     }
 
-    // Validate present filter
-    let present = match params.present.as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(v) => {
-            // Truncate value in error message to 32 chars to avoid log injection
-            let display_value = if v.len() > 32 {
-                format!("{}...", &v[..29])
-            } else {
-                v.to_string()
-            };
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("Invalid present filter value: {}", display_value),
-                }),
-            ));
-        }
-        None => None,
-    };
+    let present = present_filter(params.present.as_deref())?;
 
     // Get user role from request extensions (set by auth middleware)
     let role = request
@@ -512,26 +555,7 @@ pub async fn routes_handler(
         ));
     }
 
-    // Validate present filter
-    let present = match params.present.as_deref() {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(v) => {
-            // Truncate value in error message to 32 chars to avoid log injection
-            let display_value = if v.len() > 32 {
-                format!("{}...", &v[..29])
-            } else {
-                v.to_string()
-            };
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("Invalid present filter value: {}", display_value),
-                }),
-            ));
-        }
-        None => None,
-    };
+    let present = present_filter(params.present.as_deref())?;
 
     // Get absence threshold from config (discovery interval * absence_multiplier)
     let absence_threshold =
@@ -597,6 +621,19 @@ fn default_timeout_ms() -> u64 {
     2000
 }
 
+/// Longest wait that a caller can ask for: the probe and its connection last as long.
+const MAX_TIMEOUT_MS: u64 = 60_000;
+
+fn check_timeout(timeout_ms: u64) -> Result<(), ApiError> {
+    if (1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::BAD_REQUEST,
+        "timeout_ms must be between 1 and 60000",
+    ))
+}
+
 pub async fn ping_handler(
     State(state): State<AppState>,
     Json(req): Json<PingRequest>,
@@ -607,37 +644,19 @@ pub async fn ping_handler(
             "count must be between 2 and 20",
         ));
     }
+    check_timeout(req.timeout_ms)?;
     let policy = state.ssrf_state.policy();
-    let res = crate::monitoring::icmp::ping_with_ssrf(policy, &req.target, req.timeout_ms)
-        .await
-        .unwrap_or_else(|e| validation_error_result(&req.target, "icmp", req.timeout_ms, e));
-    // Update metrics
-    let proto = res.protocol.as_str();
-    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-    if !res.success {
-        HEALTH_CHECK_FAILURES_TOTAL
-            .with_label_values(&[proto])
-            .inc();
-    }
-    if let Some(latency) = res.latency_ms {
-        let latency_seconds = latency as f64 / 1000.0;
-        HEALTH_CHECK_LATENCY_SECONDS
-            .with_label_values(&[proto])
-            .observe(latency_seconds);
-    }
+    let (res, quality) = run_icmp_check(
+        Some(policy),
+        &req.target,
+        req.count.unwrap_or(1),
+        req.timeout_ms,
+    )
+    .await;
+    res.count();
     let mut body = json!(res);
-    if let (Some(count), true) = (req.count, res.evidence != "ssrf_validation") {
-        match crate::monitoring::icmp::ping_quality(
-            Some(policy),
-            &req.target,
-            count,
-            req.timeout_ms,
-        )
-        .await
-        {
-            Ok(q) => body["quality"] = json!(q),
-            Err(e) => body["quality_error"] = json!(e.to_string()),
-        }
+    if let (Some(quality), Some(_)) = (quality, req.count) {
+        body["quality"] = json!(quality);
     }
     Ok(Json(body))
 }
@@ -653,105 +672,24 @@ pub struct TcpRequest {
 pub async fn tcp_handler(
     State(state): State<AppState>,
     Json(req): Json<TcpRequest>,
-) -> Json<HealthCheckResult> {
-    let policy = state.ssrf_state.policy();
-    let res =
-        crate::monitoring::tcp::check_tcp_with_ssrf(policy, &req.host, req.port, req.timeout_ms)
-            .await
-            .unwrap_or_else(|e| {
-                validation_error_result(
-                    &format!("{}:{}", req.host, req.port),
-                    "tcp",
-                    req.timeout_ms,
-                    e,
-                )
-            });
-    // Update metrics
-    let proto = res.protocol.as_str();
-    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-    if !res.success {
-        HEALTH_CHECK_FAILURES_TOTAL
-            .with_label_values(&[proto])
-            .inc();
-    }
-    if let Some(latency) = res.latency_ms {
-        let latency_seconds = latency as f64 / 1000.0;
-        HEALTH_CHECK_LATENCY_SECONDS
-            .with_label_values(&[proto])
-            .observe(latency_seconds);
-    }
-    Json(res)
+) -> Result<Json<HealthCheckResult>, ApiError> {
+    check_timeout(req.timeout_ms)?;
+    let check = TcpCheck {
+        host: req.host,
+        port: req.port,
+        timeout_ms: req.timeout_ms,
+        expected_banner: None,
+    };
+    let (res, _) = run_tcp_check(Some(state.ssrf_state.policy()), &check).await;
+    res.count();
+    Ok(Json(res))
 }
 
-#[derive(Deserialize)]
-pub struct ConfirmHypothesisRequest {
-    hypothesis_id: String,
-    confirmed: bool,
-    actor: String,
-}
+/// Longest incident or hypothesis id accepted in a path or body.
+const MAX_ID_LEN: usize = 128;
 
-pub async fn hypotheses_handler(State(state): State<AppState>) -> Json<Value> {
-    let incident_store = IncidentStore::new(state.storage.pool.clone());
-    let _incidents = incident_store.list_open().await.unwrap_or_default();
-    let topology_store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
-    let analyzer = RootCauseAnalyzer::new(Arc::new(topology_store), state.storage.clone());
-    let hypotheses = analyzer
-        .analyze(chrono::Utc::now() - chrono::Duration::hours(24), None)
-        .await
-        .unwrap_or_default();
-    Json(json!({"hypotheses": hypotheses}))
-}
-
-pub async fn hypothesis_detail_handler(
-    State(state): State<AppState>,
-    Path(hypothesis_id): Path<String>,
-) -> Json<Value> {
-    use crate::incidents::IncidentStore;
-    let incident_store = IncidentStore::new(state.storage.pool.clone());
-    match incident_store.find_by_hypothesis_id(&hypothesis_id).await {
-        Ok(Some(incident)) => {
-            let hypothesis = crate::root_cause::Hypothesis {
-                id: incident.root_cause_hypothesis_id.unwrap_or_default(),
-                entity_id: incident.entity_id,
-                entity_type: incident.entity_type,
-                entity_label: incident.title,
-                confidence: 0.7,
-                evidence: vec![],
-                dependency_path: vec![],
-                time_window_start: incident.created_at,
-                time_window_end: incident.updated_at,
-                created_at: incident.created_at,
-                confirmed: incident.root_cause_confirmed,
-                confirmed_by: incident.root_cause_confirmed_by,
-                confirmed_at: incident.root_cause_confirmed_at,
-                is_root_cause: incident.root_cause_confirmed,
-            };
-            Json(json!(hypothesis))
-        }
-        Ok(None) => Json(json!({"error": "hypothesis not found"})),
-        Err(e) => Json(json!({"error": e.to_string()})),
-    }
-}
-
-pub async fn confirm_hypothesis_handler(
-    State(state): State<AppState>,
-    Path(incident_id): Path<String>,
-    Json(req): Json<ConfirmHypothesisRequest>,
-) -> Json<Value> {
-    use crate::incidents::IncidentStore;
-    let incident_store = IncidentStore::new(state.storage.pool.clone());
-    match confirm_root_cause(
-        &incident_store,
-        &incident_id,
-        &req.hypothesis_id,
-        req.confirmed,
-        req.actor,
-    )
-    .await
-    {
-        Ok(_) => Json(json!({"status": "ok", "message": "hypothesis confirmation recorded"})),
-        Err(e) => Json(json!({"error": e.to_string()})),
-    }
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_ID_LEN
 }
 
 #[derive(Deserialize)]
@@ -764,26 +702,34 @@ fn default_markdown() -> String {
     "markdown".to_string()
 }
 
-/// Capacity planning report handler
+/// POST /api/v1/capacity/report - trend of the latencies (any role: it only reads)
 pub async fn capacity_report_handler(
     State(state): State<AppState>,
     Json(req): Json<CapacityReportRequest>,
-) -> Json<Value> {
-    let config = CapacityConfig::default();
-    let mut planner = CapacityPlanner::new(state.storage.clone(), config);
-    match planner.analyze_capacity().await {
-        Ok(report) => match req.format.as_str() {
-            "json" => match report.to_json() {
-                Ok(json_str) => Json(
-                    serde_json::from_str(&json_str)
-                        .unwrap_or(json!({"error": "Failed to parse JSON"})),
-                ),
-                Err(e) => Json(json!({"error": e.to_string()})),
-            },
-            _ => Json(json!({"report": report.to_markdown()})),
-        },
-        Err(e) => Json(json!({"error": e.to_string()})),
+) -> Result<Json<Value>, ApiError> {
+    if !matches!(req.format.as_str(), "markdown" | "json") {
+        let error = "format must be markdown or json";
+        return Err(api_error(StatusCode::BAD_REQUEST, error));
     }
+    // With months of checks it takes a while, and a connection
+    static REPORTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(only_one) = REPORTS.try_acquire() else {
+        let error = "another capacity report is being made";
+        return Err(api_error(StatusCode::TOO_MANY_REQUESTS, error));
+    };
+    let planner = CapacityPlanner::new(state.storage.clone(), state.config.capacity.report());
+    // On its own: SQLite goes on with the query when the client does not wait for the answer
+    let report = tokio::spawn(async move {
+        let _only_one = only_one;
+        planner.analyze_capacity().await
+    });
+    let failed = "Failed to analyze the capacity";
+    let report = report.await.map_err(|e| storage_failure(failed, e))?;
+    let report = report.map_err(|e| storage_failure(failed, e))?;
+    Ok(Json(match req.format.as_str() {
+        "json" => json!(report),
+        _ => json!({"report": report.to_markdown()}),
+    }))
 }
 
 /// POST /api/v1/alerts/webhook - Alertmanager webhook receiver.
@@ -815,7 +761,7 @@ pub async fn alertmanager_webhook_handler(
             json!({"status": "ok", "id": id, "alerts": alerts, "forwarded": false}),
         ));
     };
-    match telegram.send_once(&text, &SendOptions::default()).await {
+    match telegram.send_once(&Message::html(&text)).await {
         Ok(()) => {
             state.received_alerts.set_forwarded(id, true);
             Ok(Json(
@@ -878,14 +824,14 @@ pub async fn telegram_status_handler(State(state): State<AppState>) -> Json<Valu
         Some(t) => Json(json!({
             "configured": true,
             "chat": t.masked_chat_id(),
-            "parse_mode": t.parse_mode(),
+            "parse_mode": "HTML",
             "forward_alertmanager": t.forwards_alertmanager(),
-            "max_chars": TELEGRAM_MAX_CHARS,
+            "max_chars": MAX_TEXT_UNITS,
         })),
         None => Json(json!({
             "configured": false,
             "forward_alertmanager": false,
-            "max_chars": TELEGRAM_MAX_CHARS,
+            "max_chars": MAX_TEXT_UNITS,
         })),
     }
 }
@@ -919,10 +865,19 @@ fn telegram_for_send(state: &AppState) -> Result<&Arc<TelegramNotifier>, ApiErro
         })
 }
 
-fn telegram_error(e: TelegramSendError) -> ApiError {
+fn telegram_error(e: telegram_api::ApiError) -> ApiError {
+    use telegram_api::ApiError::*;
+    let bad_gateway = |text: String| api_error(StatusCode::BAD_GATEWAY, &text);
     match e {
-        TelegramSendError::Rejected(_) => api_error(StatusCode::BAD_REQUEST, &e.to_string()),
-        _ => api_error(StatusCode::BAD_GATEWAY, &e.to_string()),
+        // What was sent is wrong
+        Rejected { description, .. } => api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("Telegram rejected the message: {description}"),
+        ),
+        RateLimited { description, .. } | Upstream(description) => {
+            bad_gateway(format!("Telegram API error: {description}"))
+        }
+        Transport(description) => bad_gateway(format!("Telegram unreachable: {description}")),
     }
 }
 
@@ -938,14 +893,14 @@ pub async fn telegram_message_handler(
         return Err(api_error(StatusCode::BAD_REQUEST, "text must not be empty"));
     }
     let chars = raw.chars().count();
-    if chars > TELEGRAM_MAX_CHARS {
+    if chars > MAX_TEXT_UNITS {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "text must be at most 4096 characters",
         ));
     }
     let text = match req.format.as_deref().unwrap_or("text") {
-        "text" => crate::alertmanager::html_escape(raw),
+        "text" => crate::telegram_text::escape(raw),
         "html" => raw.to_string(),
         _ => {
             return Err(api_error(
@@ -955,14 +910,9 @@ pub async fn telegram_message_handler(
         }
     };
     let telegram = telegram_for_send(&state)?;
-    let opts = SendOptions {
-        parse_mode: Some("HTML".to_string()),
-        disable_notification: req.disable_notification,
-    };
-    telegram
-        .send_once(&text, &opts)
-        .await
-        .map_err(telegram_error)?;
+    let mut message = Message::html(text);
+    message.silent = req.disable_notification;
+    telegram.send_once(&message).await.map_err(telegram_error)?;
     tracing::info!(actor = %actor, chars, "Custom Telegram message sent");
     Ok(Json(json!({"status": "sent", "chars": chars})))
 }
@@ -989,19 +939,13 @@ pub async fn telegram_alertmanager_handler(
     }
     let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
     let telegram = telegram_for_send(&state)?;
-    let opts = SendOptions {
-        parse_mode: Some("HTML".to_string()),
-        disable_notification: false,
-    };
-    telegram
-        .send_once(&text, &opts)
-        .await
-        .map_err(telegram_error)?;
+    let message = Message::html(&text);
+    telegram.send_once(&message).await.map_err(telegram_error)?;
     tracing::info!(actor = %actor, alerts = payload.alerts.len(), "Alertmanager message sent to Telegram");
     Ok(Json(json!({"status": "sent", "text": text})))
 }
 
-/// Query parameters for checks and events pagination
+/// Query parameters of `/checks` and `/events`
 #[derive(Deserialize)]
 pub struct PaginationParams {
     limit: Option<i64>,
@@ -1010,135 +954,92 @@ pub struct PaginationParams {
     entity_type: Option<String>,
     protocol: Option<String>,
     success: Option<bool>,
-    since: Option<String>,
-    until: Option<String>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
     event_type: Option<String>,
 }
 
-/// Checks handler with pagination - returns { items, total, limit, offset }
+/// GET /api/v1/checks - stored results, newest first (Viewer)
 pub async fn checks_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<PaginationParams>,
-) -> Result<Json<PaginatedResponse<CheckResult>>, (StatusCode, Json<ErrorResponse>)> {
-    // Validate limit and offset - return 400 for invalid values
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "limit must be between 1 and 500".to_string(),
-            }),
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "offset must be non-negative".to_string(),
-            }),
-        ));
-    }
-
-    let since = params.since.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let until = params.until.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-
+) -> Result<Json<PaginatedResponse<CheckResult>>, ApiError> {
+    let (limit, offset) = page(params.limit, params.offset)?;
     let filter = CheckResultsFilter {
         entity_id: params.entity_id,
         entity_type: params.entity_type,
         protocol: params.protocol,
         success: params.success,
-        since,
-        until,
+        since: params.since,
+        until: params.until,
         limit,
         offset,
     };
-
-    match get_check_results(&state.storage.pool, filter).await {
-        Ok(result) => Ok(Json(result)),
-        Err(e) => {
-            tracing::error!("Failed to get checks: {}", e);
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: "Internal server error".to_string(),
-                }),
-            ))
-        }
-    }
+    let found = get_check_results(&state.storage.pool, filter).await;
+    Ok(Json(
+        found.map_err(|e| storage_failure("Failed to get checks", e))?,
+    ))
 }
 
-/// Events handler with pagination - returns { items, total, limit, offset }
+/// GET /api/v1/events - stored events, newest first (Viewer)
 pub async fn events_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<PaginationParams>,
-) -> Result<Json<PaginatedResponse<EventV2>>, (StatusCode, Json<ErrorResponse>)> {
-    // Validate limit and offset - return 400 for invalid values
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "limit must be between 1 and 500".to_string(),
-            }),
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "offset must be non-negative".to_string(),
-            }),
-        ));
-    }
-
-    let since = params.since.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-    let until = params.until.and_then(|s| {
-        chrono::DateTime::parse_from_rfc3339(&s)
-            .ok()
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-    });
-
+) -> Result<Json<PaginatedResponse<EventV2>>, ApiError> {
+    let (limit, offset) = page(params.limit, params.offset)?;
     let filter = EventsFilter {
         entity_id: params.entity_id,
         entity_type: params.entity_type,
         event_type: params.event_type,
-        since,
-        until,
+        since: params.since,
+        until: params.until,
         limit,
         offset,
     };
+    let found = get_events(&state.storage.pool, filter).await;
+    Ok(Json(
+        found.map_err(|e| storage_failure("Failed to get events", e))?,
+    ))
+}
 
-    match get_events(&state.storage.pool, filter).await {
-        Ok(result) => Ok(Json(result)),
-        Err(e) => {
-            tracing::error!("Failed to get events: {}", e);
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: "Internal server error".to_string(),
-                }),
-            ))
+pub(crate) type ApiError = (StatusCode, Json<ErrorResponse>);
+
+/// `present` of interfaces and routes.
+fn present_filter(value: Option<&str>) -> Result<Option<bool>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(other) => {
+            let mut shown: String = other.chars().take(29).collect();
+            if shown.len() < other.len() {
+                shown.push_str("...");
+            }
+            let error = format!("Invalid present filter value: {shown}");
+            Err(api_error(StatusCode::BAD_REQUEST, &error))
         }
     }
 }
 
-type ApiError = (StatusCode, Json<ErrorResponse>);
+/// `limit` (1-500, 50 without it) and `offset` of a listing.
+pub(crate) fn page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), ApiError> {
+    let (limit, offset) = (limit.unwrap_or(50), offset.unwrap_or(0));
+    if !(1..=500).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500",
+        ));
+    }
+    if offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "offset must be non-negative",
+        ));
+    }
+    Ok((limit, offset))
+}
 
-fn api_error(status: StatusCode, msg: &str) -> ApiError {
+pub(crate) fn api_error(status: StatusCode, msg: &str) -> ApiError {
     (
         status,
         Json(ErrorResponse {
@@ -1149,7 +1050,7 @@ fn api_error(status: StatusCode, msg: &str) -> ApiError {
 
 /// Resolves the acting user for mutating endpoints: requires at least `required`
 /// when auth is enabled; with auth disabled the actor is "anonymous".
-async fn authorize(
+pub(crate) async fn authorize(
     state: &AppState,
     user: Option<&AuthUser>,
     required: Role,
@@ -1169,6 +1070,7 @@ pub struct IncidentListParams {
     limit: Option<u32>,
     offset: Option<u32>,
     state: Option<String>,
+    entity_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1197,9 +1099,10 @@ pub async fn incidents_list_handler(
             )
         })?),
     };
+    let entity = optional_filter("entity_id", params.entity_id, 256)?;
     let store = IncidentStore::new(state.storage.pool.clone());
     match store
-        .list_filtered(state_filter.as_ref(), limit, offset)
+        .list_filtered(state_filter.as_ref(), entity.as_deref(), limit, offset)
         .await
     {
         Ok((items, total)) => Ok(Json(
@@ -1250,55 +1153,24 @@ async fn incident_transition(
         ));
     }
     let store = IncidentStore::new(state.storage.pool.clone());
-    let mut incident = match store.find_by_id(&incident_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => return Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
-        Err(e) => {
-            tracing::error!("Failed to load incident: {}", e);
-            return Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Internal server error",
-            ));
-        }
-    };
-    match incident.transition(to.clone(), Some(actor), reason) {
-        Ok(()) => {}
-        Err(IncidentError::InvalidTransition { from, to }) => {
-            return Err(api_error(
-                StatusCode::CONFLICT,
-                &format!("invalid state transition: {} -> {}", from, to),
-            ));
-        }
+    let notifications = state.notifications.as_deref();
+    let changed =
+        crate::incidents::transition(&store, notifications, &incident_id, to, actor, reason);
+    match changed.await {
+        Ok(Some(incident)) => Ok(Json(json!(incident))),
+        Ok(None) => Err(api_error(StatusCode::NOT_FOUND, "incident not found")),
+        Err(IncidentError::InvalidTransition { from, to }) => Err(api_error(
+            StatusCode::CONFLICT,
+            &format!("invalid state transition: {} -> {}", from, to),
+        )),
         Err(e) => {
             tracing::error!("Incident transition failed: {}", e);
-            return Err(api_error(
+            Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Internal server error",
-            ));
+            ))
         }
     }
-    if let Err(e) = store.update(&incident).await {
-        tracing::error!("Failed to persist incident: {}", e);
-        return Err(api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Internal server error",
-        ));
-    }
-    // Same notifications as the engine's automatic transitions (queued, never blocks).
-    if let Some(nm) = &state.notifications {
-        use crate::incidents::IncidentState;
-        let notification = crate::incidents::notification_for(&incident);
-        let sent = match to {
-            IncidentState::Acknowledged => nm.notify_incident_acknowledged(&notification).await,
-            IncidentState::Resolved => nm.notify_incident_resolved(&notification).await,
-            IncidentState::Closed => nm.notify_incident_closed(&notification).await,
-            IncidentState::Open => Ok(()),
-        };
-        if let Err(e) = sent {
-            tracing::error!("Failed to queue incident notification: {}", e);
-        }
-    }
-    Ok(Json(json!(incident)))
 }
 
 pub async fn incident_acknowledge_handler(
@@ -1347,23 +1219,6 @@ pub async fn incident_close_handler(
         crate::incidents::IncidentState::Closed,
     )
     .await
-}
-
-/// GET /api/v1/topology - persisted topology graph as { nodes, edges }
-pub async fn topology_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let store = crate::topology_store::TopologyStore::new(state.storage.pool.clone());
-    let nodes = store.list_nodes().await;
-    let edges = store.list_edges().await;
-    match (nodes, edges) {
-        (Ok(nodes), Ok(edges)) => Ok(Json(json!({"nodes": nodes, "edges": edges}))),
-        (Err(e), _) | (_, Err(e)) => {
-            tracing::error!("Failed to load topology: {}", e);
-            Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Internal server error",
-            ))
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -1502,7 +1357,7 @@ pub struct SloParams {
     exclude_maintenance: Option<bool>,
 }
 
-fn parse_window(w: &str) -> Option<chrono::Duration> {
+pub(crate) fn parse_window(w: &str) -> Option<chrono::Duration> {
     match w {
         "1h" => Some(chrono::Duration::hours(1)),
         "6h" => Some(chrono::Duration::hours(6)),
@@ -1561,9 +1416,17 @@ pub async fn slo_handler(
     let report = run(window).await.map_err(slo_error)?;
     let short = run(chrono::Duration::hours(1)).await.map_err(slo_error)?;
     let long = run(chrono::Duration::hours(6)).await.map_err(slo_error)?;
+    // Those of its objective, if this is one
+    let slo = &state.config.slo;
+    let objective = slo.objectives.iter().find(|o| {
+        o.entity_id == params.entity_id
+            && o.protocol == params.protocol
+            && o.target == params.target
+    });
+    let thresholds = objective.map_or(slo.thresholds(), |o| o.thresholds(slo.thresholds()));
     let rate = |r: &crate::slo::SloReport| r.error_budget.map(|b| b.consumed_ratio);
     let status = match (rate(&short), rate(&long)) {
-        (Some(s), Some(l)) => Some(classify_burn(s, l)),
+        (Some(s), Some(l)) => Some(classify_burn(s, l, &thresholds)),
         _ => None,
     };
     Ok(Json(json!({
@@ -1572,6 +1435,8 @@ pub async fn slo_handler(
         "burn": {
             "rate_1h": rate(&short),
             "rate_6h": rate(&long),
+            "fast_burn_rate": thresholds.fast,
+            "slow_burn_rate": thresholds.slow,
             "status": status,
         },
     })))
@@ -1593,6 +1458,7 @@ pub struct SnmpDeviceParams {
 /// GET /api/v1/snmp/devices - latest SNMP poll per configured target (Viewer)
 pub async fn snmp_devices_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<SnmpDeviceParams>,
 ) -> Result<Json<Value>, ApiError> {
     match crate::snmp_store::list_devices(
@@ -1602,7 +1468,14 @@ pub async fn snmp_devices_handler(
     )
     .await
     {
-        Ok(items) => Ok(Json(json!({"items": items}))),
+        Ok(mut items) => {
+            if !topology_api::sees_macs(&user) {
+                for item in &mut items {
+                    mac::hide_in([&mut item.sys_name, &mut item.sys_descr]);
+                }
+            }
+            Ok(Json(json!({"items": items})))
+        }
         Err(e) => {
             tracing::error!("Failed to list SNMP devices: {}", e);
             Err(api_error(
@@ -1618,20 +1491,7 @@ pub async fn snmp_interfaces_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<SnmpInterfaceParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=500).contains(&limit) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "limit must be between 1 and 500",
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "offset must be non-negative",
-        ));
-    }
+    let (limit, offset) = page(params.limit, params.offset)?;
     if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
     }
@@ -1648,6 +1508,68 @@ pub async fn snmp_interfaces_handler(
         )),
         Err(e) => {
             tracing::error!("Failed to list SNMP interfaces: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SnmpTrapParams {
+    target_id: Option<String>,
+    source: Option<String>,
+    trap_oid: Option<String>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// GET /api/v1/snmp/traps - SNMP traps and informs received, newest first (Viewer)
+pub async fn snmp_traps_handler(
+    State(state): State<AppState>,
+    user: topology_api::User,
+    axum::extract::Query(params): axum::extract::Query<SnmpTrapParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (limit, offset) = page(params.limit, params.offset)?;
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    let source = match params.source.as_deref() {
+        Some(s) => Some(
+            s.parse::<std::net::IpAddr>()
+                .map_err(|_| api_error(StatusCode::BAD_REQUEST, "source must be an IP address"))?
+                .to_string(),
+        ),
+        None => None,
+    };
+    let oid_ok = |o: &str| {
+        !o.is_empty() && o.len() <= 256 && o.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    if params.trap_oid.as_deref().is_some_and(|o| !oid_ok(o)) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "trap_oid must be a dotted OID",
+        ));
+    }
+    let filter = crate::snmp_traps::TrapFilter {
+        target_id: params.target_id,
+        source,
+        trap_oid: params.trap_oid,
+        since: params.since,
+    };
+    match crate::snmp_traps::list(&state.storage.pool, &filter, limit, offset).await {
+        Ok((mut items, total)) => {
+            if !topology_api::sees_macs(&user) {
+                items = items.into_iter().map(|item| item.without_macs()).collect();
+            }
+            Ok(Json(
+                json!({"items": items, "total": total, "limit": limit, "offset": offset}),
+            ))
+        }
+        Err(e) => {
+            tracing::error!("Failed to list SNMP notifications: {}", e);
             Err(api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Internal server error",
@@ -1715,6 +1637,7 @@ pub struct TrafficTopParams {
 /// GET /api/v1/traffic/top - interface ranking from SNMP history (Viewer)
 pub async fn traffic_top_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<TrafficTopParams>,
 ) -> Result<Json<Value>, ApiError> {
     let window_name = params.window.as_deref().unwrap_or("1h");
@@ -1771,13 +1694,19 @@ pub async fn traffic_top_handler(
     )
     .await
     {
-        Ok((items, truncated)) => Ok(Json(json!({
-            "window": window_name,
-            "by": params.by.as_deref().unwrap_or("avg_bps"),
-            "direction": params.direction.as_deref().unwrap_or("total"),
-            "truncated": truncated,
-            "items": items,
-        }))),
+        Ok((mut items, truncated)) => {
+            if !topology_api::sees_macs(&user) {
+                let names = items.iter_mut().map(|item| &mut item.device_name);
+                names.for_each(|name| mac::hide_in([name]));
+            }
+            Ok(Json(json!({
+                "window": window_name,
+                "by": params.by.as_deref().unwrap_or("avg_bps"),
+                "direction": params.direction.as_deref().unwrap_or("total"),
+                "truncated": truncated,
+                "items": items,
+            })))
+        }
         Err(e) => {
             tracing::error!("Traffic ranking failed: {}", e);
             Err(api_error(
@@ -1798,9 +1727,10 @@ pub struct CapacityInterfaceParams {
 /// GET /api/v1/capacity/interfaces - utilization trend and time to threshold per interface (Viewer)
 pub async fn capacity_interfaces_handler(
     State(state): State<AppState>,
+    user: topology_api::User,
     axum::extract::Query(params): axum::extract::Query<CapacityInterfaceParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let window_name = params.window.as_deref().unwrap_or("7d");
+    let window_name = params.window.as_deref().unwrap_or("30d");
     let window = match window_name {
         "24h" | "7d" | "30d" => parse_window(window_name),
         _ => None,
@@ -1811,8 +1741,9 @@ pub async fn capacity_interfaces_handler(
             "window must be one of: 24h, 7d, 30d",
         )
     })?;
-    let threshold = params.threshold.unwrap_or(80.0);
-    if !(1.0..=100.0).contains(&threshold) {
+    let configured = state.config.capacity.saturation_threshold_pct;
+    let threshold = params.threshold.unwrap_or(configured);
+    if threshold != configured && !(1.0..=100.0).contains(&threshold) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "threshold must be between 1 and 100 (percent)",
@@ -1830,12 +1761,18 @@ pub async fn capacity_interfaces_handler(
     )
     .await
     {
-        Ok(items) => Ok(Json(json!({
-            "window": window_name,
-            "threshold_pct": threshold,
-            "model": "linear least squares on hourly average utilization (busier direction); 95% interval from the slope's standard error (normal approximation)",
-            "items": items,
-        }))),
+        Ok(mut items) => {
+            if !topology_api::sees_macs(&user) {
+                let names = items.iter_mut().map(|item| &mut item.device_name);
+                names.for_each(|name| mac::hide_in([name]));
+            }
+            Ok(Json(json!({
+                "window": window_name,
+                "threshold_pct": threshold,
+                "model": crate::capacity_interfaces::MODEL,
+                "items": items,
+            })))
+        }
         Err(e) => {
             tracing::error!("Interface capacity failed: {}", e);
             Err(api_error(
@@ -1846,12 +1783,868 @@ pub async fn capacity_interfaces_handler(
     }
 }
 
+#[derive(Deserialize)]
+pub struct CapacityDeviceParams {
+    window: Option<String>,
+    cpu_threshold: Option<f64>,
+    memory_threshold: Option<f64>,
+    target_id: Option<String>,
+}
+
+/// GET /api/v1/capacity/devices - CPU and memory trend and time to threshold per SNMP device
+/// (Viewer)
+pub async fn capacity_devices_handler(
+    State(state): State<AppState>,
+    user: topology_api::User,
+    axum::extract::Query(params): axum::extract::Query<CapacityDeviceParams>,
+) -> Result<Json<Value>, ApiError> {
+    let window_name = params.window.as_deref().unwrap_or("30d");
+    let window = match window_name {
+        "24h" | "7d" | "30d" => parse_window(window_name),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "window must be one of: 24h, 7d, 30d",
+        )
+    })?;
+    let defaults = crate::capacity_devices::Thresholds::default();
+    let thresholds = crate::capacity_devices::Thresholds {
+        cpu_pct: params.cpu_threshold.unwrap_or(defaults.cpu_pct),
+        memory_pct: params.memory_threshold.unwrap_or(defaults.memory_pct),
+    };
+    if ![thresholds.cpu_pct, thresholds.memory_pct]
+        .iter()
+        .all(|t| (1.0..=100.0).contains(t))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "cpu_threshold and memory_threshold must be between 1 and 100 (percent)",
+        ));
+    }
+    if params.target_id.as_ref().is_some_and(|t| t.len() > 64) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::capacity_devices::device_capacity(
+        &state.storage.pool,
+        Utc::now(),
+        window,
+        thresholds,
+        params.target_id.as_deref(),
+    )
+    .await
+    {
+        Ok(mut items) => {
+            if !topology_api::sees_macs(&user) {
+                let names = items.iter_mut().map(|item| &mut item.device_name);
+                names.for_each(|name| mac::hide_in([name]));
+            }
+            Ok(Json(json!({
+                "window": window_name,
+                "cpu_threshold_pct": thresholds.cpu_pct,
+                "memory_threshold_pct": thresholds.memory_pct,
+                "model": crate::capacity_interfaces::MODEL,
+                "items": items,
+            })))
+        }
+        Err(e) => {
+            tracing::error!("Device capacity failed: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SnmpDeviceHistoryParams {
+    target_id: String,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/snmp/devices/history - CPU and memory points of one device, newest first (Viewer)
+pub async fn snmp_device_history_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SnmpDeviceHistoryParams>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = params.limit.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 1000",
+        ));
+    }
+    if params.target_id.is_empty() || params.target_id.len() > 64 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid target_id"));
+    }
+    match crate::snmp_store::list_device_history(
+        &state.storage.pool,
+        &params.target_id,
+        params.since,
+        params.until,
+        limit,
+    )
+    .await
+    {
+        Ok((items, total)) => Ok(Json(
+            json!({"items": items, "total": total, "limit": limit}),
+        )),
+        Err(e) => {
+            tracing::error!("Failed to list SNMP device history: {}", e);
+            Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Internal server error",
+            ))
+        }
+    }
+}
+
+// ---- Flow records (Objective 6) --------------------------------------------
+
+#[derive(Deserialize)]
+pub struct FlowTopParams {
+    window: Option<String>,
+    group: Option<String>,
+    by: Option<String>,
+    exporter: Option<String>,
+    address: Option<String>,
+    protocol: Option<String>,
+    port: Option<u16>,
+    limit: Option<i64>,
+}
+
+/// An optional IP address parameter.
+fn ip_param(name: &str, value: Option<&str>) -> Result<Option<std::net::IpAddr>, ApiError> {
+    value
+        .map(|v| {
+            v.parse().map_err(|_| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("{name} must be an IP address"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// GET /api/v1/flows/top - who and what the traffic belongs to (Operator: who talks to
+/// whom is personal data)
+pub async fn flows_top_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<FlowTopParams>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::flows::{GroupBy, TrafficFilter, Unit};
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let bad = |message: &str| api_error(StatusCode::BAD_REQUEST, message);
+    let window_name = params.window.as_deref().unwrap_or("1h");
+    let window = match window_name {
+        "15m" => Some(chrono::Duration::minutes(15)),
+        "1h" | "6h" | "24h" | "7d" => parse_window(window_name),
+        _ => None,
+    }
+    .ok_or_else(|| bad("window must be one of: 15m, 1h, 6h, 24h, 7d"))?;
+    let group_name = params.group.as_deref().unwrap_or("src");
+    let group = GroupBy::parse(group_name)
+        .ok_or_else(|| bad(&format!("group must be one of: {}", GroupBy::NAMES)))?;
+    let by = params.by.as_deref().unwrap_or("bytes");
+    let unit = Unit::parse(by).ok_or_else(|| bad("by must be one of: bytes, packets, flows"))?;
+    let protocol = params
+        .protocol
+        .as_deref()
+        .map(|p| {
+            crate::flows::parse_protocol(p)
+                .ok_or_else(|| bad("protocol must be a name (tcp, udp, icmp...) or a number"))
+        })
+        .transpose()?;
+    let limit = params.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(bad("limit must be between 1 and 100"));
+    }
+    let filter = TrafficFilter {
+        exporter: ip_param("exporter", params.exporter.as_deref())?,
+        address: ip_param("address", params.address.as_deref())?,
+        protocol,
+        port: params.port,
+    };
+    let top = crate::flows::top(
+        &state.storage.pool,
+        Utc::now(),
+        window,
+        group,
+        unit,
+        &filter,
+        &crate::flows::snmp_names(&state.config.snmp),
+        limit,
+    )
+    .await
+    .map_err(|e| storage_failure("Failed to rank the traffic", e))?;
+    Ok(Json(json!({
+        "enabled": state.config.flows.enabled,
+        "window": window_name,
+        "group": group_name,
+        "by": by,
+        "total": top.total,
+        "other": top.other,
+        "items": top.items,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct FlowFindingParams {
+    rule_id: Option<String>,
+    source: Option<String>,
+    active: Option<bool>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// GET /api/v1/flows/findings - what the traffic rules found (Operator)
+pub async fn flow_findings_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<FlowFindingParams>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let limit = params.limit.unwrap_or(50);
+    let offset = params.offset.unwrap_or(0);
+    if !(1..=500).contains(&limit) || offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500 and offset must not be negative",
+        ));
+    }
+    let filter = crate::flows::FindingFilter {
+        rule_id: params.rule_id,
+        // Stored in canonical form (IPv6 has several spellings)
+        source: ip_param("source", params.source.as_deref())?.map(|ip| ip.to_string()),
+        active: params.active,
+        since: params.since,
+    };
+    let (items, total) = crate::flows::list_findings(&state.storage.pool, &filter, limit, offset)
+        .await
+        .map_err(|e| storage_failure("Failed to list the traffic findings", e))?;
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+/// GET /api/v1/flows/rules - the detectors with their data source, threshold and tuning
+/// (Operator)
+pub async fn flow_rules_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let items = crate::flows::describe_rules(&state.config.flows);
+    Ok(Json(json!({
+        "enabled": state.config.flows.enabled,
+        "total": items.len(),
+        "items": items,
+    })))
+}
+
+// ---- Packet captures (Objective 6) ----------------------------------------
+
+/// Body of `POST /api/v1/captures`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureBody {
+    interface: String,
+    duration_seconds: u64,
+    /// `capture.max_bytes` unless a smaller one is given
+    max_bytes: Option<u64>,
+    host: Option<std::net::IpAddr>,
+    port: Option<u16>,
+    protocol: Option<crate::capture::Protocol>,
+    #[serde(default)]
+    payload: bool,
+    /// Why; it is kept with the capture
+    reason: String,
+}
+
+#[derive(Deserialize)]
+pub struct CaptureListParams {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+fn capture_refusal(refusal: crate::capture::Refusal) -> ApiError {
+    use crate::capture::Refusal;
+    let status = match &refusal {
+        Refusal::Invalid(_) => StatusCode::BAD_REQUEST,
+        Refusal::NotAllowed(_) => StatusCode::FORBIDDEN,
+        Refusal::NotFound => StatusCode::NOT_FOUND,
+        Refusal::Conflict(_) => StatusCode::CONFLICT,
+        Refusal::Failed(e) => return storage_failure("Packet capture failed", format!("{e:#}")),
+    };
+    api_error(status, &refusal.to_string())
+}
+
+fn captures_of(state: &AppState) -> Result<&crate::capture::Captures, ApiError> {
+    state.captures.as_ref().ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Packet captures are turned off (capture.enabled)",
+        )
+    })
+}
+
+/// POST /api/v1/captures - starts a packet capture (Administrator). It goes on in the
+/// background: 202 with its row
+pub async fn capture_start_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(body): Json<CaptureBody>,
+) -> Result<(StatusCode, Json<crate::capture::CaptureRecord>), ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let captures = captures_of(&state)?;
+    let request = crate::capture::CaptureRequest {
+        interface: body.interface,
+        filter: crate::capture::Filter {
+            host: body.host,
+            port: body.port,
+            protocol: body.protocol,
+        },
+        seconds: body.duration_seconds,
+        max_bytes: body.max_bytes.unwrap_or(captures.config().max_bytes),
+        payload: body.payload,
+    };
+    let record = captures
+        .start(request, &body.reason, &actor)
+        .await
+        .map_err(capture_refusal)?;
+    Ok((StatusCode::ACCEPTED, Json(record)))
+}
+
+/// GET /api/v1/captures - what can be captured and the captures, newest first (Administrator)
+pub async fn capture_list_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<CaptureListParams>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let limit = params.limit.unwrap_or(50);
+    let offset = params.offset.unwrap_or(0);
+    if !(1..=500).contains(&limit) || offset < 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 500 and offset must not be negative",
+        ));
+    }
+    let (items, total) = crate::capture::list(&state.storage.pool, limit, offset)
+        .await
+        .map_err(|e| storage_failure("Failed to list the captures", e))?;
+    let config = &state.config.capture;
+    Ok(Json(json!({
+        "enabled": state.captures.is_some(),
+        "interfaces": config.interfaces,
+        "max_duration_seconds": config.max_duration_seconds,
+        "max_bytes": config.max_bytes,
+        "allow_payload": config.allow_payload,
+        "retention_hours": config.retention_hours,
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+/// GET /api/v1/captures/:id (Administrator)
+pub async fn capture_detail_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::capture::CaptureRecord>, ApiError> {
+    authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    crate::capture::find(&state.storage.pool, &id)
+        .await
+        .map_err(|e| storage_failure("Failed to read a capture", e))?
+        .map(Json)
+        .ok_or_else(|| capture_refusal(crate::capture::Refusal::NotFound))
+}
+
+/// POST /api/v1/captures/:id/stop - ends a capture before its time (Administrator)
+pub async fn capture_stop_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::capture::CaptureRecord>, ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let record = captures_of(&state)?
+        .stop(&id)
+        .await
+        .map_err(capture_refusal)?;
+    tracing::info!(user = %actor, capture = %id, "Packet capture stopped");
+    Ok(Json(record))
+}
+
+/// DELETE /api/v1/captures/:id - deletes the packets; the row stays (Administrator)
+pub async fn capture_delete_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::capture::CaptureRecord>, ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let record = captures_of(&state)?
+        .delete(&id, &actor)
+        .await
+        .map_err(capture_refusal)?;
+    tracing::info!(user = %actor, capture = %id, "Packet capture deleted");
+    Ok(Json(record))
+}
+
+/// GET /api/v1/captures/:id/pcap - the file (Administrator)
+pub async fn capture_file_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    use tokio::io::AsyncReadExt;
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Administrator).await?;
+    let (record, file) = captures_of(&state)?
+        .read(&id)
+        .await
+        .map_err(capture_refusal)?;
+    tracing::info!(user = %actor, capture = %id, "Packet capture downloaded");
+    let chunks = futures::stream::try_unfold(file, |mut file| async move {
+        let mut chunk = vec![0; 64 * 1024];
+        let read = file.read(&mut chunk).await?;
+        chunk.truncate(read);
+        Ok::<_, std::io::Error>((read > 0).then_some((chunk, file)))
+    });
+    let name = format!("netwatch-{}-{}.pcap", record.interface, record.id);
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/vnd.tcpdump.pcap")
+        .header(header::CONTENT_LENGTH, record.bytes)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(axum::body::Body::from_stream(chunks))
+        .map_err(|e| storage_failure("Failed to send a capture", e))
+}
+
+// ---- Multi-site (Objective 9) ---------------------------------------------
+
+/// What agents send is taken only while `collector.enabled`, and only with a token of
+/// role `agent` whose username is the agent id in the body.
+fn check_agent(
+    state: &AppState,
+    user: Option<axum::Extension<AuthUser>>,
+    agent_id: &str,
+) -> Result<(), ApiError> {
+    if !state.config.collector.enabled {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "this instance takes nothing from agents (collector.enabled)",
+        ));
+    }
+    let Some(axum::Extension(user)) = user else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "an agent token is required (auth.enabled)",
+        ));
+    };
+    if user.role != Role::Agent {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "only tokens with role agent can send to the collector",
+        ));
+    }
+    if user.username != agent_id {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "agent_id does not match the token",
+        ));
+    }
+    Ok(())
+}
+
+/// The format version and the site of a batch or a topology.
+fn check_envelope(schema: u32, site_id: &str) -> Result<(), ApiError> {
+    let known = crate::multisite::SCHEMA_VERSION;
+    if schema != known {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("unsupported schema {schema} (this collector reads {known})"),
+        ));
+    }
+    if !crate::multisite::valid_ident(site_id) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "site_id must be 1-64 characters out of A-Z a-z 0-9 . _ -",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn storage_failure(what: &str, e: impl std::fmt::Display) -> ApiError {
+    tracing::error!("{what}: {e}");
+    api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+}
+
+fn collector_failure(what: &str, e: crate::multisite::CollectorError) -> ApiError {
+    match e {
+        crate::multisite::CollectorError::NotRegistered(_) => api_error(
+            StatusCode::CONFLICT,
+            "agent not registered: POST /api/v1/agents/register first",
+        ),
+        crate::multisite::CollectorError::Database(e) => storage_failure(what, e),
+    }
+}
+
+/// POST /api/v1/agents/register - an agent announces itself (role agent)
+pub async fn agent_register_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(info): Json<crate::multisite::AgentInfo>,
+) -> Result<Json<crate::multisite::RegisterAnswer>, ApiError> {
+    check_agent(&state, user, &info.agent_id)?;
+    info.validate()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    let now = Utc::now();
+    crate::multisite::register(&state.storage.pool, &info, now)
+        .await
+        .map_err(|e| storage_failure("Failed to register an agent", e))?;
+    tracing::info!(
+        agent_id = %info.agent_id,
+        site_id = %info.site_id,
+        version = info.version.as_deref().unwrap_or("?"),
+        "Agent registered"
+    );
+    Ok(Json(crate::multisite::RegisterAnswer {
+        agent_id: info.agent_id,
+        site_id: info.site_id,
+        registered_at: now,
+        schema: crate::multisite::SCHEMA_VERSION,
+        max_batch: state.config.collector.max_batch,
+    }))
+}
+
+/// POST /api/v1/agents/heartbeat - an agent is alive (role agent); 404 if unknown
+pub async fn agent_heartbeat_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(info): Json<crate::multisite::AgentInfo>,
+) -> Result<Json<Value>, ApiError> {
+    check_agent(&state, user, &info.agent_id)?;
+    info.validate()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    let known = crate::multisite::heartbeat(&state.storage.pool, &info, Utc::now())
+        .await
+        .map_err(|e| storage_failure("Failed to record a heartbeat", e))?;
+    if !known {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "agent not registered: POST /api/v1/agents/register first",
+        ));
+    }
+    Ok(Json(json!({"status": "ok"})))
+}
+
+/// POST /api/v1/agents/ingest - check results and events of one agent (role agent)
+pub async fn agent_ingest_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(batch): Json<crate::multisite::Batch>,
+) -> Result<Json<crate::multisite::IngestSummary>, ApiError> {
+    check_agent(&state, user, &batch.agent_id)?;
+    check_envelope(batch.schema, &batch.site_id)?;
+    let max = state.config.collector.max_batch;
+    if batch.results.len() + batch.events.len() > max {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("at most {max} results and events per request (collector.max_batch)"),
+        ));
+    }
+    let now = Utc::now();
+    let (results, events, mut summary) =
+        crate::multisite::parse_batch(batch.results, batch.events, now);
+    let (new_results, new_events) = crate::multisite::ingest(
+        &state.storage.pool,
+        &batch.agent_id,
+        &batch.site_id,
+        &results,
+        &events,
+        now,
+    )
+    .await
+    .map_err(|e| collector_failure("Failed to store a batch of an agent", e))?;
+    summary.results.accepted = new_results.accepted;
+    summary.results.duplicates = new_results.duplicates;
+    summary.events.accepted = new_events.accepted;
+    summary.events.duplicates = new_events.duplicates;
+    summary.count_into(&crate::multisite::COLLECTOR_ITEMS_TOTAL);
+    Ok(Json(summary))
+}
+
+/// PUT /api/v1/agents/topology - the whole topology of one agent (role agent)
+pub async fn agent_topology_put_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(report): Json<crate::multisite::TopologyReport>,
+) -> Result<Json<Value>, ApiError> {
+    check_agent(&state, user, &report.agent_id)?;
+    check_envelope(report.schema, &report.site_id)?;
+    report
+        .validate()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
+    crate::multisite::store_topology(&state.storage.pool, &report, Utc::now())
+        .await
+        .map_err(|e| collector_failure("Failed to store the topology of an agent", e))?;
+    Ok(Json(json!({
+        "nodes": report.nodes.len(),
+        "edges": report.edges.len(),
+    })))
+}
+
+/// GET /api/v1/agents - registered agents and whether they are alive (Viewer)
+pub async fn agents_list_handler(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let collector = &state.config.collector;
+    let items =
+        crate::multisite::list_agents(&state.storage.pool, Utc::now(), collector.stale_after())
+            .await
+            .map_err(|e| storage_failure("Failed to list agents", e))?;
+    Ok(Json(json!({
+        "total": items.len(),
+        "stale_after_seconds": collector.stale_after_seconds,
+        "items": items,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AgentTopologyParams {
+    agent_id: String,
+}
+
+/// GET /api/v1/agents/topology?agent_id= - the last topology of an agent, in the
+/// format of /api/v1/topology (Viewer; without MAC addresses for viewers)
+pub async fn agent_topology_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    axum::extract::Query(params): axum::extract::Query<AgentTopologyParams>,
+) -> Result<Json<crate::multisite::AgentTopology>, ApiError> {
+    let mut topology = crate::multisite::get_topology(&state.storage.pool, &params.agent_id)
+        .await
+        .map_err(|e| storage_failure("Failed to load the topology of an agent", e))?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "no topology from this agent (see GET /api/v1/agents)",
+            )
+        })?;
+    topology.nodes = topology_api::visible_nodes(&user, topology.nodes);
+    Ok(Json(topology))
+}
+
+#[derive(Deserialize)]
+pub struct RemoteParams {
+    agent_id: Option<String>,
+    site_id: Option<String>,
+    target: Option<String>,
+    protocol: Option<String>,
+    event_type: Option<String>,
+    entity_id: Option<String>,
+    since: Option<DateTime<Utc>>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+pub(crate) fn optional_filter(
+    name: &str,
+    value: Option<String>,
+    max: usize,
+) -> Result<Option<String>, ApiError> {
+    match value {
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) if v.chars().count() > max => Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("{name} is longer than {max} characters"),
+        )),
+        other => Ok(other),
+    }
+}
+
+impl RemoteParams {
+    fn filter(self) -> Result<crate::multisite::RemoteFilter, ApiError> {
+        let limit = self.limit.unwrap_or(50);
+        if !(1..=500).contains(&limit) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "limit must be between 1 and 500",
+            ));
+        }
+        Ok(crate::multisite::RemoteFilter {
+            agent_id: optional_filter("agent_id", self.agent_id, 64)?,
+            site_id: optional_filter("site_id", self.site_id, 64)?,
+            target: optional_filter("target", self.target, 512)?,
+            protocol: optional_filter("protocol", self.protocol, 16)?,
+            event_type: optional_filter("event_type", self.event_type, 64)?,
+            entity_id: optional_filter("entity_id", self.entity_id, 256)?,
+            since: self.since,
+            limit,
+            offset: self.offset.unwrap_or(0),
+        })
+    }
+}
+
+fn remote_page(
+    items: impl Serialize,
+    total: i64,
+    filter: &crate::multisite::RemoteFilter,
+) -> Json<Value> {
+    Json(json!({
+        "items": items,
+        "total": total,
+        "limit": filter.limit,
+        "offset": filter.offset,
+    }))
+}
+
+/// GET /api/v1/agents/results - check results of the agents, newest first (Viewer)
+pub async fn remote_results_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<RemoteParams>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = params.filter()?;
+    let (items, total) = crate::multisite::list_results(&state.storage.pool, &filter)
+        .await
+        .map_err(|e| storage_failure("Failed to list remote results", e))?;
+    Ok(remote_page(items, total, &filter))
+}
+
+/// GET /api/v1/agents/events - events of the agents, newest first (Viewer)
+pub async fn remote_events_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<RemoteParams>,
+) -> Result<Json<Value>, ApiError> {
+    let filter = params.filter()?;
+    let (items, total) = crate::multisite::list_events(&state.storage.pool, &filter)
+        .await
+        .map_err(|e| storage_failure("Failed to list remote events", e))?;
+    Ok(remote_page(items, total, &filter))
+}
+
+#[derive(Deserialize)]
+pub struct SiteCompareParams {
+    window: Option<String>,
+    target: Option<String>,
+    protocol: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// GET /api/v1/sites/compare - each target as every site sees it (Viewer)
+pub async fn sites_compare_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<SiteCompareParams>,
+) -> Result<Json<Value>, ApiError> {
+    let window = params.window.unwrap_or_else(|| "1h".to_string());
+    let minutes = match window.as_str() {
+        "15m" => 15,
+        "1h" => 60,
+        "6h" => 360,
+        "24h" => 1440,
+        "7d" => 10080,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "window must be 15m, 1h, 6h, 24h or 7d",
+            ))
+        }
+    };
+    let limit = params.limit.unwrap_or(500);
+    if !(1..=1000).contains(&limit) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be between 1 and 1000",
+        ));
+    }
+    let target = optional_filter("target", params.target, 512)?;
+    let protocol = optional_filter("protocol", params.protocol, 16)?;
+    let since = Utc::now() - chrono::Duration::minutes(minutes);
+    let items = crate::multisite::compare(
+        &state.storage.pool,
+        since,
+        target.as_deref(),
+        protocol.as_deref(),
+    )
+    .await
+    .map_err(|e| storage_failure("Failed to compare sites", e))?;
+    let total = items.len();
+    let targets = items
+        .iter()
+        .map(|v| (&v.target, &v.protocol))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let offset = params.offset.unwrap_or(0);
+    let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    Ok(Json(json!({
+        "window": window,
+        "since": since.to_rfc3339(),
+        "targets": targets,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": items,
+    })))
+}
+
+/// Everything that the server answers. `auth` and `rate_limit` decide on all of it but the web UI,
+/// which shows nothing without the API.
 pub fn router(app_state: AppState) -> Router {
+    let api = app_state.config.api.enabled;
+    let mut routes = Router::new().route("/health", get(health_handler));
+    if app_state.config.metrics.enabled {
+        routes = routes.route("/metrics", get(metrics_handler));
+    }
+    if api {
+        routes = routes.merge(api_routes());
+    }
+    let routes = routes
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.rate_limiter.clone(),
+            rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app_state.auth_state.clone(),
+            auth_middleware,
+        ))
+        .with_state(app_state);
+    if !api {
+        return routes;
+    }
+    routes.merge(
+        Router::new()
+            .route("/", get(ui_index))
+            .route("/ui/app.js", get(ui_script))
+            .route("/ui/style.css", get(ui_style)),
+    )
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> String {
+    let AppMetrics {
+        uptime, start_time, ..
+    } = &*state.metrics;
+    AppMetrics::metrics_handler(uptime.clone(), *start_time).await
+}
+
+fn api_routes() -> Router<AppState> {
     Router::new()
-        .route("/health", get(health_handler))
         .route("/api/v1/devices", get(devices_handler))
         .route("/api/v1/hosts", get(hosts_handler))
-        .route("/api/v1/vlans", get(empty_handler))
+        .route("/api/v1/vlans", get(vlans_handler))
         .route("/api/v1/subnets", get(subnets_handler))
         .route("/api/v1/gateways", get(gateways_handler))
         .route("/api/v1/events", get(events_handler))
@@ -1860,7 +2653,16 @@ pub fn router(app_state: AppState) -> Router {
         .route("/api/v1/routes", get(routes_handler))
         .route("/api/v1/monitor/ping", post(ping_handler))
         .route("/api/v1/monitor/tcp", post(tcp_handler))
-        .route("/api/v1/topology", get(topology_handler))
+        .route("/api/v1/topology", get(topology_api::topology_handler))
+        .route(
+            "/api/v1/topology/snapshots",
+            get(topology_api::topology_snapshots_handler),
+        )
+        .route(
+            "/api/v1/topology/diff",
+            get(topology_api::topology_diff_handler),
+        )
+        .route("/api/v1/neighbors", get(topology_api::neighbors_handler))
         .route("/api/v1/incidents", get(incidents_list_handler))
         .route(
             "/api/v1/incidents/:incident_id",
@@ -1878,15 +2680,40 @@ pub fn router(app_state: AppState) -> Router {
             "/api/v1/incidents/:incident_id/close",
             post(incident_close_handler),
         )
-        .route("/api/v1/incidents/hypotheses", get(hypotheses_handler))
+        .route(
+            "/api/v1/incidents/hypotheses",
+            get(incident_api::hypotheses_handler),
+        )
         .route(
             "/api/v1/incidents/hypotheses/:hypothesis_id",
-            get(hypothesis_detail_handler),
+            get(incident_api::hypothesis_detail_handler),
+        )
+        .route(
+            "/api/v1/incidents/:incident_id/hypotheses",
+            get(incident_api::incident_hypotheses_handler),
         )
         .route(
             "/api/v1/incidents/:incident_id/hypothesis/confirm",
-            post(confirm_hypothesis_handler),
+            post(incident_api::confirm_hypothesis_handler),
         )
+        .route(
+            "/api/v1/incidents/:incident_id/report",
+            get(incident_api::incident_report_handler),
+        )
+        .route(
+            "/api/v1/inventory/drift",
+            get(topology_api::inventory_drift_handler),
+        )
+        .route(
+            "/api/v1/alerts/rules",
+            get(incident_api::alert_rules_handler),
+        )
+        .route("/api/v1/anomalies", get(incident_api::anomalies_handler))
+        .route(
+            "/api/v1/anomalies/:id/feedback",
+            post(incident_api::anomaly_feedback_handler),
+        )
+        .route("/api/v1/timeline", get(incident_api::timeline_handler))
         .route(
             "/api/v1/silences",
             get(silence_list_handler).post(silence_create_handler),
@@ -1897,37 +2724,68 @@ pub fn router(app_state: AppState) -> Router {
         )
         .route("/api/v1/slo", get(slo_handler))
         .route("/api/v1/traffic/top", get(traffic_top_handler))
+        .route("/api/v1/flows/top", get(flows_top_handler))
+        .route("/api/v1/flows/findings", get(flow_findings_handler))
+        .route("/api/v1/flows/rules", get(flow_rules_handler))
+        .route(
+            "/api/v1/captures",
+            get(capture_list_handler).post(capture_start_handler),
+        )
+        .route(
+            "/api/v1/captures/:capture_id",
+            get(capture_detail_handler).delete(capture_delete_handler),
+        )
+        .route(
+            "/api/v1/captures/:capture_id/stop",
+            post(capture_stop_handler),
+        )
+        .route(
+            "/api/v1/captures/:capture_id/pcap",
+            get(capture_file_handler),
+        )
         .route(
             "/api/v1/capacity/interfaces",
             get(capacity_interfaces_handler),
         )
+        .route("/api/v1/capacity/devices", get(capacity_devices_handler))
         .route("/api/v1/snmp/devices", get(snmp_devices_handler))
         .route("/api/v1/snmp/interfaces", get(snmp_interfaces_handler))
         .route("/api/v1/snmp/interfaces/history", get(snmp_history_handler))
+        .route("/api/v1/snmp/traps", get(snmp_traps_handler))
+        .route(
+            "/api/v1/snmp/neighbors",
+            get(topology_api::snmp_neighbors_handler),
+        )
+        .route(
+            "/api/v1/snmp/devices/history",
+            get(snmp_device_history_handler),
+        )
         .route("/api/v1/capacity/report", post(capacity_report_handler))
         .route("/api/v1/alerts/webhook", post(alertmanager_webhook_handler))
         .route("/api/v1/alerts/received", get(received_alerts_handler))
         .route("/api/v1/observability", get(observability_handler))
+        .route("/api/v1/agents", get(agents_list_handler))
+        .route("/api/v1/agents/register", post(agent_register_handler))
+        .route("/api/v1/agents/heartbeat", post(agent_heartbeat_handler))
+        .route(
+            "/api/v1/agents/ingest",
+            post(agent_ingest_handler)
+                .layer(DefaultBodyLimit::max(crate::multisite::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/agents/topology",
+            get(agent_topology_handler)
+                .put(agent_topology_put_handler)
+                .layer(DefaultBodyLimit::max(crate::multisite::MAX_BODY_BYTES)),
+        )
+        .route("/api/v1/agents/results", get(remote_results_handler))
+        .route("/api/v1/agents/events", get(remote_events_handler))
+        .route("/api/v1/sites/compare", get(sites_compare_handler))
         .route("/api/v1/telegram/status", get(telegram_status_handler))
         .route("/api/v1/telegram/messages", post(telegram_message_handler))
         .route(
             "/api/v1/telegram/alertmanager",
             post(telegram_alertmanager_handler),
-        )
-        .layer(axum::middleware::from_fn_with_state(
-            app_state.rate_limiter.clone(),
-            rate_limit_middleware,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            app_state.auth_state.clone(),
-            auth_middleware,
-        ))
-        .with_state(app_state)
-        .merge(
-            Router::new()
-                .route("/", get(ui_index))
-                .route("/ui/app.js", get(ui_script))
-                .route("/ui/style.css", get(ui_style)),
         )
 }
 
@@ -1997,6 +2855,16 @@ async fn auth_middleware(
             }),
         )
     })?;
+    // Agent tokens (multi-site) reach the ingest endpoints and nothing else
+    if user.role == Role::Agent && !crate::multisite::agent_may_call(request.method(), path) {
+        warn!("Agent token used outside the ingest endpoints: {}", path);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Forbidden: agent tokens can only send to /api/v1/agents/*".to_string(),
+            }),
+        ));
+    }
     request.extensions_mut().insert(user);
     Ok(next.run(request).await)
 }

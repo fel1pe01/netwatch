@@ -6,9 +6,7 @@ use netwatch::storage::{
     CheckResultWriter, CheckResultsFilter, EventsFilter, Storage,
 };
 use sqlx::{sqlite::SqlitePoolOptions, Row};
-use std::time::Duration;
 use tempfile::tempdir;
-use tokio::time::sleep;
 
 /// Test that check_results and events_v2 survive process restart (writer actor shutdown + reconnect)
 #[tokio::test]
@@ -42,6 +40,7 @@ async fn test_check_results_and_events_survive_restart() {
             previous_state: if i == 0 { None } else { Some(i % 2 == 1) },
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: Utc::now(),
             created_at: Utc::now(),
         };
@@ -81,9 +80,6 @@ async fn test_check_results_and_events_survive_restart() {
     // Shutdown writer (simulates process shutdown)
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
     writer_handle.await.unwrap();
-
-    // Wait a bit to ensure all writes are flushed
-    sleep(Duration::from_millis(100)).await;
 
     // --- Second "process" (reconnect to same DB) ---
     let storage2 = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
@@ -347,7 +343,7 @@ async fn test_migrations_on_existing_database() {
 
     // Verify new writes still work after upgrade
     let (writer, tx) = CheckResultWriter::new(storage2.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     let new_cr = netwatch::storage::CheckResult {
         id: "new-cr-1".to_string(),
@@ -364,6 +360,7 @@ async fn test_migrations_on_existing_database() {
         previous_state: Some(true),
         packet_loss_pct: None,
         jitter_ms: None,
+        phases: None,
         observed_at: Utc::now(),
         created_at: Utc::now(),
     };
@@ -371,7 +368,7 @@ async fn test_migrations_on_existing_database() {
         .await
         .unwrap();
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     let checks = get_check_results(
         &storage2.pool,
@@ -400,7 +397,7 @@ async fn test_load_last_state_after_restart() {
     {
         let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
         let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-        let _writer_handle = tokio::spawn(async move { writer.run().await });
+        let writer_handle = tokio::spawn(async move { writer.run().await });
 
         // Write 3 failures then 1 success (should trigger down event at 3rd failure)
         for i in 0..4 {
@@ -424,6 +421,7 @@ async fn test_load_last_state_after_restart() {
                 previous_state: if i == 0 { None } else { Some(i > 0) },
                 packet_loss_pct: None,
                 jitter_ms: None,
+                phases: None,
                 observed_at: Utc::now(),
                 created_at: Utc::now(),
             };
@@ -432,7 +430,7 @@ async fn test_load_last_state_after_restart() {
                 .unwrap();
         }
         tx.send(CheckResultMessage::Shutdown).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        writer_handle.await.unwrap();
     }
 
     // Second process: load last state
@@ -462,6 +460,7 @@ async fn test_load_last_state_after_restart() {
         Some(last_success),
         consecutive_failures,
         consecutive_successes,
+        false,
     ));
 
     // Next check (failure) should not emit event (only 1 failure)
@@ -495,7 +494,7 @@ async fn test_pruning_preserves_recent_data() {
 
     let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
     let (writer, tx) = CheckResultWriter::new(storage.pool.clone(), 100);
-    let _writer_handle = tokio::spawn(async move { writer.run().await });
+    let writer_handle = tokio::spawn(async move { writer.run().await });
 
     let now = Utc::now();
     let old_time = now - chrono::Duration::days(10);
@@ -518,6 +517,7 @@ async fn test_pruning_preserves_recent_data() {
             previous_state: Some(true),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: old_time,
             created_at: old_time,
         };
@@ -543,6 +543,7 @@ async fn test_pruning_preserves_recent_data() {
             previous_state: Some(true),
             packet_loss_pct: None,
             jitter_ms: None,
+            phases: None,
             observed_at: recent_time,
             created_at: recent_time,
         };
@@ -598,7 +599,7 @@ async fn test_pruning_preserves_recent_data() {
     }
 
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    writer_handle.await.unwrap();
 
     // Prune with 1 day retention
     let (check_deleted, events_deleted) = prune_old_data(&storage.pool, 1, 1).await.unwrap();
@@ -636,6 +637,46 @@ async fn test_pruning_preserves_recent_data() {
     .unwrap();
     assert_eq!(events.items.len(), 2, "recent events_v2 should survive");
     assert!(events.items.iter().all(|e| e.entity_id == "entity-new"));
+}
+
+/// Without the check that confirmed it, an outage longer than the retention would be nowhere.
+#[tokio::test]
+async fn pruning_keeps_when_an_outage_that_lasts_began() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    // (entity, days ago, passed, whether its state changed)
+    for (entity, days, success, changed) in [
+        ("down", 50, false, true),
+        ("down", 45, true, true),
+        ("down", 40, false, true),
+        ("down", 39, false, false),
+        ("down", 0, false, false),
+        ("fine", 40, false, true),
+        ("fine", 35, true, true),
+        ("fine", 0, true, false),
+        // Nobody checks it any more
+        ("gone", 40, false, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             last_state_change, observed_at) VALUES (?, ?, 'Service', 'x', 'tcp', ?, ?, ?)",
+        )
+        .bind(format!("{entity}-{days}"))
+        .bind(entity)
+        .bind(success)
+        .bind(changed)
+        .bind((Utc::now() - chrono::Duration::days(days)).to_rfc3339())
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+    }
+    prune_old_data(&storage.pool, 30, 30).await.unwrap();
+    let kept: Vec<String> = sqlx::query_scalar("SELECT id FROM check_results ORDER BY id")
+        .fetch_all(&storage.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["down-0", "down-40", "fine-0"]);
 }
 
 /// Test that migration deduplicates devices with duplicate IPs before creating unique indexes
@@ -961,11 +1002,6 @@ async fn test_migration_deduplicates_duplicate_ips() {
         indexes.contains(&"idx_services_device_port_proto".to_string()),
         "idx_services_device_port_proto unique index should exist"
     );
-    assert!(
-        indexes.contains(&"idx_routes_dest_iface_gw_metric".to_string()),
-        "idx_routes_dest_iface_gw_metric unique index should exist"
-    );
-
     // Verify PRAGMA foreign_key_check is empty (no FK violations)
     let fk_check: Vec<sqlx::sqlite::SqliteRow> = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&storage.pool)
@@ -1075,4 +1111,251 @@ async fn test_migration_deduplicates_duplicate_ips() {
         has_last_seen_routes, 1,
         "routes.last_seen column should exist"
     );
+}
+
+/// A database as the version before `migration` left it.
+async fn database_before(path: &std::path::Path, migration: &str) -> sqlx::SqlitePool {
+    let previous = tempdir().unwrap();
+    for file in std::fs::read_dir("migrations").unwrap() {
+        let file = file.unwrap();
+        if file.file_name().to_str().unwrap() < migration {
+            std::fs::copy(file.path(), previous.path().join(file.file_name())).unwrap();
+        }
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let migrator = sqlx::migrate::Migrator::new(previous.path()).await.unwrap();
+    migrator.run(&pool).await.unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn routes_and_devices_survive_the_migration_to_neighbours() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261224000000").await;
+    type Route<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<i64>,
+        Option<&'a str>,
+        &'a str,
+    );
+    let routes: [Route; 4] = [
+        // Two equal routes without a gateway, which the unique index allowed
+        (
+            "a",
+            "10.0.0.0",
+            None,
+            Some(0),
+            Some("255.0.0.0/8"),
+            "2026-12-01",
+        ),
+        (
+            "b",
+            "10.0.0.0",
+            None,
+            Some(0),
+            Some("255.0.0.0/8"),
+            "2026-12-02",
+        ),
+        (
+            "0.0.0.0|eth0",
+            "0.0.0.0",
+            Some("10.0.0.1"),
+            Some(100),
+            None,
+            "2026-12-02",
+        ),
+        (
+            "172.16.0.0|eth0",
+            "172.16.0.0",
+            None,
+            None,
+            Some("255.240.0.0/12"),
+            "2026-12-02",
+        ),
+    ];
+    for (id, destination, gateway, metric, mask, last_seen) in routes {
+        sqlx::query(
+            "INSERT INTO routes (id, destination, gateway, interface, metric, mask, family, \
+             last_seen, created_at, updated_at) VALUES (?, ?, ?, 'eth0', ?, ?, 'ipv4', ?, '', '')",
+        )
+        .bind(id)
+        .bind(destination)
+        .bind(gateway)
+        .bind(metric)
+        .bind(mask)
+        .bind(last_seen)
+        .execute(&old)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO snmp_devices (target_id, address, last_polled_at) VALUES ('sw', 'x:161', '')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let ids: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, last_seen FROM routes ORDER BY destination")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    let last = |id: &str| (id.to_string(), "2026-12-02".to_string());
+    assert_eq!(
+        ids,
+        [
+            last("0.0.0.0||eth0|10.0.0.1|100"),
+            last("10.0.0.0|255.0.0.0/8|eth0||0"),
+            last("172.16.0.0|255.240.0.0/12|eth0||"),
+        ]
+    );
+    let chassis: Option<String> =
+        sqlx::query_scalar("SELECT lldp_chassis_id FROM snmp_devices WHERE target_id = 'sw'")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+    assert_eq!(chassis, None);
+}
+
+#[tokio::test]
+async fn the_decisions_about_incidents_survive_the_migration_that_keeps_their_causes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261224000002").await;
+    sqlx::query(
+        "INSERT INTO incidents (id, dedup_key, entity_id, entity_type, severity, state, title, \
+         created_at, updated_at, root_cause_hypothesis_id, root_cause_confirmed, \
+         root_cause_confirmed_at, root_cause_confirmed_by) \
+         VALUES ('i1', 'k1', 'web', 'Service', 'critical', 'closed', 'Check failed: web', \
+         '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 'h1', 1, '2026-12-01T01:00:00Z', 'ops')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let store = netwatch::incidents::IncidentStore::new(storage.pool.clone());
+    let incident = store.find_by_id("i1").await.unwrap().unwrap();
+    assert_eq!(incident.title, "Check failed: web");
+    assert_eq!(incident.root_cause_hypothesis_id.as_deref(), Some("h1"));
+    assert!(incident.root_cause_confirmed);
+    assert_eq!(incident.root_cause_confirmed_by.as_deref(), Some("ops"));
+    let decided: Vec<(String, String, Option<String>, bool, String)> = sqlx::query_as(
+        "SELECT incident_id, hypothesis_id, hypothesis, confirmed, decided_by FROM incident_causes",
+    )
+    .fetch_all(&storage.pool)
+    .await
+    .unwrap();
+    let (incident, cause, by) = ("i1".to_string(), "h1".to_string(), "ops".to_string());
+    assert_eq!(decided, [(incident, cause, None, true, by)]);
+    assert!(store.decisions("i1").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_migration_takes_the_variables_of_the_traps_out_of_the_events() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261224000006").await;
+    let trap = r#"{"raw":{"trap_name":"linkDown","varbinds":[{"oid":"1.3","value":"aa:bb"}]}}"#;
+    for (id, event_type, evidence) in [
+        ("trap", "snmp_trap", trap),
+        ("other", "check_failed", trap),
+        ("broken", "snmp_trap", "not json"),
+    ] {
+        let evidence_in_queue =
+            serde_json::from_str(evidence).unwrap_or_else(|_| serde_json::json!(evidence));
+        let queued = serde_json::json!({"event_type": event_type, "evidence": evidence_in_queue});
+        for insert in [
+            "INSERT INTO events_v2 (id, event_type, event_ts, observed_ts, entity_id, \
+             entity_type, severity, state, source, dedup_key, evidence) \
+             VALUES (?1, ?2, '', '', 'sw', 'device', 'info', 'open', 'test', ?1, ?3)",
+            "INSERT INTO remote_events (agent_id, event_id, site_id, schema_version, event_type, \
+             event_ts, entity_id, entity_type, severity, state, source, dedup_key, evidence, \
+             metadata, received_at) VALUES ('a', ?1, 's', 1, ?2, '', 'sw', 'device', 'info', \
+             'open', 'test', ?1, ?3, '{}', '')",
+        ] {
+            let row = sqlx::query(insert).bind(id).bind(event_type).bind(evidence);
+            row.execute(&old).await.unwrap();
+        }
+        sqlx::query("INSERT INTO upstream_outbox (kind, payload, created_at) VALUES (?, ?, '')")
+            .bind("event")
+            .bind(queued.to_string())
+            .execute(&old)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO upstream_outbox (kind, payload, created_at) VALUES ('event', '{', '')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let left = r#"{"raw":{"trap_name":"linkDown"}}"#;
+    for query in [
+        "SELECT evidence FROM events_v2 ORDER BY rowid",
+        "SELECT evidence FROM remote_events ORDER BY rowid",
+    ] {
+        let evidence: Vec<String> = sqlx::query_scalar(query)
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(evidence, [left, trap, "not json"], "{query}");
+    }
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT payload FROM upstream_outbox ORDER BY seq")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    assert!(!queued[0].contains("varbinds") && queued[0].contains("linkDown"));
+    assert!(queued[1].contains("varbinds"));
+    assert_eq!(queued[3], "{");
+}
+
+#[tokio::test]
+async fn neighbours_survive_the_migration_that_dates_what_has_no_date() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261225000000").await;
+    sqlx::query(
+        "INSERT INTO neighbors (interface, address, mac, first_seen, last_seen) VALUES \
+         ('eth0', '192.0.2.1', '02:42:ac:11:00:01', '2026-12-01T00:00:00+00:00', \
+          '2026-12-02T00:00:00+00:00')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let kept: (String, String, Option<String>) =
+        sqlx::query_as("SELECT address, last_seen, undated_at FROM neighbors")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept.0, "192.0.2.1");
+    assert_eq!(
+        (kept.1.as_str(), kept.2),
+        ("2026-12-02T00:00:00+00:00", None)
+    );
+    // And it is still deleted when nobody sees it
+    let now = "2027-01-02T00:00:00Z".parse().unwrap();
+    let deleted = netwatch::neighbor_store::prune(&storage.pool, now, 30).await;
+    assert_eq!(deleted.unwrap(), 1);
 }

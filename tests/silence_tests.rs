@@ -147,8 +147,7 @@ async fn silenced_event_creates_no_incident_until_silence_ends() -> Result<()> {
     let bus = Arc::new(EventBus::new());
     let incidents = Arc::new(IncidentStore::new(st.pool.clone()));
     let silences = Arc::new(SilenceStore::new(st.pool.clone()));
-    let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
-        .with_silence_store(silences.clone());
+    let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
 
     silences
         .create(new_silence(Some("device-1"), None, 1))
@@ -186,8 +185,7 @@ async fn recovery_during_silence_discards_deferred_alert() -> Result<()> {
     let bus = Arc::new(EventBus::new());
     let incidents = Arc::new(IncidentStore::new(st.pool.clone()));
     let silences = Arc::new(SilenceStore::new(st.pool.clone()));
-    let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
-        .with_silence_store(silences.clone());
+    let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
     silences
         .create(new_silence(Some("device-1"), None, 1))
         .await
@@ -219,8 +217,7 @@ async fn deferred_alert_survives_restart() -> Result<()> {
 
     {
         let bus = Arc::new(EventBus::new());
-        let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
-            .with_silence_store(silences.clone());
+        let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
         engine
             .process_event(event("device-1", EventType::CheckFailed))
             .await?;
@@ -229,14 +226,34 @@ async fn deferred_alert_survives_restart() -> Result<()> {
 
     tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
     let bus = Arc::new(EventBus::new());
-    let mut restarted = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
-        .with_silence_store(silences.clone());
+    let mut restarted = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
+    // The device may have recovered while nobody was looking: its checks decide.
+    for failures in 1..=3 {
+        restarted.process_deferred().await?;
+        assert!(incidents.list_open().await?.is_empty());
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             error, consecutive_failures, observed_at) \
+             VALUES (?, 'device-1', 'Device', '10.0.0.1', 'icmp', 0, 'no reply', ?, ?)",
+        )
+        .bind(format!("after-{failures}"))
+        .bind(failures)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&st.pool)
+        .await?;
+    }
     restarted.process_deferred().await?;
-    assert_eq!(incidents.list_open().await?.len(), 1);
+    let open = incidents.list_open().await?;
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        open[0].description.as_deref(),
+        Some("icmp 10.0.0.1: no reply")
+    );
 
     // Nothing is left to re-fire
     restarted.process_deferred().await?;
     assert_eq!(incidents.list_open().await?.len(), 1);
+    assert!(silences.deferred().await?.is_empty());
     Ok(())
 }
 
@@ -673,7 +690,6 @@ async fn a_subnet_silence_holds_back_incidents_of_checks_in_it() -> Result<()> {
     let mut labels = EntityLabels::default();
     labels.insert("billing", vec![], vec!["finance".to_string()]);
     let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300)
-        .with_silence_store(silences.clone())
         .with_entity_labels(Arc::new(labels));
     silences
         .create(selector(Some("10.20.0.0/16"), None))

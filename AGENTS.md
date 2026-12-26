@@ -1,6 +1,6 @@
 # Netwatch — Agent Guide
 
-Rust network monitoring agent (Tokio + Axum + SQLite). Linux/WSL target. Discovers interfaces/routes, runs ICMP/TCP/DNS/HTTP/TLS checks, SNMP v2c/v3 polling, topology graph, drift detection, anomaly detection, capacity planning, alerting, incident correlation, Prometheus metrics, REST API.
+Rust network monitoring agent (Tokio + Axum + SQLite). Linux/WSL, Windows and macOS. Discovers interfaces/routes, runs ICMP/TCP/DNS/HTTP/TLS checks, SNMP v1/v2c/v3 polling and traps, topology graph, drift detection, anomaly detection, capacity planning, alerting, incident correlation, Prometheus metrics, REST API.
 
 ---
 
@@ -49,14 +49,14 @@ src/
   silences.rs          # Maintenance silences (store, matching, audit)
   slo.rs               # Availability, error budget, burn rate
   state_metrics.rs     # Prometheus gauges from DB state (incidents, silences, SNMP, SLO)
-  drift.rs             # DriftDetector (expected vs actual)
-  topology.rs/.builder.rs/.store.rs  # Graph + Mermaid/DOT/JSON export
-  snmp.rs              # SNMP v2c/v3 collector (system + IF-MIB), rate calculator
+  inventory.rs, drift.rs # Expected inventory, and how what there is differs from it
+  topology*.rs         # Graph, builder, neighbours, store, API; Mermaid/DOT/JSON export
+  snmp.rs              # SNMP v1/v2c/v3 collector, rate calculator (traps: snmp_traps.rs)
   snmp_jobs.rs         # Per-target SNMP polling jobs -> store + check results
   snmp_store.rs        # snmp_devices / snmp_interfaces persistence
   capacity_planning.rs # Linear regression, time-to-saturation, reports
   anomaly.rs           # Spike/drift/pattern-break detection, baselines
-  alerts.rs            # AlertEngine: 6 rule types, cooldown, dedup
+  alerts.rs            # AlertEngine: 8 rule types, cooldown, dedup
   notifications.rs     # TelegramNotifier (rate limited, retry/backoff)
   observability.rs     # Grafana/Prometheus links for the web UI: URLs, health + frame probes
   ssrf.rs              # SSRF protection (CIDR/hostname allow/block lists)
@@ -64,17 +64,21 @@ src/
   auth.rs              # Token auth (optional), public paths
   tls.rs               # TLS config loading (rustls)
   monitoring/          # ICMP, TCP, DNS, HTTP, TLS check implementations
-  discovery/           # Linux /sys/class/net + /proc/net/route parsing
+  discovery/           # Interfaces, routes, neighbours, VLANs: linux/, macos.rs, windows.rs
+  command.rs           # Runs the commands of the system
   monitoring_jobs.rs   # Registers check jobs from config; discovery persist task
+  check_recorder.rs    # Every check result goes through here: hysteresis, check_results, event
   state_tracker.rs     # Hysteresis: down after N failures, up after M successes
-  service.rs           # Service status tracked independently from hosts
   event_recorder.rs    # Persists every EventBus event in events_v2
-  root_cause.rs        # Root-cause hypotheses for incident correlation
+  root_cause.rs, timeline.rs # Probable causes of what fails, and what happened when
   alertmanager.rs      # Alertmanager webhook payloads and Telegram formatting
   telegram_bot.rs      # Telegram bot client (sanitized errors, no token in URLs)
   telegram_config.rs   # Telegram settings, from env/.env only
   traffic.rs           # Interface traffic ranking from SNMP history
-  capacity_interfaces.rs # Per-interface capacity trend from SNMP history
+  capacity_interfaces.rs, capacity_devices.rs, capacity_watch.rs # Capacity trends and early warning
+  netflow.rs, flows.rs, flow_rules.rs, capture.rs # NetFlow/IPFIX collector and detectors, tcpdump captures
+  upstream.rs, multisite.rs # Multi-site: agent side and central side
+  mac.rs, neighbor_store.rs, reload.rs, server.rs # MACs hidden from viewers, ARP/NDP, SIGHUP, HTTPS
 web/                   # Static UI (index.html, app.js, style.css), embedded with include_str!
 tests/                 # Rust integration tests, web UI tests (web_ui.test.cjs), script tests (*_test.py)
 scripts/
@@ -135,10 +139,10 @@ Key sections:
 - `storage.path` — SQLite file
 - `discovery.enabled/interval` — interface/route discovery
 - `health.interval` — legacy ICMP check interval
-- `synthetic_checks` — HTTP/HTTPS/DNS/TCP/TLS checks; metrics carry the total duration by protocol (no per-phase timings)
+- `synthetic_checks` — HTTP/HTTPS/DNS/TCP/TLS checks; metrics carry the total duration by protocol and the measured phases (DNS, connect, TLS, TTFB)
 - `scheduler.concurrency` — max concurrent jobs
 - `anomaly` — detector config (spike, drift, pattern break)
-- `alert` — rules (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation)
+- `alert` — 8 rule types (`AlertCondition` in `src/config.rs`)
 - `capacity` — linear regression, reports
 - `ssrf` — CIDR/hostname allow/block, DNS rebinding protection
 - `rate_limit` — IP-based, excluded paths
@@ -150,8 +154,8 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` — 399 tests (measured 2026-12-23) (config, storage, scheduler, discovery, monitoring, HTTP, metrics cardinality, drift, anomaly, capacity, incidents, root cause, notifications, CLI, default config, persistence, inventory endpoints, discovery persist, telegram config, telegram notifier, telegram API + Alertmanager webhook, Grafana/Prometheus observability API, embedded migrations)
-- **E2E smoke**: `./scripts/e2e_smoke.sh` — 57 checks against release binary; 56 PASS, 0 FAIL, 1 NOT IMPLEMENTED (placeholder: vlans) (measured 2026-12-22)
+- **Unit/integration**: `cargo test` (in-process, with mocks of SNMP, Telegram, Grafana and NetFlow exporters). Measure the total, do not copy it: `docs/TESTING.md`, "Measuring the totals"
+- **E2E smoke**: `./scripts/e2e_smoke.sh` against the release binary
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
 - **Test DB isolation**: each test uses `tempfile::tempdir()` for SQLite
@@ -160,7 +164,7 @@ Key sections:
 
 ## Docker / Compose
 
-- **Dockerfile**: multi-stage, `rust:1.99.0-bookworm` builder → `debian:bookworm-slim` runtime, non-root user, healthcheck
+- **Dockerfile**: multi-stage, `rust:1.100.1-bookworm` builder (the toolchain of the CI; `tests/release_test.py` compares them), which cross-compiles for arm64 → `debian:bookworm-slim` runtime, non-root user, healthcheck
 - **Image tag for validation**: `netwatch:check` (built fresh each `check.sh` run)
 - **Compose profiles**: `core`, `observability`, `messaging`, `full`
 - **WSL2 + Docker Desktop**: enable WSL Integration in Docker Desktop Settings → Resources → WSL Integration
@@ -172,22 +176,22 @@ Key sections:
 
 | Area | Status | Notes |
 |------|--------|-------|
-| ICMP monitoring | ✅ | System `ping` binary; Linux only; no raw socket fallback |
-| TCP/DNS/HTTP/TLS | ✅ | Total duration by protocol; per-phase HTTP latency (DNS, TCP, TLS, TTFB) is not measured |
-| SNMP | ✅/⚠️ | v2c/v3 polling, rates, API; no counter history or inventory model |
-| Discovery | ✅ | Linux `/sys/class/net` + `/proc/net/route` |
+| ICMP monitoring | ✅ | System `ping` binary (Linux, macOS, Windows); no raw socket fallback |
+| TCP/DNS/HTTP/TLS | ✅ | Total duration by protocol; phases (DNS, connect, TLS, TTFB) measured, stored in `check_results` and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` |
+| SNMP | ✅ | v1/v2c/v3 polling with history, inventory, VLANs and LLDP; traps and informs |
+| Discovery | ✅ | Linux: `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route`; VLANs and neighbours by netlink. macOS and Windows: the commands of the system; no VLANs on Windows |
 | Topology | ✅ | Graph from discovery; Mermaid/DOT/JSON export; `DependsOn`/`GatewayOf` edges for incident correlation |
-| Scheduler | ✅ | Jobs for ICMP, HTTP, DNS, TLS, synthetic, topology, SNMP, anomaly, capacity, alerts, service checks |
+| Scheduler | ✅ | Jobs for ICMP, HTTP, DNS, TLS, synthetic, topology, SNMP, anomaly, capacity, alerts |
 | EventBus | ✅ | Broadcast (1000); topology changes, check results, anomaly events, alert events |
-| Alert engine | ✅ | 6 rule types, cooldown, dedup, emits `ThresholdBreached`/`ThresholdRecovered` |
+| Alert engine | ✅ | 8 rule types, cooldown, dedup, emits `ThresholdBreached`/`ThresholdRecovered` |
 | Notifications | ✅ | Telegram (HTML, rate limit, exponential backoff retry) |
 | Incident engine | ✅ | State machine, auto-resolve, correlation via topology gateway edges |
 | Drift detection | ✅ | Expected vs actual; JSON/Markdown export |
-| Anomaly detection | ✅ | Spike, drift, pattern break; baselines; event emission; false positive tracking pending |
-| Capacity planning | ✅ | Linear regression, time-to-saturation, markdown/JSON reports; confidence intervals pending |
-| Auth on API | ✅ | Token-based (Bearer), roles (Admin/Operator/Viewer), public paths `/health`, `/metrics` |
-| TLS on API | ❌ | **NOT implemented** — server refuses to start if TLS configured (fail-closed) |
-| Config hot-reload | ❌ | Not implemented |
+| Anomaly detection | ✅ | Spike, drift, pattern break; baselines; each one stored from start to end; operators mark false positives |
+| Capacity planning | ✅ | Growth with confidence interval, time to saturation, early warning, markdown/JSON reports |
+| Auth on API | ✅ | Token-based (Bearer), roles (administrator/operator/viewer, and `agent`), public paths `/health`, `/metrics` |
+| TLS on API | ✅ | HTTPS with rustls on the same port (`tls.enabled`), TLS 1.2/1.3, optional mTLS; fail-closed if the certificate cannot be loaded |
+| Config reload | ✅ | `SIGHUP` applies log level, tokens, rate limit and TLS certificate (`src/reload.rs`); the rest needs a restart, and on Windows everything |
 
 ---
 
@@ -214,27 +218,9 @@ Key sections:
 - `README.md` — quick start, status table, security advisories
 - `docs/ARCHITECTURE.md` — module boundaries, data flows
 - `docs/ROADMAP.md` — 16 objectives, phases, acceptance criteria
-- `docs/IMPLEMENTATION_STATUS.md` — per-objective verification with code refs
-- `docs/ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` — full code-backed audit
+- `docs/IMPLEMENTATION_STATUS.md` — what exists for each objective, where, and what does not
 - `docs/DEVELOPMENT.md` — this guide in long form
 - `docs/TESTING.md` — test organization, fixtures
 - `docs/OPERATIONS.md` — deployment, backup/restore, monitoring
 - `docs/CONFIGURATION.md` — config reference
 - `AUDIT_FINAL_REPORT.md` — latest audit summary
-
----
-
-## ⚠️ Estado actual (2026-11-22)
-
-**BUILD VERIFICADO** — 399 tests pass (medido 2026-12-23), 56/57 E2E checks pass (1 NOT IMPLEMENTED: `/vlans`), build clean.
-
-| Component | Status |
-|-----------|--------|
-| TLS on API | ❌ **NOT implemented** — server refuses to start if TLS configured (fail-closed) |
-| SNMP collector | ✅ v2c/v3 polling verified against a mock agent; ⚠️ no history/inventory |
-| Scheduler → checks → SQLite → events | ✅ **Complete** — jobs run with hysteresis (down after N failures, up after M successes from confirmed down); persist to check_results/events_v2 via CheckResultWriter actor; load last state from DB on startup; REST endpoints /api/v1/checks, /api/v1/events with pagination and filters; retention pruning job; **persistence verified: 5 tests confirm check_results/events_v2 survive restart, migrations on empty/existing DB, load_last_state after restart, pruning preserves recent data** |
-| Auth on API | ✅ Token-based (Bearer), roles, public paths `/health`, `/metrics` |
-| Default bind | `127.0.0.1:8080` — secure by default |
-| /health, /metrics | Public (no auth required) — by design |
-
-Run `./scripts/check.sh` to verify before push.

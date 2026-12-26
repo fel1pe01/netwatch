@@ -1,7 +1,6 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::AuthState;
 use netwatch::config::Config;
-use netwatch::metrics::AppMetrics;
 use netwatch::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
 };
@@ -44,15 +43,10 @@ async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) {
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -460,18 +454,10 @@ async fn synthetic_check_metrics_carry_no_target() {
                 name: "Web".to_string(),
                 check_type: SyntheticCheckType::Http,
                 target: format!("127.0.0.1:{web_port}/private-path?key=s3cret"),
-                port: None,
                 expected_status: Some(200),
-                expected_body: None,
-                headers: None,
                 timeout_ms: Some(2000),
-                record_type: None,
-                check_expiry_days: None,
-                verify_hostname: None,
                 enabled: true,
-                count: None,
-                depends_on: None,
-                tags: vec![],
+                ..Default::default()
             }],
         },
         ssrf: SsrfConfig {
@@ -514,6 +500,31 @@ async fn synthetic_check_metrics_carry_no_target() {
     writer_handle.await.unwrap();
     assert_eq!(success, Some(true), "the HTTP check ran and succeeded");
 
+    // The measured phases are stored with the result (an IP literal: no DNS phase)
+    let (dns, connect, tls, ttfb): (Option<f64>, Option<f64>, Option<f64>, Option<f64>) =
+        sqlx::query_as(
+            "SELECT dns_ms, connect_ms, tls_ms, ttfb_ms FROM check_results \
+             WHERE entity_id = 'web-private'",
+        )
+        .fetch_one(&storage.pool)
+        .await
+        .unwrap();
+    assert_eq!((dns, tls), (None, None));
+    assert!(connect.is_some() && ttfb.is_some(), "{connect:?} {ttfb:?}");
+    let page = netwatch::storage::get_check_results(
+        &storage.pool,
+        netwatch::storage::CheckResultsFilter {
+            entity_id: Some("web-private".to_string()),
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let json = serde_json::to_value(&page.items[0]).unwrap();
+    assert!(json["phases"]["connect_ms"].is_number(), "{json}");
+    assert!(json["phases"]["dns_ms"].is_null(), "{json}");
+
     let text = prometheus::TextEncoder::new()
         .encode_to_string(&prometheus::gather())
         .unwrap();
@@ -522,8 +533,20 @@ async fn synthetic_check_metrics_carry_no_target() {
         .filter(|l| l.starts_with("netwatch_synthetic_check"))
         .collect();
     assert!(
-        series.iter().any(|l| l.contains("duration_seconds")),
-        "the check recorded its phase histograms: {series:?}"
+        series.iter().any(|l| l.contains("total_duration_seconds")),
+        "the check recorded its duration: {series:?}"
+    );
+    for phase in ["connect", "ttfb"] {
+        assert!(
+            series.iter().any(|l| l.starts_with(&format!(
+                "netwatch_synthetic_check_phase_duration_seconds_count{{phase=\"{phase}\",protocol=\"http\"}}"
+            ))),
+            "phase {phase} observed: {series:?}"
+        );
+    }
+    assert!(
+        !series.iter().any(|l| l.contains("phase=\"tls\"")),
+        "no TLS phase for plain HTTP: {series:?}"
     );
     for line in series {
         assert!(!line.contains("target="), "{line}");

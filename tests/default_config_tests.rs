@@ -1,19 +1,24 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::AuthState;
 use netwatch::config::Config;
-use netwatch::metrics::AppMetrics;
-use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
-use netwatch::ssrf::{SsrfConfig, SsrfState};
+use netwatch::rate_limit::RateLimiter;
+use netwatch::ssrf::SsrfState;
 use netwatch::storage::Storage;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
 /// Spawn a test server with DEFAULT config (auth enabled, SSRF strict, no allow_loopback/allow_private_ips)
 async fn spawn_default_config_server() -> (String, tokio::task::JoinHandle<()>, String) {
+    spawn_server(|_| {}).await
+}
+
+/// The same with something changed, as somebody would in the YAML. Its token is of an operator.
+async fn spawn_server(
+    change: impl FnOnce(&mut Config),
+) -> (String, tokio::task::JoinHandle<()>, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{}", addr);
@@ -23,37 +28,29 @@ async fn spawn_default_config_server() -> (String, tokio::task::JoinHandle<()>, 
     let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
     let storage = Arc::new(storage);
 
-    // Create a valid token
-    let mut tokens = HashMap::new();
+    let mut config = Config::default();
     let test_token = "test-token-12345";
-    tokens.insert(
+    config.auth.tokens.insert(
         test_token.to_string(),
         netwatch::auth::AuthUser::new("testuser".to_string(), netwatch::auth::Role::Operator),
     );
+    change(&mut config);
 
-    let auth_state = Arc::new(AuthState::new(netwatch::auth::AuthConfig {
-        enabled: true,
-        tokens,
-        public_paths: vec!["/health".to_string(), "/metrics".to_string()],
-        token_header: "Authorization".to_string(),
-    }));
+    let auth_state = Arc::new(AuthState::new(config.auth.clone()));
+    let ssrf_state = Arc::new(SsrfState::new(config.ssrf.clone()).unwrap());
+    let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
+    let app_state = AppState::new(
+        storage,
+        ssrf_state,
+        auth_state,
+        rate_limiter,
+        Arc::new(config),
+    );
 
-    // Use DEFAULT SSRF config (strict - no allow_loopback, no allow_private_ips)
-    let ssrf_state = Arc::new(SsrfState::new(SsrfConfig::default()).unwrap());
-    let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig::default()));
-
-    let config = Arc::new(Config::default());
-    let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
-
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -61,6 +58,51 @@ async fn spawn_default_config_server() -> (String, tokio::task::JoinHandle<()>, 
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     (base_url, handle, test_token.to_string())
+}
+
+/// What the server answers to a path, with the token if there is one.
+async fn status(base_url: &str, path: &str, token: Option<&str>) -> u16 {
+    let mut request = Client::new().get(format!("{base_url}{path}"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request.send().await.unwrap().status().as_u16()
+}
+
+/// Out of the public paths and of those without a limit, `/metrics` is one more.
+#[tokio::test]
+async fn the_metrics_are_protected_unless_they_are_public() {
+    let (url, _server, token) = spawn_server(|config| {
+        config.auth.public_paths = vec!["/health".to_string()];
+        config.rate_limit.excluded_paths = vec!["/health".to_string()];
+        config.rate_limit.max_requests = 2;
+    })
+    .await;
+    assert_eq!(status(&url, "/metrics", None).await, 401);
+    assert_eq!(status(&url, "/metrics", Some("another")).await, 401);
+    let asked = [200, 200, 429];
+    for expected in asked {
+        assert_eq!(status(&url, "/metrics", Some(&token)).await, expected);
+    }
+    assert_eq!(status(&url, "/health", None).await, 200);
+}
+
+/// `api.enabled` and `metrics.enabled`
+#[tokio::test]
+async fn what_is_turned_off_is_not_served() {
+    let ask = |url: String, token: String| async move {
+        let mut answers = Vec::new();
+        for path in ["/health", "/metrics", "/api/v1/devices", "/", "/ui/app.js"] {
+            answers.push(status(&url, path, Some(&token)).await);
+        }
+        answers
+    };
+    let (url, _server, token) = spawn_default_config_server().await;
+    assert_eq!(ask(url, token).await, [200, 200, 200, 200, 200]);
+    let (url, _server, token) = spawn_server(|config| config.api.enabled = false).await;
+    assert_eq!(ask(url, token).await, [200, 200, 404, 404, 404]);
+    let (url, _server, token) = spawn_server(|config| config.metrics.enabled = false).await;
+    assert_eq!(ask(url, token).await, [200, 404, 200, 200, 200]);
 }
 
 #[tokio::test]

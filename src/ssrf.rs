@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::lookup_host;
@@ -35,13 +35,13 @@ pub struct SsrfConfig {
     /// Allow broadcast addresses - default: false
     #[serde(default)]
     pub allow_broadcast: bool,
-    /// Additional allowed CIDR ranges
+    /// Additional allowed CIDR ranges (IPv4 or IPv6; a bare address is a /32 or /128)
     #[serde(default)]
     pub allowed_cidrs: Vec<String>,
     /// Additional allowed hostnames (exact match or suffix match with .)
     #[serde(default)]
     pub allowed_hostnames: Vec<String>,
-    /// Blocked CIDR ranges (takes precedence over allowed)
+    /// Blocked CIDR ranges, IPv4 or IPv6 (takes precedence over allowed)
     #[serde(default)]
     pub blocked_cidrs: Vec<String>,
     /// Maximum number of redirects to follow
@@ -50,7 +50,9 @@ pub struct SsrfConfig {
     /// Timeout for DNS resolution
     #[serde(default = "default_dns_timeout")]
     pub dns_timeout_ms: u64,
-    /// Validate DNS resolution matches the original IP (prevent DNS rebinding)
+    /// Kept for compatibility, no effect: every probe connects to the addresses it
+    /// validated (it never resolves the name a second time), so DNS rebinding between
+    /// the check and the connection is not possible.
     #[serde(default = "default_true")]
     pub validate_dns_rebinding: bool,
     /// Allowed ports (empty = all ports allowed)
@@ -98,8 +100,8 @@ impl Default for SsrfConfig {
 #[derive(Debug, Clone)]
 pub struct SsrfPolicy {
     config: SsrfConfig,
-    allowed_networks: Vec<Ipv4Net>,
-    blocked_networks: Vec<Ipv4Net>,
+    allowed_networks: Vec<IpNet>,
+    blocked_networks: Vec<IpNet>,
     allowed_hostnames: HashSet<String>,
     allowed_port_set: Option<HashSet<u16>>,
     blocked_port_set: Option<HashSet<u16>>,
@@ -113,17 +115,15 @@ impl SsrfPolicy {
 
         // Parse allowed CIDRs
         for cidr in &config.allowed_cidrs {
-            let network: Ipv4Net = cidr
-                .parse()
-                .with_context(|| format!("Invalid allowed CIDR: {}", cidr))?;
+            let network =
+                parse_net(cidr).with_context(|| format!("Invalid allowed CIDR: {}", cidr))?;
             allowed_networks.push(network);
         }
 
         // Parse blocked CIDRs
         for cidr in &config.blocked_cidrs {
-            let network: Ipv4Net = cidr
-                .parse()
-                .with_context(|| format!("Invalid blocked CIDR: {}", cidr))?;
+            let network =
+                parse_net(cidr).with_context(|| format!("Invalid blocked CIDR: {}", cidr))?;
             blocked_networks.push(network);
         }
 
@@ -134,27 +134,27 @@ impl SsrfPolicy {
         // DigitalOcean: 169.254.169.254
         if !blocked_networks
             .iter()
-            .any(|n| n.contains(&METADATA_V4.addr()))
+            .any(|n| n.contains(&IpAddr::V4(METADATA_V4.addr())))
         {
-            blocked_networks.push(METADATA_V4);
+            blocked_networks.push(IpNet::V4(METADATA_V4));
         }
 
         // Always block loopback by default unless explicitly allowed
         if !config.allow_loopback
             && !allowed_networks
                 .iter()
-                .any(|n| n.contains(&Ipv4Addr::new(127, 0, 0, 1)))
+                .any(|n| n.contains(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))))
         {
-            blocked_networks.push(LOOPBACK_V4);
+            blocked_networks.push(IpNet::V4(LOOPBACK_V4));
         }
 
         // Always block link-local by default unless explicitly allowed
         if !config.allow_link_local
             && !allowed_networks
                 .iter()
-                .any(|n| n.contains(&Ipv4Addr::new(169, 254, 0, 0)))
+                .any(|n| n.contains(&IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0))))
         {
-            blocked_networks.push(LINK_LOCAL_V4);
+            blocked_networks.push(IpNet::V4(LINK_LOCAL_V4));
         }
 
         let allowed_hostnames: HashSet<String> = config
@@ -185,67 +185,70 @@ impl SsrfPolicy {
         })
     }
 
-    /// Check if an IP address is allowed
+    /// Check if an IP address is allowed. An IPv4-mapped IPv6 address
+    /// (`::ffff:a.b.c.d`) is judged as the IPv4 address it carries; the unspecified
+    /// addresses (`0.0.0.0/8`, `::`), which reach the local host, count as loopback;
+    /// IPv6 unique-local (`fc00::/7`) and site-local (`fec0::/10`) count as private.
     pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
         if !self.config.enabled {
             return true;
         }
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            v4 => v4,
+        };
 
         // Check blocked networks first (highest priority)
-        for network in &self.blocked_networks {
-            if match ip {
-                IpAddr::V4(ipv4) => network.contains(&ipv4),
-                IpAddr::V6(_) => false, // IPv6 not in IPv4 networks
-            } {
-                debug!("IP {} blocked by CIDR {}", ip, network);
-                return false;
-            }
+        if let Some(network) = self.blocked_networks.iter().find(|n| n.contains(&ip)) {
+            debug!("IP {} blocked by CIDR {}", ip, network);
+            return false;
         }
 
         // Check if explicitly allowed
-        for network in &self.allowed_networks {
-            if match ip {
-                IpAddr::V4(ipv4) => network.contains(&ipv4),
-                IpAddr::V6(_) => false,
-            } {
-                return true;
-            }
+        if self.allowed_networks.iter().any(|n| n.contains(&ip)) {
+            return true;
         }
 
-        // Check private IP ranges
-        if let IpAddr::V4(ipv4) = ip {
-            if ipv4.is_private() && !self.config.allow_private_ips {
-                debug!("Private IP {} blocked", ipv4);
-                return false;
+        match ip {
+            IpAddr::V4(ipv4) => {
+                if ipv4.is_private() && !self.config.allow_private_ips {
+                    debug!("Private IP {} blocked", ipv4);
+                    return false;
+                }
+                if (ipv4.is_loopback() || ipv4.octets()[0] == 0) && !self.config.allow_loopback {
+                    debug!("Loopback or unspecified IP {} blocked", ipv4);
+                    return false;
+                }
+                if ipv4.is_link_local() && !self.config.allow_link_local {
+                    debug!("Link-local IP {} blocked", ipv4);
+                    return false;
+                }
+                if ipv4.is_multicast() && !self.config.allow_multicast {
+                    debug!("Multicast IP {} blocked", ipv4);
+                    return false;
+                }
+                if ipv4.is_broadcast() && !self.config.allow_broadcast {
+                    debug!("Broadcast IP {} blocked", ipv4);
+                    return false;
+                }
             }
-            if ipv4.is_loopback() && !self.config.allow_loopback {
-                debug!("Loopback IP {} blocked", ipv4);
-                return false;
-            }
-            if ipv4.is_link_local() && !self.config.allow_link_local {
-                debug!("Link-local IP {} blocked", ipv4);
-                return false;
-            }
-            if ipv4.is_multicast() && !self.config.allow_multicast {
-                debug!("Multicast IP {} blocked", ipv4);
-                return false;
-            }
-            if ipv4.is_broadcast() && !self.config.allow_broadcast {
-                debug!("Broadcast IP {} blocked", ipv4);
-                return false;
-            }
-        } else if let IpAddr::V6(ipv6) = ip {
-            if ipv6.is_loopback() && !self.config.allow_loopback {
-                debug!("IPv6 loopback {} blocked", ipv6);
-                return false;
-            }
-            if ipv6.is_unicast_link_local() && !self.config.allow_link_local {
-                debug!("IPv6 link-local {} blocked", ipv6);
-                return false;
-            }
-            if ipv6.is_multicast() && !self.config.allow_multicast {
-                debug!("IPv6 multicast {} blocked", ipv6);
-                return false;
+            IpAddr::V6(ipv6) => {
+                if (ipv6.is_loopback() || ipv6.is_unspecified()) && !self.config.allow_loopback {
+                    debug!("IPv6 loopback or unspecified {} blocked", ipv6);
+                    return false;
+                }
+                if ipv6.is_unicast_link_local() && !self.config.allow_link_local {
+                    debug!("IPv6 link-local {} blocked", ipv6);
+                    return false;
+                }
+                if is_private_v6(&ipv6) && !self.config.allow_private_ips {
+                    debug!("IPv6 unique/site-local {} blocked", ipv6);
+                    return false;
+                }
+                if ipv6.is_multicast() && !self.config.allow_multicast {
+                    debug!("IPv6 multicast {} blocked", ipv6);
+                    return false;
+                }
             }
         }
 
@@ -352,37 +355,23 @@ impl SsrfPolicy {
         Ok(valid_addrs)
     }
 
-    /// Validate a redirect target (for HTTP redirect following)
-    pub fn validate_redirect(&self, url: &url::Url) -> Result<()> {
-        if !self.config.enabled {
-            return Ok(());
-        }
-
-        let hostname = url
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("No hostname in redirect URL"))?;
-
-        let port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-
-        // Check hostname
-        if !self.is_hostname_allowed(hostname) {
-            anyhow::bail!("Redirect hostname {} not allowed", hostname);
-        }
-
-        // We can't resolve here synchronously, but we can check port
-        if !self.is_port_allowed(port) {
-            anyhow::bail!("Redirect port {} not allowed", port);
-        }
-
-        Ok(())
-    }
-
     /// Get the configuration
     pub fn config(&self) -> &SsrfConfig {
         &self.config
     }
+}
+
+/// A CIDR, or a bare address as a single-host network.
+pub(crate) fn parse_net(s: &str) -> Result<IpNet> {
+    s.parse::<IpNet>()
+        .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
+        .map_err(|_| anyhow::anyhow!("not a CIDR or IP address"))
+}
+
+/// Unique-local `fc00::/7` and the deprecated site-local `fec0::/10`.
+fn is_private_v6(ip: &Ipv6Addr) -> bool {
+    let first = ip.segments()[0];
+    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfec0
 }
 
 /// Shared SSRF policy state
@@ -514,6 +503,70 @@ mod tests {
 
         assert!(policy.is_port_allowed(80));
         assert!(!policy.is_port_allowed(8080));
+    }
+
+    #[test]
+    fn mapped_unspecified_and_unique_local_addresses_are_not_a_way_around() {
+        let policy = SsrfPolicy::new(SsrfConfig::default()).unwrap();
+        for blocked in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "::",
+            "fd00::1",
+            "fc12:3456::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!policy.is_ip_allowed(ip), "{blocked} must be blocked");
+        }
+        for allowed in [
+            "::ffff:93.184.216.34",
+            "2001:4860:4860::8888",
+            "93.184.216.34",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(policy.is_ip_allowed(ip), "{allowed} must be allowed");
+        }
+
+        let loopback = SsrfPolicy::new(SsrfConfig {
+            allow_loopback: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(loopback.is_ip_allowed("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(loopback.is_ip_allowed("0.0.0.0".parse().unwrap()));
+        let private = SsrfPolicy::new(SsrfConfig {
+            allow_private_ips: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(private.is_ip_allowed("fd00::1".parse().unwrap()));
+        assert!(private.is_ip_allowed("::ffff:192.168.1.1".parse().unwrap()));
+        // The metadata address stays blocked even with private ranges allowed
+        assert!(!private.is_ip_allowed("::ffff:169.254.169.254".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_cidrs_and_bare_addresses_are_accepted() {
+        let policy = SsrfPolicy::new(SsrfConfig {
+            allowed_cidrs: vec!["fd12::/16".to_string(), "10.9.9.9".to_string()],
+            blocked_cidrs: vec!["fd12:1::/32".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(policy.is_ip_allowed("fd12::1".parse().unwrap()));
+        assert!(!policy.is_ip_allowed("fd12:1::1".parse().unwrap()));
+        assert!(!policy.is_ip_allowed("fd13::1".parse().unwrap()));
+        assert!(policy.is_ip_allowed("10.9.9.9".parse().unwrap()));
+        assert!(!policy.is_ip_allowed("10.9.9.8".parse().unwrap()));
+        assert!(SsrfPolicy::new(SsrfConfig {
+            allowed_cidrs: vec!["not-a-network".to_string()],
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]

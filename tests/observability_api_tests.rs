@@ -58,13 +58,8 @@ async fn mock_prometheus(status: u16) -> String {
     serve(app).await
 }
 
-/// An address nothing listens on.
-async fn closed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}")
-}
+/// Nobody listens on this port, and no other test can take it.
+const NOBODY: &str = "http://127.0.0.1:1";
 
 struct TestServer {
     base_url: String,
@@ -196,11 +191,11 @@ async fn reports_down_when_unreachable() {
     let server = spawn(ObservabilityConfig {
         grafana: ServiceLinkConfig {
             url: String::new(),
-            internal_url: closed_port().await,
+            internal_url: NOBODY.into(),
         },
         prometheus: ServiceLinkConfig {
             url: String::new(),
-            internal_url: closed_port().await,
+            internal_url: NOBODY.into(),
         },
     })
     .await;

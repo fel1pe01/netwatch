@@ -6,8 +6,11 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Semanal: detecta advisories nuevos aunque no haya cambios de código.
+    # Semanal: detecta advisories nuevos aunque no haya cambios de código, y prueba el stack.
     - cron: "0 6 * * 1"
+  workflow_dispatch:
+  # release.yml pasa estas mismas comprobaciones antes de publicar.
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,7 +22,7 @@ permissions:
 
 # Cancela ejecuciones anteriores de la misma rama/PR.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,7 +36,7 @@ jobs:
   check:
     name: Check (fmt, clippy, test, release)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40 # sin caché compila todo tres veces (clippy, tests y release)
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -63,7 +66,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config iputils-ping
+          sudo apt-get install -y libsqlite3-dev pkg-config iputils-ping gnupg
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -74,8 +77,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      # ci_run.py: si falla, qué tests y por qué, en la página de la ejecución
       - name: Run tests
-        run: cargo test --locked --all-targets --all-features --no-fail-fast
+        run: python3 scripts/ci_run.py cargo test --locked --all-targets --all-features --no-fail-fast
 
       - name: Run doc tests
         run: cargo test --locked --doc --all-features
@@ -88,6 +92,62 @@ jobs:
 
       - name: Backup/restore drill
         run: ./scripts/backup_restore_drill.sh
+
+  # Lo que cambia con el sistema: cómo lee la red, el ping, cómo se le para, los scripts con las
+  # herramientas de macOS. Lo demás es igual en todos, y ya lo comprueba `check`. Ninguno de sus
+  # pasos espera a que el anterior vaya bien: es lento, y así una ejecución dice todo lo que falla.
+  systems:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            python: python
+            binary: target/debug/netwatch.exe
+          - os: macos-15
+            python: python3
+            binary: target/debug/netwatch
+    defaults:
+      run:
+        shell: bash
+    env:
+      NETWATCH_BIN: ${{ matrix.binary }}
+      CI_RUN: ${{ matrix.python }} scripts/ci_run.py
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: $CI_RUN cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        if: ${{ !cancelled() }}
+        run: $CI_RUN cargo test --locked --all-targets --all-features --no-fail-fast
+
+      # Crea un token y entra con él en el binario que han compilado los tests
+      - name: Test the token manager
+        if: ${{ !cancelled() }}
+        run: $CI_RUN ${{ matrix.python }} -m unittest discover -s tests -p 'api_token_test.py' -v
+
+      - name: Backup/restore drill against the API
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: $CI_RUN ./scripts/backup_restore_drill.sh
+
+      - name: Run E2E smoke test
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: $CI_RUN ./scripts/e2e_smoke.sh
 
   security:
     name: Security audit
@@ -118,7 +178,7 @@ jobs:
   e2e:
     name: E2E smoke test
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     needs: check
     steps:
       - name: Checkout
@@ -135,13 +195,13 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev pkg-config iproute2 iputils-ping jq curl python3
+          sudo apt-get install -y libsqlite3-dev pkg-config iproute2 iputils-ping jq curl python3 gnupg
 
       - name: Build release
         run: cargo build --locked --release
 
       - name: Run E2E smoke test
-        run: ./scripts/e2e_smoke.sh
+        run: python3 scripts/ci_run.py ./scripts/e2e_smoke.sh
 
       - name: Backup/restore drill against the API
         run: NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh
@@ -170,4 +230,22 @@ jobs:
       # promtool/amtool from the images compose.yaml pins: Prometheus config,
       # alert rule unit tests and Alertmanager config (same script as check.sh).
       - name: Validate Prometheus rules and Alertmanager config
-        run: ./scripts/check_observability.sh
+        run: python3 scripts/ci_run.py ./scripts/check_observability.sh
+
+      - name: Lint the workflows
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci_run.py ./scripts/check_workflows.sh
+
+  # El stack de compose.yaml entero, con su simulacro de backup y restauración. Descarga cerca
+  # de 1 GB de imágenes: una vez a la semana y a mano, no en cada cambio.
+  stack:
+    name: Compose stack and restore drill
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run the compose smoke test
+        run: ./scripts/compose_smoke.sh

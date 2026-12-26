@@ -3,6 +3,7 @@
 //! Label values are fixed enumerations, so cardinality stays bounded: no entity ids, hosts or
 //! targets ever appear as labels.
 
+use crate::drift::DIFFERENCES;
 use anyhow::Result;
 use once_cell::sync::Lazy;
 use prometheus::{register_int_gauge, register_int_gauge_vec, IntGauge, IntGaugeVec};
@@ -85,6 +86,15 @@ pub static SLO_OBJECTIVES: Lazy<IntGaugeVec> = Lazy::new(|| {
     .expect("failed to create gauge")
 });
 
+pub static INVENTORY_DIFFERENCES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    register_int_gauge_vec!(
+        "netwatch_inventory_differences",
+        "Differences with the expected inventory, by kind",
+        &["kind"]
+    )
+    .expect("failed to create gauge")
+});
+
 /// Forces registration so every family is exported (with zero values) from startup.
 pub fn init() {
     for s in INCIDENT_STATES {
@@ -103,6 +113,9 @@ pub fn init() {
     }
     for s in SNMP_OPER {
         SNMP_INTERFACES.with_label_values(&[s]).set(0);
+    }
+    for s in DIFFERENCES {
+        INVENTORY_DIFFERENCES.with_label_values(&[s]).set(0);
     }
     for s in SLO_STATUSES {
         SLO_OBJECTIVES.with_label_values(&[s]).set(0);
@@ -141,13 +154,15 @@ pub async fn refresh(pool: &SqlitePool) -> Result<()> {
     SILENCES_ACTIVE.set(active.len() as i64);
     SILENCES_STALE.set(active.iter().filter(|s| s.is_stale_at(now)).count() as i64);
 
+    // The moment goes as it is stored: with a function of the column, its index is of no use
     let checks: Vec<(String, i64)> = sqlx::query_as(
         "SELECT CASE WHEN success THEN 'up' ELSE 'down' END, COUNT(*) FROM ( \
            SELECT success, ROW_NUMBER() OVER ( \
              PARTITION BY entity_id, entity_type, protocol ORDER BY observed_at DESC) AS rn \
-           FROM check_results WHERE julianday(observed_at) >= julianday('now', '-1 hour') \
+           FROM check_results WHERE observed_at >= ? \
          ) WHERE rn = 1 GROUP BY 1",
     )
+    .bind((now - chrono::Duration::hours(1)).to_rfc3339())
     .fetch_all(pool)
     .await?;
     set_all(&MONITORED_CHECKS, &UP_DOWN, &checks);
@@ -168,6 +183,12 @@ pub async fn refresh(pool: &SqlitePool) -> Result<()> {
     .fetch_all(pool)
     .await?;
     set_all(&SNMP_INTERFACES, &SNMP_OPER, &interfaces);
+
+    let differences: Vec<(String, i64)> =
+        sqlx::query_as("SELECT kind, COUNT(*) FROM inventory_findings GROUP BY kind")
+            .fetch_all(pool)
+            .await?;
+    set_all(&INVENTORY_DIFFERENCES, &DIFFERENCES, &differences);
     Ok(())
 }
 

@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile
     container_name: netwatch
     restart: unless-stopped
-    # ICMP checks use the system ping binary, which needs raw sockets
+    # For the ping binary of the ICMP checks. Docker gives it by default, but a host may not
     cap_add:
       - NET_RAW
     profiles:
@@ -25,6 +25,13 @@ services:
       - NETWATCH_LISTEN=0.0.0.0:8080
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      # Who may ask the bot (telegram_bot.commands_enabled): user ids separated by commas
+      - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
+      # Self-hosted Bot API server instead of api.telegram.org (empty = default)
+      - TELEGRAM_API_BASE_URL=${TELEGRAM_API_BASE_URL:-}
+      # The model that answers in the bot (assistant.enabled), and another place to ask it
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-}
       # Grafana/Prometheus in the web UI (docs/WEB.md). Browser URLs: empty =
       # same host as the UI with ports 3000/9090; set them if you change
       # GRAFANA_PORT/PROMETHEUS_PORT or use a reverse proxy.
@@ -95,7 +102,6 @@ services:
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
-      - GF_INSTALL_PLUGINS=grafana-piechart-panel
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/netwatch-overview.json
       # Let the Netwatch web UI show Grafana in a frame (otherwise
       # X-Frame-Options: deny) and open dashboards read-only without login.
@@ -123,12 +129,25 @@ services:
       - observability
       - full
     ports:
-      - "${ALERTMANAGER_PORT:-9093}:9093"
+      # Only from this machine: it has no password, and whoever reaches it can make the bot
+      # say that netwatch is down, or silence it. ALERTMANAGER_BIND=0.0.0.0 opens it
+      - "${ALERTMANAGER_BIND:-127.0.0.1}:${ALERTMANAGER_PORT:-9093}:9093"
     volumes:
       - alertmanager-data:/alertmanager
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/start.sh:/etc/alertmanager/start.sh:ro
+    # start.sh writes the token of the bot here, which must not reach the disk
+    tmpfs:
+      - /tmp
+    environment:
+      # With these, Alertmanager tells by Telegram that netwatch itself is down
+      # (NETWATCH_DOWN_TELEGRAM=false: it does not)
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_API_BASE_URL=${TELEGRAM_API_BASE_URL:-}
+      - NETWATCH_DOWN_TELEGRAM=${NETWATCH_DOWN_TELEGRAM:-true}
+    entrypoint: ["/bin/sh", "/etc/alertmanager/start.sh"]
     command:
-      - '--config.file=/etc/alertmanager/alertmanager.yml'
       - '--storage.path=/alertmanager'
       - '--data.retention=120h'
     deploy:

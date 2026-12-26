@@ -1,25 +1,29 @@
-use crate::config::{Config, SyntheticCheckType};
+use crate::check_recorder::{CheckOutcome, CheckRecorder};
+use crate::config::{Config, SyntheticCheck, SyntheticCheckType};
+use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
-use crate::events::{CheckEvidence, EntityType, EventBus};
+use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::monitoring::metrics::{
-    HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-    SYNTHETIC_CHECK_TOTAL, SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
+    SYNTHETIC_CHECK_PHASE_DURATION_SECONDS, SYNTHETIC_CHECK_TOTAL,
+    SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS,
 };
-use crate::monitoring::validation::validation_error_result;
-use crate::scheduler::{Job, Scheduler};
+use crate::monitoring::{
+    run_dns_check, run_http_check, run_icmp_check, run_tcp_check, run_tls_check, CheckPhases,
+    DnsCheck, HealthCheckResult, HttpCheck, PingQuality, StartTls, TcpCheck, TlsCheck,
+};
+use crate::scheduler::{all_of, Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
-use crate::state_tracker::{StateTracker, StateTrackerConfig};
 use crate::storage::{
-    load_last_check_state, CheckResult, CheckResultMessage, Storage, UpsertInterfaceMessage,
-    UpsertRouteMessage,
+    has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
 };
-use anyhow::Result;
+use crate::topology_builder::{gateway_node_id, watched_routes};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use futures::future::BoxFuture;
+use futures::future::{join_all, BoxFuture};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 /// Register monitoring jobs from configuration
 pub async fn register_monitoring_jobs(
@@ -30,18 +34,11 @@ pub async fn register_monitoring_jobs(
     config: &Config,
     ssrf_policy: Arc<SsrfPolicy>,
 ) -> Result<()> {
-    // Create state tracker with config
-    let tracker_config = StateTrackerConfig {
-        consecutive_failures_threshold: config
-            .scheduler
-            .consecutive_failures_threshold
-            .unwrap_or(3),
-        consecutive_successes_threshold: config
-            .scheduler
-            .consecutive_successes_threshold
-            .unwrap_or(1),
-    };
-    let state_tracker = Arc::new(tokio::sync::Mutex::new(StateTracker::new(tracker_config)));
+    let recorder = Arc::new(CheckRecorder::new(
+        (&config.scheduler).into(),
+        check_result_tx.clone(),
+        event_bus.clone(),
+    ));
 
     // Register synthetic checks from config
     if config.synthetic_checks.enabled.unwrap_or(true) {
@@ -52,218 +49,54 @@ pub async fn register_monitoring_jobs(
                 continue;
             }
 
-            let storage = storage.clone();
-            let event_bus = event_bus.clone();
-            let check_result_tx = check_result_tx.clone();
-            let state_tracker = state_tracker.clone();
-            let check_config = check.clone();
+            let recorder = recorder.clone();
+            let probe = Arc::new(
+                Probe::new(check)
+                    .map_err(|e| anyhow::anyhow!("synthetic check {}: {e}", check.id))?,
+            );
             let policy = ssrf_policy.clone();
             let job_name = format!("synthetic_check_{}", check.id);
             let entity_id = check.id.clone();
-            let entity_type = EntityType::Service;
-            let entity_type_str = format!("{:?}", entity_type);
-
-            // Load initial state from DB into state tracker
-            let initial_state =
-                load_last_check_state(&storage.pool, &entity_id, &entity_type_str).await?;
-            if let Some((last_success, consecutive_failures, consecutive_successes)) = initial_state
-            {
-                state_tracker
-                    .lock()
-                    .await
-                    .load_state(crate::state_tracker::EntityState::from_db(
-                        entity_id.clone(),
-                        entity_type_str.clone(),
-                        Some(last_success),
-                        consecutive_failures,
-                        consecutive_successes,
-                    ));
-            }
+            recorder
+                .restore(&storage.pool, &entity_id, &EntityType::Service)
+                .await?;
 
             let job = Job {
                 name: job_name.clone(),
                 interval,
                 task: Arc::new(move || {
-                    let event_bus = event_bus.clone();
-                    let check_result_tx = check_result_tx.clone();
-                    let state_tracker = state_tracker.clone();
-                    let check = check_config.clone();
+                    let recorder = recorder.clone();
+                    let probe = probe.clone();
                     let policy = policy.clone();
                     let entity_id = entity_id.clone();
-                    let entity_type = entity_type.clone();
-                    let entity_type_str = entity_type_str.clone();
                     Box::pin(async move {
-                        let (res, proto, quality) = match check.check_type {
-                            SyntheticCheckType::Http | SyntheticCheckType::Https => {
-                                let url = if check.check_type == SyntheticCheckType::Https {
-                                    format!("https://{}", check.target)
-                                } else {
-                                    format!("http://{}", check.target)
-                                };
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let expected_status = check.expected_status;
-                                let expected_body = check.expected_body.clone();
-                                let headers = check.headers.clone().unwrap_or_default();
-                                let proto_str = if check.check_type == SyntheticCheckType::Https {
-                                    "https"
-                                } else {
-                                    "http"
-                                };
-                                let (res, _timings) =
-                                    crate::monitoring::http::check_http_with_phases_ssrf(
-                                        &policy,
-                                        &url,
-                                        timeout,
-                                        expected_status,
-                                        expected_body,
-                                        Some(headers),
-                                    )
-                                    .await
-                                    .unwrap_or_else(|e| {
-                                        (
-                                            validation_error_result(&url, proto_str, timeout, e),
-                                            crate::monitoring::HttpPhaseTimings::default(),
-                                        )
-                                    });
-                                (res, proto_str.to_string(), None)
-                            }
-                            SyntheticCheckType::Dns => {
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let record_type = check.record_type.clone();
-                                let res = crate::monitoring::dns::check_dns_with_ssrf(
-                                    &policy,
-                                    &check.target,
-                                    record_type,
-                                    None,
-                                    timeout,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    validation_error_result(&check.target, "dns", timeout, e)
-                                });
-                                (res, "dns".to_string(), None)
-                            }
-                            SyntheticCheckType::Tcp => {
-                                let port = check.port.unwrap_or(80);
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let res = crate::monitoring::tcp::check_tcp_with_ssrf(
-                                    &policy,
-                                    &check.target,
-                                    port,
-                                    timeout,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    validation_error_result(
-                                        &format!("{}:{}", check.target, port),
-                                        "tcp",
-                                        timeout,
-                                        e,
-                                    )
-                                });
-                                (res, "tcp".to_string(), None)
-                            }
-                            SyntheticCheckType::Tls => {
-                                let port = check.port.unwrap_or(443);
-                                let timeout = check.timeout_ms.unwrap_or(5000);
-                                let check_expiry_days = check.check_expiry_days;
-                                let verify_hostname = check.verify_hostname.unwrap_or(true);
-                                let res = crate::monitoring::tls::check_tls_with_ssrf(
-                                    &policy,
-                                    &check.target,
-                                    port,
-                                    timeout,
-                                    check_expiry_days,
-                                    verify_hostname,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    validation_error_result(
-                                        &format!("{}:{}", check.target, port),
-                                        "tls",
-                                        timeout,
-                                        e,
-                                    )
-                                });
-                                (res, "tls".to_string(), None)
-                            }
-                            SyntheticCheckType::Icmp => {
-                                let count = check
-                                    .count
-                                    .unwrap_or(crate::config::DEFAULT_ICMP_COUNT)
-                                    .clamp(1, 20);
-                                let timeout = check.timeout_ms.unwrap_or(2000);
-                                let (res, quality) =
-                                    icmp_check(Some(&policy), &check.target, count, timeout).await;
-                                (res, "icmp".to_string(), quality)
-                            }
-                        };
+                        let (res, phases, quality) = probe.run(&policy).await;
+                        let proto = &res.protocol;
 
                         // Record synthetic check metrics
+                        for (phase, ms) in phases.labelled() {
+                            if let Some(ms) = ms {
+                                SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
+                                    .with_label_values(&[proto.as_str(), phase])
+                                    .observe(ms / 1000.0);
+                            }
+                        }
                         let result_label = if res.success { "success" } else { "failure" };
                         SYNTHETIC_CHECK_TOTAL
-                            .with_label_values(&[&proto, result_label])
+                            .with_label_values(&[proto.as_str(), result_label])
                             .inc();
                         if let Some(latency) = res.latency_ms {
                             let latency_seconds = latency as f64 / 1000.0;
                             SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
-                                .with_label_values(&[&proto])
+                                .with_label_values(&[proto])
                                 .observe(latency_seconds);
                         }
-                        // Process through state tracker for hysteresis
-                        let check_evidence = CheckEvidence {
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                        };
-                        let transition = state_tracker.lock().await.process_check(
-                            check_evidence.clone(),
-                            &entity_id,
-                            &entity_type_str,
-                        );
-
-                        // Persist check result via actor
-                        let check_result = CheckResult {
-                            id: Uuid::new_v4().to_string(),
-                            entity_id: entity_id.clone(),
-                            entity_type: entity_type_str.clone(),
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                            consecutive_failures: transition.consecutive_failures,
-                            consecutive_successes: transition.consecutive_successes,
-                            last_state_change: transition.should_emit_event,
-                            previous_state: transition.previous_state,
-                            packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
-                            jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
-                            observed_at: res.observed_at,
-                            created_at: Utc::now(),
-                        };
-                        if let Err(e) = check_result_tx
-                            .send(CheckResultMessage::WriteCheckResult(check_result))
-                            .await
-                        {
-                            tracing::error!("Failed to send check result to writer: {}", e);
-                        }
-
-                        // Emit event ONLY when hysteresis threshold crossed
-                        if transition.should_emit_event {
-                            if let Err(e) = event_bus
-                                .emit_check_state_change(
-                                    entity_id.clone(),
-                                    entity_type.clone(),
-                                    check_evidence,
-                                    transition.previous_state,
-                                )
-                                .await
-                            {
-                                tracing::error!("Failed to emit check state change event: {}", e);
-                            }
-                        }
+                        let mut outcome = CheckOutcome::from(res);
+                        outcome.quality = quality;
+                        outcome.phases = (!phases.is_empty()).then_some(phases);
+                        recorder
+                            .record(&entity_id, &EntityType::Service, outcome)
+                            .await;
 
                         Ok(())
                     })
@@ -279,114 +112,49 @@ pub async fn register_monitoring_jobs(
     if config.discovery.enabled && config.discovery.monitor_gateways {
         let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
         let storage = storage.clone();
-        let event_bus = event_bus.clone();
-        let check_result_tx = check_result_tx.clone();
-        let state_tracker = state_tracker.clone();
-        let loaded = Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new()));
+        let recorder = recorder.clone();
+        let known = Arc::new(tokio::sync::Mutex::new(KnownGateways::default()));
         scheduler.add_job(Job {
             name: "gateway_checks".to_string(),
             interval,
             task: Arc::new(move || {
                 let storage = storage.clone();
-                let event_bus = event_bus.clone();
-                let check_result_tx = check_result_tx.clone();
-                let state_tracker = state_tracker.clone();
-                let loaded = loaded.clone();
+                let recorder = recorder.clone();
+                let known = known.clone();
                 Box::pin(async move {
-                    let routes = match crate::discovery::routing::discover_routes().await {
-                        Ok(routes) => routes,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Gateway checks skipped: routing table unreadable: {}",
-                                e
+                    let routes = crate::discovery::routing::discover_routes()
+                        .await
+                        .context("the routing table is unreadable")?;
+                    let routes = watched_routes(&storage.pool, routes).await?;
+                    let mut known = known.lock().await;
+                    let gateways = known.update(&routes);
+                    for entity_id in known.never_seen() {
+                        recorder
+                            .restore(&storage.pool, &entity_id, &EntityType::Gateway)
+                            .await?;
+                        let answered = has_passed_a_check(&storage.pool, &entity_id).await?;
+                        known.answered.insert(entity_id, answered);
+                    }
+                    // At once: the silence of one must not delay the others. No SSRF policy:
+                    // the address is the kernel's next hop for the default route, not user
+                    // input (the policy refuses private addresses, which gateways usually are).
+                    let pings = gateways.iter().map(|ip| run_icmp_check(None, ip, 3, 1000));
+                    let results = join_all(pings).await;
+                    for (gateway, (res, quality)) in gateways.iter().zip(results) {
+                        let entity_id = gateway_node_id(gateway);
+                        if !known.says_something(&entity_id, res.success) {
+                            tracing::debug!(
+                                "{} has never answered a ping: its silence is no outage",
+                                entity_id
                             );
-                            return Ok(());
+                            continue;
                         }
-                    };
-                    let gateways: std::collections::BTreeSet<String> = routes
-                        .iter()
-                        .filter(|r| r.destination == "0.0.0.0" && r.mask.is_none())
-                        .filter_map(|r| r.gateway.clone())
-                        .collect();
-                    let entity_type = EntityType::Gateway;
-                    let entity_type_str = format!("{:?}", entity_type);
-                    for gateway in gateways {
-                        let entity_id = crate::topology_builder::gateway_node_id(&gateway);
-                        if loaded.lock().await.insert(entity_id.clone()) {
-                            if let Some((last, failures, successes)) =
-                                load_last_check_state(&storage.pool, &entity_id, &entity_type_str)
-                                    .await?
-                            {
-                                state_tracker.lock().await.load_state(
-                                    crate::state_tracker::EntityState::from_db(
-                                        entity_id.clone(),
-                                        entity_type_str.clone(),
-                                        Some(last),
-                                        failures,
-                                        successes,
-                                    ),
-                                );
-                            }
-                        }
-                        // No SSRF policy: the address is the kernel's next hop for the
-                        // default route, not user input (the policy refuses private
-                        // addresses, which gateways usually are).
-                        let (res, quality) = icmp_check(None, &gateway, 3, 1000).await;
-                        HEALTH_CHECK_TOTAL.with_label_values(&["icmp"]).inc();
-                        if !res.success {
-                            HEALTH_CHECK_FAILURES_TOTAL
-                                .with_label_values(&["icmp"])
-                                .inc();
-                        }
-                        let evidence = CheckEvidence {
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                        };
-                        let transition = state_tracker.lock().await.process_check(
-                            evidence.clone(),
-                            &entity_id,
-                            &entity_type_str,
-                        );
-                        let row = CheckResult {
-                            id: Uuid::new_v4().to_string(),
-                            entity_id: entity_id.clone(),
-                            entity_type: entity_type_str.clone(),
-                            target: res.target.clone(),
-                            protocol: res.protocol.clone(),
-                            success: res.success,
-                            latency_ms: res.latency_ms,
-                            error: res.error.clone(),
-                            consecutive_failures: transition.consecutive_failures,
-                            consecutive_successes: transition.consecutive_successes,
-                            last_state_change: transition.should_emit_event,
-                            previous_state: transition.previous_state,
-                            packet_loss_pct: quality.as_ref().map(|q| q.packet_loss_percent),
-                            jitter_ms: quality.as_ref().and_then(|q| q.jitter_ms),
-                            observed_at: res.observed_at,
-                            created_at: Utc::now(),
-                        };
-                        if let Err(e) = check_result_tx
-                            .send(CheckResultMessage::WriteCheckResult(row))
-                            .await
-                        {
-                            tracing::error!("Failed to send check result to writer: {}", e);
-                        }
-                        if transition.should_emit_event {
-                            if let Err(e) = event_bus
-                                .emit_check_state_change(
-                                    entity_id.clone(),
-                                    entity_type.clone(),
-                                    evidence,
-                                    transition.previous_state,
-                                )
-                                .await
-                            {
-                                tracing::error!("Failed to emit gateway state change: {}", e);
-                            }
-                        }
+                        res.count();
+                        let mut outcome = CheckOutcome::from(res);
+                        outcome.quality = quality;
+                        recorder
+                            .record(&entity_id, &EntityType::Gateway, outcome)
+                            .await;
                     }
                     Ok(())
                 })
@@ -411,115 +179,25 @@ pub async fn register_monitoring_jobs(
     if !has_synthetic_checks && config.health.interval > 0 && loopback_allowed {
         let interval = Duration::from_secs(config.health.interval);
 
-        let event_bus = event_bus.clone();
-        let check_result_tx = check_result_tx.clone();
-        let state_tracker = state_tracker.clone();
         let policy = ssrf_policy.clone(); // Use MAIN policy (not internal)
         let entity_id = "local".to_string();
-        let entity_type = EntityType::Device;
-        let entity_type_str = format!("{:?}", entity_type);
-
-        // Load initial state from DB into state tracker
-        let initial_state =
-            load_last_check_state(&storage.pool, &entity_id, &entity_type_str).await?;
-        if let Some((last_success, consecutive_failures, consecutive_successes)) = initial_state {
-            state_tracker
-                .lock()
-                .await
-                .load_state(crate::state_tracker::EntityState::from_db(
-                    entity_id.clone(),
-                    entity_type_str.clone(),
-                    Some(last_success),
-                    consecutive_failures,
-                    consecutive_successes,
-                ));
-        }
+        recorder
+            .restore(&storage.pool, &entity_id, &EntityType::Device)
+            .await?;
 
         let job = Job {
             name: "health_check_icmp".to_string(),
             interval,
             task: Arc::new(move || {
-                let event_bus = event_bus.clone();
-                let check_result_tx = check_result_tx.clone();
-                let state_tracker = state_tracker.clone();
+                let recorder = recorder.clone();
                 let policy = policy.clone();
                 let entity_id = entity_id.clone();
-                let entity_type = entity_type.clone();
-                let entity_type_str = entity_type_str.clone();
                 Box::pin(async move {
-                    let res = crate::monitoring::icmp::ping_with_ssrf(&policy, "127.0.0.1", 2000)
-                        .await
-                        .unwrap_or_else(|e| validation_error_result("127.0.0.1", "icmp", 2000, e));
-
-                    // Record metrics
-                    let proto = res.protocol.as_str();
-                    HEALTH_CHECK_TOTAL.with_label_values(&[proto]).inc();
-                    if !res.success {
-                        HEALTH_CHECK_FAILURES_TOTAL
-                            .with_label_values(&[proto])
-                            .inc();
-                    }
-                    if let Some(latency) = res.latency_ms {
-                        let latency_seconds = latency as f64 / 1000.0;
-                        HEALTH_CHECK_LATENCY_SECONDS
-                            .with_label_values(&[proto])
-                            .observe(latency_seconds);
-                    }
-
-                    // Process through state tracker for hysteresis
-                    let check_evidence = CheckEvidence {
-                        target: res.target.clone(),
-                        protocol: res.protocol.clone(),
-                        success: res.success,
-                        latency_ms: res.latency_ms,
-                        error: res.error.clone(),
-                    };
-                    let transition = state_tracker.lock().await.process_check(
-                        check_evidence.clone(),
-                        &entity_id,
-                        &entity_type_str,
-                    );
-
-                    // Persist check result via actor
-                    let check_result = CheckResult {
-                        id: Uuid::new_v4().to_string(),
-                        entity_id: entity_id.clone(),
-                        entity_type: entity_type_str.clone(),
-                        target: res.target.clone(),
-                        protocol: res.protocol.clone(),
-                        success: res.success,
-                        latency_ms: res.latency_ms,
-                        error: res.error.clone(),
-                        consecutive_failures: transition.consecutive_failures,
-                        consecutive_successes: transition.consecutive_successes,
-                        last_state_change: transition.should_emit_event,
-                        previous_state: transition.previous_state,
-                        packet_loss_pct: None,
-                        jitter_ms: None,
-                        observed_at: res.observed_at,
-                        created_at: Utc::now(),
-                    };
-                    if let Err(e) = check_result_tx
-                        .send(CheckResultMessage::WriteCheckResult(check_result))
-                        .await
-                    {
-                        tracing::error!("Failed to send check result to writer: {}", e);
-                    }
-
-                    // Emit event ONLY when hysteresis threshold crossed
-                    if transition.should_emit_event {
-                        if let Err(e) = event_bus
-                            .emit_check_state_change(
-                                entity_id.clone(),
-                                entity_type.clone(),
-                                check_evidence,
-                                transition.previous_state,
-                            )
-                            .await
-                        {
-                            tracing::error!("Failed to emit check state change event: {}", e);
-                        }
-                    }
+                    let (res, _) = run_icmp_check(Some(&policy), "127.0.0.1", 1, 2000).await;
+                    res.count();
+                    recorder
+                        .record(&entity_id, &EntityType::Device, res.into())
+                        .await;
 
                     Ok(())
                 })
@@ -535,7 +213,8 @@ pub async fn register_monitoring_jobs(
         let check_result_tx = check_result_tx.clone();
         let discovery_source = Arc::new(SystemDiscoverySource);
 
-        let task = create_discovery_persist_task(storage, check_result_tx, discovery_source);
+        let task =
+            create_discovery_persist_task(storage, check_result_tx, discovery_source, event_bus);
 
         let job = Job {
             name: "discovery_persist".to_string(),
@@ -548,11 +227,67 @@ pub async fn register_monitoring_jobs(
     Ok(())
 }
 
+/// What the gateway job remembers between runs.
+#[derive(Default)]
+struct KnownGateways {
+    /// The default gateways of the last run that found any.
+    current: BTreeSet<String>,
+    /// Entity id -> whether it has ever answered a ping.
+    answered: HashMap<String, bool>,
+}
+
+impl KnownGateways {
+    /// The gateways to ping now. A link that goes down can take the default route with it: when
+    /// a family (IPv4 or IPv6) has none left, its gateways of before are still the ones to look
+    /// at.
+    fn update(&mut self, routes: &[RouteEntry]) -> Vec<String> {
+        for ipv6 in [false, true] {
+            let of_family = |gateway: &String| gateway.contains(':') == ipv6;
+            let mut found = routes
+                .iter()
+                .filter(|r| r.is_default())
+                .filter_map(|r| r.gateway.clone())
+                .filter(of_family)
+                .peekable();
+            if found.peek().is_some() {
+                self.current.retain(|gateway| !of_family(gateway));
+                self.current.extend(found);
+            }
+        }
+        let ids = self.ids();
+        self.answered.retain(|id, _| ids.contains(id));
+        self.current.iter().cloned().collect()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.current.iter().map(|ip| gateway_node_id(ip)).collect()
+    }
+
+    /// The ones whose past is not known yet.
+    fn never_seen(&self) -> Vec<String> {
+        let mut ids = self.ids();
+        ids.retain(|id| !self.answered.contains_key(id));
+        ids
+    }
+
+    /// Whether the result of a ping says something about the gateway. Many routers, and those of
+    /// the public clouds, never answer: taking that for an outage would open a false incident
+    /// and blame the gateway for whatever fails behind it.
+    fn says_something(&mut self, entity_id: &str, success: bool) -> bool {
+        let answered = self.answered.entry(entity_id.to_string()).or_default();
+        *answered |= success;
+        *answered
+    }
+}
+
 // Discovery persist task struct
 struct DiscoveryPersistTask {
     storage: Arc<Storage>,
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     discovery_source: Arc<dyn DiscoverySource>,
+    event_bus: Arc<EventBus>,
+    /// The routes of the previous run (`None` until there is one).
+    routes: Arc<tokio::sync::Mutex<Option<BTreeSet<String>>>>,
 }
 
 impl DiscoveryPersistTask {
@@ -560,58 +295,36 @@ impl DiscoveryPersistTask {
         let storage = self.storage.clone();
         let check_result_tx = self.check_result_tx.clone();
         let discovery_source = self.discovery_source.clone();
+        let event_bus = self.event_bus.clone();
+        let known_routes = self.routes.clone();
         let now = Utc::now();
         Box::pin(async move {
-            // Run discovery in spawn_blocking (blocking I/O)
-            let interfaces_result = tokio::task::spawn_blocking({
-                let discovery_source = discovery_source.clone();
-                move || match tokio::runtime::Builder::new_current_thread().build() {
-                    Ok(rt) => rt.block_on(discovery_source.discover_interfaces()),
-                    Err(e) => Err(e.into()),
-                }
-            })
-            .await;
+            let interfaces_result = discovery_source.discover_interfaces().await;
+            let routes_result = discovery_source.discover_routes().await;
 
-            let routes_result = tokio::task::spawn_blocking({
-                let discovery_source = discovery_source.clone();
-                move || match tokio::runtime::Builder::new_current_thread().build() {
-                    Ok(rt) => rt.block_on(discovery_source.discover_routes()),
-                    Err(e) => Err(e.into()),
-                }
-            })
-            .await;
-
-            let now = now;
             let now_str = now.to_rfc3339();
+            // What works is stored, also if the rest does not
+            let mut failed = Vec::new();
 
             match interfaces_result {
-                Ok(Ok(interfaces)) => {
+                Ok(interfaces) => {
                     for iface in interfaces {
                         let candidate_id = iface.ipv4.clone().unwrap_or_else(|| iface.name.clone());
-                        let device_type =
-                            if iface.name.starts_with("veth") || iface.name.starts_with("docker") {
-                                "virtual"
-                            } else if iface.name == "lo" {
-                                "loopback"
-                            } else {
-                                "physical"
-                            };
-
-                        let device_id = match upsert_device(
+                        let device = upsert_device(
                             &storage,
                             &candidate_id,
                             &iface.name,
                             &iface.ipv4,
                             &iface.ipv6,
                             &iface.mac,
-                            device_type,
+                            crate::discovery::interfaces::kind(&iface.name),
                             &now,
                         )
-                        .await
-                        {
+                        .await;
+                        let device_id = match device {
                             Ok(id) => id,
                             Err(e) => {
-                                tracing::error!("Failed to upsert device {}: {}", candidate_id, e);
+                                failed.push(Err(e.context(format!("device {candidate_id}"))));
                                 candidate_id
                             }
                         };
@@ -631,57 +344,147 @@ impl DiscoveryPersistTask {
                             updated_at: now_str.clone(),
                             last_seen: now_str.clone(),
                         };
-                        if let Err(e) = check_result_tx
+                        check_result_tx
                             .send(CheckResultMessage::UpsertInterface(interface_msg))
                             .await
-                        {
-                            tracing::error!("Failed to send interface upsert: {}", e);
-                        }
+                            .context("the writer has stopped")?;
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Interface discovery failed: {}", e);
-                }
-                Err(e) => {
-                    tracing::error!("Interface discovery task failed: {}", e);
-                }
+                Err(e) => failed.push(Err(e.context("interfaces"))),
             }
 
             match routes_result {
-                Ok(Ok(routes)) => {
+                Ok(routes) => {
+                    let announced =
+                        announce_routes(&storage.pool, &event_bus, &known_routes, &routes).await;
+                    failed.push(announced.context("changes of routes"));
                     for route in routes {
                         // Send route upsert through writer actor
                         let route_msg = UpsertRouteMessage {
-                            id: format!("{}|{}", route.destination, route.interface),
+                            id: route_id(&route),
                             destination: route.destination.clone(),
                             gateway: route.gateway.clone(),
                             interface: route.interface.clone(),
                             metric: route.metric.map(|v| v as i64),
                             mask: route.mask.clone(),
-                            family: "ipv4".to_string(),
+                            family: route.family().to_string(),
                             last_seen: now_str.clone(),
                             created_at: now_str.clone(),
                             updated_at: now_str.clone(),
                         };
-                        if let Err(e) = check_result_tx
+                        check_result_tx
                             .send(CheckResultMessage::UpsertRoute(route_msg))
                             .await
-                        {
-                            tracing::error!("Failed to send route upsert: {}", e);
-                        }
+                            .context("the writer has stopped")?;
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::error!("Route discovery failed: {}", e);
-                }
-                Err(e) => {
-                    tracing::error!("Route discovery task failed: {}", e);
-                }
+                Err(e) => failed.push(Err(e.context("routes"))),
             }
 
-            Ok(())
+            all_of(failed)
         })
     }
+}
+
+/// Everything that identifies a route. The migration of the ids writes the same.
+fn route_id(route: &RouteEntry) -> String {
+    [
+        route.destination.as_str(),
+        route.mask.as_deref().unwrap_or_default(),
+        &route.interface,
+        route.gateway.as_deref().unwrap_or_default(),
+        &route.metric.map(|m| m.to_string()).unwrap_or_default(),
+    ]
+    .join("|")
+}
+
+/// Publishes what changed in the routes since the previous run, if there was one.
+async fn announce_routes(
+    pool: &sqlx::SqlitePool,
+    event_bus: &EventBus,
+    known: &tokio::sync::Mutex<Option<BTreeSet<String>>>,
+    routes: &[RouteEntry],
+) -> Result<()> {
+    let mut known = known.lock().await;
+    let text = |routes: &[RouteEntry]| -> BTreeSet<String> {
+        routes.iter().map(RouteEntry::to_string).collect()
+    };
+    let change = match known.as_ref() {
+        Some(known) => route_change(known, &text(routes)),
+        None => {
+            let stored = last_stored_routes(pool).await?;
+            // Up to 2026-12-24 only the routes of IPv4 were stored: the others are not new
+            let mut comparable = routes.to_vec();
+            if !stored.iter().any(|r| r.family() == "ipv6") {
+                comparable.retain(|r| r.family() != "ipv6");
+            }
+            match stored.is_empty() {
+                true => None,
+                false => route_change(&text(&stored), &text(&comparable)),
+            }
+        }
+    };
+    if let Some(event) = change {
+        // With an error, the next run compares again with what was known
+        event_bus.emit(event).await?;
+    }
+    *known = Some(text(routes));
+    Ok(())
+}
+
+/// The routes that the last run before the start of this process stored.
+async fn last_stored_routes(pool: &sqlx::SqlitePool) -> Result<Vec<RouteEntry>> {
+    type Row = (String, Option<String>, String, Option<i64>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT destination, gateway, interface, metric, mask FROM routes \
+         WHERE last_seen = (SELECT MAX(last_seen) FROM routes)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let routes =
+        rows.into_iter().map(
+            |(destination, gateway, interface, metric, mask)| RouteEntry {
+                destination,
+                gateway,
+                interface,
+                metric: metric.and_then(|m| u32::try_from(m).ok()),
+                mask,
+                evidence: "routing_table",
+            },
+        );
+    Ok(routes.collect())
+}
+
+/// Routes named in an event, of the new ones and of the ones that are gone. The summary has the
+/// total.
+const MAX_NAMED_ROUTES: usize = 50;
+
+/// What to announce about the routes that are new or gone, if there are any.
+fn route_change(known: &BTreeSet<String>, found: &BTreeSet<String>) -> Option<Event> {
+    let added: Vec<&String> = found.difference(known).collect();
+    let removed: Vec<&String> = known.difference(found).collect();
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let summary = format!("+{} -{} routes", added.len(), removed.len());
+    tracing::info!("Routes changed: {summary}");
+    let some = |routes: &[&String]| -> Vec<String> {
+        let some = routes.iter().take(MAX_NAMED_ROUTES);
+        some.map(|route| route.to_string()).collect()
+    };
+    let evidence = EventEvidence {
+        raw: Some(serde_json::json!({"added": some(&added), "removed": some(&removed)})),
+        ..Default::default()
+    };
+    let event = Event::new(
+        EventType::RouteChanged,
+        "local".to_string(),
+        EntityType::System,
+        Severity::Info,
+        "discovery".to_string(),
+        evidence,
+    );
+    Some(event.with_metadata("summary".to_string(), summary.into()))
 }
 
 /// Create the discovery persist task
@@ -689,11 +492,14 @@ pub fn create_discovery_persist_task(
     storage: Arc<Storage>,
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     discovery_source: Arc<dyn DiscoverySource>,
+    event_bus: Arc<EventBus>,
 ) -> Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync> {
     let task = DiscoveryPersistTask {
         storage,
         check_result_tx,
         discovery_source,
+        event_bus,
+        routes: Default::default(),
     };
     Arc::new(move || task.run())
 }
@@ -769,46 +575,134 @@ async fn upsert_device(
     Ok(device_id.to_string())
 }
 
-/// Runs an `icmp` synthetic check: a burst of `count` echo requests to a target
-/// validated by the SSRF policy. Up while at least one reply arrives; the latency is
-/// the average RTT. Loss and jitter are returned for the check result row.
-async fn icmp_check(
-    policy: Option<&SsrfPolicy>,
-    target: &str,
-    count: u32,
-    timeout_ms: u64,
-) -> (
-    crate::monitoring::HealthCheckResult,
-    Option<crate::monitoring::icmp::PingQuality>,
-) {
-    match crate::monitoring::icmp::ping_quality(policy, target, count, timeout_ms).await {
-        Ok(quality) => {
-            let now = Utc::now();
-            let success = quality.received > 0;
-            let result = crate::monitoring::HealthCheckResult {
-                target: target.to_string(),
-                protocol: "icmp".to_string(),
-                timestamp: now,
-                success,
-                latency_ms: quality
-                    .rtt_avg_ms
-                    .filter(|_| success)
-                    .map(|ms| ms.round().max(0.0) as u128),
-                error: (!success).then(|| {
-                    format!(
-                        "no reply to {} echo requests (100% packet loss)",
-                        quality.sent
-                    )
-                }),
-                observed_at: now,
+/// What a synthetic check does, ready to run.
+enum Probe {
+    Http(HttpCheck),
+    Dns(DnsCheck),
+    Tcp(TcpCheck),
+    Tls(TlsCheck),
+    Icmp {
+        target: String,
+        count: u32,
+        timeout_ms: u64,
+    },
+}
+
+impl Probe {
+    fn new(check: &SyntheticCheck) -> std::result::Result<Self, String> {
+        let host = check.target.clone();
+        let timeout_ms = check.timeout_ms.unwrap_or(5000);
+        let http = |scheme: &str| {
+            Self::Http(HttpCheck {
+                url: format!("{scheme}://{host}"),
                 timeout_ms,
-                evidence: format!(
-                    "icmp_burst sent={} received={}",
-                    quality.sent, quality.received
-                ),
-            };
-            (result, Some(quality))
+                expected_status: check.expected_status,
+                expected_body: check.expected_body.clone(),
+                headers: check.headers.clone().unwrap_or_default(),
+                ca_file: check.ca_file.clone(),
+            })
+        };
+        Ok(match check.check_type {
+            SyntheticCheckType::Http => http("http"),
+            SyntheticCheckType::Https => http("https"),
+            SyntheticCheckType::Dns => Self::Dns(check.dns()?),
+            SyntheticCheckType::Tcp => Self::Tcp(TcpCheck {
+                host,
+                port: check.port.unwrap_or(80),
+                timeout_ms,
+                expected_banner: check.expected_body.clone(),
+            }),
+            SyntheticCheckType::Tls => Self::Tls(TlsCheck {
+                host,
+                port: check
+                    .port
+                    .unwrap_or(check.starttls.map_or(443, StartTls::default_port)),
+                timeout_ms,
+                check_expiry_days: check.check_expiry_days,
+                verify_hostname: check.verify_hostname.unwrap_or(true),
+                ca_file: check.ca_file.clone(),
+                starttls: check.starttls,
+            }),
+            SyntheticCheckType::Icmp => Self::Icmp {
+                target: host,
+                count: check.count.unwrap_or(crate::config::DEFAULT_ICMP_COUNT),
+                timeout_ms: check.timeout_ms.unwrap_or(2000),
+            },
+        })
+    }
+
+    async fn run(
+        &self,
+        policy: &SsrfPolicy,
+    ) -> (HealthCheckResult, CheckPhases, Option<PingQuality>) {
+        let (res, phases) = match self {
+            Self::Http(check) => {
+                let (res, timings) = run_http_check(policy, check).await;
+                (res, timings.phases)
+            }
+            Self::Dns(check) => run_dns_check(policy, check).await,
+            Self::Tcp(check) => run_tcp_check(Some(policy), check).await,
+            Self::Tls(check) => run_tls_check(policy, check).await,
+            Self::Icmp {
+                target,
+                count,
+                timeout_ms,
+            } => {
+                let (res, quality) =
+                    run_icmp_check(Some(policy), target, *count, *timeout_ms).await;
+                return (res, CheckPhases::default(), quality);
+            }
+        };
+        (res, phases, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(destination: &str, gateway: Option<&str>, mask: Option<&str>) -> RouteEntry {
+        RouteEntry {
+            destination: destination.to_string(),
+            gateway: gateway.map(str::to_string),
+            interface: "eth0".to_string(),
+            metric: None,
+            mask: mask.map(str::to_string),
+            evidence: "routing_table",
         }
-        Err(e) => (validation_error_result(target, "icmp", timeout_ms, e), None),
+    }
+
+    #[test]
+    fn the_last_known_gateways_are_checked_while_there_is_no_default_route() {
+        let mut known = KnownGateways::default();
+        let lan = route("10.0.0.0", None, Some("255.255.255.0/24"));
+        let vpn = route("10.8.0.0", Some("10.0.0.9"), Some("255.255.255.0/24"));
+        assert!(known.update(std::slice::from_ref(&lan)).is_empty());
+        let default = route("0.0.0.0", Some("10.0.0.1"), None);
+        assert_eq!(known.update(&[default, vpn, lan]), ["10.0.0.1"]);
+        assert_eq!(known.update(&[]), ["10.0.0.1"]);
+        let other = route("0.0.0.0", Some("10.0.0.2"), None);
+        assert_eq!(known.update(&[other]), ["10.0.0.2"]);
+        // The way out of IPv6 does not replace the one of IPv4
+        let v6 = route("::", Some("fe80::1%eth0"), None);
+        assert_eq!(known.update(&[v6]), ["10.0.0.2", "fe80::1%eth0"]);
+        let another_v6 = route("::", Some("fe80::2%eth0"), None);
+        assert_eq!(known.update(&[another_v6]), ["10.0.0.2", "fe80::2%eth0"]);
+        // What is known of the ones that left is forgotten
+        assert_eq!(known.never_seen().len(), 2);
+        known.answered.insert("gateway-10.0.0.2".to_string(), true);
+        known.answered.insert("gateway-10.0.0.1".to_string(), true);
+        known.update(&[]);
+        assert_eq!(known.never_seen(), ["gateway-fe80::2%eth0"]);
+        assert_eq!(known.answered.len(), 1);
+    }
+
+    #[test]
+    fn the_silence_of_a_gateway_that_never_answered_says_nothing() {
+        let mut known = KnownGateways::default();
+        assert!(!known.says_something("gateway-10.0.0.1", false));
+        assert!(known.says_something("gateway-10.0.0.1", true));
+        assert!(known.says_something("gateway-10.0.0.1", false));
+        assert!(!known.says_something("gateway-10.0.0.2", false));
     }
 }

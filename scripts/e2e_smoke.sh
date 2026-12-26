@@ -12,11 +12,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BINARY="${NETWATCH_BIN:-${CARGO_TARGET_DIR:-${PROJECT_ROOT}/target}/release/netwatch}"
 
-# Puerto por defecto del servidor (el binario escucha en 0.0.0.0:8080).
+# El de `agent.listen` en la configuración de abajo.
 PORT=8080
 BASE_URL="http://127.0.0.1:${PORT}"
 
 SERVER_PID=""
+SERVER_DB=""
 LISTENER_PID=""
 LISTENER_PORT=""
 HTTP_STATUS=""
@@ -27,7 +28,7 @@ FAIL_COUNT=0
 NOT_IMPLEMENTED_COUNT=0
 
 # --- dependencias -------------------------------------------------------------
-for dep in curl jq python3 ping timeout; do
+for dep in curl jq python3 ping; do
     if ! command -v "${dep}" >/dev/null 2>&1; then
         echo "Falta la dependencia '${dep}' (necesaria para el E2E)." >&2
         exit 2
@@ -42,17 +43,16 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/netwatch-e2e.XXXXXX")"
 LOG_FILE="${WORK_DIR}/e2e.log"
 SERVER_LOG="${WORK_DIR}/server.log"
 
-# El binario lee $HOME/.config/netwatch/netwatch.yaml: se aísla para que la
-# configuración local del usuario no influya (la CI usa los valores por defecto).
+# Nada de lo que el usuario tenga en su carpeta debe influir.
 export HOME="${WORK_DIR}/home"
-export XDG_CONFIG_HOME="${HOME}/.config"
-mkdir -p "${XDG_CONFIG_HOME}"
+mkdir -p "${HOME}"
 
-# Create test config with auth disabled for E2E tests
-cat > "${XDG_CONFIG_HOME}/netwatch.yaml" <<'EOF'
+# La configuración de la prueba: sin tokens, y por eso solo se llega a ella desde este equipo.
+CONFIG="${WORK_DIR}/netwatch.yaml"
+cat > "${CONFIG}" <<'EOF'
 agent:
   name: "netwatch"
-  listen: "0.0.0.0:8080"
+  listen: "127.0.0.1:8080"
 storage:
   path: "/data/netwatch.sqlite"
 metrics:
@@ -96,8 +96,6 @@ synthetic_checks:
   checks: []
 telegram:
   enabled: false
-  bot_token: ""
-  chat_id: ""
   parse_mode: "HTML"
   timeout_seconds: 10
   max_retries: 3
@@ -201,11 +199,22 @@ check_binary() {
     log "Using binary: ${BINARY}"
 }
 
-# Ejecuta el binario con timeout para que un comando colgado no bloquee el E2E.
+# Ejecuta el binario con un límite para que un comando colgado no bloquee el E2E. macOS no
+# trae timeout.
 run_bin() {
-    timeout 20 "${BINARY}" "$@"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 20 "${BINARY}" "$@"
+    else
+        python3 -I -c '
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "${BINARY}" "$@"
+    fi
 }
 
+# start_server [config]: arranca el servidor con la configuración dada (por defecto, la del E2E).
 start_server() {
     log "Starting netwatch server..."
 
@@ -217,9 +226,9 @@ start_server() {
     fi
 
     # Use a temporary database file for each test run
-    local test_db="${WORK_DIR}/netwatch_${RANDOM}.sqlite"
-    local config_file="${XDG_CONFIG_HOME}/netwatch.yaml"
-    NETWATCH_STORAGE_PATH="${test_db}" "${BINARY}" --config "${config_file}" >>"${SERVER_LOG}" 2>&1 &
+    SERVER_DB="${WORK_DIR}/netwatch_${RANDOM}.sqlite"
+    local config_file="${1:-${CONFIG}}"
+    NETWATCH_STORAGE_PATH="${SERVER_DB}" "${BINARY}" --config "${config_file}" >>"${SERVER_LOG}" 2>&1 &
     SERVER_PID=$!
 
     # Wait for server to be ready (hasta ~20 s: los runners de CI pueden ser lentos)
@@ -232,7 +241,8 @@ start_server() {
             SERVER_PID=""
             exit 1
         fi
-        if curl -s -f "${BASE_URL}/health" >/dev/null 2>&1; then
+        # Tiene el puerto antes de poder contestar
+        if curl -s -f --max-time 1 "${BASE_URL}/health" >/dev/null 2>&1; then
             log "Server started on ${BASE_URL} (PID: ${SERVER_PID})"
             return 0
         fi
@@ -245,15 +255,16 @@ start_server() {
     exit 1
 }
 
-# Listener TCP de un solo proceso: elige puerto libre, lo publica en un fichero y
-# acepta conexiones hasta que se le mata. Deja LISTENER_PID y LISTENER_PORT.
+# Listener TCP de un solo proceso: elige puerto libre (o usa el que se le pasa), lo publica en
+# un fichero y acepta conexiones hasta que se le mata. Deja LISTENER_PID y LISTENER_PORT.
 start_listener() {
     local port_file="${WORK_DIR}/listener.port"
     rm -f "${port_file}"
-    python3 - "${port_file}" <<'PY' &
+    python3 - "${port_file}" "${1:-0}" <<'PY' &
 import socket, sys
 s = socket.socket()
-s.bind(("127.0.0.1", 0))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[2])))
 s.listen(16)
 with open(sys.argv[1], "w") as f:
     f.write(str(s.getsockname()[1]))
@@ -381,6 +392,25 @@ test_cli_help() {
     fi
 }
 
+test_cli_config_validate() {
+    local output wrong="${WORK_DIR}/wrong.yaml"
+    # Sin avisos: ni una opción de la configuración de esta prueba está de más
+    output=$(run_bin config validate --config "${CONFIG}" 2>&1)
+    if [[ "${output}" == "${CONFIG}: valid" ]]; then
+        pass "CLI config validate"
+    else
+        fail "CLI config validate: unexpected output: ${output}"
+    fi
+    sed 's/^  listen: .*/  listen: "8080"/' "${CONFIG}" >"${wrong}"
+    if output=$(run_bin config validate --config "${wrong}" 2>&1); then
+        fail "CLI config validate: accepted an address without its host: ${output}"
+    elif grep -q "agent.listen" <<< "${output}"; then
+        pass "CLI config validate says why the server would not start"
+    else
+        fail "CLI config validate: unexpected reason: ${output}"
+    fi
+}
+
 test_cli_monitor_ping() {
     local output
     output=$(run_bin monitor ping 127.0.0.1 2>&1)
@@ -401,10 +431,25 @@ test_cli_monitor_tcp_failure() {
     fi
 }
 
+test_cli_capture_keeps_files() {
+    # Without privileges nothing can be captured; what can be checked anywhere is that a file
+    # that exists is never overwritten
+    local file="${WORK_DIR}/evidence.pcap"
+    echo "evidence" > "${file}"
+    if "${BINARY}" capture --interface lo --seconds 1 --output "${file}" >/dev/null 2>&1; then
+        fail "CLI: capture must refuse a file that exists"
+    elif [[ "$(cat "${file}")" == "evidence" ]]; then
+        pass "CLI: capture refuses a file that exists and leaves it as it was"
+    else
+        fail "CLI: capture changed a file that existed"
+    fi
+}
+
 test_cli_discover_local() {
     local output
     output=$(run_bin discover local 2>&1)
-    if grep -q "Discovered.*interfaces" <<< "${output}" && grep -q "Discovered.*routes" <<< "${output}"; then
+    if grep -q "Discovered.*interfaces" <<< "${output}" && grep -q "Discovered.*routes" <<< "${output}" \
+        && grep -q "Discovered.*neighbors" <<< "${output}"; then
         pass "CLI discover local"
     else
         fail "CLI discover local: unexpected output: ${output}"
@@ -509,11 +554,18 @@ test_http_monitor_tcp_failure() {
 }
 
 test_http_placeholder_endpoints() {
-    # Placeholder endpoint - NOT IMPLEMENTED (returns an empty array)
-    not_implemented "HTTP GET /api/v1/vlans: placeholder endpoint (returns empty array)"
+    # VLANs - IMPLEMENTED since 2026-12-23 (SNMP Q-BRIDGE-MIB + netlink);
+    # without SNMP targets only this host's VLAN interfaces can appear
+    local ep="/api/v1/vlans"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.items | type == "array") and (.total == (.items | length)) and all(.items[]; (.vlan_id | type == "number") and (.devices | type == "array") and (.local_interfaces | type == "array"))' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: { items, total } grouped by VLAN id"
+    else
+        fail "HTTP ${ep}: expected { items, total }, got: ${resp}"
+    fi
 
     # Subnets and gateways - IMPLEMENTED (from the discovered topology)
-    local ep
     for ep in "/api/v1/subnets" "/api/v1/gateways"; do
         assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
         resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
@@ -523,6 +575,45 @@ test_http_placeholder_endpoints() {
             fail "HTTP ${ep}: expected { items, total }, got: ${resp}"
         fi
     done
+
+    # Multi-site - IMPLEMENTED since 2026-12-23 (nothing in them unless agents send here)
+    for ep in "/api/v1/agents" "/api/v1/sites/compare"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e '(.items | type == "array") and (.total | type == "number")' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: { items, total }"
+        else
+            fail "HTTP ${ep}: expected { items, total }, got: ${resp}"
+        fi
+    done
+
+    # Flow records - IMPLEMENTED since 2026-12-23. Off by default: the answers say so and the
+    # rules that would run are listed
+    for ep in "/api/v1/flows/top" "/api/v1/flows/findings" "/api/v1/flows/rules"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e --arg ep "${ep}" '(.items | type == "array") and (if $ep == "/api/v1/flows/rules" then .enabled == false and .total == 4 elif $ep == "/api/v1/flows/top" then .enabled == false and .total.bytes == 0 else .total == 0 end)' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: nothing collected, default rules"
+        else
+            fail "HTTP ${ep}: unexpected answer: ${resp}"
+        fi
+    done
+
+    # Packet captures - IMPLEMENTED since 2026-12-23. Off by default: nothing can be started
+    ep="/api/v1/captures"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '.enabled == false and .allow_payload == false and .total == 0 and .items == []' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: turned off by default"
+    else
+        fail "HTTP ${ep}: unexpected answer: ${resp}"
+    fi
+    http_post "${BASE_URL}${ep}" '{"interface":"lo","duration_seconds":1,"reason":"e2e"}'
+    if [[ "${HTTP_STATUS}" == "503" ]]; then
+        pass "HTTP POST ${ep}: 503 while captures are off"
+    else
+        fail "HTTP POST ${ep}: expected 503, got ${HTTP_STATUS}: ${HTTP_BODY}"
+    fi
 
     # Topology endpoint - IMPLEMENTED ({ nodes, edges } from the persisted graph)
     local ep="/api/v1/topology"
@@ -534,6 +625,59 @@ test_http_placeholder_endpoints() {
         fail "HTTP ${ep}: expected { nodes, edges }, got: ${resp}"
     fi
 
+    # Its versions and the neighbours of this host (none in some containers)
+    for ep in "/api/v1/anomalies" "/api/v1/topology/snapshots" "/api/v1/neighbors" "/api/v1/snmp/neighbors"; do
+        assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+        resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+        if jq -e '(.items | type == "array") and (.total | type == "number") and .limit == 50 and .offset == 0' >/dev/null 2>&1 <<< "${resp}"; then
+            pass "HTTP ${ep}: paginated response with items array"
+        else
+            fail "HTTP ${ep}: expected paginated response, got: ${resp}"
+        fi
+    done
+
+    ep="/api/v1/alerts/rules"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '.enabled == true and .interval == 60 and .total == 0 and .items == []' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: the rules of the configuration, none"
+    else
+        fail "HTTP ${ep}: unexpected answer: ${resp}"
+    fi
+
+    # What there is, exported as the expected inventory, differs in nothing
+    local inventory="${WORK_DIR}/inventory.yaml" drift
+    if NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin inventory export > "${inventory}" 2>> "${LOG_FILE}" \
+        && drift=$(cd "${WORK_DIR}" && python3 - "${PROJECT_ROOT}/config.example.yaml" "${inventory}" <<'PY'
+import re, sys
+example = open(sys.argv[1]).read()
+section = re.compile(r"(?ms)^inventory:\n.*?(?=^\S)")
+sys.stdout.write(section.sub(lambda _: open(sys.argv[2]).read(), example, count=1))
+PY
+        ) && printf '%s\n' "${drift}" > "${WORK_DIR}/with_inventory.yaml" \
+        && drift=$(NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin --config "${WORK_DIR}/with_inventory.yaml" \
+            inventory drift --format json --exit-code 2>> "${LOG_FILE}") \
+        && jq -e '.listed > 0 and .summary.missing == 0 and .summary.different == 0' >/dev/null <<< "${drift}"; then
+        pass "CLI: inventory export and drift"
+    else
+        fail "CLI: inventory export and drift: ${drift:-no output}"
+    fi
+    resp=$(curl -s "${BASE_URL}/api/v1/inventory/drift" 2>/dev/null)
+    if jq -e '.listed == 0 and (.items | type == "array")' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP /api/v1/inventory/drift: nothing is expected without an inventory"
+    else
+        fail "HTTP /api/v1/inventory/drift: unexpected answer: ${resp}"
+    fi
+
+    # The drawing of the API and that of the CLI, from the database of the server
+    resp=$(curl -s "${BASE_URL}/api/v1/topology?format=mermaid" 2>/dev/null)
+    local exported
+    exported=$(NETWATCH_STORAGE_PATH="${SERVER_DB}" run_bin topology export 2>&1)
+    if [[ "${resp}" == "graph TD"* && "${exported}" == "graph TD"* ]]; then
+        pass "Topology as Mermaid: API and netwatch topology export"
+    else
+        fail "Topology as Mermaid: API gave '${resp:0:200}', CLI gave '${exported:0:200}'"
+    fi
+
     # Incidents endpoint - IMPLEMENTED (paginated response with items array)
     ep="/api/v1/incidents"
     assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
@@ -542,6 +686,16 @@ test_http_placeholder_endpoints() {
         pass "HTTP ${ep}: paginated response with items array"
     else
         fail "HTTP ${ep}: expected paginated response, got: ${resp}"
+    fi
+
+    # What happened, in one list: the first discovery is already in it
+    ep="/api/v1/timeline"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.items | type == "array") and (.truncated | type == "boolean")
+              and all(.items[]; (.timestamp and .kind and .summary))' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: list of what happened"
+    else
+        fail "HTTP ${ep}: expected a list of what happened, got: ${resp}"
     fi
 
     # Events endpoint - IMPLEMENTED (paginated response with items array)
@@ -695,6 +849,85 @@ test_app_metrics_no_labels() {
 }
 
 # ===== MAIN =====
+# ===== INCIDENT TESTS =====
+# wait_incident <estado> <segundos>: 0 en cuanto el incidente del check llega a ese estado.
+wait_incident() {
+    local i=0
+    while [[ ${i} -lt $(( $2 * 5 )) ]]; do
+        if curl -s "${BASE_URL}/api/v1/incidents" 2>/dev/null \
+            | jq -e --arg state "$1" \
+                '[.items[] | select(.entity_id == "e2e-port" and .state == $state)] | length == 1' \
+                >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Las causas probables de ese incidente, su confirmación y su informe.
+test_the_cause_of_the_incident() {
+    local id url cause resp
+    id=$(curl -s "${BASE_URL}/api/v1/incidents" | jq -r '[.items[] | select(.entity_id == "e2e-port")][0].id')
+    url="${BASE_URL}/api/v1/incidents/${id}"
+    resp=$(curl -s "${url}/hypotheses")
+    cause=$(jq -r '.hypotheses[0] | select(.entity_id == "e2e-port" and .basis == "observed") | .id' <<< "${resp}")
+    if [[ -z "${cause}" ]]; then
+        fail "Incidents: no probable cause: ${resp}"
+        return
+    fi
+    curl -s -X POST -H 'Content-Type: application/json' "${url}/hypothesis/confirm" \
+        -d "{\"hypothesis_id\": \"${cause}\", \"confirmed\": true}" >/dev/null
+    resp=$(curl -s "${url}/report")
+    if jq -e --arg cause "${cause}" '.probable_cause | .confirmed_by_operator and .hypothesis_id == $cause
+                                     and .hypotheses[0].confirmed' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "Incidents: the report has the cause that was confirmed"
+    else
+        fail "Incidents: the report lacks the confirmed cause: ${resp:0:400}"
+    fi
+}
+
+# Lo principal: un check que falla abre un incidente y, cuando el servicio vuelve, se resuelve.
+test_failing_check_opens_and_resolves_an_incident() {
+    # Un puerto que está libre: nadie escucha en él hasta la segunda mitad de la prueba.
+    start_listener || return
+    local port="${LISTENER_PORT}"
+    stop_listener
+
+    local config="${WORK_DIR}/checks.yaml"
+    sed '/^synthetic_checks:/,/^  checks: \[\]/d' "${CONFIG}" >"${config}"
+    cat >>"${config}" <<EOF
+synthetic_checks:
+  enabled: true
+  interval: 1
+  checks:
+    - id: "e2e-port"
+      name: "E2E port"
+      check_type: tcp
+      target: "127.0.0.1"
+      port: ${port}
+      timeout_ms: 500
+      enabled: true
+EOF
+    stop_server
+    start_server "${config}"
+
+    if wait_incident open 15; then
+        pass "Incidents: a check that fails 3 times in a row opens an incident"
+    else
+        fail "Incidents: no open incident for a failing check: $(curl -s "${BASE_URL}/api/v1/incidents")"
+    fi
+    test_the_cause_of_the_incident
+    start_listener "${port}" || return
+    if wait_incident resolved 15; then
+        pass "Incidents: the incident is resolved when the service comes back"
+    else
+        fail "Incidents: not resolved after the recovery: $(curl -s "${BASE_URL}/api/v1/incidents")"
+    fi
+    stop_listener
+}
+
 main() {
     echo "========================================"
     echo "Netwatch E2E Smoke Test"
@@ -708,9 +941,11 @@ main() {
     log "=== CLI Tests ==="
     test_cli_version
     test_cli_help
+    test_cli_config_validate
     test_cli_monitor_ping
     test_cli_monitor_tcp_failure
     test_cli_discover_local
+    test_cli_capture_keeps_files
 
     log "=== HTTP Tests ==="
     test_http_health
@@ -729,6 +964,9 @@ main() {
     test_metrics_after_tcp_check
     test_metrics_cardinality
     test_app_metrics_no_labels
+
+    log "=== Incident Tests ==="
+    test_failing_check_opens_and_resolves_an_incident
 
     echo ""
     echo "========================================"

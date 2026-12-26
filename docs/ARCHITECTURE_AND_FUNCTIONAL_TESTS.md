@@ -1,12 +1,17 @@
 # Netwatch - Architecture and Functional Audit
 
+> **Historical.** It describes the project on that date: its totals and its line numbers are no longer true.
+> How it is today is in [ARCHITECTURE.md](ARCHITECTURE.md) and [TESTING.md](TESTING.md).
+
 **Generated:** 2026-11-22
 **Version:** 0.1.0
 **Status:** Code-backed audit of actual implementation (UPDATED post-P0/P1/P2/P3/P4 implementation)
 
 > **Historical snapshot (2026-11-22).** Superseded by `docs/ARCHITECTURE.md`: since 2026-12-22 the synthetic check
 > histograms are labelled by `protocol`, not `target`, and the DNS/TCP/TLS/TTFB histograms no longer exist (they were
-> estimates). Do not use the metrics catalog below as a reference.
+> estimates); since 2026-12-23 the measured phases of HTTP checks are exported as
+> `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`. Do not use the metrics catalog below as a reference.
+> Several event types listed below no longer exist either: those that nothing emitted were removed on 2026-12-24.
 
 ---
 
@@ -172,8 +177,7 @@
 8. `anomaly_detection` — Spike/drift/pattern break detection
 9. `capacity_planning` — Linear regression, time-to-saturation
 10. `alert_evaluation` — Alert rules evaluation (Down, Up, LatencyThreshold, LatencyPercentile, FailureRate, SustainedDegradation)
-11. `service_check` — Service status checks with DependsOn edges
-12. `retention_prune` — Prune old check_results, events_v2, absent inventory
+11. `retention_prune` — Prune old check_results, events_v2, absent inventory
 
 ### 1.13 Events
 
@@ -182,7 +186,7 @@
 - `emit()` and `subscribe()` methods
 - Typed event schema v1 with: id, schema_version, event_type, timestamps, entity, severity, state, source, evidence, dedup_key, correlation_id, trace_id, metadata
 - Event types: CheckCompleted, CheckFailed, ThresholdBreached, ThresholdRecovered, DeviceDiscovered, DeviceLost, InterfaceChanged, RouteChanged, TopologyChanged, IncidentOpened, IncidentAcknowledged, IncidentResolved, IncidentClosed, CollectorError, CollectorRecovered, SchedulerError, ConfigChanged, MaintenanceWindowStart, MaintenanceWindowEnd, AnomalyDetected
-- Helper methods: `emit_check_completed()`, `emit_threshold_breached()`, `emit_collector_error()`, `emit_anomaly_detected()`
+- Helper methods: `emit_collector_error()`, `emit_anomaly_detected()`
 - **EMITTING** — scheduler jobs emit check events; topology builder emits topology change events; anomaly detector emits anomaly events; alert engine emits threshold events
 
 ### 1.14 Incidents
@@ -508,11 +512,11 @@ graph TB
 - **Methods:** `new()`, `add_job()`, `run()`, `shutdown()`
 - **Concurrency:** Semaphore-limited worker pool
 - **StateTracker:** Hysteresis (down after N failures, up after M successes from confirmed down); loads last state from DB on startup
-- **Status:** **RUNNING** — instantiated in `main()` via `Scheduler::new()`, 12 jobs registered in `register_monitoring_jobs()`, background task, graceful shutdown
+- **Status:** **RUNNING** — instantiated in `main()` via `Scheduler::new()`, jobs registered in `register_monitoring_jobs()`, background task, graceful shutdown
 
 ### 3.15 `src/events.rs` — Event Bus (312 lines)
 - **Struct:** `EventBus { sender: Sender<Event> }`
-- **Methods:** `new()`, `subscribe()`, `emit()`, `emit_check_completed()`, `emit_threshold_breached()`, `emit_collector_error()`, `emit_anomaly_detected()`
+- **Methods:** `new()`, `subscribe()`, `emit()`, `emit_collector_error()`, `emit_anomaly_detected()`
 - **Event Schema:** Full typed schema v1 (see 1.13)
 - **Status:** **EMITTING** — scheduler jobs, topology builder, anomaly detector, alert engine emit events
 
@@ -647,7 +651,6 @@ main()
       - anomaly_detection (if config.anomaly.enabled)
       - capacity_planning (if config.capacity.enabled)
       - alert_evaluation (if config.alert.enabled)
-      - service_check
       - retention_prune
   → Each job:
       → runs check (ping/http/dns/tls/synthetic)
@@ -1068,8 +1071,8 @@ EventBus receives CheckFailed/ThresholdBreached
 | Area | Limitation | Confirmed by Source |
 |------|------------|---------------------|
 | Authentication | Token-based auth implemented (enabled by default) | `src/auth.rs` |
-| TLS | NOT implemented — server refuses to start if TLS configured (fail-closed) | `src/tls.rs:46-49`, `src/main.rs` |
-| Config hot-reload | Not supported | `src/config.rs` |
+| TLS | Implemented since 2026-12-23 (HTTPS + optional mTLS, fail-closed if the certificate cannot be loaded) | `src/tls.rs`, `src/server.rs` |
+| Config reload | `SIGHUP` applies log level, tokens, rate limit and TLS certificate; the rest needs a restart | `src/reload.rs` |
 | Cross-platform | Discovery uses `/sys/class/net` and `/proc/net/route` (Linux-only) | `src/discovery/*.rs` |
 | ICMP implementation | Requires `ping` binary; no raw socket fallback | `src/monitoring/icmp.rs:12` |
 | Placeholder endpoints | 4 endpoints return empty paginated responses | `src/api.rs` lines 788-791, 797 |

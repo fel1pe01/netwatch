@@ -6,8 +6,8 @@
    `http://127.0.0.1:8080/` o el origen donde esté publicado; en Compose el
    puerto publicado por defecto es `8085`.
 2. Introduce el token en **Token de API** y pulsa **Conectar**. Para crear
-   uno: `./scripts/api_token.py create web --role operator`, reinicia Netwatch
-   y copia el valor con `grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`
+   uno: `./scripts/api_token.py create web --role operator`, arranca Netwatch
+   (si ya estaba en marcha, `pkill -HUP -x netwatch`) y copia el valor con `grep '^NETWATCH_WEB_TOKEN=' .env | cut -d= -f2-`
    (guía paso a paso, también para Docker Compose:
    [AUTH.md](AUTH.md#crear-un-token-y-usarlo-en-la-web)). La cabecera por
    defecto es `Authorization`; si has configurado `auth.token_header`, indica
@@ -15,7 +15,8 @@
    origen, y permanece en memoria hasta cerrar o recargar la página. Si marcas
    **Recordar en esta pestaña**, se guarda en `sessionStorage`: sobrevive a las
    recargas de esa pestaña y se borra al cerrarla (o al desmarcar la casilla).
-   No lo actives en equipos compartidos.
+   No lo actives en equipos compartidos. Al conectar con otro token se borra de
+   la página lo que se había mostrado con el anterior.
 3. La actualización automática consulta cada 15 segundos mientras la pestaña
    está visible. Puedes desactivarla o pulsar **Actualizar**. No es streaming:
    los datos dependen también del intervalo de los trabajos configurados. Una
@@ -26,8 +27,9 @@ La página y sus recursos son públicos para que el navegador pueda cargarlos;
 esto no hace pública la API. Si auth está activada, las consultas requieren un
 token válido y las transiciones de incidentes y silencios requieren operador o
 administrador. El token y las respuestas pueden revelar información sensible:
-utiliza localhost o un proxy HTTPS de confianza con control de acceso. Netwatch
-no ofrece TLS de servidor por sí mismo.
+utiliza localhost, el HTTPS de Netwatch (`tls`,
+[CONFIGURATION.md](CONFIGURATION.md#tls-configuration)) o un
+proxy HTTPS de confianza con control de acceso.
 
 ## Arranque automático con `scripts/web_demo.sh`
 
@@ -120,33 +122,85 @@ token nunca forma parte de la URL). La categoría activa se marca con
   **fallidos** (`success=false`), incidentes totales y **abiertos**
   (`state=open`); las tarjetas con valores problemáticos se resaltan. Incluye
   los cinco incidentes más recientes y la latencia de los últimos resultados
-  (los puntos rojos son checks fallidos).
+  (en rojo, los checks fallidos).
 - **Topología**: grafo dirigido del último ciclo persistido. Selecciona un nodo
   con ratón o teclado para ver sus propiedades. Los colores representan el
   estado; las flechas y sus descripciones representan las relaciones. El grafo
-  está vacío hasta que se descubre y persiste la topología.
-- **Inventario**, **Monitorización**, **Incidentes**, **SNMP y tráfico** y
-  **Capacidad y SLO**: selecciona un recurso y, si hace falta, introduce los
-  parámetros de consulta como `limit=50&offset=0`. Hay accesos directos a
+  está vacío hasta que se descubre y persiste la topología. Si algún agente
+  remoto ha enviado la suya (multi-sitio), **Red descubierta por** permite verla.
+  **Ver el detalle**, junto al nodo elegido, abre todo lo que se sabe de él (no
+  aparece en la topología de un agente remoto: sus ids son de su red).
+- **Detalle** reúne lo que se sabe de una entidad: estado, disponibilidad,
+  latencia, pérdida de paquetes, incidentes y anomalías en curso, una gráfica por
+  protocolo de los 200 últimos checks, la cronología, sus relaciones y sus
+  propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
+  Escribe su id o elígela de la lista. **Periodo** (24 horas, 7 o
+  30 días) cambia la disponibilidad y la cronología. Cada entidad tiene su
+  dirección (`/#detail/web`; los caracteres especiales van codificados,
+  `/#detail/web%2Fshop`), y a ella llevan los `entity_id` y `target_id` de las
+  tablas, salvo en las filas que envía un agente remoto. La disponibilidad se
+  redondea hacia abajo: con un solo fallo nunca pone 100 %.
+- En las gráficas de latencia, un check fallido es una marca roja sobre el eje y
+  corta la línea; no cuenta para el máximo ni la media. Al pasar el ratón, o con
+  las flechas del teclado si la gráfica tiene el foco, aparecen el valor, la
+  fecha y el error de cada punto.
+- **Inventario** (con subredes, gateways, VLAN, los vecinos del host y las
+  versiones de la topología), **Monitorización**, **Incidentes**, **SNMP y
+  tráfico** (con los traps e informs recibidos y los vecinos LLDP),
+  **Flujos**, **Multi-sitio** y **Capacidad y SLO**: selecciona un recurso y, si
+  hace falta, introduce los parámetros de consulta como `limit=50&offset=0`. Hay
+  accesos directos a
   **Checks fallidos** e **Incidentes abiertos**. En las respuestas paginadas,
   **Anterior**/**Siguiente** ajustan `offset` según `limit`. **Filtrar filas**
   busca texto solo en las filas ya cargadas (no consulta la API). Las fechas
   ISO se muestran en hora local (la original aparece al pasar el ratón), y los
   booleanos y estados (`state`, `status`, `severity`, `success`…) como
-  etiquetas de color. Consulta [API.md](API.md) para filtros, límites y
+  etiquetas de color. Los bytes y los bps se abrevian (`1.5 Mbps`; el valor
+  exacto aparece al pasar el ratón). Consulta [API.md](API.md) para filtros, límites y
   significado de los campos.
-- Para el histórico SNMP usa, por ejemplo,
-  `target_id=router1&if_index=2`; la gráfica muestra la tasa de **entrada** en
-  bps. La tabla incluye también la salida. Requiere histórico SNMP habilitado y
-  muestras guardadas.
+- **Multi-sitio** (desde el 2026-12-23) compara cómo ve cada sitio los mismos
+  destinos: un panel por destino con la latencia media de cada sitio, el más
+  rápido primero, y si responde en todos, solo en algunos o en ninguno. Al pasar
+  el ratón o enfocar un sitio con el teclado aparecen el p95, la diferencia con
+  el más rápido, la disponibilidad y las muestras; la tabla tiene los mismos
+  datos. `window` admite `15m`, `1h`, `6h`, `24h` y `7d`, y `target=` limita la
+  vista a un destino (los paneles muestran los 12 primeros). También lista los
+  **Agentes** (`stale` = sin noticias) y sus resultados y eventos. Necesita
+  agentes que envíen a esta instancia
+  ([OPERATIONS.md](OPERATIONS.md#multi-site-deployment)).
+- **Flujos** (rol operador) responde a quién usa la red, con los registros
+  NetFlow e IPFIX. En **Quién usa la red**, `group` elige qué se compara: `src`,
+  `dst`, `conversation`, `service`, `protocol`, `exporter`, `input_interface` u
+  `output_interface`; con `address=` se ve solo lo de un equipo. **Hallazgos**
+  lista los escaneos y el tráfico anómalo que han detectado las **Reglas**.
+  Necesita `flows.enabled` y equipos que exporten
+  ([OPERATIONS.md](OPERATIONS.md#flow-records-netflow-and-ipfix)).
+- **Capturas** (rol administrador) guarda los paquetes de una interfaz durante
+  un rato. Elige la interfaz, la duración y, para acotar, la dirección, el
+  protocolo y el puerto. El motivo es obligatorio y queda registrado con tu
+  usuario. La tabla tiene las 50 últimas, con **Parar**, **Descargar** (un
+  `.pcap` para Wireshark) y **Borrar**. Solo se guardan las cabeceras, salvo que
+  el servidor permita el contenido (`capture.allow_payload`) y lo marques en el
+  formulario. Necesita `capture.enabled` y permisos para tcpdump
+  ([OPERATIONS.md](OPERATIONS.md#packet-captures)).
+- Los históricos SNMP piden el dispositivo: `target_id=router1&if_index=2` para
+  el tráfico de entrada y salida de una interfaz, `target_id=router1` para la
+  CPU y la memoria. Requieren histórico SNMP habilitado y muestras guardadas.
 - Para un SLO introduce, por ejemplo, `entity_id=web&target=99.9&window=24h`.
-- **Operaciones** permite ping y TCP ad hoc, consultar incidentes e hipótesis,
-  reconocer/resolver/cerrar incidentes, confirmar hipótesis, crear/cancelar
-  silencios y generar el informe de capacidad. Selecciona una operación, indica
+- En **Incidentes**, **Causas probables** agrupa lo que falla a la vez por lo que
+  tiene en común: qué lo explica, con qué confianza y a quién afecta (`explains`).
+  **Cronología** pone en una sola lista las caídas, anomalías, alertas, cambios de
+  la red, incidentes y silencios; con `entity_id=` se ve solo lo de una entidad y
+  aquello de lo que depende. **Reglas de alerta** enseña las de la configuración, cuándo
+  saltan y dónde lo están haciendo ahora (`firing`): «reconocida» si alguien ha reconocido
+  su incidente, y «aplazada» si no lo tiene porque la explican un silencio u otra caída.
+- **Operaciones** permite ping y TCP ad hoc, consultar incidentes, sus causas
+  probables y su informe, reconocer/resolver/cerrar incidentes, confirmar o
+  descartar una causa, crear/cancelar silencios y generar el informe de capacidad. Selecciona una operación, indica
   el ID cuando corresponda y edita el JSON. Las operaciones que no son GET
   solicitan confirmación. La API sigue validando datos, políticas SSRF y
-  permisos; los errores aparecen en pantalla. El campo `actor` de confirmación
-  de hipótesis lo recibe la API en el propio cuerpo de la petición.
+  permisos; los errores aparecen en pantalla. Al confirmar una causa queda
+  registrado el usuario del token.
   Para silencios recurrentes y demás campos, consulta [API.md](API.md).
 
 ## Telegram
@@ -181,11 +235,9 @@ de operador o administrador, y cada envío pide confirmación.
 ## Limitaciones
 
 La interfaz no configura trabajos, reglas, destinos, Telegram ni el agente:
-estas opciones siguen estando en YAML/variables de entorno o en el CLI. No
-hay una API de consulta específica para drift, anomalías o reglas de alertas:
-pueden observarse sus eventos/incidentes y métricas cuando corresponda. Las
-VLAN, subredes y gateways de inventario son endpoints de marcador de posición,
-no inventario implementado.
+estas opciones siguen estando en YAML/variables de entorno o en el CLI. Las
+páginas aparecen con cualquier token: si su rol no alcanza, un aviso muestra el
+error 403.
 
 ## Grafana y Prometheus integrados
 
@@ -278,9 +330,9 @@ npm run test:web
 ```
 
 Las pruebas abren Chromium en modo headless contra un servidor local con
-respuestas de API simuladas: comprueban autenticación, gráficas, topología,
+respuestas de API simuladas: comprueban autenticación, gráficas, topología, detalle de una entidad,
 navegación por URL, formato/paginación/filtro de tablas, consultas,
-operaciones, Grafana/Prometheus (carga sin escribir URL, estados no incrustable y sin conexión, dirección por navegador, tarjetas del resumen) y la página de Telegram (escape del texto plano, vista
+operaciones, capturas (inicio, parada, descarga, borrado y permisos), Grafana/Prometheus (carga sin escribir URL, estados no incrustable y sin conexión, dirección por navegador, tarjetas del resumen) y la página de Telegram (escape del texto plano, vista
 previa HTML segura, confirmación, alertas en formato Alertmanager, reenvío de
 recibidas, errores y estado no configurado). Los endpoints reales de Telegram
 se prueban en Rust en `tests/telegram_api_tests.rs` contra una Bot API simulada, y

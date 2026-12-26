@@ -3,7 +3,7 @@
 //! Everything a device returns is untrusted: walks are bounded (`max_interfaces`), every request
 //! has a timeout, and a whole poll is capped by [`POLL_DEADLINE`].
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use async_snmp::{
     oid, Auth, AuthProtocol, Client, Oid, PrivProtocol, Retry, UsmConfig, Value, WalkOptions,
 };
@@ -12,13 +12,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 /// Upper bound for one complete poll of one device.
 pub const POLL_DEADLINE: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_INTERFACES: usize = 256;
 const MAX_TEXT_LEN: usize = 512;
+/// Rows of `entPhysicalTable` looked at to find the chassis, which comes first.
+const MAX_PHYSICAL_ENTITIES: usize = 512;
+/// How long the hardware of a device is taken as known.
+const HARDWARE_TTL: Duration = Duration::from_secs(3600);
+/// How long its LLDP neighbours are: a cable is not moved every minute.
+const LLDP_TTL: Duration = Duration::from_secs(300);
+/// Neighbours of a device: anything plugged to it can announce itself.
+const MAX_LLDP_NEIGHBORS: usize = 512;
+/// 802.1Q VLAN ids are 1-4094: no device can report more VLANs than this.
+const MAX_VLANS: usize = 4094;
+/// A Q-BRIDGE `PortList` longer than this (4096 ports) is cut.
+const MAX_PORT_LIST_BYTES: usize = 512;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SnmpCredentials {
@@ -72,6 +84,30 @@ pub enum SnmpSecurityLevel {
     AuthNoPriv,
     #[default]
     AuthPriv,
+}
+
+/// The names of `auth_protocol` in the configuration.
+pub(crate) fn auth_protocol(name: &str) -> Result<AuthProtocol> {
+    Ok(match name.to_uppercase().as_str() {
+        "SHA" | "SHA1" => AuthProtocol::Sha1,
+        "SHA256" => AuthProtocol::Sha256,
+        "SHA384" => AuthProtocol::Sha384,
+        "SHA512" => AuthProtocol::Sha512,
+        "MD5" => AuthProtocol::Md5,
+        _ => return Err(anyhow!("Unsupported auth protocol: {}", name)),
+    })
+}
+
+/// The names of `priv_protocol` in the configuration.
+pub(crate) fn priv_protocol(name: &str) -> Result<PrivProtocol> {
+    Ok(match name.to_uppercase().as_str() {
+        "AES" | "AES128" => PrivProtocol::Aes128,
+        "AES192" => PrivProtocol::Aes192Blumenthal,
+        "AES256" => PrivProtocol::Aes256Blumenthal,
+        "DES" => PrivProtocol::Des,
+        "3DES" | "DES3" => PrivProtocol::Des3,
+        _ => return Err(anyhow!("Unsupported priv protocol: {}", name)),
+    })
 }
 
 fn default_port() -> u16 {
@@ -188,6 +224,9 @@ pub struct InterfaceMetrics {
     pub if_in_discards: u64,
     pub if_out_discards: u64,
     pub if_high_speed: Option<u64>,
+    /// Port VLAN id (Q-BRIDGE-MIB `dot1qPvid`): the VLAN untagged frames received on the port
+    /// belong to. `None` when the device is not an 802.1Q bridge or the port is not bridged.
+    pub pvid: Option<u16>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -202,13 +241,71 @@ pub struct DeviceSystemInfo {
     pub sys_services: u32,
 }
 
+/// `hardware`, `vlans` and `lldp` are `None` when they could not be read, which is not the same as
+/// a device without them: what was known of it is still the best there is.
 #[derive(Debug, Clone)]
 pub struct SnmpPoll {
     pub system: DeviceSystemInfo,
+    pub hardware: Option<Hardware>,
     pub host: HostResources,
     pub interfaces: Vec<InterfaceMetrics>,
     /// The device has more interfaces than `max_interfaces`.
     pub interfaces_truncated: bool,
+    /// 802.1Q VLANs configured on the device (empty if it does not implement Q-BRIDGE-MIB)
+    pub vlans: Option<Vec<VlanInfo>>,
+    pub lldp: Option<Lldp>,
+}
+
+/// What the device knows through LLDP (LLDP-MIB); empty if it does not implement it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lldp {
+    /// It is not read at every poll
+    pub observed_at: DateTime<Utc>,
+    /// How the device calls itself: what its neighbours know it by
+    pub chassis_id: Option<String>,
+    pub neighbors: Vec<LldpNeighbor>,
+}
+
+/// A device that announces itself on a port of another (LLDP-MIB `lldpRemTable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LldpNeighbor {
+    /// Number LLDP gives to the port, which need not be its ifIndex
+    pub local_port_num: u32,
+    pub remote_index: u32,
+    /// `None` when the port matches no interface
+    pub local_if_index: Option<u32>,
+    pub local_port: String,
+    pub chassis_id: String,
+    pub port_id: String,
+    pub port_descr: Option<String>,
+    pub sys_name: Option<String>,
+    pub sys_descr: Option<String>,
+}
+
+/// An 802.1Q VLAN configured on a device (Q-BRIDGE-MIB `dot1qVlanStaticTable`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VlanInfo {
+    pub vlan_id: u16,
+    pub name: String,
+    /// ifIndex of every port the VLAN leaves through, tagged or untagged
+    pub egress_if_indexes: Vec<u32>,
+    /// ifIndex of the ports where the VLAN leaves untagged (access ports)
+    pub untagged_if_indexes: Vec<u32>,
+}
+
+/// Bridge ports set in a Q-BRIDGE `PortList`: the first octet holds ports 1-8, most significant
+/// bit first. Input beyond [`MAX_PORT_LIST_BYTES`] is ignored.
+pub fn port_list(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .iter()
+        .take(MAX_PORT_LIST_BYTES)
+        .enumerate()
+        .flat_map(|(octet, bits)| {
+            (0..8u32)
+                .filter(move |bit| bits & (0x80 >> bit) != 0)
+                .map(move |bit| octet as u32 * 8 + bit + 1)
+        })
+        .collect()
 }
 
 /// IANA enterprise numbers of common network vendors (sysObjectID 1.3.6.1.4.1.<n>...).
@@ -232,8 +329,8 @@ const ENTERPRISES: &[(u32, &str)] = &[
     (41112, "Ubiquiti"),
 ];
 
-/// Vendor name for a sysObjectID such as `1.3.6.1.4.1.9.1.2504`. Only the vendor is derived;
-/// the model is not (sysDescr is the best source and is stored as-is).
+/// Vendor name for a sysObjectID such as `1.3.6.1.4.1.9.1.2504`. The model comes from
+/// ENTITY-MIB ([`Hardware`]).
 pub fn vendor_from_object_id(sys_object_id: &str) -> Option<&'static str> {
     let enterprise: u32 = sys_object_id
         .trim_start_matches('.')
@@ -278,7 +375,8 @@ struct Session {
     pacer: Pacer,
 }
 
-/// CPU and memory from HOST-RESOURCES-MIB (devices that do not implement it yield `None`).
+/// CPU and memory from HOST-RESOURCES-MIB, or from UCD-SNMP-MIB (net-snmp) for what the device
+/// does not report there. Devices that implement neither yield `None`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HostResources {
     /// Average of hrProcessorLoad over all processors
@@ -287,10 +385,56 @@ pub struct HostResources {
     pub memory_used_bytes: Option<u64>,
 }
 
+/// What the device says it is (ENTITY-MIB): the data of its chassis, or of the first unit of a
+/// stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hardware {
+    pub model: Option<String>,
+    pub serial_number: Option<String>,
+    pub software_version: Option<String>,
+}
+
+/// Tables that change so little that reading them at every poll is a waste: the last value of
+/// each target, and when it was read.
+struct Remembered<T>(tokio::sync::Mutex<HashMap<String, (Instant, T)>>);
+
+impl<T: Clone> Remembered<T> {
+    fn new() -> Self {
+        Self(Default::default())
+    }
+
+    /// The value of the target, read again once it is older than `ttl`. Optional MIBs: what
+    /// cannot be read stays as it was (`None` if it never was), without failing the poll.
+    async fn get(
+        &self,
+        target_id: &str,
+        ttl: Duration,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Option<T> {
+        let known = self.0.lock().await.get(target_id).cloned();
+        if let Some((_, value)) = known.as_ref().filter(|(at, _)| at.elapsed() < ttl) {
+            return Some(value.clone());
+        }
+        match read.await {
+            Ok(value) => {
+                let entry = (Instant::now(), value.clone());
+                self.0.lock().await.insert(target_id.to_string(), entry);
+                Some(value)
+            }
+            Err(e) => {
+                tracing::debug!("{target_id}: {e:#}");
+                known.map(|(_, value)| value)
+            }
+        }
+    }
+}
+
 /// SNMP collector with a concurrency limit shared by all targets.
 pub struct SnmpCollector {
     semaphore: Arc<Semaphore>,
     max_interfaces: usize,
+    hardware: Remembered<Hardware>,
+    lldp: Remembered<Lldp>,
 }
 
 fn clean_text(s: &str) -> String {
@@ -310,6 +454,39 @@ fn value_text(v: &Value) -> String {
     }
 }
 
+/// Text of an optional column: `None` when it is empty.
+fn some_text(v: Option<&Value>) -> Option<String> {
+    let text = value_text(v?).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The identifier of a chassis or of a port in LLDP. Its subtype says what the bytes are, and
+/// the one of MAC addresses, which network addresses follow, is not the same for both.
+fn lldp_id(id: &Value, subtype: Option<&Value>, mac_subtype: u64) -> String {
+    let bytes = id.as_bytes().unwrap_or_default();
+    let hex = || {
+        let parts: Vec<String> = bytes.iter().take(64).map(|b| format!("{b:02x}")).collect();
+        parts.join(":")
+    };
+    let subtype = subtype.and_then(|v| v.as_u64());
+    if subtype == Some(mac_subtype) {
+        return hex();
+    }
+    if subtype == Some(mac_subtype + 1) {
+        // Address family of IANA and address
+        let address = match bytes {
+            [1, v4 @ ..] => <[u8; 4]>::try_from(v4).ok().map(IpAddr::from),
+            [2, v6 @ ..] => <[u8; 16]>::try_from(v6).ok().map(IpAddr::from),
+            _ => None,
+        };
+        return address.map_or_else(hex, |a| a.to_string());
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => clean_text(text.trim()),
+        _ => hex(),
+    }
+}
+
 fn is_missing(v: &Value) -> bool {
     matches!(
         v,
@@ -322,6 +499,8 @@ impl SnmpCollector {
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             max_interfaces: DEFAULT_MAX_INTERFACES,
+            hardware: Remembered::new(),
+            lldp: Remembered::new(),
         }
     }
 
@@ -356,15 +535,8 @@ impl SnmpCollector {
                     .as_deref()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("Auth password required for SNMPv3"))?;
-                let auth_name = creds.auth_protocol.as_deref().unwrap_or("SHA256");
-                let auth_protocol = match auth_name.to_uppercase().as_str() {
-                    "SHA" | "SHA1" => AuthProtocol::Sha1,
-                    "SHA256" => AuthProtocol::Sha256,
-                    "SHA384" => AuthProtocol::Sha384,
-                    "SHA512" => AuthProtocol::Sha512,
-                    "MD5" => AuthProtocol::Md5,
-                    _ => return Err(anyhow!("Unsupported auth protocol: {}", auth_name)),
-                };
+                let auth_protocol =
+                    auth_protocol(creds.auth_protocol.as_deref().unwrap_or("SHA256"))?;
                 let usm = UsmConfig::new(username.to_string());
                 if creds.security_level == SnmpSecurityLevel::AuthNoPriv {
                     let usm = usm
@@ -377,15 +549,8 @@ impl SnmpCollector {
                     .as_deref()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| anyhow!("Priv password required for SNMPv3 authPriv"))?;
-                let priv_name = creds.priv_protocol.as_deref().unwrap_or("AES128");
-                let priv_protocol = match priv_name.to_uppercase().as_str() {
-                    "AES" | "AES128" => PrivProtocol::Aes128,
-                    "AES192" => PrivProtocol::Aes192Blumenthal,
-                    "AES256" => PrivProtocol::Aes256Blumenthal,
-                    "DES" => PrivProtocol::Des,
-                    "3DES" | "DES3" => PrivProtocol::Des3,
-                    _ => return Err(anyhow!("Unsupported priv protocol: {}", priv_name)),
-                };
+                let priv_protocol =
+                    priv_protocol(creds.priv_protocol.as_deref().unwrap_or("AES128"))?;
                 let usm = usm
                     .auth_priv(auth_protocol, auth_password, priv_protocol, priv_password)
                     .map_err(|e| anyhow!("Failed to create USM config: {}", e))?;
@@ -417,32 +582,45 @@ impl SnmpCollector {
         tokio::time::timeout(POLL_DEADLINE, async {
             let client = self.build_client(target).await?;
             let system = self.read_system(&client).await?;
-            // Optional MIB: a failure here must not fail the whole poll
-            let host = self.read_host_resources(&client).await.unwrap_or_default();
-            let (interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
+            // Optional MIBs: a failure here must not fail the whole poll
+            let mut host = self.read_host_resources(&client).await.unwrap_or_default();
+            if host.cpu_load_percent.is_none() || host.memory_total_bytes.is_none() {
+                let ucd = self.read_ucd(&client).await.unwrap_or_default();
+                host.cpu_load_percent = host.cpu_load_percent.or(ucd.cpu_load_percent);
+                if host.memory_total_bytes.is_none() {
+                    host.memory_total_bytes = ucd.memory_total_bytes;
+                    host.memory_used_bytes = ucd.memory_used_bytes;
+                }
+            }
+            let read = self.read_hardware(&client);
+            let hardware = self.hardware.get(&target.id, HARDWARE_TTL, read).await;
+            let (mut interfaces, interfaces_truncated) = self.read_interfaces(&client).await?;
+            let vlans = match self.read_vlans(&client).await {
+                Ok((vlans, pvids)) => {
+                    for interface in &mut interfaces {
+                        interface.pvid = pvids.get(&interface.if_index).copied();
+                    }
+                    Some(vlans)
+                }
+                Err(e) => {
+                    tracing::debug!("{}: VLANs not read: {e:#}", target.id);
+                    None
+                }
+            };
+            let read = self.read_lldp(&client, &interfaces);
+            let lldp = self.lldp.get(&target.id, LLDP_TTL, read).await;
             Ok(SnmpPoll {
                 system,
+                hardware,
                 host,
                 interfaces,
                 interfaces_truncated,
+                vlans,
+                lldp,
             })
         })
         .await
         .map_err(|_| anyhow!("SNMP poll exceeded {}s", POLL_DEADLINE.as_secs()))?
-    }
-
-    pub async fn poll_device(&self, target: &SnmpTarget) -> Result<DeviceSystemInfo> {
-        let _permit = self.semaphore.acquire().await.map_err(|e| anyhow!(e))?;
-        tokio::time::timeout(POLL_DEADLINE, async {
-            let client = self.build_client(target).await?;
-            self.read_system(&client).await
-        })
-        .await
-        .map_err(|_| anyhow!("SNMP poll exceeded {}s", POLL_DEADLINE.as_secs()))?
-    }
-
-    pub async fn poll_interfaces(&self, target: &SnmpTarget) -> Result<Vec<InterfaceMetrics>> {
-        Ok(self.poll(target).await?.interfaces)
     }
 
     async fn get_value(&self, session: &Session, oid: Oid) -> Result<Option<Value>> {
@@ -515,6 +693,33 @@ impl SnmpCollector {
         })
     }
 
+    /// Model, serial number and software of the chassis (ENTITY-MIB `entPhysicalTable`).
+    async fn read_hardware(&self, session: &Session) -> Result<Hardware> {
+        const CHASSIS: u64 = 3; // entPhysicalClass
+        let column = |arcs: &[u32]| {
+            let mut oid = vec![1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        let (classes, _) = self
+            .walk_column(session, column(&[5]), MAX_PHYSICAL_ENTITIES)
+            .await
+            .context("ENTITY-MIB not read")?;
+        let Some(chassis) = classes
+            .iter()
+            .find(|(_, class)| class.as_u64() == Some(CHASSIS))
+            .map(|(index, _)| *index)
+        else {
+            return Ok(Hardware::default());
+        };
+        let value = |col: u32| self.get_value(session, column(&[col, chassis]));
+        Ok(Hardware {
+            model: some_text(value(13).await?.as_ref()),
+            serial_number: some_text(value(11).await?.as_ref()),
+            software_version: some_text(value(10).await?.as_ref()),
+        })
+    }
+
     /// CPU load (hrProcessorLoad) and RAM usage (hrStorage row of type hrStorageRam).
     async fn read_host_resources(&self, session: &Session) -> Result<HostResources> {
         let limit = 256;
@@ -556,14 +761,234 @@ impl SnmpCollector {
         })
     }
 
-    /// Walks one table column; returns `ifIndex -> value` (at most `limit` rows) and whether the
-    /// walk was cut short.
+    /// CPU and memory from UCD-SNMP-MIB (net-snmp agents without HOST-RESOURCES-MIB data).
+    ///
+    /// CPU is `100 - ssCpuIdle`. Memory is in KiB there: used is total minus free, buffers and
+    /// cache (`memTotalReal - memAvailReal - memBuffer - memCached`), as `free` reports it.
+    async fn read_ucd(&self, session: &Session) -> Result<HostResources> {
+        let ucd = |arcs: &[u32]| {
+            let mut oid = vec![1, 3, 6, 1, 4, 1, 2021];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        let number = |v: Option<Value>| v.and_then(|v| v.as_u64());
+        let idle = number(self.get_value(session, ucd(&[11, 11, 0])).await?);
+        let cpu_load_percent = idle.filter(|i| *i <= 100).map(|i| (100 - i) as f64);
+
+        let kib = |v: Option<u64>| v.map(|k| k.saturating_mul(1024));
+        let total = kib(number(self.get_value(session, ucd(&[4, 5, 0])).await?)).filter(|t| *t > 0);
+        let mut used = None;
+        if let Some(total) = total {
+            let free = kib(number(self.get_value(session, ucd(&[4, 6, 0])).await?));
+            let buffers = kib(number(self.get_value(session, ucd(&[4, 14, 0])).await?));
+            let cached = kib(number(self.get_value(session, ucd(&[4, 15, 0])).await?));
+            used = free.map(|free| {
+                total
+                    .saturating_sub(free)
+                    .saturating_sub(buffers.unwrap_or(0))
+                    .saturating_sub(cached.unwrap_or(0))
+            });
+        }
+        Ok(HostResources {
+            cpu_load_percent,
+            memory_total_bytes: total,
+            memory_used_bytes: used,
+        })
+    }
+
+    /// 802.1Q VLANs (Q-BRIDGE-MIB `dot1qVlanStaticTable`) and the PVID of each interface
+    /// (`dot1qPvid`). Q-BRIDGE numbers bridge ports, which BRIDGE-MIB `dot1dBasePortIfIndex`
+    /// translates to ifIndex; ports without that mapping are left out. A device without static
+    /// VLANs costs one walk.
+    async fn read_vlans(&self, session: &Session) -> Result<(Vec<VlanInfo>, BTreeMap<u32, u16>)> {
+        let q_bridge = |arcs: &[u32]| {
+            let mut oid = vec![1, 3, 6, 1, 2, 1, 17, 7, 1, 4];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        let vlan_id = |id: u64| u16::try_from(id).ok().filter(|id| (1..=4094).contains(id));
+        let (names, _) = self
+            .walk_column(session, q_bridge(&[3, 1, 1]), MAX_VLANS)
+            .await?;
+        let configured: Vec<(u16, String)> = names
+            .iter()
+            .filter_map(|(id, name)| vlan_id(u64::from(*id)).map(|id| (id, value_text(name))))
+            .collect();
+        if configured.is_empty() {
+            return Ok(Default::default());
+        }
+
+        let (base_ports, _) = self
+            .walk_column(
+                session,
+                oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2),
+                self.max_interfaces,
+            )
+            .await?;
+        let if_index_of: BTreeMap<u32, u32> = base_ports
+            .iter()
+            .filter_map(|(port, v)| {
+                let if_index = u32::try_from(v.as_u64()?).ok().filter(|i| *i > 0)?;
+                Some((*port, if_index))
+            })
+            .collect();
+        let (egress, _) = self
+            .walk_column(session, q_bridge(&[3, 1, 2]), MAX_VLANS)
+            .await?;
+        let (untagged, _) = self
+            .walk_column(session, q_bridge(&[3, 1, 4]), MAX_VLANS)
+            .await?;
+        let (pvid_rows, _) = self
+            .walk_column(session, q_bridge(&[5, 1, 1]), self.max_interfaces)
+            .await?;
+
+        let members = |column: &BTreeMap<u32, Value>, id: u16| -> Vec<u32> {
+            let ports = column
+                .get(&u32::from(id))
+                .and_then(|v| v.as_bytes())
+                .map(port_list)
+                .unwrap_or_default();
+            let mut if_indexes: Vec<u32> = ports
+                .iter()
+                .filter_map(|port| if_index_of.get(port).copied())
+                .collect();
+            if_indexes.sort_unstable();
+            if_indexes.dedup();
+            if_indexes
+        };
+        let vlans = configured
+            .into_iter()
+            .map(|(id, name)| VlanInfo {
+                vlan_id: id,
+                name,
+                egress_if_indexes: members(&egress, id),
+                untagged_if_indexes: members(&untagged, id),
+            })
+            .collect();
+        let pvids = pvid_rows
+            .iter()
+            .filter_map(|(port, v)| Some((*if_index_of.get(port)?, vlan_id(v.as_u64()?)?)))
+            .collect();
+        Ok((vlans, pvids))
+    }
+
+    /// Who is at the other end of each port (LLDP-MIB `lldpRemTable`).
+    async fn read_lldp(&self, session: &Session, interfaces: &[InterfaceMetrics]) -> Result<Lldp> {
+        const CHASSIS_MAC: u64 = 4; // LldpChassisIdSubtype
+        const PORT_MAC: u64 = 3; // LldpPortIdSubtype
+        let lldp = |arcs: &[u32]| {
+            let mut oid = vec![1, 0, 8802, 1, 1, 2, 1];
+            oid.extend_from_slice(arcs);
+            Oid::from(oid.as_slice())
+        };
+        // Rows are indexed by lldpRemTimeMark, local port and lldpRemIndex. The mark is when the
+        // row changed, and an agent can list a row under several: the last one counts
+        let remote = |column: u32| async move {
+            let (rows, _) = self
+                .walk_table(session, lldp(&[4, 1, 1, column]), 3, MAX_LLDP_NEIGHBORS)
+                .await
+                .context("LLDP-MIB not read")?;
+            let rows = rows
+                .into_iter()
+                .filter_map(|(index, value)| match index[..] {
+                    [_, port, remote] => Some(((port, remote), value)),
+                    _ => None,
+                });
+            Ok::<BTreeMap<(u32, u32), Value>, anyhow::Error>(rows.collect())
+        };
+        let chassis = remote(5).await?;
+        let own_subtype = self.get_value(session, lldp(&[3, 1, 0])).await?;
+        let own_id = self.get_value(session, lldp(&[3, 2, 0])).await?;
+        let chassis_id = own_id
+            .map(|id| lldp_id(&id, own_subtype.as_ref(), CHASSIS_MAC))
+            .filter(|id| !id.is_empty());
+        let observed_at = Utc::now();
+        if chassis.is_empty() {
+            return Ok(Lldp {
+                observed_at,
+                chassis_id,
+                neighbors: Vec::new(),
+            });
+        }
+        let (chassis_subtype, port_subtype, port_id) =
+            (remote(4).await?, remote(6).await?, remote(7).await?);
+        let (port_descr, sys_name, sys_descr) =
+            (remote(8).await?, remote(9).await?, remote(10).await?);
+
+        let local =
+            |column: u32| self.walk_column(session, lldp(&[3, 7, 1, column]), self.max_interfaces);
+        let ((local_subtype, _), (local_id, _), (local_descr, _)) =
+            (local(2).await?, local(3).await?, local(4).await?);
+        // The name of a port is what LLDP and IF-MIB have in common: their numbers often agree,
+        // but nothing says that they must
+        let port = |number: u32| -> (Option<u32>, String) {
+            let id = local_id.get(&number);
+            let id = id.map(|id| lldp_id(id, local_subtype.get(&number), PORT_MAC));
+            let descr = some_text(local_descr.get(&number));
+            let names: Vec<&String> = [&id, &descr]
+                .into_iter()
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .collect();
+            let mut same = interfaces
+                .iter()
+                .filter(|i| names.iter().any(|n| **n == i.if_name || **n == i.if_descr))
+                .map(|i| i.if_index);
+            let if_index = same.next().filter(|_| same.next().is_none());
+            let name = descr.or(id).filter(|name| !name.is_empty());
+            (if_index, name.unwrap_or_else(|| format!("port {number}")))
+        };
+        let neighbors = chassis
+            .iter()
+            .map(|(key, chassis)| {
+                let (local_if_index, local_port) = port(key.0);
+                LldpNeighbor {
+                    local_port_num: key.0,
+                    remote_index: key.1,
+                    local_if_index,
+                    local_port,
+                    chassis_id: lldp_id(chassis, chassis_subtype.get(key), CHASSIS_MAC),
+                    port_id: port_id
+                        .get(key)
+                        .map(|id| lldp_id(id, port_subtype.get(key), PORT_MAC))
+                        .unwrap_or_default(),
+                    port_descr: some_text(port_descr.get(key)),
+                    sys_name: some_text(sys_name.get(key)),
+                    sys_descr: some_text(sys_descr.get(key)),
+                }
+            })
+            .collect();
+        Ok(Lldp {
+            observed_at,
+            chassis_id,
+            neighbors,
+        })
+    }
+
+    /// Walks one column of a table indexed by a number; returns `ifIndex -> value` (at most
+    /// `limit` rows) and whether the walk was cut short.
     async fn walk_column(
         &self,
         session: &Session,
         base: Oid,
         limit: usize,
     ) -> Result<(BTreeMap<u32, Value>, bool)> {
+        let (rows, truncated) = self.walk_table(session, base, 1, limit).await?;
+        let rows = rows
+            .into_iter()
+            .filter_map(|(index, value)| Some((*index.first()?, value)))
+            .collect();
+        Ok((rows, truncated))
+    }
+
+    /// Like [`Self::walk_column`], for a table with `index_len` arcs in its index.
+    async fn walk_table(
+        &self,
+        session: &Session,
+        base: Oid,
+        index_len: usize,
+        limit: usize,
+    ) -> Result<(BTreeMap<Vec<u32>, Value>, bool)> {
         session.pacer.wait().await;
         let options = WalkOptions {
             result_limit: None,
@@ -577,18 +1002,18 @@ impl SnmpCollector {
         let mut truncated = false;
         while let Some(item) = stream.next().await {
             let vb = item.map_err(|e| anyhow!("SNMP walk failed: {}", e))?;
-            if !vb.oid.starts_with(&base) || vb.oid.len() != base.len() + 1 || is_missing(&vb.value)
-            {
+            if !vb.oid.starts_with(&base) || is_missing(&vb.value) {
                 continue;
             }
-            let Some(index) = vb.oid.arcs().last().copied() else {
+            let index = &vb.oid.arcs()[base.len()..];
+            if index.len() != index_len {
                 continue;
-            };
+            }
             if rows.len() >= limit {
                 truncated = true;
                 break;
             }
-            rows.insert(index, vb.value);
+            rows.insert(index.to_vec(), vb.value);
         }
         Ok((rows, truncated))
     }
@@ -670,6 +1095,7 @@ impl SnmpCollector {
                         .get("high_speed")
                         .and_then(|c| c.get(&idx))
                         .and_then(|v| v.as_u64()),
+                    pvid: None,
                 }
             })
             .collect();
@@ -692,16 +1118,6 @@ impl RateCalculator {
     /// Forgets all samples whose key starts with `prefix` (e.g. after a device reboot).
     pub fn clear_prefix(&mut self, prefix: &str) {
         self.previous_values.retain(|k, _| !k.starts_with(prefix));
-    }
-
-    /// Per-second rate of a 64-bit counter.
-    pub fn calculate_rate(
-        &mut self,
-        key: String,
-        current_value: u64,
-        timestamp: DateTime<Utc>,
-    ) -> Option<f64> {
-        self.calculate_rate_bits(key, current_value, timestamp, 64)
     }
 
     /// Per-second rate of a counter that wraps at 2^`bits` (32 or 64). `None` for the first
@@ -745,9 +1161,9 @@ mod tests {
     fn rate_first_sample_is_none_then_delta_over_time() {
         let mut r = RateCalculator::new();
         let t0 = Utc::now();
-        assert_eq!(r.calculate_rate("k".into(), 1000, t0), None);
+        assert_eq!(r.calculate_rate_bits("k".into(), 1000, t0, 64), None);
         let rate = r
-            .calculate_rate("k".into(), 3000, t0 + Duration::seconds(10))
+            .calculate_rate_bits("k".into(), 3000, t0 + Duration::seconds(10), 64)
             .unwrap();
         assert!((rate - 200.0).abs() < 1e-9);
     }
@@ -793,6 +1209,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_cannot_be_read_is_what_it_was() {
+        let remembered = Remembered::new();
+        let failure = || async { Err(anyhow!("no answer")) };
+        let now = std::time::Duration::ZERO;
+        assert_eq!(remembered.get("a", now, failure()).await, None);
+        assert_eq!(remembered.get("a", now, async { Ok(1) }).await, Some(1));
+        assert_eq!(remembered.get("a", now, failure()).await, Some(1));
+        assert_eq!(remembered.get("b", now, failure()).await, None);
+        // Not asked for again before its time
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(remembered.get("a", hour, async { Ok(2) }).await, Some(1));
+        assert_eq!(remembered.get("a", now, async { Ok(2) }).await, Some(2));
+    }
+
+    #[tokio::test]
     async fn pacer_spaces_operations() {
         let pacer = Pacer::new(Some(20)); // 50 ms apart
         let start = std::time::Instant::now();
@@ -819,6 +1250,18 @@ mod tests {
         assert_eq!(vendor_from_object_id("1.3.6.1.2.1.1"), None);
         assert_eq!(vendor_from_object_id("not-an-oid"), None);
         assert_eq!(vendor_from_object_id("1.3.6.1.4.1."), None);
+    }
+
+    #[test]
+    fn port_lists_are_read_most_significant_bit_first() {
+        // 0x80 = port 1, 0x01 = port 8, second octet 0x40 = port 10
+        assert_eq!(port_list(&[0x81, 0x40]), vec![1, 8, 10]);
+        assert!(port_list(&[]).is_empty());
+        assert!(port_list(&[0, 0]).is_empty());
+        // Oversized lists are cut at 4096 ports
+        let all = port_list(&[0xff; 600]);
+        assert_eq!(all.len(), 4096);
+        assert_eq!(all.last(), Some(&4096));
     }
 
     #[test]

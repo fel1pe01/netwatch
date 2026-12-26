@@ -1,9 +1,13 @@
 use async_snmp::agent::Agent;
 use async_snmp::handler::{
-    BoxFuture, GetNextResult, GetResult, HandlerResult, MibHandler, OidTable, RequestContext,
+    BoxFuture, GetNextResult, GetResult, HandlerError, HandlerResult, MibHandler, OidTable,
+    RequestContext,
 };
 use async_snmp::{oid, Oid, Value, VarBind};
-use netwatch::snmp::{SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget, SnmpVersion};
+use netwatch::snmp::{
+    Hardware, Lldp, LldpNeighbor, SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget,
+    SnmpVersion, VlanInfo,
+};
 use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
@@ -39,6 +43,45 @@ impl MibHandler for StaticMib {
                 .get_next(oid)
                 .map(|(o, v)| GetNextResult::Value(VarBind::new(o.clone(), v.clone())))
                 .unwrap_or(GetNextResult::EndOfMibView))
+        })
+    }
+}
+
+/// A device that has `mib` and fails when it is asked for anything under the prefixes.
+struct FailingMib {
+    mib: StaticMib,
+    fails: Vec<Oid>,
+}
+
+impl FailingMib {
+    fn check(&self, oid: &Oid) -> HandlerResult<()> {
+        match self.fails.iter().any(|prefix| oid.starts_with(prefix)) {
+            true => Err(HandlerError::new("busy")),
+            false => Ok(()),
+        }
+    }
+}
+
+impl MibHandler for FailingMib {
+    fn get<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        oid: &'a Oid,
+    ) -> BoxFuture<'a, HandlerResult<GetResult>> {
+        Box::pin(async move {
+            self.check(oid)?;
+            self.mib.get(ctx, oid).await
+        })
+    }
+
+    fn get_next<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        oid: &'a Oid,
+    ) -> BoxFuture<'a, HandlerResult<GetNextResult>> {
+        Box::pin(async move {
+            self.check(oid)?;
+            self.mib.get_next(ctx, oid).await
         })
     }
 }
@@ -145,6 +188,453 @@ async fn spawn_device(
         let _ = agent.run().await;
     });
     (port, token)
+}
+
+/// An 802.1Q bridge: bridge ports 1 and 2 are ifIndex 2 and 7; VLAN 10 "users" leaves untagged
+/// on port 1 and tagged on port 2, VLAN 20 "voice" only tagged on port 2. Port 1 has PVID 10,
+/// port 2 PVID 20. Rows with VLAN ids outside 1-4094 must be ignored.
+fn with_q_bridge(mut t: OidTable<Value>) -> OidTable<Value> {
+    let bytes = |b: &[u8]| Value::OctetString(b.to_vec().into());
+    let q = |arcs: &[u32]| {
+        let mut oid = vec![1, 3, 6, 1, 2, 1, 17, 7, 1, 4];
+        oid.extend_from_slice(arcs);
+        Oid::from(oid.as_slice())
+    };
+    // dot1dBasePortIfIndex
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2, 1), Value::Integer(2));
+    t.insert(oid!(1, 3, 6, 1, 2, 1, 17, 1, 4, 1, 2, 2), Value::Integer(7));
+    // dot1qVlanStaticName / EgressPorts / UntaggedPorts
+    t.insert(q(&[3, 1, 1, 10]), text("users"));
+    t.insert(q(&[3, 1, 1, 20]), text("voice"));
+    t.insert(q(&[3, 1, 1, 4095]), text("reserved"));
+    t.insert(q(&[3, 1, 2, 10]), bytes(&[0xc0]));
+    t.insert(q(&[3, 1, 2, 20]), bytes(&[0x40]));
+    t.insert(q(&[3, 1, 4, 10]), bytes(&[0x80]));
+    t.insert(q(&[3, 1, 4, 20]), bytes(&[0x00]));
+    // dot1qPvid per bridge port; port 3 has no ifIndex mapping
+    t.insert(q(&[5, 1, 1, 1]), Value::Gauge32(10));
+    t.insert(q(&[5, 1, 1, 2]), Value::Gauge32(20));
+    t.insert(q(&[5, 1, 1, 3]), Value::Gauge32(30));
+    t
+}
+
+#[tokio::test]
+async fn vlans_and_port_vlan_ids_come_from_q_bridge_mib() {
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    let vlan = |id: u16, name: &str, egress: Vec<u32>, untagged: Vec<u32>| VlanInfo {
+        vlan_id: id,
+        name: name.to_string(),
+        egress_if_indexes: egress,
+        untagged_if_indexes: untagged,
+    };
+    assert_eq!(
+        poll.vlans.unwrap(),
+        [
+            vlan(10, "users", vec![2, 7], vec![2]),
+            vlan(20, "voice", vec![7], vec![]),
+        ]
+    );
+    let pvids: Vec<(u32, Option<u16>)> = poll
+        .interfaces
+        .iter()
+        .map(|i| (i.if_index, i.pvid))
+        .collect();
+    assert_eq!(pvids, vec![(2, Some(10)), (7, Some(20))]);
+}
+
+/// LLDP-MIB of a switch: an access point on port 1, which is Gi0/2, a server on port 2, whose
+/// name matches no interface, and a phone on a port without data.
+fn lldp_mib() -> OidTable<Value> {
+    let bytes = |b: &[u8]| Value::OctetString(b.to_vec().into());
+    let oid = |arcs: &[u32]| {
+        let mut oid = vec![1, 0, 8802, 1, 1, 2, 1];
+        oid.extend_from_slice(arcs);
+        Oid::from(oid.as_slice())
+    };
+    let mut t = OidTable::new();
+    t.insert(oid(&[3, 1, 0]), Value::Integer(4));
+    t.insert(oid(&[3, 2, 0]), bytes(&[0xaa, 0, 0, 0, 0, 1]));
+    for (port, subtype, id, descr) in [
+        (1, 5, "Gi0/2", "uplink"),
+        (2, 7, "2", "Port 2"),
+        (7, 5, "Gi0/7", ""),
+    ] {
+        t.insert(oid(&[3, 7, 1, 2, port]), Value::Integer(subtype));
+        t.insert(oid(&[3, 7, 1, 3, port]), text(id));
+        t.insert(oid(&[3, 7, 1, 4, port]), text(descr));
+    }
+    let mut remote = |mark: u32, port: u32, index: u32, columns: [(u32, Value); 7]| {
+        for (column, value) in columns {
+            t.insert(oid(&[4, 1, 1, column, mark, port, index]), value);
+        }
+    };
+    let access_point = |name: &str| {
+        [
+            (4, Value::Integer(4)),
+            (5, bytes(&[0xbb, 0, 0, 0, 0, 2])),
+            (6, Value::Integer(3)),
+            (7, bytes(&[0xbb, 0, 0, 0, 0, 3])),
+            (8, text("eth0")),
+            (9, text(name)),
+            (10, text("AP\u{7} 1.0")),
+        ]
+    };
+    // The same row under two time marks: the last one counts
+    remote(0, 1, 1, access_point("ap-old"));
+    remote(900, 1, 1, access_point("ap-1"));
+    remote(
+        50,
+        2,
+        4,
+        [
+            (4, Value::Integer(5)),
+            (5, bytes(&[1, 10, 0, 0, 9])),
+            (6, Value::Integer(7)),
+            (7, bytes(&[0, 255])),
+            (8, text("")),
+            (9, text("")),
+            (10, text("")),
+        ],
+    );
+    t
+}
+
+#[tokio::test]
+async fn lldp_says_who_is_at_the_other_end_of_each_port() {
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![
+            (oid!(1, 3, 6, 1, 2, 1), device_mib(0)),
+            (oid!(1, 0, 8802, 1, 1, 2), lldp_mib()),
+        ],
+    )
+    .await;
+    let target = target(port, "public");
+    let poll = SnmpCollector::new(1, 100).poll(&target).await.unwrap();
+    stop.cancel();
+    let lldp = poll.lldp.clone().unwrap();
+    let expected = Lldp {
+        observed_at: lldp.observed_at,
+        chassis_id: Some("aa:00:00:00:00:01".to_string()),
+        neighbors: vec![
+            LldpNeighbor {
+                local_port_num: 1,
+                remote_index: 1,
+                local_if_index: Some(2),
+                local_port: "uplink".to_string(),
+                chassis_id: "bb:00:00:00:00:02".to_string(),
+                port_id: "bb:00:00:00:00:03".to_string(),
+                port_descr: Some("eth0".to_string()),
+                sys_name: Some("ap-1".to_string()),
+                sys_descr: Some("AP 1.0".to_string()),
+            },
+            LldpNeighbor {
+                // Its number is the ifIndex of an interface, which proves nothing
+                local_port_num: 2,
+                remote_index: 4,
+                local_if_index: None,
+                local_port: "Port 2".to_string(),
+                chassis_id: "10.0.0.9".to_string(),
+                port_id: "00:ff".to_string(),
+                port_descr: None,
+                sys_name: None,
+                sys_descr: None,
+            },
+        ],
+    };
+    assert_eq!(lldp, expected);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = netwatch::storage::Storage::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let store = |poll| {
+        let (pool, target) = (&storage.pool, &target);
+        async move {
+            let now = chrono::Utc::now();
+            snmp_store::record_success(pool, target, "127.0.0.1:161", poll, &[], now)
+                .await
+                .unwrap();
+            snmp_store::list_lldp_neighbors(pool, Some("mock"), 10, 0)
+                .await
+                .unwrap()
+        }
+    };
+    let (rows, total) = store(&poll).await;
+    assert_eq!((rows.len(), total), (2, 2));
+    assert_eq!(rows[0].sys_name.as_deref(), Some("ap-1"));
+    assert_eq!(rows[1].local_if_index, None);
+    // Unplugged
+    let mut alone = poll.clone();
+    alone.lldp.as_mut().unwrap().neighbors.clear();
+    assert_eq!(store(&alone).await.1, 0);
+}
+
+/// What a device does not answer about once is not what it does not have.
+#[tokio::test]
+async fn what_cannot_be_read_stays_as_it_was_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = netwatch::storage::Storage::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    // Each poll is the first one of a process, which remembers nothing
+    let poll_and_store = |port: u16| {
+        let pool = &storage.pool;
+        async move {
+            let target = target(port, "public");
+            let poll = SnmpCollector::new(1, 100).poll(&target).await.unwrap();
+            let interfaces: Vec<_> = poll
+                .interfaces
+                .iter()
+                .map(|metrics| snmp_store::InterfaceSample {
+                    metrics: metrics.clone(),
+                    in_bps: None,
+                    out_bps: None,
+                })
+                .collect();
+            let now = chrono::Utc::now();
+            snmp_store::record_success(pool, &target, "127.0.0.1:161", &poll, &interfaces, now)
+                .await
+                .unwrap();
+            poll
+        }
+    };
+    let known = || async {
+        let device: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT model, lldp_chassis_id FROM snmp_devices WHERE target_id = 'mock'",
+        )
+        .fetch_one(&storage.pool)
+        .await
+        .unwrap();
+        let (neighbors, _) = snmp_store::list_lldp_neighbors(&storage.pool, None, 10, 0)
+            .await
+            .unwrap();
+        let seen: Vec<_> = neighbors
+            .into_iter()
+            .map(|n| (n.chassis_id, n.observed_at))
+            .collect();
+        let vlans: Vec<_> = snmp_store::list_vlans(&storage.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.vlan_id, v.pvid_if_indexes, v.observed_at))
+            .collect();
+        (device, seen, vlans)
+    };
+
+    let mib = with_q_bridge(with_entity_mib(device_mib(0)));
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![
+            (oid!(1, 3, 6, 1, 2, 1), mib),
+            (oid!(1, 0, 8802, 1, 1, 2), lldp_mib()),
+        ],
+    )
+    .await;
+    poll_and_store(port).await;
+    stop.cancel();
+    let before = known().await;
+    assert_eq!(before.0 .0.as_deref(), Some("C9300-48P"));
+    assert_eq!(before.0 .1.as_deref(), Some("aa:00:00:00:00:01"));
+    assert_eq!((before.1.len(), before.2.len()), (2, 2));
+    assert_eq!(before.2[0].1, [2]);
+
+    let failing = |mib, fails| -> Arc<dyn MibHandler> {
+        Arc::new(FailingMib {
+            mib: StaticMib(mib),
+            fails,
+        })
+    };
+    let entity_and_q_bridge = vec![oid!(1, 3, 6, 1, 2, 1, 47), oid!(1, 3, 6, 1, 2, 1, 17, 7)];
+    let lldp = oid!(1, 0, 8802, 1, 1, 2);
+    let (port, stop) = spawn_handlers(
+        "public",
+        vec![
+            (
+                oid!(1, 3, 6, 1, 2, 1),
+                failing(device_mib(0), entity_and_q_bridge),
+            ),
+            (lldp.clone(), failing(OidTable::new(), vec![lldp])),
+        ],
+    )
+    .await;
+    let poll = poll_and_store(port).await;
+    stop.cancel();
+    assert_eq!(poll.system.sys_name.as_deref(), Some("core-sw-1"));
+    assert_eq!((poll.hardware, poll.lldp), (None, None));
+    assert_eq!(poll.vlans, None);
+    assert_eq!(known().await, before);
+
+    // Another device that answers and has none of it is something else
+    let (port, stop) = spawn_device("public", 0).await;
+    poll_and_store(port).await;
+    stop.cancel();
+    assert_eq!(known().await, ((None, None), vec![], vec![]));
+}
+
+/// UCD-SNMP-MIB (net-snmp) memory (KiB) and CPU objects.
+fn ucd_mib() -> OidTable<Value> {
+    let mut t = OidTable::new();
+    for (arcs, value) in [
+        ([4, 5], 2_000_000), // memTotalReal
+        ([4, 6], 500_000),   // memAvailReal
+        ([4, 14], 100_000),  // memBuffer
+        ([4, 15], 400_000),  // memCached
+        ([11, 11], 85),      // ssCpuIdle
+    ] {
+        let oid = Oid::from(&[1, 3, 6, 1, 4, 1, 2021, arcs[0], arcs[1], 0][..]);
+        t.insert(oid, Value::Integer(value));
+    }
+    t
+}
+
+fn without_host_resources(mut t: OidTable<Value>) -> OidTable<Value> {
+    let hr = oid!(1, 3, 6, 1, 2, 1, 25);
+    let rows: Vec<Oid> = t
+        .iter()
+        .filter(|(o, _)| o.starts_with(&hr))
+        .map(|(o, _)| o.clone())
+        .collect();
+    for o in rows {
+        t.remove(&o);
+    }
+    t
+}
+
+/// Mock device serving each table under its own prefix.
+async fn spawn_agent(
+    community: &str,
+    mibs: Vec<(Oid, OidTable<Value>)>,
+) -> (u16, tokio_util::sync::CancellationToken) {
+    let handler = |mib| -> Arc<dyn MibHandler> { Arc::new(StaticMib(mib)) };
+    let handlers = mibs
+        .into_iter()
+        .map(|(prefix, mib)| (prefix, handler(mib)))
+        .collect();
+    spawn_handlers(community, handlers).await
+}
+
+async fn spawn_handlers(
+    community: &str,
+    handlers: Vec<(Oid, Arc<dyn MibHandler>)>,
+) -> (u16, tokio_util::sync::CancellationToken) {
+    let mut builder = Agent::builder()
+        .bind("127.0.0.1:0")
+        .community(community.as_bytes());
+    for (prefix, handler) in handlers {
+        builder = builder.handler(prefix, handler);
+    }
+    let agent = builder.allow_all_access().build().await.unwrap();
+    let port = agent.local_addr().port();
+    let token = agent.cancellation_token();
+    tokio::spawn(async move {
+        let _ = agent.run().await;
+    });
+    (port, token)
+}
+
+/// A stack: a unit without data of its own, a module and the first chassis (ENTITY-MIB).
+fn with_entity_mib(mut t: OidTable<Value>) -> OidTable<Value> {
+    const ENTITY: [u32; 11] = [1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1];
+    let rows = [
+        (1, 11, "", "", ""),
+        (1000, 9, "PWR-C1", "ART123", ""),
+        (1001, 3, "C9300-48P ", "FOC123", "17.9.4"),
+        (2001, 3, "C9300-24T", "FOC456", "17.9.4"),
+    ];
+    for (index, class, model, serial, software) in rows {
+        t.insert(column_oid(&ENTITY, 5, index), Value::Integer(class));
+        t.insert(column_oid(&ENTITY, 10, index), text(software));
+        t.insert(column_oid(&ENTITY, 11, index), text(serial));
+        t.insert(column_oid(&ENTITY, 13, index), text(model));
+    }
+    t
+}
+
+#[tokio::test]
+async fn the_model_comes_from_the_first_chassis_of_entity_mib() {
+    let mib = with_entity_mib(device_mib(0));
+    let (port, stop) = spawn_agent("public", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
+    let collector = SnmpCollector::new(1, 100);
+    let poll = collector.poll(&target(port, "public")).await.unwrap();
+    let again = collector.poll(&target(port, "public")).await.unwrap();
+    stop.cancel();
+    let expected = Hardware {
+        model: Some("C9300-48P".to_string()),
+        serial_number: Some("FOC123".to_string()),
+        software_version: Some("17.9.4".to_string()),
+    };
+    assert_eq!(poll.hardware.as_ref(), Some(&expected));
+    assert_eq!(again.hardware.as_ref(), Some(&expected));
+}
+
+#[tokio::test]
+async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
+    // net-snmp style device: no HOST-RESOURCES-MIB rows, UCD-SNMP-MIB instead
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![
+            (
+                oid!(1, 3, 6, 1, 2, 1),
+                without_host_resources(device_mib(0)),
+            ),
+            (oid!(1, 3, 6, 1, 4, 1, 2021), ucd_mib()),
+        ],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.host.cpu_load_percent, Some(15.0));
+    assert_eq!(poll.host.memory_total_bytes, Some(2_000_000 * 1024));
+    // used = total - free - buffers - cache
+    assert_eq!(poll.host.memory_used_bytes, Some(1_000_000 * 1024));
+
+    // HOST-RESOURCES-MIB wins when the device has both
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![
+            (oid!(1, 3, 6, 1, 2, 1), device_mib(0)),
+            (oid!(1, 3, 6, 1, 4, 1, 2021), ucd_mib()),
+        ],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.host.cpu_load_percent, Some(30.0));
+    assert_eq!(poll.host.memory_total_bytes, Some(1_024_000));
+
+    // Neither MIB: no numbers rather than zeros
+    let (port, stop) = spawn_agent(
+        "public",
+        vec![(
+            oid!(1, 3, 6, 1, 2, 1),
+            without_host_resources(device_mib(0)),
+        )],
+    )
+    .await;
+    let poll = SnmpCollector::new(1, 100)
+        .poll(&target(port, "public"))
+        .await
+        .unwrap();
+    stop.cancel();
+    assert_eq!(poll.host, netwatch::snmp::HostResources::default());
 }
 
 async fn spawn_v3_device() -> (u16, tokio_util::sync::CancellationToken) {
@@ -318,6 +808,13 @@ async fn polls_system_and_interfaces_from_a_device() {
     assert_eq!((a.if_in_octets, a.counter_bits), (1_000, 32));
     assert_eq!(a.if_out_octets, 500);
     assert_eq!(a.if_in_errors, 3);
+
+    // No ENTITY-MIB nor LLDP-MIB, and not an 802.1Q bridge
+    assert_eq!(poll.hardware, Some(Hardware::default()));
+    let lldp = poll.lldp.unwrap();
+    assert_eq!((lldp.chassis_id, lldp.neighbors.len()), (None, 0));
+    assert_eq!(poll.vlans, Some(Vec::new()));
+    assert_eq!(a.pvid, None);
 
     let b = &poll.interfaces[1];
     assert_eq!(b.if_oper_status, 2);
@@ -589,6 +1086,21 @@ mod pipeline {
                 .await
                 .unwrap();
         assert_eq!(removed, 1);
+
+        // CPU/memory of the device follow the same interval: the first poll and the one after
+        // the interval (no rates are needed for them)
+        let (points, total) =
+            snmp_store::list_device_history(&h.storage.pool, "mock", None, None, 10)
+                .await
+                .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(points[0].cpu_load_percent, Some(30.0));
+        assert_eq!(points[0].memory_total_bytes, Some(1_024_000));
+        let removed =
+            snmp_store::prune_device_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
+                .await
+                .unwrap();
+        assert_eq!(removed, 2);
     }
 
     #[tokio::test]
@@ -601,6 +1113,10 @@ mod pipeline {
         h.poller.poll_target(&t).await.unwrap();
         stop.cancel();
         let (_, total) = snmp_store::list_history(&h.storage.pool, "mock", 2, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(total, 0);
+        let (_, total) = snmp_store::list_device_history(&h.storage.pool, "mock", None, None, 10)
             .await
             .unwrap();
         assert_eq!(total, 0);
@@ -652,8 +1168,137 @@ mod pipeline {
     }
 
     #[tokio::test]
+    async fn link_traps_trigger_an_immediate_debounced_poll() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let Harness {
+            poller,
+            mut rx,
+            _dir,
+            ..
+        } = harness(true).await;
+        let (tx, links) = mpsc::channel(8);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = netwatch::snmp_jobs::spawn_trap_directed_polls(
+            Arc::new(poller),
+            vec![target(port, "public")],
+            links,
+            shutdown.clone(),
+        );
+        // Unknown targets are ignored; a known one is polled right away
+        tx.send("unknown".to_string()).await.unwrap();
+        tx.send("mock".to_string()).await.unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(written(first).success);
+        // Another link trap right away is absorbed by the debounce
+        tx.send("mock".to_string()).await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+                .await
+                .is_err()
+        );
+        shutdown.cancel();
+        task.await.unwrap();
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn vlans_are_stored_replaced_and_served_by_the_api() {
+        let (port, stop) = spawn_agent(
+            "public",
+            vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
+        )
+        .await;
+        let h = harness(true).await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+
+        let rows = snmp_store::list_vlans(&h.storage.pool).await.unwrap();
+        let ids: Vec<u16> = rows.iter().map(|r| r.vlan_id).collect();
+        assert_eq!(ids, vec![10, 20]);
+        assert_eq!(rows[0].untagged_if_indexes, vec![2]);
+        assert_eq!(rows[0].pvid_if_indexes, vec![2]);
+        assert_eq!(rows[1].pvid_if_indexes, vec![7]);
+        let (ifs, _) = snmp_store::list_interfaces(&h.storage.pool, Some("mock"), 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(ifs[0].pvid, Some(10));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState::new(
+            h.storage.clone(),
+            Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+            Arc::new(AuthState::new(AuthConfig {
+                enabled: false,
+                ..AuthConfig::default()
+            })),
+            Arc::new(RateLimiter::new(RateLimitConfig::default())),
+            Arc::new(Config::default()),
+        );
+        let app = router(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        let v: Value = reqwest::get(format!("{base}/api/v1/vlans"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // Local VLAN interfaces of the test host may add entries: look up ours by id
+        let users = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["vlan_id"] == 10)
+            .unwrap();
+        assert_eq!(users["names"], serde_json::json!(["users"]));
+        assert_eq!(users["devices"][0]["target_id"], "mock");
+        assert_eq!(
+            users["devices"][0]["egress_if_indexes"],
+            serde_json::json!([2, 7])
+        );
+        assert_eq!(
+            users["devices"][0]["pvid_if_indexes"],
+            serde_json::json!([2])
+        );
+        assert_eq!(v["total"], v["items"].as_array().unwrap().len());
+
+        // The device is the source of truth: VLANs it stops reporting disappear
+        let (port, stop) = spawn_device("public", 0).await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        assert!(snmp_store::list_vlans(&h.storage.pool)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // And they go with the target when it is removed from the configuration
+        let (port, stop) = spawn_agent(
+            "public",
+            vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
+        )
+        .await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        snmp_store::prune_unknown_targets(&h.storage.pool, &[])
+            .await
+            .unwrap();
+        assert!(snmp_store::list_vlans(&h.storage.pool)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn api_lists_devices_and_interfaces_without_secrets() {
-        let (port, stop) = spawn_device("topsecret", 0).await;
+        let mib = with_entity_mib(device_mib(0));
+        let (port, stop) = spawn_agent("topsecret", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
         let h = harness(true).await;
         h.poller
             .poll_target(&target(port, "topsecret"))
@@ -692,6 +1337,9 @@ mod pipeline {
         assert!(!body.contains("topsecret"));
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["items"][0]["sys_name"], "core-sw-1");
+        assert_eq!(v["items"][0]["model"], "C9300-48P");
+        assert_eq!(v["items"][0]["serial_number"], "FOC123");
+        assert_eq!(v["items"][0]["software_version"], "17.9.4");
 
         let v: Value = client
             .get(format!(

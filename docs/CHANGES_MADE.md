@@ -1,5 +1,8 @@
 # Changes Made During Implementation
 
+> **Historical.** It describes the project on that date: its totals and its line numbers are no longer true.
+> How it is today is in [ARCHITECTURE.md](ARCHITECTURE.md) and [TESTING.md](TESTING.md).
+
 **Date:** 2026-10-11
 **Implementation Session:** Phase 1-3: Repository inspection, documentation reconciliation, and prerequisite fixes for P4
 

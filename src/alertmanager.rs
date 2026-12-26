@@ -6,14 +6,14 @@
 //! against the previous (incorrect) schema. All content is untrusted: values are
 //! HTML-escaped, truncated, and the number of alerts kept is bounded.
 
+use crate::telegram_api::MAX_TEXT_UNITS;
+use crate::telegram_text::{clip, escape, units};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// Telegram's hard limit for a message text.
-pub const TELEGRAM_MAX_CHARS: usize = 4096;
 /// Maximum alerts accepted in one payload (larger groups are truncated).
 pub const MAX_ALERTS_PER_PAYLOAD: usize = 200;
 /// Maximum alerts listed individually in a Telegram message.
@@ -93,39 +93,14 @@ impl AlertmanagerPayload {
     }
 }
 
-/// Escapes text for Telegram's HTML parse mode.
-pub fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Truncates to at most `max` characters (never splits a UTF-8 character).
-pub fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
 /// Escaped, length-bounded field value.
 fn field(s: &str) -> String {
-    html_escape(&truncate_chars(s.trim(), MAX_FIELD_CHARS))
+    escape(&clip(s.trim(), MAX_FIELD_CHARS))
 }
 
 /// Builds the Telegram (HTML) message for an Alertmanager notification.
 ///
-/// The result never exceeds `TELEGRAM_MAX_CHARS` characters and only contains
+/// The result never exceeds `MAX_TEXT_UNITS` and only contains
 /// `<b>`/`<i>`/`<code>` tags with escaped content, so it is always valid
 /// Telegram HTML.
 pub fn format_telegram_message(payload: &AlertmanagerPayload) -> String {
@@ -167,12 +142,12 @@ pub fn format_telegram_message(payload: &AlertmanagerPayload) -> String {
     }
 
     let footer_reserve = 80;
-    let mut used = lines.iter().map(|l| l.chars().count() + 1).sum::<usize>();
+    let mut used = lines.iter().map(|l| units(l) + 1).sum::<usize>();
     let mut shown = 0usize;
     for alert in payload.alerts.iter().take(MAX_ALERTS_IN_MESSAGE) {
         let block = format_alert(alert, &payload.common_annotations);
-        let len = block.chars().count() + 1;
-        if used + len + footer_reserve > TELEGRAM_MAX_CHARS {
+        let len = units(&block) + 1;
+        if used + len + footer_reserve > MAX_TEXT_UNITS {
             break;
         }
         used += len;
@@ -186,7 +161,7 @@ pub fn format_telegram_message(payload: &AlertmanagerPayload) -> String {
 
     let text = lines.join("\n");
     // Defensive: the budget above already keeps us under the limit.
-    if text.chars().count() > TELEGRAM_MAX_CHARS {
+    if units(&text) > MAX_TEXT_UNITS {
         lines.truncate(1);
         lines.push(format!("<i>{} alert(s); message too long</i>", total));
         return lines.join("\n");
@@ -403,7 +378,8 @@ mod tests {
 
     #[test]
     fn long_groups_stay_within_telegram_limit() {
-        let long = "é".repeat(2000);
+        // An emoji counts as two
+        let long = "é🔥".repeat(1000);
         let p = AlertmanagerPayload {
             status: "firing".to_string(),
             alerts: (0..150).map(|_| alert("Flood", "firing", &long)).collect(),
@@ -411,7 +387,7 @@ mod tests {
             ..Default::default()
         };
         let text = format_telegram_message(&p);
-        assert!(text.chars().count() <= TELEGRAM_MAX_CHARS);
+        assert!(units(&text) <= MAX_TEXT_UNITS, "{}", units(&text));
         assert!(text.contains("more alert(s)"));
         assert!(text.contains("[FIRING:150]"));
     }
@@ -427,12 +403,6 @@ mod tests {
         p.bound();
         assert_eq!(p.alerts.len(), MAX_ALERTS_PER_PAYLOAD);
         assert_eq!(p.truncated_alerts, 5);
-    }
-
-    #[test]
-    fn truncate_chars_respects_utf8() {
-        assert_eq!(truncate_chars("ñandú", 10), "ñandú");
-        assert_eq!(truncate_chars("ñandú", 3), "ña…");
     }
 
     #[test]

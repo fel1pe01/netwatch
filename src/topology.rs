@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -130,6 +130,7 @@ pub struct TopologyNode {
     pub id: String,
     pub node_type: TopologyNodeType,
     pub label: String,
+    #[serde(serialize_with = "crate::json::sorted")]
     pub properties: HashMap<String, serde_json::Value>,
     pub state: NodeState,
     pub observed_at: DateTime<Utc>,
@@ -184,6 +185,125 @@ pub struct TopologyEdge {
     pub updated_at: DateTime<Utc>,
 }
 
+impl TopologyEdge {
+    /// What the edge says about dependencies: (who depends, on what). `DependsOn` goes from the
+    /// dependent to its dependency and `GatewayOf` from the gateway to what it serves; the other
+    /// types say nothing about it.
+    pub fn dependency(&self) -> Option<(&str, &str)> {
+        match self.edge_type {
+            TopologyEdgeType::DependsOn => Some((&self.source, &self.target)),
+            TopologyEdgeType::GatewayOf => Some((&self.target, &self.source)),
+            _ => None,
+        }
+    }
+}
+
+/// Who depends on whom, directly or through others.
+///
+/// Two entities that depend on each other are not listed as a dependency of one another:
+/// neither explains the failure of the other, and holding back the alerts of both would
+/// leave an outage without any.
+#[derive(Debug, Clone, Default)]
+pub struct Dependencies {
+    edges: Vec<TopologyEdge>,
+    /// Entity -> edges to what it depends on.
+    up: HashMap<String, Vec<usize>>,
+    /// Entity -> edges from what depends on it.
+    down: HashMap<String, Vec<usize>>,
+}
+
+impl Dependencies {
+    pub fn new(edges: impl IntoIterator<Item = TopologyEdge>) -> Self {
+        let mut edges: Vec<TopologyEdge> = edges
+            .into_iter()
+            .filter(|e| e.dependency().is_some_and(|(a, b)| a != b))
+            .collect();
+        // The surest first, so that equally long paths always resolve to the same one.
+        edges.sort_by(|a, b| {
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut up: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut down: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, edge) in edges.iter().enumerate() {
+            if let Some((dependent, dependency)) = edge.dependency() {
+                up.entry(dependent.to_string()).or_default().push(i);
+                down.entry(dependency.to_string()).or_default().push(i);
+            }
+        }
+        Self { edges, up, down }
+    }
+
+    /// The entities that something depends on.
+    pub fn needed(&self) -> Vec<String> {
+        self.down.keys().cloned().collect()
+    }
+
+    /// Everything `entity` depends on, nearest first.
+    pub fn upstream(&self, entity: &str) -> Vec<String> {
+        let dependents: HashSet<String> = self.reach(entity, false).into_iter().collect();
+        let mut found = self.reach(entity, true);
+        found.retain(|id| !dependents.contains(id));
+        found
+    }
+
+    /// Everything that depends on `entity`, nearest first.
+    pub fn downstream(&self, entity: &str) -> Vec<String> {
+        let dependencies: HashSet<String> = self.reach(entity, true).into_iter().collect();
+        let mut found = self.reach(entity, false);
+        found.retain(|id| !dependencies.contains(id));
+        found
+    }
+
+    /// Shortest chain of edges from `dependent` to `dependency` (empty if they are the same).
+    pub fn path(&self, dependent: &str, dependency: &str) -> Option<Vec<&TopologyEdge>> {
+        let mut came_by: HashMap<&str, usize> = HashMap::new();
+        let mut queue = VecDeque::from([dependent]);
+        while let Some(current) = queue.pop_front() {
+            if current == dependency {
+                let mut path = Vec::new();
+                let mut at = current;
+                while let Some(edge) = came_by.get(at).map(|i| &self.edges[*i]) {
+                    path.push(edge);
+                    at = edge.dependency().map_or(dependent, |(from, _)| from);
+                }
+                path.reverse();
+                return Some(path);
+            }
+            for &i in self.up.get(current).into_iter().flatten() {
+                if let Some((_, next)) = self.edges[i].dependency() {
+                    if next != dependent && !came_by.contains_key(next) {
+                        came_by.insert(next, i);
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Breadth-first walk towards the dependencies (`up`) or the dependents.
+    fn reach(&self, entity: &str, up: bool) -> Vec<String> {
+        let map = if up { &self.up } else { &self.down };
+        let mut seen: HashSet<&str> = HashSet::from([entity]);
+        let mut queue: VecDeque<&str> = VecDeque::from([entity]);
+        let mut found = Vec::new();
+        while let Some(current) = queue.pop_front() {
+            for &i in map.get(current).into_iter().flatten() {
+                if let Some((dependent, dependency)) = self.edges[i].dependency() {
+                    let next = if up { dependency } else { dependent };
+                    if seen.insert(next) {
+                        found.push(next.to_string());
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopologySnapshot {
     pub id: String,
@@ -222,6 +342,17 @@ impl TopologyGraph {
             graph: DiGraph::new(),
             node_indices: HashMap::new(),
         }
+    }
+
+    pub fn from_parts(nodes: Vec<TopologyNode>, edges: Vec<TopologyEdge>) -> Result<Self> {
+        let mut graph = Self::new();
+        for node in nodes {
+            graph.add_node(node);
+        }
+        for edge in edges {
+            graph.add_edge(edge)?;
+        }
+        Ok(graph)
     }
 
     /// Adds a node, or replaces the one with the same id (no duplicates).
@@ -303,73 +434,14 @@ impl TopologyGraph {
             edges: self.edges().into_iter().cloned().collect(),
         }
     }
-
-    pub fn diff(&self, other: &TopologyGraph) -> TopologyDiff {
-        let mut added_nodes = Vec::new();
-        let mut removed_nodes = Vec::new();
-        let mut changed_nodes = Vec::new();
-        let mut added_edges = Vec::new();
-        let mut removed_edges = Vec::new();
-        let mut changed_edges = Vec::new();
-
-        // Node diff
-        for node in self.nodes() {
-            if let Some(other_node) = other.get_node(&node.id) {
-                if node != other_node {
-                    changed_nodes.push((node.clone(), other_node.clone()));
-                }
-            } else {
-                removed_nodes.push(node.clone());
-            }
-        }
-
-        for node in other.nodes() {
-            if !self.node_indices.contains_key(&node.id) {
-                added_nodes.push(node.clone());
-            }
-        }
-
-        // Edge diff
-        for edge in self.edges() {
-            if let Some(other_edge) = other.get_edge(&edge.source, &edge.target) {
-                if edge != other_edge {
-                    changed_edges.push((edge.clone(), other_edge.clone()));
-                }
-            } else {
-                removed_edges.push(edge.clone());
-            }
-        }
-
-        for edge in other.edges() {
-            // Endpoints missing here (new nodes) mean the edge is new too; indexing
-            // `node_indices` directly panicked in that case.
-            let known = match (
-                self.node_indices.get(&edge.source),
-                self.node_indices.get(&edge.target),
-            ) {
-                (Some(&s), Some(&t)) => self.graph.find_edge(s, t).is_some(),
-                _ => false,
-            };
-            if !known {
-                added_edges.push(edge.clone());
-            }
-        }
-
-        TopologyDiff {
-            added_nodes,
-            removed_nodes,
-            added_edges,
-            removed_edges,
-            changed_nodes,
-            changed_edges,
-        }
-    }
 }
 
 impl TopologyGraph {
     /// Mermaid flowchart. Node ids are reduced to `[A-Za-z0-9_]` (made unique when two ids
     /// collapse to the same text) and labels are quoted, so addresses and names with dots,
     /// dashes or colons stay valid. Output order follows the sorted node ids: deterministic.
+    /// Others choose some of the labels, so nothing in them is left to mean something to
+    /// Mermaid, as `%%{init: …}%%` or HTML would.
     pub fn to_mermaid(&self) -> String {
         let mut nodes = self.nodes();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -394,9 +466,17 @@ impl TopologyGraph {
 
         let mut out = String::from("graph TD\n");
         for node in &nodes {
-            let label = format!("{} ({})", node.label, node.node_type)
-                .replace('"', "'")
-                .replace(['\n', '\r'], " ");
+            let mut label = String::new();
+            for c in format!("{} ({})", node.label, node.node_type).chars() {
+                match c {
+                    '"' => label.push('\''),
+                    '\n' | '\r' => label.push(' '),
+                    '#' | '%' | '&' | '<' | '>' | '`' => {
+                        label.push_str(&format!("#{};", u32::from(c)))
+                    }
+                    c => label.push(c),
+                }
+            }
             out.push_str(&format!(
                 "    {}[\"{}\"]:::{}\n",
                 ids[node.id.as_str()],
@@ -475,5 +555,101 @@ impl TopologyGraph {
 impl Default for TopologyGraph {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(
+        edge_type: TopologyEdgeType,
+        source: &str,
+        target: &str,
+        confidence: f64,
+    ) -> TopologyEdge {
+        let now = Utc::now();
+        TopologyEdge {
+            id: format!("{edge_type}:{source}->{target}"),
+            source: source.to_string(),
+            target: target.to_string(),
+            edge_type,
+            provenance: Provenance::Manual,
+            confidence,
+            observed_at: now,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn ids(path: Option<Vec<&TopologyEdge>>) -> Option<Vec<String>> {
+        path.map(|p| p.into_iter().map(|e| e.id.clone()).collect())
+    }
+
+    #[test]
+    fn dependencies_follow_both_kinds_of_edge_and_ignore_the_rest() {
+        use TopologyEdgeType::*;
+        // web -> app (DependsOn), app <- gw (GatewayOf), gw -> uplink (DependsOn)
+        let deps = Dependencies::new([
+            edge(DependsOn, "web", "app", 1.0),
+            edge(GatewayOf, "gw", "app", 0.95),
+            edge(DependsOn, "gw", "uplink", 0.9),
+            edge(Contains, "app", "app-eth0", 1.0),
+            edge(RoutesThrough, "iface", "gw", 0.95),
+            edge(DependsOn, "loop", "loop", 1.0),
+        ]);
+        assert_eq!(deps.upstream("web"), ["app", "gw", "uplink"]);
+        assert_eq!(deps.upstream("app"), ["gw", "uplink"]);
+        assert_eq!(deps.downstream("uplink"), ["gw", "app", "web"]);
+        assert_eq!(deps.downstream("gw"), ["app", "web"]);
+        assert!(deps.upstream("app-eth0").is_empty());
+        assert!(deps.upstream("iface").is_empty());
+        assert!(deps.upstream("loop").is_empty());
+        assert!(deps.upstream("unknown").is_empty());
+
+        assert_eq!(
+            ids(deps.path("web", "gw")),
+            Some(vec![
+                "depends_on:web->app".to_string(),
+                "gateway_of:gw->app".to_string()
+            ])
+        );
+        assert_eq!(ids(deps.path("web", "web")), Some(vec![]));
+        assert_eq!(ids(deps.path("gw", "web")), None);
+    }
+
+    #[test]
+    fn entities_that_depend_on_each_other_do_not_explain_one_another() {
+        use TopologyEdgeType::*;
+        let deps = Dependencies::new([
+            edge(DependsOn, "a", "b", 1.0),
+            edge(DependsOn, "b", "a", 1.0),
+            edge(DependsOn, "b", "gw", 1.0),
+            edge(DependsOn, "web", "a", 1.0),
+        ]);
+        assert_eq!(deps.upstream("a"), ["gw"]);
+        assert_eq!(deps.upstream("b"), ["gw"]);
+        assert_eq!(deps.upstream("web"), ["a", "b", "gw"]);
+        assert_eq!(deps.downstream("a"), ["web"]);
+        assert_eq!(deps.downstream("gw"), ["b", "a", "web"]);
+        assert_eq!(deps.path("a", "gw").map(|p| p.len()), Some(2));
+    }
+
+    #[test]
+    fn of_two_equally_long_paths_the_surest_is_taken() {
+        use TopologyEdgeType::*;
+        let deps = Dependencies::new([
+            edge(DependsOn, "web", "a", 0.5),
+            edge(DependsOn, "web", "b", 0.9),
+            edge(DependsOn, "a", "gw", 1.0),
+            edge(DependsOn, "b", "gw", 1.0),
+        ]);
+        assert_eq!(
+            ids(deps.path("web", "gw")),
+            Some(vec![
+                "depends_on:web->b".to_string(),
+                "depends_on:b->gw".to_string()
+            ])
+        );
     }
 }

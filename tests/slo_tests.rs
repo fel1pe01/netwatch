@@ -1,4 +1,4 @@
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthConfig, AuthState};
 use netwatch::config::Config;
@@ -18,8 +18,12 @@ async fn storage(dir: &TempDir) -> Arc<Storage> {
 }
 
 async fn insert_check(st: &Storage, entity: &str, protocol: &str, success: bool, minutes_ago: i64) {
-    let at =
-        (Utc::now() - Duration::minutes(minutes_ago)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let at = Utc::now() - Duration::minutes(minutes_ago);
+    let at = at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    insert_check_at(st, entity, protocol, success, &at).await;
+}
+
+async fn insert_check_at(st: &Storage, entity: &str, protocol: &str, success: bool, at: &str) {
     sqlx::query(
         "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, observed_at) \
          VALUES (?, ?, 'Device', '10.0.0.1', ?, ?, ?)",
@@ -44,11 +48,17 @@ async fn seed(st: &Storage) {
     insert_check(st, "device-2", "icmp", false, 1).await;
 }
 
-/// Boundaries sit half a minute off the checks (one per whole minute) so timing jitter
-/// between inserts can never move a check across a boundary.
-async fn insert_past_silence(st: &Storage, entity: &str, from_min_ago: i64, to_min_ago: i64) {
+/// Boundaries sit half a minute off the checks (one per whole minute). `now` is the one of the
+/// checks: writing many of them can take longer than that.
+async fn insert_past_silence(
+    st: &Storage,
+    now: DateTime<Utc>,
+    entity: &str,
+    from_min_ago: i64,
+    to_min_ago: i64,
+) {
     let f = |m: i64| {
-        (Utc::now() - Duration::seconds(m * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true)
+        (now - Duration::seconds(m * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true)
     };
     sqlx::query(
         "INSERT INTO silences (id, entity_id, reason, created_by, created_at, starts_at, expires_at) \
@@ -115,15 +125,38 @@ async fn window_limits_observations() {
     assert_eq!((r.total_checks, r.successful_checks), (30, 20));
 }
 
+/// The dates are text, with a fraction or without it.
+#[tokio::test]
+async fn the_window_begins_and_ends_when_it_says() {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    for (at, inside) in [
+        ("2026-12-24T23:59:59.499+00:00", false),
+        ("2026-12-24T23:59:59.500+00:00", true),
+        ("2026-12-24T23:59:59.501Z", true),
+        ("2026-12-25T00:00:00+00:00", true),
+        ("2026-12-25T00:59:59Z", true),
+        ("2026-12-25T00:59:59.500+00:00", true),
+        ("2026-12-25T00:59:59.501+00:00", false),
+    ] {
+        insert_check_at(&st, "device-1", "icmp", inside, at).await;
+    }
+    let mut q = query("device-1", true);
+    q.window = Duration::hours(1);
+    q.now = "2026-12-25T00:59:59.500Z".parse().unwrap();
+    let r = compute_slo(&st.pool, q).await.unwrap();
+    assert_eq!((r.total_checks, r.successful_checks), (5, 5));
+}
+
 #[tokio::test]
 async fn maintenance_window_is_excluded_when_requested() {
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
     seed(&st).await;
     // Covers the 10 failures plus the successes at 9, 20, 21 and 22 minutes ago
-    insert_past_silence(&st, "device-1", 22, 8).await;
+    insert_past_silence(&st, Utc::now(), "device-1", 22, 8).await;
     // A silence for another entity must not matter
-    insert_past_silence(&st, "device-2", 60, 1).await;
+    insert_past_silence(&st, Utc::now(), "device-2", 60, 1).await;
 
     let with = compute_slo(&st.pool, query("device-1", true))
         .await
@@ -201,7 +234,7 @@ async fn cancelled_silence_only_excludes_until_cancellation() {
     let st = storage(&dir).await;
     seed(&st).await;
     // Window nominally covers minutes 22..8 ago but was cancelled 15 minutes ago
-    insert_past_silence(&st, "device-1", 22, 8).await;
+    insert_past_silence(&st, Utc::now(), "device-1", 22, 8).await;
     let cancelled_at =
         (Utc::now() - Duration::seconds(15 * 60 + 30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     sqlx::query("UPDATE silences SET cancelled_at = ?, cancelled_by = 'ops'")
@@ -235,6 +268,13 @@ async fn slo_endpoint_reports_budget_and_burn() {
     let st = storage(&dir).await;
     seed(&st).await;
 
+    let slo = "{fast_burn_rate: 12, slow_burn_rate: 11, objectives: [
+        {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1}]}";
+    let config = Config {
+        slo: yaml_serde::from_str(slo).unwrap(),
+        ..Config::default()
+    };
+    config.validate().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let state = AppState::new(
@@ -245,7 +285,7 @@ async fn slo_endpoint_reports_budget_and_burn() {
             ..AuthConfig::default()
         })),
         Arc::new(RateLimiter::new(RateLimitConfig::default())),
-        Arc::new(Config::default()),
+        Arc::new(config),
     );
     let app = router(state);
     tokio::spawn(async move {
@@ -267,10 +307,18 @@ async fn slo_endpoint_reports_budget_and_burn() {
         .unwrap();
     assert_eq!(body["report"]["total_checks"], 100);
     assert_eq!(body["report"]["availability"], 0.9);
-    // Last hour: 10 failures in 60 checks (16.7x); last 6h: 10 in 100 (10x) -> slow burn only
+    // Last hour: 10 failures in 60 checks (16.7x); last 6h: 10 in 100 (10x), which is not enough
+    // for the burn rates of the section
     assert!(body["burn"]["rate_1h"].as_f64().unwrap() > 14.4);
     assert!((body["burn"]["rate_6h"].as_f64().unwrap() - 10.0).abs() < 1e-9);
-    assert_eq!(body["burn"]["status"], "slow_burn");
+    assert_eq!(body["burn"]["status"], "ok");
+    assert_eq!(body["burn"]["fast_burn_rate"], 12.0);
+    // What is an objective is judged with its own burn rates: 10 failures in 60 checks and in
+    // 100, with 5 % allowed, are 3.3 and 2 times too fast
+    let url = format!("{base}/api/v1/slo?entity_id=device-1&target=95&protocol=icmp");
+    let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["burn"]["fast_burn_rate"], 1.5);
+    assert_eq!(body["burn"]["status"], "fast_burn");
 
     for bad in [
         "entity_id=device-1&target=100",
@@ -300,6 +348,8 @@ mod burn_alerts {
             entity_type: "device".to_string(),
             protocol: Some("icmp".to_string()),
             target: 99.0,
+            fast_burn_rate: None,
+            slow_burn_rate: None,
         }
     }
 
@@ -307,6 +357,81 @@ mod burn_alerts {
     async fn seed_hour(st: &Storage, failing: bool) {
         for i in 0..60 {
             insert_check(st, "device-1", "icmp", !(failing && i % 2 == 0), i).await;
+        }
+    }
+
+    #[test]
+    fn two_objectives_cannot_share_an_alert() {
+        let of = |protocols: [&str; 2]| -> SloConfig {
+            let objective = |protocol| format!("{{entity_id: web, target: 99, {protocol}}}");
+            let text = format!("objectives: [{}]", protocols.map(objective).join(", "));
+            yaml_serde::from_str(&text).unwrap()
+        };
+        of(["protocol: tcp", "protocol: http"]).validate().unwrap();
+        of(["protocol: tcp", ""]).validate().unwrap();
+        for repeated in [["protocol: tcp"; 2], [""; 2]] {
+            let error = of(repeated).validate().unwrap_err().to_string();
+            assert!(error.contains("objective web: there is another"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_burn_rates_are_those_of_the_objective_or_of_the_section() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        // Half of the checks fail: with a target of 90 %, five times too fast
+        seed_hour(&st, true).await;
+        let judged = |slo: SloConfig| {
+            let pool = st.pool.clone();
+            async move {
+                slo.validate().unwrap();
+                let bus = Arc::new(EventBus::new());
+                let mut rx = bus.subscribe();
+                let mut monitor = SloMonitor::new(pool, bus).with_thresholds(slo.thresholds());
+                monitor.evaluate(&slo.objectives, Utc::now()).await.unwrap();
+                rx.try_recv().ok()
+            }
+        };
+        let of = |section: &str, objective: &str| -> SloConfig {
+            let text = format!(
+                "{{{section} objectives: [{{entity_id: device-1, entity_type: gateway, \
+                   protocol: icmp, target: 90{objective}}}]}}"
+            );
+            yaml_serde::from_str(&text).unwrap()
+        };
+
+        let slo = of("", "");
+        // The critical one never fires with this target
+        let warnings = slo.unreachable();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("fast_burn_rate is 14.4"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("10.0 at most"), "{warnings:?}");
+        assert!(judged(slo).await.is_none());
+
+        let section = "fast_burn_rate: 8, slow_burn_rate: 3,";
+        let slo = of(section, "");
+        assert!(slo.unreachable().is_empty());
+        let event = judged(slo).await.unwrap();
+        assert_eq!(event.severity, netwatch::events::Severity::Warning);
+        assert_eq!(event.entity_type, netwatch::events::EntityType::Gateway);
+        assert_eq!(event.evidence.threshold.unwrap().threshold, 3.0);
+
+        let event = judged(of(section, ", fast_burn_rate: 4")).await.unwrap();
+        assert_eq!(event.severity, netwatch::events::Severity::Critical);
+        assert_eq!(event.evidence.threshold.unwrap().threshold, 4.0);
+
+        for (section, objective, whose) in [
+            ("fast_burn_rate: 5,", "", "slo:"),
+            ("slow_burn_rate: 0,", "", "slo:"),
+            ("slow_burn_rate: .nan,", "", "slo:"),
+            ("", ", fast_burn_rate: 5", "slo objective device-1:"),
+            ("", ", slow_burn_rate: -1", "slo objective device-1:"),
+        ] {
+            let error = of(section, objective).validate().unwrap_err().to_string();
+            assert!(error.contains(whose), "{section}{objective}: {error}");
         }
     }
 
@@ -462,6 +587,7 @@ fn expected_percentile(sorted: &[f64], p: f64) -> f64 {
 #[tokio::test]
 async fn a_simulated_day_produces_the_expected_slo_values() {
     use netwatch::storage::{CheckResult, CheckResultMessage, CheckResultWriter};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqliteSynchronous};
 
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
@@ -479,7 +605,13 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
     let jitter = |i: i64| (!failed(i)).then_some((i % 4) as f64 * 0.5);
     let latency = |i: i64| (!failed(i)).then_some(10 + (i % 50) as u128);
 
-    let (writer, tx) = CheckResultWriter::new(st.pool.clone(), 256);
+    // It does not wait for the disk after each check: on a slow one, 1440 waits take longer than the
+    // minute between two checks, and the first ones would be out of the window by the end
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("test.sqlite"))
+        .synchronous(SqliteSynchronous::Off);
+    let pool = SqlitePool::connect_with(options).await.unwrap();
+    let (writer, tx) = CheckResultWriter::new(pool, 256);
     let writer_handle = tokio::spawn(writer.run());
     let now = Utc::now();
     for i in 0..1440i64 {
@@ -499,6 +631,7 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
             previous_state: None,
             packet_loss_pct: Some(loss(i)),
             jitter_ms: jitter(i),
+            phases: None,
             observed_at: at,
             created_at: at,
         }))
@@ -507,7 +640,7 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
     }
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
     writer_handle.await.unwrap();
-    insert_past_silence(&st, "web", 660, 600).await;
+    insert_past_silence(&st, now, "web", 660, 600).await;
 
     // Expected values, by hand.
     let counted: Vec<i64> = (0..1440).filter(|i| !maintenance.contains(i)).collect();

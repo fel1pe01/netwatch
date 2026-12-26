@@ -29,6 +29,7 @@ pub struct Event {
     pub dedup_key: String,
     pub correlation_id: Option<String>,
     pub trace_id: Option<String>,
+    #[serde(serialize_with = "crate::json::sorted")]
     pub metadata: HashMap<String, serde_json::Value>,
 }
 
@@ -39,22 +40,18 @@ pub enum EventType {
     CheckFailed,
     ThresholdBreached,
     ThresholdRecovered,
-    DeviceDiscovered,
-    DeviceLost,
-    InterfaceChanged,
     RouteChanged,
     TopologyChanged,
-    IncidentOpened,
-    IncidentAcknowledged,
-    IncidentResolved,
-    IncidentClosed,
     CollectorError,
     CollectorRecovered,
-    SchedulerError,
-    ConfigChanged,
-    MaintenanceWindowStart,
-    MaintenanceWindowEnd,
+    /// Something is not as the expected inventory says, or it is again
+    InventoryDrift,
+    InventoryRestored,
     AnomalyDetected,
+    /// An SNMP trap or inform was received (evidence in `raw`)
+    SnmpTrap,
+    /// An administrator started a packet capture (who and where in `raw`)
+    PacketCapture,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -190,7 +187,9 @@ impl Event {
         self
     }
 
-    pub fn with_metadata(mut self, key: String, value: serde_json::Value) -> Self {
+    pub fn with_metadata(mut self, key: String, mut value: serde_json::Value) -> Self {
+        // It can come from a `HashMap`, as the labels of an alert: in another order each time
+        value.sort_all_objects();
         self.metadata.insert(key, value);
         self
     }
@@ -203,22 +202,15 @@ impl EventType {
             EventType::CheckFailed => "check_failed",
             EventType::ThresholdBreached => "threshold_breached",
             EventType::ThresholdRecovered => "threshold_recovered",
-            EventType::DeviceDiscovered => "device_discovered",
-            EventType::DeviceLost => "device_lost",
-            EventType::InterfaceChanged => "interface_changed",
             EventType::RouteChanged => "route_changed",
             EventType::TopologyChanged => "topology_changed",
-            EventType::IncidentOpened => "incident_opened",
-            EventType::IncidentAcknowledged => "incident_acknowledged",
-            EventType::IncidentResolved => "incident_resolved",
-            EventType::IncidentClosed => "incident_closed",
             EventType::CollectorError => "collector_error",
             EventType::CollectorRecovered => "collector_recovered",
-            EventType::SchedulerError => "scheduler_error",
-            EventType::ConfigChanged => "config_changed",
-            EventType::MaintenanceWindowStart => "maintenance_window_start",
-            EventType::MaintenanceWindowEnd => "maintenance_window_end",
+            EventType::InventoryDrift => "inventory_drift",
+            EventType::InventoryRestored => "inventory_restored",
             EventType::AnomalyDetected => "anomaly_detected",
+            EventType::SnmpTrap => "snmp_trap",
+            EventType::PacketCapture => "packet_capture",
         }
     }
 }
@@ -278,21 +270,15 @@ impl EventBus {
             .map_err(|e| EventError::Broadcast(Box::new(e)))
     }
 
-    /// Emit a check result event ONLY on state change (up->down or down->up)
-    /// Returns true if event was emitted (state changed), false if no state change
+    /// Announces that an entity went down (failed result) or recovered (successful one).
+    /// Whether it did is for the caller to know: `CheckRecorder` calls this when the
+    /// hysteresis of `StateTracker` says so.
     pub async fn emit_check_state_change(
         &self,
         entity_id: String,
         entity_type: EntityType,
         check_result: CheckEvidence,
-        previous_state: Option<bool>,
-    ) -> Result<bool, EventError> {
-        // Only emit if state changed
-        let state_changed = previous_state.is_some_and(|prev| prev != check_result.success);
-        if !state_changed {
-            return Ok(false);
-        }
-
+    ) -> Result<(), EventError> {
         let event_type = if check_result.success {
             EventType::CheckCompleted // up event (recovery)
         } else {
@@ -318,124 +304,6 @@ impl EventBus {
                 raw: None,
             },
         );
-        self.emit(event).await?;
-        Ok(true)
-    }
-
-    /// Legacy method - emits on every check (for backward compatibility)
-    /// Use emit_check_state_change for new code
-    pub async fn emit_check_completed(
-        &self,
-        entity_id: String,
-        entity_type: EntityType,
-        check_result: CheckEvidence,
-    ) -> Result<(), EventError> {
-        let event_type = if check_result.success {
-            EventType::CheckCompleted
-        } else {
-            EventType::CheckFailed
-        };
-        let severity = if check_result.success {
-            Severity::Info
-        } else {
-            Severity::Warning
-        };
-        let event = Event::new(
-            event_type,
-            entity_id,
-            entity_type,
-            severity,
-            "monitoring".to_string(),
-            EventEvidence {
-                check_result: Some(check_result),
-                threshold: None,
-                topology_diff: None,
-                collector_error: None,
-                anomaly: None,
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
-
-    pub async fn emit_threshold_breached(
-        &self,
-        entity_id: String,
-        entity_type: EntityType,
-        threshold_evidence: ThresholdEvidence,
-    ) -> Result<(), EventError> {
-        let event = Event::new(
-            EventType::ThresholdBreached,
-            entity_id,
-            entity_type,
-            Severity::Critical,
-            "monitoring".to_string(),
-            EventEvidence {
-                check_result: None,
-                threshold: Some(threshold_evidence),
-                topology_diff: None,
-                collector_error: None,
-                anomaly: None,
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
-
-    pub async fn emit_collector_error(
-        &self,
-        collector_name: String,
-        error: String,
-        target: Option<String>,
-    ) -> Result<(), EventError> {
-        let event = Event::new(
-            EventType::CollectorError,
-            collector_name.clone(),
-            EntityType::Collector,
-            Severity::Critical,
-            "collector".to_string(),
-            EventEvidence {
-                check_result: None,
-                threshold: None,
-                topology_diff: None,
-                collector_error: Some(CollectorErrorEvidence {
-                    collector_name,
-                    error,
-                    target,
-                }),
-                anomaly: None,
-                raw: None,
-            },
-        );
-        self.emit(event).await
-    }
-
-    pub async fn emit_anomaly_detected(
-        &self,
-        entity_id: String,
-        entity_type: EntityType,
-        anomaly_evidence: AnomalyEvidence,
-    ) -> Result<(), EventError> {
-        let severity = match anomaly_evidence.severity.as_str() {
-            "critical" => Severity::Critical,
-            "warning" => Severity::Warning,
-            _ => Severity::Info,
-        };
-        let event = Event::new(
-            EventType::AnomalyDetected,
-            entity_id.clone(),
-            entity_type,
-            severity,
-            "anomaly_detector".to_string(),
-            EventEvidence {
-                check_result: None,
-                threshold: None,
-                topology_diff: None,
-                collector_error: None,
-                anomaly: Some(anomaly_evidence),
-                raw: None,
-            },
-        );
         self.emit(event).await
     }
 }
@@ -443,5 +311,35 @@ impl EventBus {
 impl Default for EventBus {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The labels of an alert, for example: a history that is compared does not change by itself.
+    #[test]
+    fn the_metadata_is_written_the_same_each_time() {
+        let text = r#"{"labels":{"a":0,"b":1,"c":2,"d":3,"e":{"x":1,"y":2}},"message":"m"}"#;
+        for _ in 0..10 {
+            let mut labels: HashMap<String, serde_json::Value> = ('a'..='d')
+                .zip(0..)
+                .map(|(key, n)| (key.to_string(), serde_json::json!(n)))
+                .collect();
+            labels.insert("e".to_string(), serde_json::json!({"y": 2, "x": 1}));
+            let event = Event::new(
+                EventType::ThresholdBreached,
+                "web".to_string(),
+                EntityType::Service,
+                Severity::Warning,
+                "test".to_string(),
+                EventEvidence::default(),
+            )
+            .with_metadata("message".to_string(), "m".into())
+            .with_metadata("labels".to_string(), serde_json::json!(labels));
+            let event = serde_json::to_value(&event).unwrap();
+            assert_eq!(event["metadata"].to_string(), text);
+        }
     }
 }

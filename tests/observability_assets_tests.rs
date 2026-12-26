@@ -185,9 +185,9 @@ async fn state_gauges_reflect_database() {
     assert_eq!(g("netwatch_slo_objectives", "status", "no_data"), Some(0.0));
 
     // Resolving an incident moves it out of the open gauges on the next refresh
-    let mut c = store.find_by_dedup_key("a").await.unwrap().unwrap();
-    c.resolve("ops".into(), None).unwrap();
-    store.update(&c).await.unwrap();
+    let c = store.find_by_dedup_key("a").await.unwrap().unwrap();
+    let resolved = store.modify(&c.id, |i| i.resolve("ops".into(), None));
+    resolved.await.unwrap().unwrap();
     state_metrics::refresh(pool).await.unwrap();
     assert_eq!(
         g("netwatch_incidents_open", "severity", "critical"),
@@ -212,6 +212,9 @@ fn dashboards_and_rules_only_use_exported_metrics() {
         .observe(0.1);
     SYNTHETIC_CHECK_TOTAL_DURATION_SECONDS
         .with_label_values(&["http"])
+        .observe(0.1);
+    SYNTHETIC_CHECK_PHASE_DURATION_SECONDS
+        .with_label_values(&["https", "tls"])
         .observe(0.1);
     SYNTHETIC_CHECK_TOTAL
         .with_label_values(&["http", "success"])
@@ -340,7 +343,7 @@ fn dashboards_and_rules_only_use_exported_metrics() {
 #[test]
 fn state_gauges_use_only_enumeration_labels() {
     state_metrics::init();
-    let allowed = ["state", "severity", "oper_status", "status"];
+    let allowed = ["state", "severity", "oper_status", "status", "kind"];
     let families = [
         "netwatch_incidents",
         "netwatch_incidents_open",
@@ -350,6 +353,7 @@ fn state_gauges_use_only_enumeration_labels() {
         "netwatch_snmp_targets",
         "netwatch_snmp_interfaces",
         "netwatch_slo_objectives",
+        "netwatch_inventory_differences",
     ];
     let gathered = prometheus::gather();
     for name in families {

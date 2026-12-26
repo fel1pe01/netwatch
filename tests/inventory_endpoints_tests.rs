@@ -1,10 +1,11 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthState, AuthUser, Role};
 use netwatch::config::Config;
-use netwatch::metrics::AppMetrics;
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
+use netwatch::topology::{NodeState, TopologyNode, TopologyNodeType};
+use netwatch::topology_store::TopologyStore;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -47,15 +48,10 @@ async fn spawn_test_server(auth_enabled: bool) -> (String, tokio::task::JoinHand
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -606,15 +602,10 @@ async fn spawn_test_server_with_closed_db() -> (String, tokio::task::JoinHandle<
         config,
     );
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -755,7 +746,8 @@ async fn inventory_db_failure_returns_503_generic() {
     handle.abort();
 }
 
-/// Spawns a test server with all three roles for MAC visibility testing
+/// Spawns a test server with all three roles for MAC visibility testing. Its topology
+/// has one interface, `iface-eth0`, with a MAC address.
 async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -765,6 +757,23 @@ async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>)
     let db_path = dir.path().join("test.sqlite");
     let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
     let storage = Arc::new(storage);
+    let now = chrono::Utc::now();
+    TopologyStore::new(storage.pool.clone())
+        .upsert_node(&TopologyNode {
+            id: "iface-eth0".to_string(),
+            node_type: TopologyNodeType::Interface,
+            label: "eth0".to_string(),
+            properties: HashMap::from([
+                ("mac".to_string(), Value::from("02:00:5e:10:00:01")),
+                ("mtu".to_string(), Value::from(1500)),
+            ]),
+            state: NodeState::Online,
+            observed_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
 
     let mut tokens = HashMap::new();
     tokens.insert(
@@ -798,15 +807,10 @@ async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>)
     let config = Arc::new(Config::default());
     let app_state = AppState::new(storage, ssrf_state, auth_state, rate_limiter, config);
 
-    let app_metrics = AppMetrics::new();
-    let uptime = app_metrics.uptime.clone();
-    let start_time = app_metrics.start_time;
-    let app = router(app_state).merge(axum::Router::new().route(
-        "/metrics",
-        axum::routing::get(move || AppMetrics::metrics_handler(uptime.clone(), start_time)),
-    ));
+    let app = router(app_state);
 
     let handle = tokio::spawn(async move {
+        let _dir = dir; // the database is there as long as the server
         axum::serve(listener, app.into_make_service())
             .await
             .unwrap();
@@ -1067,6 +1071,35 @@ async fn inventory_mac_absent_for_viewer_on_interfaces() {
             "Viewer should NOT see mac field on /interfaces: {:?}",
             item
         );
+    }
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn topology_mac_is_visible_only_for_admin_and_operator() {
+    let (base_url, handle) = spawn_test_server_with_roles().await;
+    let client = Client::new();
+
+    for (role, sees_mac) in [("admin", true), ("operator", true), ("viewer", false)] {
+        let resp = client
+            .get(format!("{}/api/v1/topology", base_url))
+            .headers(make_auth_headers(&format!("test-token-{role}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            body.contains("02:00:5e:10:00:01"),
+            sees_mac,
+            "{role}: {body}"
+        );
+        let graph: Value = serde_json::from_str(&body).unwrap();
+        let properties = graph["nodes"][0]["properties"].as_object().unwrap();
+        assert_eq!(properties.contains_key("mac"), sees_mac, "{role}");
+        // The rest of the node stays
+        assert_eq!(properties["mtu"], 1500, "{role}");
     }
 
     handle.abort();

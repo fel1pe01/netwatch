@@ -9,9 +9,17 @@
 # Checks: every service of --profile full running and netwatch healthy;
 # Prometheus scrapes netwatch and loads the rules; Grafana provisions the
 # dashboards and queries Prometheus; an alert posted to Alertmanager reaches
-# /api/v1/alerts/webhook; data (SQLite, Prometheus, Grafana) survives
-# stop/start; `down -v` + `up` starts from a clean slate. Always torn down
-# (down -v) on exit. Telegram is not involved: its credentials are emptied.
+# /api/v1/alerts/webhook and netwatch forwards it to Telegram, here a mock of
+# the Bot API (scripts/compose_smoke/telegram_mock.sh on alpine's busybox nc,
+# reached through telegram.api_base_url; the token is fake and nothing goes to
+# the real Telegram); with netwatch stopped, Alertmanager tells the same mock on its
+# own that it is down; data (SQLite, Prometheus, Grafana) survives stop/start and
+# Prometheus keeps its samples after a kill -9 (WAL replay);
+# `down -v` + `up` starts from a clean slate; scripts/restore_stack.sh brings back
+# into that clean stack what scripts/backup_stack.sh saved before (SQLite,
+# Prometheus TSDB, Grafana, Alertmanager silences), and the script prints the RTO
+# and the age of the newest restored Prometheus sample (Objective 16). Always
+# torn down (down -v) on exit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -29,8 +37,10 @@ export COMPOSE_PROJECT_NAME=$PROJECT
 export NETWATCH_PORT=${SMOKE_NETWATCH_PORT:-18185} PROMETHEUS_PORT=${SMOKE_PROMETHEUS_PORT:-19190}
 export GRAFANA_PORT=${SMOKE_GRAFANA_PORT:-13100} ALERTMANAGER_PORT=${SMOKE_ALERTMANAGER_PORT:-19193}
 export KAFKA_PORT=${SMOKE_KAFKA_PORT:-19192} KAFKA_UI_PORT=${SMOKE_KAFKA_UI_PORT:-18181}
-# Never let a real bot token from .env reach the smoke stack
-export TELEGRAM_BOT_TOKEN= TELEGRAM_CHAT_ID=
+# Never let a real bot token from .env reach the smoke stack: a fake one, and the
+# Bot API is the mock service of the override
+export TELEGRAM_BOT_TOKEN=smoke:not-a-real-token TELEGRAM_CHAT_ID=4242
+export TELEGRAM_API_BASE_URL=http://telegram-mock:8081
 export NETWATCH_CONFIG_FILE=$WORK/netwatch.yaml
 
 cat >"$WORK/override.yaml" <<EOF
@@ -41,6 +51,10 @@ services:
   alertmanager: {container_name: !reset null}
   kafka: {container_name: !reset null}
   kafka-ui: {container_name: !reset null}
+  telegram-mock:
+    image: alpine:latest
+    command: ["nc", "-lk", "-p", "8081", "-e", "/mock.sh"]
+    volumes: ["$PWD/scripts/compose_smoke/telegram_mock.sh:/mock.sh:ro"]
 networks:
   default: {name: ${PROJECT}-network}
 EOF
@@ -61,6 +75,11 @@ s = pathlib.Path("config.example.yaml").read_text()
 s = s.replace("  tokens: {}\n", f'  tokens:\n    "{token}":\n      username: "smoke"\n'
               '      role: "administrator"\n      permissions: ["Read", "Write", "Configure", "Admin"]\n', 1)
 s = s.replace('    - "/metrics"\n', '    - "/metrics"\n    - "/api/v1/alerts/webhook"\n', 1)
+# Forward Alertmanager notifications to Telegram (the mock)
+old = "telegram:\n  enabled: false\n"
+assert old in s, "telegram section not found"
+s = s.replace(old, "telegram:\n  enabled: true\n", 1)
+s = s.replace("  forward_alertmanager: false\n", "  forward_alertmanager: true\n", 1)
 pathlib.Path(out).write_text(s)
 PY
 
@@ -106,7 +125,12 @@ echo "== up (project $PROJECT, netwatch on :$NETWATCH_PORT)"
 compose up -d >/dev/null 2>&1
 wait_healthy && pass "netwatch healthy" || fail "netwatch not healthy"
 running=$(compose ps --format '{{.State}}' | grep -c running || true)
-[ "$running" -eq 6 ] && pass "6/6 services running" || fail "$running/6 services running"
+[ "$running" -eq 7 ] && pass "7/7 services running (6 + Telegram mock)" || fail "$running/7 services running"
+
+compose exec -T netwatch netwatch monitor ping 127.0.0.1 | grep '"success":true' >/dev/null \
+  && pass "ICMP works in the container" || fail "ICMP does not work in the container"
+compose exec -T netwatch netwatch config validate --config /data/netwatch.yaml >/dev/null 2>&1 \
+  && pass "netwatch config validate" || fail "netwatch config validate"
 
 wait_scraped && pass "Prometheus scrapes netwatch" || fail "netwatch target not up"
 rules=$(curl -sf "http://127.0.0.1:$PROMETHEUS_PORT/api/v1/rules" | j 'sum(len(g["rules"]) for g in d["data"]["groups"])' || echo 0)
@@ -134,6 +158,41 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 [ "$got" -ge 1 ] && pass "Alertmanager delivered to /api/v1/alerts/webhook" || fail "alert not received by netwatch"
+# netwatch must be talking to the mock: then the fake token never leaves the stack
+if docker logs "${PROJECT}-netwatch-1" 2>&1 | grep "Telegram Bot API base URL: http://telegram-mock:8081" >/dev/null; then
+  sent=0
+  for _ in $(seq 1 15); do
+    sent=$(compose exec -T telegram-mock cat /tmp/messages.jsonl 2>/dev/null | grep -c NetwatchSmoke || true)
+    [ "$sent" -ge 1 ] && break
+    sleep 2
+  done
+  [ "$sent" -ge 1 ] && pass "netwatch forwarded the alert to Telegram (mock Bot API)" \
+    || fail "alert not forwarded to the Telegram mock"
+  forwarded=$(api /api/v1/alerts/received | j 'any(n.get("forwarded") for n in d["items"])' || echo False)
+  [ "$forwarded" = True ] && pass "received alert marked as forwarded" || fail "received alert not marked forwarded"
+else
+  fail "netwatch does not use the Telegram mock (telegram.api_base_url)"
+fi
+
+echo "== netwatch down"
+compose stop netwatch >/dev/null 2>&1
+# What Prometheus sends after a minute without an answer (prometheus/tests/ checks that it does)
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -sf -X POST "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"NetwatchDown\",\"severity\":\"critical\",\"job\":\"netwatch\",\"instance\":\"netwatch:8080\"},\"startsAt\":\"$now\"}]" >/dev/null
+told=0
+for _ in $(seq 1 15); do
+  told=$(compose exec -T telegram-mock grep -c 'Netwatch no responde' /tmp/messages.jsonl 2>/dev/null || true)
+  [ "${told:-0}" -ge 1 ] && break
+  sleep 2
+done
+[ "${told:-0}" -ge 1 ] && pass "Alertmanager tells Telegram that netwatch is down" \
+  || fail "nobody told Telegram that netwatch is down"
+# start.sh takes the token out of the log, line by line: nothing may stay behind in the filter
+docker logs "${PROJECT}-alertmanager-1" 2>&1 | grep "Listening on" >/dev/null \
+  && pass "Alertmanager writes its log" || fail "the log of Alertmanager is empty"
+compose start netwatch >/dev/null 2>&1
+wait_healthy || fail "netwatch not healthy after being stopped"
 
 sid=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"entity_type":"device","reason":"compose smoke","duration_minutes":120}' \
@@ -156,13 +215,50 @@ compose start >/dev/null 2>&1
 wait_healthy || fail "netwatch not healthy after restart"
 wait_scraped || fail "netwatch not scraped after restart"
 wait_grafana || true
-api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep -q True \
+api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep True >/dev/null \
   && pass "SQLite data kept" || fail "silence lost after restart"
 after=$(samples "$mark")
 [ "$first" -ge 3 ] && [ "$after" -ge "$first" ] && pass "Prometheus data kept ($first -> $after samples)" \
   || fail "Prometheus history lost ($first -> $after samples)"
-graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep -q True \
+graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep True >/dev/null \
   && pass "Grafana data kept" || fail "Grafana folder lost"
+
+echo "== kill -9 Prometheus"
+# What a crash loses: Prometheus replays its WAL on start
+kmark=$(date +%s)
+kbefore=$(samples "$kmark")
+docker kill --signal KILL "${PROJECT}-prometheus-1" >/dev/null
+docker start "${PROJECT}-prometheus-1" >/dev/null
+wait_scraped || fail "Prometheus not back after kill -9"
+kafter=$(samples "$kmark")
+[ "$kbefore" -ge 1 ] && [ "$kafter" -ge "$kbefore" ] \
+  && pass "Prometheus WAL replayed after kill -9 ($kbefore -> $kafter samples)" \
+  || fail "Prometheus samples lost after kill -9 ($kbefore -> $kafter)"
+knewest=$(prom 'timestamp(up{job="netwatch"})' "$kmark" \
+  | j 'float(d["data"]["result"][0]["value"][1]) if d["data"]["result"] else 0' || echo 0)
+echo "  info newest Prometheus sample kept by the WAL: $(python3 -c "print(f'{$kmark - $knewest:.0f}')") s before the kill"
+
+echo "== backup_stack.sh"
+# A silence in Alertmanager too: restore_stack.sh recreates it through the API
+starts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ends=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)
+curl -sf -X POST "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/silences" -H 'Content-Type: application/json' \
+  -d "{\"matchers\":[{\"name\":\"alertname\",\"value\":\"NetwatchDrill\",\"isRegex\":false}],\"startsAt\":\"$starts\",\"endsAt\":\"$ends\",\"createdBy\":\"compose smoke\",\"comment\":\"stack backup drill\"}" \
+  >/dev/null || fail "Alertmanager silence not created"
+bmark=$(date +%s)
+before=$(samples "$bmark")
+backup=""
+# An older backup that --keep 1 has to remove
+mkdir -p "$WORK/backups/stack-20000101T000000Z"
+b0=$(date +%s.%N)
+if backup=$(scripts/backup_stack.sh --project "$PROJECT" --out "$WORK/backups" --keep 1 2>"$WORK/backup.log"); then
+  pass "backup_stack.sh in $(python3 -c "import time; print(f'{time.time() - $b0:.1f}')") s: $(cd "$backup" && ls | tr '\n' ' ')"
+else
+  fail "backup_stack.sh: $(tail -n 3 "$WORK/backup.log")"
+fi
+taken=$(date +%s)
+[ ! -e "$WORK/backups/stack-20000101T000000Z" ] && [ -n "$backup" ] && [ -d "$backup" ] \
+  && pass "--keep 1 removed the older backup" || fail "--keep 1 did not keep exactly the new backup"
 
 echo "== down -v / up"
 compose down -v >/dev/null 2>&1
@@ -171,6 +267,35 @@ left=$(docker volume ls -q | grep -c "^${PROJECT}_" || true)
 compose up -d >/dev/null 2>&1
 wait_healthy || fail "netwatch not healthy after down -v"
 [ "$(api /api/v1/silences | j 'd["total"]' || echo -1)" -eq 0 ] && pass "clean slate after up" || fail "old silences after down -v"
+
+echo "== restore_stack.sh into the clean stack"
+t0=$(date +%s.%N)
+if [ -n "$backup" ] && scripts/restore_stack.sh "$backup" --project "$PROJECT" --force >"$WORK/restore.log" 2>&1; then
+  pass "restore_stack.sh"
+else
+  fail "restore_stack.sh: $(tail -n 3 "$WORK/restore.log")"
+fi
+wait_healthy || fail "netwatch not healthy after restore"
+wait_scraped || fail "netwatch not scraped after restore"
+wait_grafana || true
+api "/api/v1/silences?active=true" | j "any(s['id'] == '$sid' for s in d['items'])" | grep True >/dev/null \
+  && pass "SQLite restored (silence)" || fail "silence not restored"
+restored=$(samples "$bmark")
+[ "$before" -ge 3 ] && [ "$restored" -ge "$before" ] \
+  && pass "Prometheus restored ($before -> $restored samples of the hour before the backup)" \
+  || fail "Prometheus history not restored ($before -> $restored samples)"
+graf /api/folders | j 'any(f["title"] == "smoke-marker" for f in d)' | grep True >/dev/null \
+  && pass "Grafana restored (folder)" || fail "Grafana folder not restored"
+amsil=$(curl -sf "http://127.0.0.1:$ALERTMANAGER_PORT/api/v2/silences" \
+  | j 'sum(1 for s in d if s["status"]["state"] == "active" and any(m["value"] == "NetwatchDrill" for m in s["matchers"]))' \
+  || echo 0)
+[ "$amsil" -ge 1 ] && pass "Alertmanager silence restored" || fail "Alertmanager silence not restored"
+rto=$(python3 -c "import time; print(f'{time.time() - $t0:.1f}')")
+newest=$(prom 'timestamp(up{job="netwatch"})' "$taken" \
+  | j 'float(d["data"]["result"][0]["value"][1]) if d["data"]["result"] else 0' || echo 0)
+age=$(python3 -c "print(f'{$taken - $newest:.0f}')")
+echo "  info RTO (restore_stack.sh until every check above passed): $rto s"
+echo "  info newest restored Prometheus sample: $age s before the backup ended (RPO = backup interval + that)"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "compose smoke: all checks passed"; else echo "compose smoke: $FAILS check(s) failed"; fi
