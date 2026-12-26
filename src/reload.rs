@@ -189,7 +189,9 @@ pub struct Hangups {
 impl Hangups {
     pub fn listen() -> std::io::Result<Self> {
         Ok(Self {
-            ends_with_terminal: has_terminal() && !crate::command::hangup_is_ignored(),
+            // With nohup, the terminal is left alone: on macOS, to ask about it from the background
+            // stops whoever has `stty tostop`
+            ends_with_terminal: !crate::command::hangup_is_ignored() && has_terminal(),
             signals: signal(SignalKind::hangup())?,
         })
     }
