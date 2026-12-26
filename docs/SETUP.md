@@ -299,5 +299,5 @@ En Linux y macOS:
 
 ```bash
 ./scripts/e2e_smoke.sh                # con el binario release y el puerto 8080 libre
-./scripts/check.sh --skip-docker      # todo lo que comprueba la CI, sin Docker
+./scripts/check.sh --skip-docker      # lo que comprueba la CI, salvo lo que necesita Docker
 ```

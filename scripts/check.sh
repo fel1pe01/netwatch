@@ -30,7 +30,8 @@ Modos parciales (el resultado será INCOMPLETO, código de salida 3):
   --no-clean      Omite el cargo clean inicial
 
 Omisiones explícitas (se aceptan y se listan en el resumen, salida 0):
-  --skip-docker   No construye la imagen Docker (p. ej. sin Docker en WSL)
+  --skip-docker   Sin nada de lo que usa Docker: construir la imagen, promtool y amtool
+                  (check_observability.sh) y actionlint (check_workflows.sh)
   --skip-audit    No ejecuta cargo audit ni cargo deny
   --skip-e2e      No ejecuta el smoke test E2E
 
@@ -380,7 +381,8 @@ docker_answers() {
 if [ "$QUICK" -eq 1 ]; then
   record docker SKIP 0 "--quick"
 elif [ "$SKIP_DOCKER" -eq 1 ]; then
-  skip_explicit docker "--skip-docker"
+  # Cada uno con su nombre: ninguno de los tres se ha comprobado
+  for name in docker promtool actionlint; do skip_explicit "$name" "--skip-docker"; done
 elif [ ! -f Dockerfile ]; then
   missing docker "no existe Dockerfile"
 elif ! command -v docker >/dev/null 2>&1; then

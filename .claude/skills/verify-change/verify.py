@@ -49,6 +49,9 @@ CHECKS = [
      r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_crypto|backup_restore_drill)\.sh$"),
     ("e2e", "./scripts/e2e_smoke.sh",
      r"^src/(main|api|metrics|state_metrics|topology\w*|monitoring/metrics)\.rs$|^scripts/e2e_smoke\.sh$"),
+    ("promtool", "./scripts/check_observability.sh",
+     r"^compose\.yaml$|^(prometheus|alertmanager)/|^scripts/check_observability\.sh$"),
+    ("actionlint", "./scripts/check_workflows.sh", r"^\.github/workflows/|^scripts/check_workflows\.sh$"),
     ("compose", "./scripts/compose_smoke.sh",
      r"^compose\.yaml$|^(prometheus|grafana|alertmanager)/|^scripts/((backup|restore)_stack|backup_crypto|compose_smoke)\.sh$"
      r"|^scripts/compose_smoke/"),
@@ -97,7 +100,7 @@ def blocked(step: str) -> str | None:
                 return "el puerto 8080 está ocupado"
     if step == "web" and not (ROOT / "node_modules").is_dir():
         return "faltan las dependencias: npm ci && npx playwright install --only-shell chromium"
-    if step in ("compose", "image"):
+    if step in ("promtool", "actionlint", "compose", "image"):
         if not shutil.which("docker"):
             return "no hay Docker"
         try:

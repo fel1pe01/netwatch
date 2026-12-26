@@ -90,6 +90,7 @@ before its `for`) and `amtool check-config`, also of what `alertmanager/start.sh
 makes of the configuration when there is a bot. The CI docker job and
 `scripts/check.sh` (step `promtool`) run it. They also run
 `./scripts/check_workflows.sh`, which passes `actionlint` to `.github/workflows/`.
+With `--skip-docker`, `check.sh` runs neither: after a change in those files, run them apart.
 
 ### Docker Compose stack
 
@@ -501,7 +502,7 @@ delete it when you finish.
 
 # Options
 ./scripts/check.sh --quick           # fmt, check, test, clippy only
-./scripts/check.sh --skip-docker     # Skip docker build
+./scripts/check.sh --skip-docker     # Skip the image, promtool and actionlint
 ./scripts/check.sh --skip-audit      # Skip cargo audit/deny
 ./scripts/check.sh --skip-e2e        # Skip e2e smoke test
 ./scripts/check.sh --fail-fast       # Stop on first failure
