@@ -494,6 +494,22 @@ Windows does not delete a file that is still open, so many tests leave their dat
 each time that all of them run. Set `TMP` to a folder of your own (and `WSLENV=CARGO_BIN_EXE_netwatch:TMP`), and
 delete it when you finish.
 
+### A test that fails only in the CI
+
+It may depend on how fast the disk is. The Mac of the CI makes two writes in the same millisecond, and its Windows
+can need more than 40 ms for each one. Linux can do both:
+
+```bash
+# As fast as that Mac: the databases in memory
+mkdir /dev/shm/netwatch
+TMPDIR=/dev/shm/netwatch cargo test --locked --all-targets --all-features --no-fail-fast
+
+# As slow as that Windows: 43 ms each time that SQLite waits for the disk. It takes ten minutes
+echo 'int usleep(unsigned); int fsync(int f) { return usleep(43000); } int fdatasync(int f) { return usleep(43000); }' |
+  cc -shared -fPIC -o /tmp/slow-disk.so -xc -
+LD_PRELOAD=/tmp/slow-disk.so cargo test --locked --all-targets --all-features --no-fail-fast
+```
+
 ### Local CI Replica
 
 ```bash
