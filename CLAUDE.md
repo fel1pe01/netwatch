@@ -239,8 +239,10 @@ externo.
   cómo comprobarlo desde aquí, en `docs/TESTING.md`; en la CI lo hace el job `systems`. En Windows, un
   puerto cerrado tarda unos dos segundos en rechazar la conexión, y dentro de unas comillas dobles de YAML
   las rutas van con `/`. En los dos, que un programa escuche en todas las direcciones no impide que otro tome
-  el mismo puerto en una sola y se lleve sus conexiones: por eso existe `server::bind`. Los scripts tienen que
-  valer para el bash 3.2 y las herramientas BSD de macOS (sin `mapfile`, `timeout`, `realpath` ni `stat -c`).
+  el mismo puerto en una sola y se lleve sus conexiones: por eso existe `server::bind`. Un puerto con `bind` y
+  sin `listen` rechaza las conexiones en Linux, pero en macOS no contesta: un test que necesite uno cerrado usa
+  el 1 de `127.0.0.1`. Los scripts tienen que valer para el bash 3.2 y las herramientas BSD de macOS (sin
+  `mapfile`, `timeout`, `realpath` ni `stat -c`).
 
 ## Archivos que no debes tomar como referencia
 

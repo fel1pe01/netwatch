@@ -263,14 +263,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_address_that_answers_is_the_one() {
-        use tokio::net::{TcpListener, TcpSocket};
+        use tokio::net::TcpListener;
         let within = |ms| tokio::time::Instant::now() + Duration::from_millis(ms);
         let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed = TcpSocket::new_v4().unwrap();
-        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let (open_at, other_at) = (open.local_addr().unwrap(), other.local_addr().unwrap());
-        let closed_at = closed.local_addr().unwrap();
+        // Nobody has it, and no test can take it. One that somebody has and does not listen on
+        // refuses nobody on macOS: it says nothing
+        let closed_at: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
         // The order of the resolver counts, and nobody else is bothered
         let stream = first_to_answer(&[open_at, other_at], within(5000)).await;

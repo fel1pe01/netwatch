@@ -7,7 +7,7 @@ use netwatch::ssrf::{SsrfConfig, SsrfPolicy};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 
 fn policy(config: SsrfConfig) -> SsrfPolicy {
     SsrfPolicy::new(SsrfConfig {
@@ -69,10 +69,7 @@ async fn an_open_port_passes_by_address_and_by_name() {
 /// Every failure used to be reported as "SSRF validation failed", also the ones of the network.
 #[tokio::test]
 async fn a_failure_is_an_ssrf_refusal_only_when_the_policy_refuses() {
-    // Bound but not listening: it refuses connections, and no other test can take the port
-    let reserved = TcpSocket::new_v4().unwrap();
-    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let port = reserved.local_addr().unwrap().port();
+    let port = 1; // Nobody has it, and no other test can take it
     let open = policy(SsrfConfig::default());
     let (res, _) = run_tcp_check(Some(&open), &check("127.0.0.1", port)).await;
     assert_eq!(res.evidence, "tcp_probe");
