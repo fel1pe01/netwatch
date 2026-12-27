@@ -169,6 +169,7 @@ class Workflows(unittest.TestCase):
         self.assertEqual(machines["macos-15"], "aarch64-apple-darwin")
         self.assertEqual(machines["macos-15-intel"], "x86_64-apple-darwin")
         self.assertIn('\n          "dist/netwatch-v$version-$SYSTEM" --version', release["binaries"])
+        self.assertIn("./scripts/e2e_smoke.sh", release["binaries"].split("actions/upload-artifact@")[0])
         auditable = r"cargo install --locked --version ([\d.]+) cargo-auditable"
         versions = [re.search(auditable, text)[1] for text in (release["binaries"], read("Dockerfile"))]
         self.assertEqual(versions[0], versions[1])

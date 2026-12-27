@@ -107,7 +107,9 @@ jobs:
           - os: windows-2025
             python: python
             binary: target/debug/netwatch.exe
-          - os: macos-15
+          # Con procesador Intel: de los de Apple, GitHub tiene pocos, y cancela el trabajo que lleva 15
+          # minutos esperando uno. El binario para esos pasa el E2E en release.yml
+          - os: macos-15-intel
             python: python3
             binary: target/debug/netwatch
     defaults:

@@ -481,7 +481,8 @@ test of `cargo test` that failed with what it said, or the last lines of anythin
 A cancelled macOS job may have nothing to do with the code. Since November 2026, GitHub is often [short of Macs with
 Apple silicon](https://github.com/actions/runner-images/issues/15291): if it has none in 15 minutes, it cancels the job
 ("The job was not acquired by Runner of type hosted") and skips what depends on it. "Re-run failed jobs", in the page
-of the run, repeats only those.
+of the run, repeats only those. That is why the CI passes the tests on an Intel one: only a rehearsal or a release needs
+one of the others, to build the binary for it and pass it the E2E.
 
 ### Seeing the CI before the pull request
 
