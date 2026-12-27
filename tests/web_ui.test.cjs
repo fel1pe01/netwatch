@@ -478,6 +478,8 @@ test("the automatic query does not cut short the one that takes long", async (t)
   await page.clock.install();
   await page.goto(base);
   await connect(page);
+  // The automatic one, every 15 seconds, comes 10 after this one: it has 15 to answer, also on this clock
+  await page.clock.runFor(5000);
   const { answer, abandoned } = slow(t);
   let asked = 0, cut = false;
   abandoned.then(() => { cut = true; });
@@ -485,7 +487,7 @@ test("the automatic query does not cut short the one that takes long", async (t)
   const first = page.waitForRequest(/\/api\/v1\/devices/);
   await page.evaluate(() => { location.hash = "#inventory"; });
   await first;
-  await page.clock.runFor(46000);
+  await page.clock.runFor(11000);
   assert.deepEqual({ asked, cut }, { asked: 1, cut: false });
   answer();
   await page.getByText("Conectado", { exact: true }).waitFor();
