@@ -54,8 +54,9 @@ tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restric
 
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
    to `main`.
-2. Try it without publishing: Actions → Release → Run workflow. It passes every check of the CI and
-   builds the image for amd64 and arm64, and the binaries of Linux, Windows and macOS.
+2. Try it without publishing: push a branch `rehearsal/<whatever>`, or Actions → Release → Run
+   workflow. It passes every check of the CI and the stack of Compose, and builds the image for amd64
+   and arm64, and the binaries of Linux, Windows and macOS.
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.

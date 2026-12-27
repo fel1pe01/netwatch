@@ -1,28 +1,36 @@
-# Release pipeline. A tag vX.Y.Z runs every check of the CI, publishes the image for amd64 and
-# arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the binaries.
-# By hand ("Run workflow") it checks and builds the same, and publishes nothing: to try it.
+# Release pipeline. A tag vX.Y.Z runs every check of the CI and the whole stack, publishes the image
+# for amd64 and arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the
+# binaries. To try it, push a branch rehearsal/<whatever>, or use "Run workflow": it checks and
+# builds the same, and publishes nothing.
 #
 # The jobs that can publish, and the one whose binaries they sign, name by commit or digest the
 # actions and the images that build: whoever takes over one of them can move its tags, and would
 # sign as this workflow. They do not read the caches of the CI either, which other workflows write.
-#
-# NOT VERIFIED on GitHub: it has never run there. What can be checked without it: actionlint,
-# tests/release_test.py, and the steps of the Dockerfile for both architectures.
 name: Release
 
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    branches: ["rehearsal/**"]
   workflow_dispatch:
 
 # Each job asks for what it needs beyond this
 permissions:
   contents: read
 
+# A rehearsal gives way to the next one of its branch. A release is never left halfway
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   checks:
     name: CI
     uses: ./.github/workflows/ci.yml
+
+  stack:
+    name: Stack
+    uses: ./.github/workflows/stack.yml
 
   # Before anything slow. Those that publish ask again: a run can be repeated days later, when
   # there are newer versions
@@ -35,10 +43,11 @@ jobs:
       - name: Compare the tag with Cargo.toml
         run: ./scripts/release_version.sh
 
-  # Those of Linux are built with the image, and signed with these
+  # Those of Linux are built with the image, and signed with these. After the checks, and not at the
+  # same time: these run actions by their tag, and any job can replace an artifact of its run
   binaries:
     name: Binary (${{ matrix.system }})
-    needs: [checks, version]
+    needs: [checks, stack, version]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -97,7 +106,7 @@ jobs:
 
   image:
     name: Build, push, sign
-    needs: [checks, version, binaries]
+    needs: [checks, stack, version, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -181,7 +190,7 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
       - name: Log in to GHCR
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -195,11 +204,11 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           sbom: generator=${{ env.SBOM_SCANNER }}
-          push: ${{ github.event_name == 'push' }}
+          push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Sign the image and the checksums (keyless)
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -213,7 +222,7 @@ jobs:
 
   release:
     name: GitHub release
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

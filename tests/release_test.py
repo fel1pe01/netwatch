@@ -11,7 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-ONLY_ON_A_TAG = "if: github.event_name == 'push'"
+A_TAG = "github.event_name == 'push' && github.ref_type == 'tag'"
+ONLY_ON_A_TAG = f"if: {A_TAG}\n"
 
 
 def read(path):
@@ -23,6 +24,10 @@ def jobs(workflow):
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
     parts = re.split(r"^  ([\w-]+):\n", text, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
+
+
+def triggers(workflow):
+    return read(f".github/workflows/{workflow}").split("\non:\n", 1)[1].split("\njobs:\n", 1)[0]
 
 
 def steps(job):
@@ -82,20 +87,25 @@ class Workflows(unittest.TestCase):
         self.assertEqual(toolchain[1], builder[1])
 
     def test_nothing_is_published_without_the_checks_nor_without_a_tag(self):
-        self.assertIn("\n  workflow_call:\n", read(".github/workflows/ci.yml"))
         release = jobs("release.yml")
-        self.assertEqual(list(release), ["checks", "version", "binaries", "image", "release"])
-        self.assertIn("uses: ./.github/workflows/ci.yml", release["checks"])
-        self.assertIn("needs: [checks, version]", release["binaries"])
-        self.assertIn("needs: [checks, version, binaries]", release["image"])
-        self.assertIn("needs: [image]", release["release"])
-        self.assertIn(f"    {ONLY_ON_A_TAG}\n", release["release"])
+        self.assertEqual(list(release), ["checks", "stack", "version", "binaries", "image", "release"])
+        for job, workflow in (("checks", "ci.yml"), ("stack", "stack.yml")):
+            self.assertIn("\n  workflow_call:\n", triggers(workflow))
+            self.assertIn(f"uses: ./.github/workflows/{workflow}\n", release[job])
+        # Not at the same time as the checks, whose jobs could replace the binaries that are signed
+        self.assertIn("needs: [checks, stack, version]\n", release["binaries"])
+        self.assertIn("needs: [checks, stack, version, binaries]\n", release["image"])
+        self.assertIn("needs: [image]\n", release["release"])
+        self.assertIn(f"    {ONLY_ON_A_TAG}", release["release"])
         publishers = ("login-action", "cosign sign")
         found = [step for step in steps(release["image"]) if any(p in step for p in publishers)]
         self.assertEqual(len(found), 2)
         for step in found:
             self.assertIn(ONLY_ON_A_TAG, step)
-        self.assertEqual(re.findall(r"push: (.*)", release["image"]), ["${{ github.event_name == 'push' }}"])
+        self.assertEqual(re.findall(r"push: (.*)", release["image"]), ["${{ " + A_TAG + " }}"])
+        # What a rehearsal needs: a branch that is not a tag, and that no condition forgets it
+        self.assertIn('\n    branches: ["rehearsal/**"]\n', triggers("release.yml"))
+        self.assertEqual(read(".github/workflows/release.yml").count("github.event_name"), 4)
 
     def test_what_is_published_only_runs_what_was_reviewed(self):
         """Tags can be moved, and the caches are written by other workflows."""
@@ -150,6 +160,23 @@ class Workflows(unittest.TestCase):
             ["sed", "-n", expression, ".github/workflows/ci.yml"], cwd=ROOT, capture_output=True, text=True, check=True
         )
         self.assertRegex(toolchain.stdout, r"^\d+\.\d+\.\d+\n$")
+
+    def test_the_stack_is_tested_when_something_of_it_changes(self):
+        everything = ["git", "ls-files", "-co", "--exclude-standard"]
+        files = subprocess.run(everything, cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+        paths = re.findall(r"^      - \"?([^\"\n]+)\"?$", triggers("stack.yml"), re.M)
+        tested = set()
+        for path in paths:
+            found = [f for f in files if f == path or (path.endswith("/**") and f.startswith(path[:-2]))]
+            self.assertTrue(found, f"{path} is not in the repository")
+            tested.update(found)
+        # What the script uses: the services, what they mount, and the scripts of the drill
+        used = set(re.findall(r"\./([\w./-]+)", read("compose.yaml")))
+        for script in ("compose_smoke", "backup_stack", "restore_stack"):
+            used |= set(re.findall(r"\bscripts/[\w/]+\.sh", read(f"scripts/{script}.sh")))
+        used = {f for f in files for u in used if f == u or f.startswith(f"{u}/")}
+        self.assertIn("grafana/provisioning/datasources/datasources.yml", used)
+        self.assertEqual(used - tested, set())
 
     def test_the_binaries_come_from_a_stage_that_is_not_the_image(self):
         self.assertIn("target: binary\n", jobs("release.yml")["image"])

@@ -122,9 +122,10 @@ of Objective 16: `scripts/restore_stack.sh` restores into that clean stack what
 an Alertmanager silence must be back) and the script prints the RTO and the age
 of the newest restored Prometheus sample. It always ends with `down -v`. The
 real Telegram API is never called.
-The CI runs it every week and on demand (job `stack`), not for each change: it
-pulls about 1 GB of images. Run it after touching `compose.yaml`, `prometheus/`,
-`grafana/`, `alertmanager/`, `scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
+The CI runs it (workflow `Stack`) in the pull requests that touch something of what it
+tests, every week and before a release, and not for each change: it pulls about 1 GB of
+images. Run it after touching `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`,
+`scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
 
 ### Telegram and Alertmanager tests
 
@@ -464,8 +465,9 @@ cargo test --doc
 ## Continuous Integration
 
 The project uses GitHub Actions (`.github/workflows/ci.yml`): format, web tests, clippy, Rust tests, doc tests, release build, script tests and
-backup drill; in other jobs, `cargo audit` and `cargo deny`, the E2E smoke test and the Docker build with the checks
-of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) runs every week and on demand.
+backup drill; in other jobs, `cargo audit`, `cargo deny` and the search for secrets, the E2E smoke test and the
+Docker build with the checks of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) has a
+workflow of its own, `stack.yml`.
 
 The job `systems` runs clippy, the Rust tests and those of the token manager on Windows and on macOS, and there also
 the backup drill and the E2E. What only one system has is only tested on it: packet captures and `SIGHUP`, for
@@ -475,6 +477,17 @@ all that fails there.
 `scripts/ci_run.py` goes before the commands that fail for a reason that has to be read. It leaves their output as
 it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
 test of `cargo test` that failed with what it said, or the last lines of anything else.
+
+### Seeing the CI before the pull request
+
+The CI runs on `main` and in the pull requests. A branch with a name that starts by `rehearsal/` runs it too, and
+with it everything that a release does except publishing: the stack of Compose, the binaries of Windows and macOS,
+and the image for amd64 and arm64. It takes about an hour.
+
+```bash
+git push origin HEAD:rehearsal/my-change
+git push origin --delete rehearsal/my-change   # when it has ended
+```
 
 ### Checking Windows and macOS from Linux
 

@@ -1,0 +1,47 @@
+name: Stack
+
+# El stack de compose.yaml entero, con su simulacro de backup y restauración. Descarga cerca de
+# 1 GB de imágenes: en un pull request, solo si toca algo de lo que prueba.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - compose.yaml
+      - config.example.yaml
+      - Dockerfile
+      - "alertmanager/**"
+      - "grafana/**"
+      - "prometheus/**"
+      - scripts/backup.sh
+      - scripts/backup_crypto.sh
+      - scripts/backup_stack.sh
+      - scripts/compose_smoke.sh
+      - "scripts/compose_smoke/**"
+      - scripts/restore.sh
+      - scripts/restore_stack.sh
+      - .github/workflows/stack.yml
+  schedule:
+    # Semanal: las imágenes de las que parte cambian aunque aquí no cambie nada
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+  # release.yml lo pasa antes de publicar
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stack-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stack:
+    name: Compose stack and restore drill
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run the compose smoke test
+        run: python3 scripts/ci_run.py ./scripts/compose_smoke.sh

@@ -55,6 +55,10 @@ Detalles de `scripts/check.sh` (ver `--help`):
   CI sí. Si Docker responde, ejecútalos aparte: `./scripts/check_observability.sh`, `./scripts/check_workflows.sh`
   y `./scripts/check_secrets.sh`.
 
+La CI solo se ejecuta en `main` y en los pull requests. Para verla antes de abrir uno, y con ella el stack de
+Compose y un ensayo de la release que no publica nada, empuja la rama también como `rehearsal/<algo>` y bórrala
+al terminar.
+
 ## Cuándo está terminado
 
 Una tarea de código se cierra cuando pasan fmt, clippy, tests, doc tests y el build release. Según lo
@@ -66,7 +70,7 @@ que toques, añade estas comprobaciones:
 | `scripts/*.py`, `scripts/release_version.sh`, `scripts/check_secrets.sh`, `.github/workflows/` o `docs/ROADMAP.md` | tests de scripts Python |
 | CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
 | `storage.rs`, `migrations/`, `scripts/backup.sh`, `scripts/restore.sh` o `scripts/backup_crypto.sh` | `./scripts/backup_restore_drill.sh` |
-| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, cada semana y a mano) y, si es uno de los scripts o está en `alertmanager/`, los tests de scripts Python |
+| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, el workflow `Stack`: en los pull requests que los tocan y cada semana) y, si es uno de los scripts o está en `alertmanager/`, los tests de scripts Python |
 | `compose.yaml`, `prometheus/` o `alertmanager/` | `./scripts/check_observability.sh` (necesita Docker) |
 | `.gitleaks.toml` o `scripts/check_secrets.sh` | `./scripts/check_secrets.sh` (necesita Docker). La CI lo pasa siempre: un secreto de prueba nuevo hay que añadirlo ahí, con su motivo |
 | `.github/workflows/` | `./scripts/check_workflows.sh` (necesita Docker) |
