@@ -57,7 +57,8 @@ Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations
    to `main`.
 2. Try it without publishing: push a branch `rehearsal/<whatever>`, or Actions → Release → Run
    workflow. It passes every check of the CI and the stack of Compose, and builds the image for amd64
-   and arm64, and the binaries of Linux, Windows and macOS.
+   and arm64, and the binaries of Linux, Windows and macOS. With them it makes the GitHub release as a
+   draft, which only who can write to the repository sees, and deletes it.
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
@@ -65,8 +66,8 @@ Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations
    (Packages), Package settings → Change visibility → Public. That cannot be undone.
 
 No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
-login and the push to GHCR, the signature and the page of the release. If one of them fails, fix it and release
-the next version: the tag of a release does not move.
+login and the push to GHCR, the signature, and making the GitHub release public. If one of them fails, fix it and
+release the next version: the tag of a release does not move.
 
 The jobs that can publish, and the one whose binaries they sign, name each action by its commit, with
 the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the

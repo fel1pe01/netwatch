@@ -96,7 +96,6 @@ class Workflows(unittest.TestCase):
         self.assertIn("needs: [checks, stack, version]\n", release["binaries"])
         self.assertIn("needs: [checks, stack, version, binaries]\n", release["image"])
         self.assertIn("needs: [image]\n", release["release"])
-        self.assertIn(f"    {ONLY_ON_A_TAG}", release["release"])
         publishers = ("login-action", "cosign sign")
         found = [step for step in steps(release["image"]) if any(p in step for p in publishers)]
         self.assertEqual(len(found), 2)
@@ -105,7 +104,21 @@ class Workflows(unittest.TestCase):
         self.assertEqual(re.findall(r"push: (.*)", release["image"]), ["${{ " + A_TAG + " }}"])
         # What a rehearsal needs: a branch that is not a tag, and that no condition forgets it
         self.assertIn('\n    branches: ["rehearsal/**"]\n', triggers("release.yml"))
-        self.assertEqual(read(".github/workflows/release.yml").count("github.event_name"), 4)
+        self.assertEqual(read(".github/workflows/release.yml").count("github.event_name"), 6)
+
+    def test_the_github_release_of_a_rehearsal_is_a_draft_that_does_not_stay(self):
+        job = jobs("release.yml")["release"]
+        # Not that of a version, whose release it would change and then delete
+        name = f"{A_TAG} && github.ref_name || format('rehearsal-{{0}}', github.run_id)"
+        self.assertIn("    env:\n", job)
+        self.assertIn("      TAG: ${{ " + name + " }}\n", job)
+        made, deleted = steps(job)[-2:]
+        self.assertIn("          tag_name: ${{ env.TAG }}\n", made)
+        self.assertIn("          draft: ${{ !(" + A_TAG + ") }}\n", made)
+        # Also when an upload fails halfway
+        self.assertIn(f"        if: always() && !({A_TAG})\n", deleted)
+        self.assertIn('        run: gh release delete "$TAG" --yes\n', deleted)
+        self.assertEqual(job.count("gh release"), 1)
 
     def test_what_is_published_only_runs_what_was_reviewed(self):
         """Tags can be moved, and the caches are written by other workflows."""

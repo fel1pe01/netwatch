@@ -1,7 +1,7 @@
 # Release pipeline. A tag vX.Y.Z runs every check of the CI and the whole stack, publishes the image
 # for amd64 and arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the
 # binaries. To try it, push a branch rehearsal/<whatever>, or use "Run workflow": it checks and
-# builds the same, and publishes nothing.
+# builds the same, and publishes nothing. Its GitHub release is a draft that it deletes.
 #
 # The jobs that can publish, and the one whose binaries they sign, name by commit or digest the
 # actions and the images that build: whoever takes over one of them can move its tags, and would
@@ -222,12 +222,14 @@ jobs:
 
   release:
     name: GitHub release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write      # create the GitHub release
+    env:
+      # A rehearsal has a name of its own: with that of a version, it would change its release
+      TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || format('rehearsal-{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -240,9 +242,20 @@ jobs:
         with:
           name: release
           path: dist
+      # It makes a draft, uploads the files and looks at what has arrived. Publishing it is the last
+      # thing it does, and the only one that a rehearsal does not. Only who can write here sees a draft
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          tag_name: ${{ env.TAG }}
+          # The notes need it when there is no tag. When there is one, it does not count
+          target_commitish: ${{ github.event.repository.default_branch }}
+          draft: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
           generate_release_notes: true
           make_latest: ${{ steps.version.outputs.latest }}
           fail_on_unmatched_files: true
           files: dist/*
+      - name: Delete the draft of a rehearsal
+        if: always() && !(github.event_name == 'push' && github.ref_type == 'tag')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "$TAG" --yes
