@@ -164,6 +164,11 @@ class Workflows(unittest.TestCase):
         taken = re.findall(r"uses: actions/download-artifact@.*\n        with:\n          (.*)", release["image"])
         self.assertEqual(taken, [f"name: binary-{system}" for system in built])
         self.assertIn(f"for system in linux-x86_64 linux-aarch64 {' '.join(built)}; do", release["image"])
+        # Each one on a machine that can run it, because the job starts it
+        machines = dict(re.findall(r"^            runner: (.*)\n            target: (.*)$", release["binaries"], re.M))
+        self.assertEqual(machines["macos-15"], "aarch64-apple-darwin")
+        self.assertEqual(machines["macos-15-intel"], "x86_64-apple-darwin")
+        self.assertIn('\n          "dist/netwatch-v$version-$SYSTEM" --version', release["binaries"])
         auditable = r"cargo install --locked --version ([\d.]+) cargo-auditable"
         versions = [re.search(auditable, text)[1] for text in (release["binaries"], read("Dockerfile"))]
         self.assertEqual(versions[0], versions[1])

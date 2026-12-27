@@ -65,6 +65,9 @@ Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations
 4. Only the first time: GHCR makes the image private, and nobody else can pull it. In its page on GitHub
    (Packages), Package settings → Change visibility → Public. That cannot be undone.
 
+If GitHub cancels a macOS job because it has no machine for it ([why](docs/TESTING.md#continuous-integration)),
+"Re-run failed jobs" goes on from there, also with a tag: nothing is published before every binary is built.
+
 No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
 login and the push to GHCR, the signature, and making the GitHub release public. If one of them fails, fix it and
 release the next version: the tag of a release does not move.

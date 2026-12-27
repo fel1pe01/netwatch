@@ -478,12 +478,17 @@ all that fails there.
 it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
 test of `cargo test` that failed with what it said, or the last lines of anything else.
 
+A cancelled macOS job may have nothing to do with the code. Since November 2026, GitHub is often [short of Macs with
+Apple silicon](https://github.com/actions/runner-images/issues/15291): if it has none in 15 minutes, it cancels the job
+("The job was not acquired by Runner of type hosted") and skips what depends on it. "Re-run failed jobs", in the page
+of the run, repeats only those.
+
 ### Seeing the CI before the pull request
 
 The CI runs on `main` and in the pull requests. A branch with a name that starts by `rehearsal/` runs it too, and
 with it everything that a release does except publishing: the stack of Compose, the binaries of Windows and macOS,
 the image for amd64 and arm64, and the GitHub release, as a draft that it deletes. It takes about half an hour, and
-more when the runners of macOS are busy.
+more when GitHub is short of Macs.
 
 ```bash
 git push origin HEAD:rehearsal/my-change

@@ -61,8 +61,9 @@ jobs:
             runner: macos-15
             target: aarch64-apple-darwin
             file: netwatch
+          # On an Intel Mac: the others may not run it, and GitHub is often short of them
           - system: macos-x86_64
-            runner: macos-15
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             file: netwatch
     defaults:
@@ -94,10 +95,7 @@ jobs:
           version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
           mkdir dist
           cp "target/$TARGET/release/$FILE" "dist/netwatch-v$version-$SYSTEM"
-          # A Mac with Apple silicon may not run what is for Intel
-          if [ "$SYSTEM" != macos-x86_64 ]; then
-            "dist/netwatch-v$version-$SYSTEM" --version | tr -d '\r' | grep -x "netwatch $version"
-          fi
+          "dist/netwatch-v$version-$SYSTEM" --version | tr -d '\r' | grep -x "netwatch $version"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.system }}
