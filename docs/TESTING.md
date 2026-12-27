@@ -482,7 +482,7 @@ test of `cargo test` that failed with what it said, or the last lines of anythin
 
 The CI runs on `main` and in the pull requests. A branch with a name that starts by `rehearsal/` runs it too, and
 with it everything that a release does except publishing: the stack of Compose, the binaries of Windows and macOS,
-and the image for amd64 and arm64. It takes about an hour.
+and the image for amd64 and arm64. It takes about half an hour, and more when the runners of macOS are busy.
 
 ```bash
 git push origin HEAD:rehearsal/my-change

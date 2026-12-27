@@ -49,8 +49,9 @@ loaded machine; re-run the single test before assuming a regression.
 ## Releases
 
 `.github/workflows/release.yml` makes them from a tag. Whoever can push a tag `v*` can sign as this
-workflow, also with a changed copy of it: before the first release, on GitHub, Settings → Rules → New
-tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restrict deletions".
+workflow, also with a changed copy of it: before the first release, on GitHub, Settings → Rules →
+Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations", "Restrict updates" and
+"Restrict deletions".
 
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
    to `main`.
@@ -60,6 +61,8 @@ tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restric
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
+4. Only the first time: GHCR makes the image private, and nobody else can pull it. In its page on GitHub
+   (Packages), Package settings → Change visibility → Public. That cannot be undone.
 
 No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
 login and the push to GHCR, the signature and the page of the release. If one of them fails, fix it and release
