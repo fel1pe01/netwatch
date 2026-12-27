@@ -88,7 +88,7 @@ class Workflows(unittest.TestCase):
 
     def test_nothing_is_published_without_the_checks_nor_without_a_tag(self):
         release = jobs("release.yml")
-        self.assertEqual(list(release), ["checks", "stack", "version", "binaries", "image", "release"])
+        self.assertEqual(list(release), ["checks", "stack", "version", "binaries", "apple", "image", "release"])
         for job, workflow in (("checks", "ci.yml"), ("stack", "stack.yml")):
             self.assertIn("\n  workflow_call:\n", triggers(workflow))
             self.assertIn(f"uses: ./.github/workflows/{workflow}\n", release[job])
@@ -104,7 +104,7 @@ class Workflows(unittest.TestCase):
         self.assertEqual(re.findall(r"push: (.*)", release["image"]), ["${{ " + A_TAG + " }}"])
         # What a rehearsal needs: a branch that is not a tag, and that no condition forgets it
         self.assertIn('\n    branches: ["rehearsal/**"]\n', triggers("release.yml"))
-        self.assertEqual(read(".github/workflows/release.yml").count("github.event_name"), 6)
+        self.assertEqual(read(".github/workflows/release.yml").count("github.event_name"), 7)
 
     def test_the_github_release_of_a_rehearsal_is_a_draft_that_does_not_stay(self):
         job = jobs("release.yml")["release"]
@@ -164,11 +164,9 @@ class Workflows(unittest.TestCase):
         taken = re.findall(r"uses: actions/download-artifact@.*\n        with:\n          (.*)", release["image"])
         self.assertEqual(taken, [f"name: binary-{system}" for system in built])
         self.assertIn(f"for system in linux-x86_64 linux-aarch64 {' '.join(built)}; do", release["image"])
-        # Each one on a machine that can run it, because the job starts it
-        machines = dict(re.findall(r"^            runner: (.*)\n            target: (.*)$", release["binaries"], re.M))
-        self.assertEqual(machines["macos-15"], "aarch64-apple-darwin")
-        self.assertEqual(machines["macos-15-intel"], "x86_64-apple-darwin")
-        self.assertIn('\n          "dist/netwatch-v$version-$SYSTEM" --version', release["binaries"])
+        # Each one has been started before it is signed, except that for Apple silicon
+        self.assertIn('\n          if [ "$SYSTEM" = macos-aarch64 ]; then\n', release["binaries"])
+        self.assertIn('\n          else\n            "$binary" --version', release["binaries"])
         self.assertIn("./scripts/e2e_smoke.sh", release["binaries"].split("actions/upload-artifact@")[0])
         auditable = r"cargo install --locked --version ([\d.]+) cargo-auditable"
         versions = [re.search(auditable, text)[1] for text in (release["binaries"], read("Dockerfile"))]
@@ -179,6 +177,24 @@ class Workflows(unittest.TestCase):
             ["sed", "-n", expression, ".github/workflows/ci.yml"], cwd=ROOT, capture_output=True, text=True, check=True
         )
         self.assertRegex(toolchain.stdout, r"^\d+\.\d+\.\d+\n$")
+
+    def test_only_a_rehearsal_asks_for_a_mac_with_apple_silicon(self):
+        """GitHub is often short of them, and a release that needed one could not be published."""
+        machine = re.compile(r"^ +(?:- )?(?:runs-on|runner|os): (.*)$", re.M)
+        asked = {
+            f"{workflow}: {name}": [m for m in machine.findall(job) if "mac" in m and not m.endswith("-intel")]
+            for workflow in ("ci.yml", "stack.yml", "release.yml")
+            for name, job in jobs(workflow).items()
+        }
+        self.assertEqual({job: macs for job, macs in asked.items() if macs}, {"release.yml: apple": ["macos-15"]})
+        release = jobs("release.yml")
+        self.assertIn("\n    if: ${{ !(" + A_TAG + ") }}\n", release["apple"])
+        # A job that needs one that was skipped is skipped too
+        self.assertEqual([name for name, job in release.items() if re.search(r"needs: \[.*\bapple\b", job)], [])
+        # What it tests is what a release would publish
+        self.assertIn("\n    needs: [binaries]\n", release["apple"])
+        self.assertIn("\n          name: binary-macos-aarch64\n", release["apple"])
+        self.assertIn("./scripts/e2e_smoke.sh", release["apple"])
 
     def test_the_stack_is_tested_when_something_of_it_changes(self):
         everything = ["git", "ls-files", "-co", "--exclude-standard"]
@@ -201,6 +217,17 @@ class Workflows(unittest.TestCase):
         self.assertIn("target: binary\n", jobs("release.yml")["image"])
         stages = re.findall(r"^FROM .* AS (\w+)$", read("Dockerfile"), re.M)
         self.assertEqual(stages, ["builder", "binary", "runtime"])
+
+    def test_the_licence_is_the_same_everywhere(self):
+        licence = re.search(r'^license = "(.*)"$', read("Cargo.toml"), re.M)[1]
+        self.assertIn(f"labels: org.opencontainers.image.licenses={licence}\n", jobs("release.yml")["image"])
+        files = ["LICENSE-APACHE", "LICENSE-MIT"]
+        self.assertEqual(sorted(path.name for path in ROOT.glob("LICENSE*")), files)
+        self.assertEqual(sorted(f"LICENSE-{name.split('-')[0].upper()}" for name in licence.split(" OR ")), files)
+        self.assertIn(f"\nCOPY {' '.join(files)} /usr/share/doc/netwatch/\n", read("Dockerfile"))
+        for text in ("README.md", "CONTRIBUTING.md"):
+            for name in files:
+                self.assertIn(f"]({name})", read(text))
 
     def test_the_scripts_that_they_run_exist_and_can_be_executed(self):
         listed = subprocess.run(

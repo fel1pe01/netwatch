@@ -45,7 +45,7 @@ contradicted the code and were removed; they are in the git history.
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |
-| macOS outside of the CI: captures as root, the permission for the local network, a network with neighbours and VLANs | The CI job `systems`, with every change: clippy, the Rust tests, the token manager, the backup drill and the E2E on macOS 15, on an Intel Mac. On one with Apple silicon, the E2E of its binary, in each rehearsal and release. The parsers, with examples of what its commands print |
+| macOS outside of the CI: captures as root, the permission for the local network, a network with neighbours and VLANs | The CI job `systems`, with every change: clippy, the Rust tests, the token manager, the backup drill and the E2E on macOS 15, on an Intel Mac. On one with Apple silicon, the E2E of its binary, in the rehearsal of each release. The parsers, with examples of what its commands print |
 | The service of Windows and that of macOS ([OPERATIONS.md](OPERATIONS.md#running-as-a-service)) | On Windows, the objects of the task without registering it, and its command by hand. On macOS, nothing |
 
 ## Known limitations

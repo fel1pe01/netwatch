@@ -589,7 +589,8 @@ Sustituye a M.1 y M.3.
 
 ## O. Estado verificado a 2026-12-27
 
-Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la sección N). Sustituye a N.1 y N.3.
+Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la sección N) y se fusionó en el PR 4, y
+rama `feat/licence`. Sustituye a N.1 y N.3.
 
 ### O.1 Comprobaciones
 
@@ -598,7 +599,7 @@ Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la 
 | `cargo test --locked --all-targets --all-features --no-fail-fast` | 799 pasan, 0 fallan, 0 ignorados |
 | `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings`, `cargo build --locked --release` | correctos |
 | `npm run test:web` | 33 pasan |
-| Tests de scripts Python | 60 pasan |
+| Tests de scripts Python | 62 pasan |
 | `./scripts/e2e_smoke.sh` | 90 pasan, 0 fallan, 0 sin implementar |
 | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
 | `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 1 aviso de un crate sin mantenimiento (`chrono`), que `.cargo/deny.toml` ignora con su motivo |
@@ -619,17 +620,16 @@ Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la 
 | OPS-002 | El stack de Compose solo se probaba una vez a la semana: un cambio que lo rompiera se descubría días después de fusionarlo | `457bac0`: también en los pull requests que tocan algo suyo y antes de cada versión |
 | OPS-003 | Si fallaba un test de scripts en la CI, quien no tenía cuenta en GitHub solo veía «exit code 1», y cada ejecución avisaba de actions hechas para Node.js 20, que GitHub retira | `0fbb517` y `35de52d` |
 | OPS-004 | Dos tests que siempre habían pasado fallaron en un ensayo de la release, porque medían el tiempo: uno en Windows, donde cada escritura puede tardar más de 40 ms, y otro que daba cero segundos, un límite que no siempre corta | `5c1df3d` y `e13c0fa`: esperan a lo que comprueban, y los que solo dependen de temporizadores llevan su propio reloj. Pasan todos con un disco tres veces más lento que el de ese Windows y con dos núcleos |
-| OPS-005 | A GitHub le faltan desde noviembre máquinas Mac con Apple Silicon, y cancela el trabajo que lleva 15 minutos esperando una: el 2026-12-27, en cuatro ejecuciones. Un pull request podía salir en rojo sin que fallara nada. Además, el binario para los Mac con Intel no se había arrancado nunca, porque se construía en uno de esos | `217bcb5` y `6a76d75`: los tests de la CI y el binario para Intel van en un Mac con Intel. El de Apple Silicon es lo único que necesita uno de los otros, y pasa el E2E donde se construye. `docs/TESTING.md` dice qué hacer si GitHub cancela |
+| OPS-005 | A GitHub le faltan desde noviembre máquinas Mac con Apple Silicon, y cancela el trabajo que lleva 15 minutos esperando una: el 2026-12-27, en cinco ejecuciones. Un pull request podía salir en rojo sin que fallara nada. Además, el binario para los Mac con Intel no se había arrancado nunca, porque se construía en uno de esos | `217bcb5`, `6a76d75` y `b2c0301`: los tests de la CI y los dos binarios se hacen en un Mac con Intel. Uno de los otros solo hace falta en el ensayo, para pasar el E2E al binario de Apple Silicon: publicar una versión ya no depende de que GitHub tenga uno. `docs/TESTING.md` dice qué hacer si GitHub cancela |
+| OPS-006 | El README decía MIT o Apache 2.0 y `Cargo.toml` solo MIT, y no había ningún fichero con la licencia. La etiqueta de la imagen habría nombrado una de las dos | `80bf231`: las dos, a elección de quien lo use, con sus textos en el repositorio y en la imagen. Un test comprueba que se diga lo mismo en todas partes |
 
 Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno no se pierde ningún resultado.
 
 ### O.3 Pendiente
 
 - **Lo que solo se ejecuta al publicar una versión:** la entrada en `ghcr.io`, la subida de la imagen, la firma y hacer
-  pública la página de la versión. El repositorio no tiene ninguna etiqueta, y antes de la primera hay que crear en GitHub
-  la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»). Hasta entonces no hay ninguna imagen que descargar.
-- **Licencia:** `Cargo.toml` dice `MIT`, el `README.md` dice MIT o Apache 2.0, y no hay ningún fichero `LICENSE`. Lo tiene
-  que decidir el autor.
+  pública la página de la versión. El repositorio no tiene ninguna etiqueta, y hasta la primera no hay ninguna imagen que
+  descargar. La regla que protege `v*` está activa en GitHub desde el 2026-12-27 (`CONTRIBUTING.md`, «Releases»).
 - **Sin verificar, porque hace falta un Mac, una cuenta o un equipo real:**
   - macOS fuera de la CI: las capturas como root, el permiso para la red local y una red con vecinos y VLAN.
   - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.

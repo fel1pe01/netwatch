@@ -75,6 +75,8 @@ RUN mkdir -p /data && chown netwatch:netwatch /data
 
 # Copy binary from builder
 COPY --from=builder /usr/local/bin/netwatch /usr/local/bin/netwatch
+# For whoever passes the image on
+COPY LICENSE-APACHE LICENSE-MIT /usr/share/doc/netwatch/
 # It starts in this architecture, with the libraries of this image
 RUN ["netwatch", "--version"]
 

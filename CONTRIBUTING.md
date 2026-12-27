@@ -49,24 +49,28 @@ fails now and then is a bug to fix. `docs/TESTING.md` says how to reproduce the 
 ## Releases
 
 `.github/workflows/release.yml` makes them from a tag. Whoever can push a tag `v*` can sign as this
-workflow, also with a changed copy of it: before the first release, on GitHub, Settings → Rules →
-Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations", "Restrict updates" and
-"Restrict deletions".
+workflow, also with a changed copy of it. Here only an administrator can, since 2026-12-27. A fork needs the
+same rule before its first release: on GitHub, Settings → Rules → Rulesets → New ruleset → New tag ruleset,
+"Active", for `v*`, with "Restrict creations", "Restrict updates" and "Restrict deletions". Its bypass list
+must have the role "Repository admin", with "Always allow": if it is empty, nobody can make a tag.
 
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
    to `main`.
 2. Try it without publishing: push a branch `rehearsal/<whatever>`, or Actions → Release → Run
    workflow. It passes every check of the CI and the stack of Compose, and builds the image for amd64
    and arm64, and the binaries of Linux, Windows and macOS. With them it makes the GitHub release as a
-   draft, which only who can write to the repository sees, and deletes it.
+   draft, which only who can write to the repository sees, and deletes it. Only here the binary for Apple
+   silicon runs on one of those Macs: do not go on until that has passed too, with the commit of the release.
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
 4. Only the first time: GHCR makes the image private, and nobody else can pull it. In its page on GitHub
    (Packages), Package settings → Change visibility → Public. That cannot be undone.
 
-If GitHub cancels a macOS job because it has no machine for it ([why](docs/TESTING.md#continuous-integration)),
-"Re-run failed jobs" goes on from there, also with a tag: nothing is published before every binary is built.
+GitHub is often short of those Macs, and then it cancels that job of the rehearsal
+([why](docs/TESTING.md#continuous-integration)): "Re-run failed jobs" asks for another. A release needs none. If
+something else fails for no fault of the code, the same button goes on from there, also with a tag: nothing is
+published before every binary is built.
 
 No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
 login and the push to GHCR, the signature, and making the GitHub release public. If one of them fails, fix it and
@@ -86,3 +90,10 @@ docker buildx imagetools inspect <image>:<version>         # the digest
 ## Commits and PRs
 
 One logical change per commit, imperative subject, explain the why in the body.
+
+## Licence
+
+Netwatch has two, and whoever uses it chooses: [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

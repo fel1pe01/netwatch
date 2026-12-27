@@ -118,7 +118,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-27** (WSL2): `cargo test --locked --all-targets --all-features --no-fail-fast` → 799 tests pasan, 0 fallan, 0 ignorados (en un Windows 10, 767 el 2026-12-25: no tiene todo lo que se prueba); `npm run test:web` → 33 pasan; tests de scripts Python → 60 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 90 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh`, OK; `cargo audit` sin vulnerabilidades (1 aviso permitido: `chrono`, sin mantenimiento) y `cargo deny` ok. En GitHub, la CI en Linux, Windows y macOS, `./scripts/compose_smoke.sh` con la imagen del `Dockerfile` y un ensayo del workflow de release (binarios de Linux, Windows y macOS, imagen para amd64 y arm64, y la página de la versión como borrador). Sin verificar: macOS fuera de la CI, lo que solo se ejecuta al publicar una versión (la subida a `ghcr.io`, la firma y hacer pública su página), y las API reales de Telegram y de Claude. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
+**Verificado el 2026-12-27** (WSL2): `cargo test --locked --all-targets --all-features --no-fail-fast` → 799 tests pasan, 0 fallan, 0 ignorados (en un Windows 10, 767 el 2026-12-25: no tiene todo lo que se prueba); `npm run test:web` → 33 pasan; tests de scripts Python → 62 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 90 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh`, OK; `cargo audit` sin vulnerabilidades (1 aviso permitido: `chrono`, sin mantenimiento) y `cargo deny` ok. En GitHub, la CI en Linux, Windows y macOS, `./scripts/compose_smoke.sh` con la imagen del `Dockerfile` y un ensayo del workflow de release (binarios de Linux, Windows y macOS, imagen para amd64 y arm64, y la página de la versión como borrador). Sin verificar: macOS fuera de la CI, lo que solo se ejecuta al publicar una versión (la subida a `ghcr.io`, la firma y hacer pública su página), y las API reales de Telegram y de Claude. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
 
 ## Documentación
 
@@ -183,4 +183,4 @@ Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 
 
 ## Licencia
 
-MIT OR Apache-2.0
+[MIT](LICENSE-MIT) o [Apache 2.0](LICENSE-APACHE), la que prefieras.
