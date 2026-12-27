@@ -57,7 +57,7 @@ services:
 
   # Prometheus for metrics collection
   prometheus:
-    image: prom/prometheus:v2.53.0
+    image: prom/prometheus:v3.17.0
     container_name: netwatch-prometheus
     restart: unless-stopped
     profiles:
@@ -87,7 +87,7 @@ services:
 
   # Grafana for visualization
   grafana:
-    image: grafana/grafana:11.1.0
+    image: grafana/grafana:13.4.0
     container_name: netwatch-grafana
     restart: unless-stopped
     profiles:
@@ -122,7 +122,7 @@ services:
 
   # Alertmanager for alert routing
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.35.1
     container_name: netwatch-alertmanager
     restart: unless-stopped
     profiles:
@@ -161,7 +161,7 @@ services:
 
   # Kafka for event streaming (optional)
   kafka:
-    image: apache/kafka:3.7.0
+    image: apache/kafka:4.4.0
     container_name: netwatch-kafka
     restart: unless-stopped
     profiles:
