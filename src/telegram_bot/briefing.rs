@@ -272,13 +272,18 @@ impl Screens {
             let mut page = part("Objetivos de disponibilidad", ROOM);
             let until = Instant::now() + self.patience();
             for objective in self.config.slo.objectives.iter().take(OBJECTIVES) {
-                match timeout_at(until, self.told_objective(objective, now)).await {
-                    Ok(told) => page.line(told?),
-                    Err(_) => {
-                        page.line("- No ha dado tiempo a calcular los demás.");
-                        break;
-                    }
-                }
+                let told = timeout_at(until, self.told_objective(objective, now));
+                // It lets through what ends before its clock moves, a millisecond or two: with no
+                // time left, none is started
+                let told = match Instant::now() < until {
+                    true => told.await.ok(),
+                    false => None,
+                };
+                let Some(told) = told else {
+                    page.line("- No ha dado tiempo a calcular los demás.");
+                    break;
+                };
+                page.line(told?);
             }
             parts.push(page.finish());
         }
@@ -362,7 +367,6 @@ mod tests {
         let path = dir.path().join("test.sqlite");
         let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
         let mut config = Config::default();
-        config.telegram_bot.command_timeout_seconds = 1;
         change(&mut config);
         Screens::new(
             Arc::new(config),
@@ -371,6 +375,14 @@ mod tests {
             Arc::new(NotificationManager::new()),
             Reader::Model,
         )
+    }
+
+    /// Nobody waits for more than these seconds. The tests say none or many, and so they do not
+    /// depend on how fast the computer is.
+    fn hurry(screens: &mut Screens, seconds: u64) {
+        let mut config = Config::clone(&screens.config);
+        config.telegram_bot.command_timeout_seconds = seconds;
+        screens.config = Arc::new(config);
     }
 
     async fn told(screens: &Screens) -> String {
@@ -382,8 +394,9 @@ mod tests {
     #[tokio::test]
     async fn the_capacity_does_not_hold_an_answer_back() {
         let dir = tempfile::tempdir().unwrap();
-        let screens = screens(&dir, |config| config.snmp.enabled = true).await;
+        let mut screens = screens(&dir, |config| config.snmp.enabled = true).await;
         let working = screens.last_capacity.clone().lock_owned().await;
+        hurry(&mut screens, 0);
         let told_late = told(&screens).await;
         assert!(
             told_late.contains("Todavía se está calculando"),
@@ -391,6 +404,7 @@ mod tests {
         );
         assert!(told_late.contains("## Qué ha pasado"), "{told_late}");
         drop(working);
+        hurry(&mut screens, 600);
         let told_then = told(&screens).await;
         assert!(told_then.contains("Sin datos. Salen de los dispositivos SNMP"));
     }
@@ -404,10 +418,9 @@ mod tests {
             config.slo.objectives = serde_json::from_value(objectives).unwrap();
         });
         let mut screens = screens.await;
+        hurry(&mut screens, 600);
         assert!(told(&screens).await.contains("db"));
-        let mut hurried = Config::clone(&screens.config);
-        hurried.telegram_bot.command_timeout_seconds = 0;
-        screens.config = Arc::new(hurried);
+        hurry(&mut screens, 0);
         let told = told(&screens).await;
         assert!(
             told.contains("No ha dado tiempo a calcular los demás"),
