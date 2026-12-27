@@ -177,7 +177,7 @@ Detalle y criterios de aceptación: [docs/ROADMAP.md](docs/ROADMAP.md) · eviden
 <details>
 <summary>Seguridad y dependencias</summary>
 
-Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 0.14, rustls 0.23.46, `yaml_serde` en lugar de `serde_yaml`, etc.). Sin excepciones de vulnerabilidad desde el 2026-12-22 (`.cargo/audit.toml` no ignora nada; `rustls-webpki` 0.103.17 y `webpki-root-certs` 1.0.12 corrigen RUSTSEC-2026-0382/0383). `cargo audit` solo avisa de dos crates sin mantenimiento (`chrono`, `rustls-pemfile`), que `.cargo/deny.toml` ignora con comentario. Comprobación: `cargo audit` y `cargo deny` (incluidos en `./scripts/check.sh`).
+Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 0.14, rustls 0.23.46, `yaml_serde` en lugar de `serde_yaml`, etc.). Sin excepciones de vulnerabilidad desde el 2026-12-22 (`.cargo/audit.toml` no ignora nada; `rustls-webpki` 0.103.17 y `webpki-root-certs` 1.0.12 corrigen RUSTSEC-2026-0382/0383). `cargo audit` solo avisa de un crate sin mantenimiento (`chrono`), que `.cargo/deny.toml` ignora con comentario; `rustls-pemfile`, el otro, se quitó el 2026-12-27. Comprobación: `cargo audit` y `cargo deny` (incluidos en `./scripts/check.sh`).
 
 </details>
 

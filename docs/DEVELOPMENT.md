@@ -40,8 +40,8 @@ cargo audit
 cargo deny check advisories bans licenses sources
 ```
 
-`.cargo/audit.toml` ignores nothing. `.cargo/deny.toml` ignores two crates without maintenance (`chrono` and
-`rustls-pemfile`), with a comment; `cargo audit` warns about them without failing.
+`.cargo/audit.toml` ignores nothing. `.cargo/deny.toml` ignores one crate without maintenance (`chrono`), with a
+comment; `cargo audit` warns about it without failing.
 
 ## E2E Smoke Test
 

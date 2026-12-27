@@ -8,6 +8,8 @@ secrets: they protect nothing and must never be used outside the tests.
 |---|---|
 | `ca.pem`, `ca.key` | CA `CN=Netwatch Test CA` (P-256, valid until 2126) |
 | `server.pem`, `server.key` | `CN=localhost`, SAN `DNS:localhost`, `IP:127.0.0.1`, EKU `serverAuth` |
+| `server-sec1.key` | The key of `server.pem` again, in the format SEC1 and after the name of its curve |
+| `rsa-pkcs1.key` | An RSA key in the format PKCS#1, of no certificate |
 | `client.pem`, `client.key` | `CN=netwatch-test-client`, EKU `clientAuth` (mTLS tests) |
 | `wildcard.pem`, `wildcard.key` | `CN=*.netwatch.test`, SAN `DNS:*.netwatch.test`, EKU `serverAuth` (TLS check name verification) |
 
@@ -20,6 +22,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
 printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n" > server.ext
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -days 36500 -extfile server.ext
+{ openssl ecparam -name prime256v1; openssl ec -in server.key; } > server-sec1.key
+openssl genrsa -traditional 2048 > rsa-pkcs1.key
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout client.key -out client.csr -subj "/CN=netwatch-test-client"
 printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n" > client.ext
 openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out client.pem -days 36500 -extfile client.ext

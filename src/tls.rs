@@ -3,7 +3,7 @@
 //! `server.rs`.
 
 use anyhow::{Context, Result};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -141,7 +141,7 @@ pub(crate) fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     let content =
         fs::read(path).with_context(|| format!("Failed to read certificate file: {}", path))?;
 
-    let certs = rustls_pemfile::certs(&mut content.as_slice())
+    let certs = CertificateDer::pem_slice_iter(&content)
         .collect::<Result<Vec<_>, _>>()
         .context("Failed to parse certificates")?;
 
@@ -157,16 +157,14 @@ fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
     let content =
         fs::read(path).with_context(|| format!("Failed to read private key file: {}", path))?;
 
-    // Any of PKCS#8, PKCS#1 (RSA) and SEC1 (EC), whichever comes first in the file
-    let mut reader = content.as_slice();
-    if let Ok(Some(key)) = rustls_pemfile::private_key(&mut reader) {
-        return Ok(key);
-    }
-
-    anyhow::bail!(
-        "Failed to parse private key from {} (tried PKCS#8, PKCS#1 RSA, SEC1 EC)",
-        path
-    )
+    // Any of PKCS#8, PKCS#1 (RSA) and SEC1 (EC), whichever comes first in the file. The error of
+    // the parser may quote the line that it did not understand, so it is not told
+    PrivateKeyDer::from_pem_slice(&content).map_err(|_| {
+        anyhow::anyhow!(
+            "Failed to parse private key from {} (tried PKCS#8, PKCS#1 RSA, SEC1 EC)",
+            path
+        )
+    })
 }
 
 #[cfg(test)]
@@ -234,6 +232,37 @@ mod tests {
             ..enabled()
         };
         assert!(mismatched.load_server_config().is_err());
+    }
+
+    #[test]
+    fn a_private_key_is_read_in_each_of_its_formats() {
+        let key = |name: &str| load_private_key(&fixture(name)).unwrap();
+        assert!(matches!(key("server.key"), PrivateKeyDer::Pkcs8(_)));
+        assert!(matches!(key("rsa-pkcs1.key"), PrivateKeyDer::Pkcs1(_)));
+        // As `openssl ecparam -genkey` writes it, with the name of the curve before the key
+        assert!(matches!(key("server-sec1.key"), PrivateKeyDer::Sec1(_)));
+        let sec1 = TlsConfig {
+            key_file: Some(fixture("server-sec1.key")),
+            ..enabled()
+        };
+        assert!(sec1.load_server_config().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_does_not_get_to_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.key");
+        for content in [
+            "-----BEGIN PRIVATE KEY-----\nc2VjcmV0!\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY c2VjcmV0!\n",
+            "c2VjcmV0!\n",
+        ] {
+            fs::write(&path, content).unwrap();
+            let error = load_private_key(path.to_str().unwrap()).unwrap_err();
+            let told = format!("{error:?}");
+            assert!(told.contains("Failed to parse private key from"), "{told}");
+            assert!(!told.contains("c2VjcmV0"), "{told}");
+        }
     }
 
     #[test]
