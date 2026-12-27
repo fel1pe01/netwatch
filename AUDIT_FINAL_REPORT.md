@@ -527,6 +527,8 @@ salen de ejecuciones del 2026-12-23, salvo la prueba de carga, el RTO con 342 MB
 
 ## N. Estado verificado a 2026-12-26
 
+> El estado posterior está en la sección O.
+
 Rama `feat/bot-and-platforms`, que contiene `feat/pending-phases` (WSL2 con Docker Desktop, y un Windows 10).
 Sustituye a M.1 y M.3.
 
@@ -583,6 +585,53 @@ Sustituye a M.1 y M.3.
   - El job semanal de la CI con el stack de Compose, que solo se ejecuta desde `main` o a mano.
   - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
   - El workflow de release: el repositorio no tiene ninguna etiqueta. Antes de la primera hay que crear en GitHub la regla que protege `v*` (`CONTRIBUTING.md`, «Releases»). La imagen de arm64 solo se ha probado sin Docker.
+  - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
+
+## O. Estado verificado a 2026-12-27
+
+Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la sección N). Sustituye a N.1 y N.3.
+
+### O.1 Comprobaciones
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 799 pasan, 0 fallan, 0 ignorados |
+| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings`, `cargo build --locked --release` | correctos |
+| `npm run test:web` | 33 pasan |
+| Tests de scripts Python | 59 pasan |
+| `./scripts/e2e_smoke.sh` | 90 pasan, 0 fallan, 0 sin implementar |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 1 aviso de un crate sin mantenimiento (`chrono`), que `.cargo/deny.toml` ignora con su motivo |
+| CI de GitHub en `main` (`b6b8a26`) | correcta en Linux, Windows Server 2025 y macOS 15 |
+| Workflow de release en GitHub, ensayado con una rama | correcto, sin publicar nada: la CI, el stack de Compose con la imagen del `Dockerfile`, los binarios de Linux, Windows y macOS, el SBOM y la imagen para amd64 y arm64 |
+| La topología en Mermaid 13.0.0 (Chromium, a mano): el texto de los tests, el de este equipo y uno con scripts, HTML y sintaxis de Mermaid en los nombres | se dibujan enteras, y nada de los nombres se ejecuta |
+
+### O.2 Hallazgos nuevos, corregidos en esta rama
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-021 | Nada buscaba credenciales en el repositorio, aunque la hoja de ruta lo pedía. En los 209 commits que había no se encontró ninguna de verdad: solo las claves y contraseñas de las pruebas | `e979a27`: `gitleaks` mira todos los commits en la CI, y falla también si no ha podido leerlos |
+| SEC-022 | Un crate que nadie mantiene (`rustls-pemfile`) leía el certificado y la clave privada de la API | `3c29d48`: los lee `rustls`, que ya estaba. Un test comprueba que el error de una clave estropeada no la enseña |
+| SEC-023 | Nada proponía las versiones nuevas de las dependencias, y las actions que firman las versiones, que van por su commit, no reciben ninguna corrección solas | `3160aaf`: Dependabot, una vez al mes |
+| SEC-024 | Con la clave privada puesta por error donde va el certificado, y sin sus saltos de línea, el error la llevaba entera al log, como una lista de bytes | `3fe05a8`: el error solo dice el fichero |
+| CODE-030 | La topología daba a `127.0.0.1` la red `127.0.0.0/24`, y es `127.0.0.0/8` | `593b979` |
+| OPS-001 | El workflow de release no se había ejecutado nunca, y solo se podía probar con una etiqueta o desde la web de GitHub | `457bac0`: al empujar una rama `rehearsal/…` se ejecuta entero, salvo lo que publica |
+| OPS-002 | El stack de Compose solo se probaba una vez a la semana: un cambio que lo rompiera se descubría días después de fusionarlo | `457bac0`: también en los pull requests que tocan algo suyo y antes de cada versión |
+| OPS-003 | Si fallaba un test de scripts en la CI, quien no tenía cuenta en GitHub solo veía «exit code 1», y cada ejecución avisaba de actions hechas para Node.js 20, que GitHub retira | `0fbb517` y `35de52d` |
+
+Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno no se pierde ningún resultado.
+
+### O.3 Pendiente
+
+- **Lo que solo se ejecuta al publicar una versión:** la entrada en `ghcr.io`, la subida de la imagen, la firma y la
+  página de la versión. El repositorio no tiene ninguna etiqueta, y antes de la primera hay que crear en GitHub la regla
+  que protege `v*` (`CONTRIBUTING.md`, «Releases»). Hasta entonces no hay ninguna imagen que descargar.
+- **Licencia:** `Cargo.toml` dice `MIT`, el `README.md` dice MIT o Apache 2.0, y no hay ningún fichero `LICENSE`. Lo tiene
+  que decidir el autor.
+- **Sin verificar, porque hace falta un Mac, una cuenta o un equipo real:**
+  - macOS fuera de la CI: las capturas como root, el permiso para la red local y una red con vecinos y VLAN.
+  - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
+  - La imagen de arm64 en un equipo de ese tipo.
   - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
 
 ---

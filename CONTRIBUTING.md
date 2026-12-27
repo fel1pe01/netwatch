@@ -61,7 +61,9 @@ tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restric
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
 
-It has never run on GitHub. Expect to have to fix something in step 2, such as a permission.
+No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
+login and the push to GHCR, the signature and the page of the release. If one of them fails, fix it and release
+the next version: the tag of a release does not move.
 
 The jobs that can publish, and the one whose binaries they sign, name each action by its commit, with
 the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the

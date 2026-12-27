@@ -258,7 +258,7 @@ at the start and requires a restart.
 5. **SNMP** — read-only: no SET. v1/v2c traps do not authenticate the sender, only SNMPv3 ones do
 6. **Traffic** — NetFlow v5/v9 and IPFIX, no sFlow; captures need tcpdump and its privileges
 7. **Event loss under lag** — a subscriber that falls behind loses the oldest events (counted and alerted)
-8. **Backups** — the restore of the whole Compose stack is exercised by `scripts/compose_smoke.sh` every week in the CI; for each change, only against a fake Docker
+8. **Backups** — the restore of the whole Compose stack is exercised by `scripts/compose_smoke.sh` in the CI every week and when something of the stack changes; for the other changes, only against a fake Docker
 9. **Telegram and the assistant** — verified against a mock Bot API and a mock Claude API, not the real services
 
 ---

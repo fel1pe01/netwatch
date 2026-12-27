@@ -819,7 +819,7 @@ docker compose --profile full up -d                       # new host, or after d
 
 Cron (hourly, 24 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup_stack.sh --keep 24`
 
-**Drill.** `./scripts/compose_smoke.sh` runs it on an isolated copy of the stack (project `nwsmoke`): it writes data in the four components, runs `backup_stack.sh --keep 1` (an older backup must go), `down -v`, `up` (clean slate checked), `restore_stack.sh` into that clean stack, and checks that the silence (SQLite), the samples of the hour before the backup (Prometheus), the folder (Grafana) and the Alertmanager silence are back. Before that it kills Prometheus with `kill -9` and checks that its WAL kept the samples. The CI runs it every week and on demand (job `stack`), not for each change.
+**Drill.** `./scripts/compose_smoke.sh` runs it on an isolated copy of the stack (project `nwsmoke`): it writes data in the four components, runs `backup_stack.sh --keep 1` (an older backup must go), `down -v`, `up` (clean slate checked), `restore_stack.sh` into that clean stack, and checks that the silence (SQLite), the samples of the hour before the backup (Prometheus), the folder (Grafana) and the Alertmanager silence are back. Before that it kills Prometheus with `kill -9` and checks that its WAL kept the samples. The CI runs it (workflow `Stack`) in the pull requests that touch something of the stack, every week and before a release.
 
 **RPO and RTO per component.** Measured on 2026-12-23 with `compose_smoke.sh` in three runs (WSL2, Docker Desktop, the small data of the drill; scrape interval 15 s). `backup_stack.sh` took 4.4 s.
 

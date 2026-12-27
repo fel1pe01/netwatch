@@ -1,6 +1,6 @@
 # Docker & Docker Compose — Direct Commands
 
-> **Estado**: comprobado con Docker el 2026-12-25 ([resumen](#resumen-de-verificaciones)), con la imagen de amd64 que construye el `Dockerfile`. La de arm64 la construye el workflow de release, que aún no se ha ejecutado.
+> **Estado**: comprobado con Docker el 2026-12-25 ([resumen](#resumen-de-verificaciones)), con la imagen de amd64 que construye el `Dockerfile`. La de arm64 la construye el workflow de release (ensayado en GitHub el 2026-12-27, sin publicarla): no se ha arrancado en un equipo de ese tipo. Aún no hay ninguna versión en `ghcr.io`: hasta la primera, la imagen se compila (`docker compose build`).
 
 ---
 
