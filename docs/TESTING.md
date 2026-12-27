@@ -488,8 +488,8 @@ one of the others, to build the binary for it and pass it the E2E.
 
 The CI runs on `main` and in the pull requests. A branch with a name that starts by `rehearsal/` runs it too, and
 with it everything that a release does except publishing: the stack of Compose, the binaries of Windows and macOS,
-the image for amd64 and arm64, and the GitHub release, as a draft that it deletes. It takes about half an hour, and
-more when GitHub is short of Macs.
+the image for amd64 and arm64, and the GitHub release, as a draft that it deletes. It takes about 45 minutes, and more
+when GitHub is short of Macs.
 
 ```bash
 git push origin HEAD:rehearsal/my-change
