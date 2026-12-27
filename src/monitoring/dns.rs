@@ -385,7 +385,9 @@ mod tests {
             )]),
             ("example.test.", RecordType::TXT) => found(vec![record(
                 name,
-                RData::TXT(TXT::new(vec!["v=spf1 ".to_string(), "-all".to_string()])),
+                RData::TXT(
+                    TXT::try_new(["v=spf1 ", "-all"].into_iter().map(str::as_bytes)).unwrap(),
+                ),
             )]),
             ("10.2.0.192.in-addr.arpa.", RecordType::PTR) => found(vec![record(
                 name,
