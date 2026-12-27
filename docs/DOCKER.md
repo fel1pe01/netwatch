@@ -13,6 +13,7 @@
 #          también para arm64 (compilación cruzada). Necesita BuildKit (Docker 23 o posterior)
 # binary:  solo el binario (docker build --target binary --output type=local,dest=. .)
 # Runtime: debian:bookworm-slim
+# Licencias: /usr/share/doc/netwatch/
 # Usuario no-root: netwatch (UID 1000)
 # Healthcheck: wget /health
 # Entrypoint: netwatch --config /data/netwatch.yaml

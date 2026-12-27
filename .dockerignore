@@ -1,4 +1,4 @@
-# The Dockerfile copies only Cargo.toml, Cargo.lock, build.rs, src/, migrations/ and web/.
+# The Dockerfile copies only Cargo.toml, Cargo.lock, build.rs, src/, migrations/, web/ and the licences.
 # Everything else stays out of the build context: target/ is many GB, and secrets
 # (.env) or local databases must never reach the Docker daemon.
 target/

@@ -202,6 +202,17 @@ class Workflows(unittest.TestCase):
         stages = re.findall(r"^FROM .* AS (\w+)$", read("Dockerfile"), re.M)
         self.assertEqual(stages, ["builder", "binary", "runtime"])
 
+    def test_the_licence_is_the_same_everywhere(self):
+        licence = re.search(r'^license = "(.*)"$', read("Cargo.toml"), re.M)[1]
+        self.assertIn(f"labels: org.opencontainers.image.licenses={licence}\n", jobs("release.yml")["image"])
+        files = ["LICENSE-APACHE", "LICENSE-MIT"]
+        self.assertEqual(sorted(path.name for path in ROOT.glob("LICENSE*")), files)
+        self.assertEqual(sorted(f"LICENSE-{name.split('-')[0].upper()}" for name in licence.split(" OR ")), files)
+        self.assertIn(f"\nCOPY {' '.join(files)} /usr/share/doc/netwatch/\n", read("Dockerfile"))
+        for text in ("README.md", "CONTRIBUTING.md"):
+            for name in files:
+                self.assertIn(f"]({name})", read(text))
+
     def test_the_scripts_that_they_run_exist_and_can_be_executed(self):
         listed = subprocess.run(
             ["git", "ls-files", "--stage", "scripts"], cwd=ROOT, capture_output=True, text=True, check=True

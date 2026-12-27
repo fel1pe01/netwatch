@@ -186,6 +186,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # GitHub names only one of the two
+          labels: org.opencontainers.image.licenses=MIT OR Apache-2.0
           # A fix of an old version does not move `latest` back
           flavor: latest=false
           tags: |
