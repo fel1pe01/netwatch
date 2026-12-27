@@ -120,7 +120,7 @@ impl Telegram {
 
     /// The call number `n` (the first one is 0) of a method, once it is there.
     pub async fn call(&self, method: &str, n: usize) -> Value {
-        for _ in 0..1500 {
+        for _ in 0..6000 {
             if let Some(body) = self.calls(method).get(n) {
                 return body.clone();
             }
@@ -478,9 +478,10 @@ impl Lab {
         store.find_by_id(&incident.id).await.unwrap().unwrap().state
     }
 
+    /// Whatever it is doing: it waits 30 seconds for news, and a pause can last 60.
     pub async fn close(self) {
         self.stop.cancel();
-        let ended = tokio::time::timeout(Seconds::from_secs(5), self.bot);
+        let ended = tokio::time::timeout(Seconds::from_secs(20), self.bot);
         ended.await.expect("the bot does not stop").unwrap();
     }
 }

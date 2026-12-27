@@ -51,8 +51,13 @@ Detalles de `scripts/check.sh` (ver `--help`):
 - Con el working tree sucio da `3` salvo con `--allow-dirty`. Los modos `--quick` y `--no-clean` también
   dan `3`.
 - Avisa si tu `rustc` no coincide con el `RUST_TOOLCHAIN` fijado en la CI.
-- `--skip-docker` no solo deja de construir la imagen: tampoco pasa `promtool` ni `actionlint`, y la CI sí. Si
-  Docker responde, ejecútalos aparte: `./scripts/check_observability.sh` y `./scripts/check_workflows.sh`.
+- `--skip-docker` no solo deja de construir la imagen: tampoco pasa `promtool`, `actionlint` ni `gitleaks`, y la
+  CI sí. Si Docker responde, ejecútalos aparte: `./scripts/check_observability.sh`, `./scripts/check_workflows.sh`
+  y `./scripts/check_secrets.sh`.
+
+La CI solo se ejecuta en `main` y en los pull requests. Para verla antes de abrir uno, y con ella el stack de
+Compose y un ensayo de la release que no publica nada, empuja la rama también como `rehearsal/<algo>` y bórrala
+al terminar.
 
 ## Cuándo está terminado
 
@@ -62,11 +67,12 @@ que toques, añade estas comprobaciones:
 | Si tocas… | Ejecuta además |
 |---|---|
 | `web/` | `npm run test:web` (los assets van con `include_str!`, así que hay que recompilar para verlos) |
-| `scripts/*.py`, `scripts/release_version.sh`, `.github/workflows/` o `docs/ROADMAP.md` | tests de scripts Python |
+| `scripts/*.py`, `scripts/release_version.sh`, `scripts/check_secrets.sh`, `.github/workflows/` o `docs/ROADMAP.md` | tests de scripts Python |
 | CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
 | `storage.rs`, `migrations/`, `scripts/backup.sh`, `scripts/restore.sh` o `scripts/backup_crypto.sh` | `./scripts/backup_restore_drill.sh` |
-| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, cada semana y a mano) y, si es uno de los scripts o está en `alertmanager/`, los tests de scripts Python |
+| `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, el workflow `Stack`: en los pull requests que los tocan y cada semana) y, si es uno de los scripts o está en `alertmanager/`, los tests de scripts Python |
 | `compose.yaml`, `prometheus/` o `alertmanager/` | `./scripts/check_observability.sh` (necesita Docker) |
+| `.gitleaks.toml` o `scripts/check_secrets.sh` | `./scripts/check_secrets.sh` (necesita Docker). La CI lo pasa siempre: un secreto de prueba nuevo hay que añadirlo ahí, con su motivo |
 | `.github/workflows/` | `./scripts/check_workflows.sh` (necesita Docker) |
 | `Dockerfile` | `docker build --pull -t netwatch:check .` (necesita Docker) y los tests de scripts Python |
 
@@ -227,10 +233,12 @@ externo.
   `127.0.0.1` hace falta `allow_loopback: true` o `allowed_cidrs`.
 - ICMP usa el binario `ping` del sistema (paquete `iputils-ping`), sin fallback a raw sockets.
 - El E2E falla si el puerto 8080 está ocupado (por ejemplo, por otro netwatch o por `web_demo.sh`).
-- Los tests que miden tiempos (planificador, motor de incidentes) pueden fallar con la máquina muy
-  cargada: repite el test aislado antes de dar por hecha una regresión. En un test nuevo no esperes con
-  un `sleep` fijo: cierra el escritor y espera su `JoinHandle`, y conserva el `TempDir` de la base
-  mientras alguien la use (si se borra antes, la API responde 503 en cuanto abre otra conexión).
+- Los tests esperan a lo que comprueban, con margen de sobra: pasan con un disco tres veces más lento que
+  el del Windows de la CI y con dos núcleos. Uno que falla a veces no es ruido: hay que arreglarlo
+  (`docs/TESTING.md`, «A test that fails only in the CI»). En uno nuevo no esperes con un `sleep` fijo ni
+  con un límite justo: cierra el escritor y espera su `JoinHandle`, o pregunta cada poco hasta un minuto; si
+  solo hay temporizadores, `#[tokio::test(start_paused = true)]`. Conserva el `TempDir` de la base mientras
+  alguien la use (si se borra antes, la API responde 503 en cuanto abre otra conexión).
   `scripts/known-failures.txt` solo etiqueta los fallos; los tests siguen ejecutándose.
 - Para ver Grafana embebido en la UI hace falta `GF_SECURITY_ALLOW_EMBEDDING=true`. Un contenedor
   creado antes de ese ajuste mantiene `X-Frame-Options: deny` hasta que se recrea.

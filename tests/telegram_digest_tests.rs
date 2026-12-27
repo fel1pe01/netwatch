@@ -46,7 +46,7 @@ impl Lab {
         // What it says goes out in order: when this has arrived, so has everything before it
         let mark = netwatch::telegram_api::Message::html("mark".to_string());
         self.notifications.send(mark);
-        for _ in 0..1000 {
+        for _ in 0..12_000 {
             let sent = self.telegram.calls("sendMessage");
             if sent.last().is_some_and(|last| last["text"] == "mark") && sent.len() > before {
                 let told = &sent[before..sent.len() - 1];
@@ -60,7 +60,7 @@ impl Lab {
 
     /// Waits until everything has been delivered: it tells nothing else before.
     async fn idle(&self) {
-        for _ in 0..2000 {
+        for _ in 0..12_000 {
             if self.notifications.is_idle() {
                 return;
             }

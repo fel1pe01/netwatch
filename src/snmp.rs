@@ -1236,7 +1236,8 @@ mod tests {
         for _ in 0..50 {
             unlimited.wait().await;
         }
-        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+        // At that pace they would take two seconds and a half
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

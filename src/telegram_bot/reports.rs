@@ -913,10 +913,13 @@ mod tests {
         );
         let model = chat.read_by(Reader::Model);
 
-        // Who asks leaves at once, and it goes on
-        let hurried = std::time::Duration::ZERO;
-        let left = tokio::time::timeout(hurried, chat.read_capacity()).await;
-        assert!(left.is_err());
+        // Who asks leaves as soon as it has started, and it goes on
+        tokio::select! {
+            biased;
+            _ = chat.read_capacity() => panic!("it did not take any time"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(chat.last_capacity.try_lock().is_err());
         let first = chat.read_capacity().await.unwrap();
         for screens in [&chat, &model] {
             let again = screens.read_capacity().await.unwrap();

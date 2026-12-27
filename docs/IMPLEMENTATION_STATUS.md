@@ -16,7 +16,7 @@ contradicted the code and were removed; they are in the git history.
 | 5 | Inventory and SNMP | Done | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` | `snmp_tests.rs`, `snmp_trap_tests.rs`, `inventory_endpoints_tests.rs` |
 | 6 | Traffic analysis | Done, without sFlow | `netflow.rs`, `flows.rs`, `flow_rules.rs`, `traffic.rs`, `capture.rs` | `flow_tests.rs`, `traffic_tests.rs`, `capture_tests.rs` |
 | 7 | Anomaly detection | Done, on latencies only | `anomaly.rs` | `anomaly_tests.rs` |
-| 8 | Engineering quality | Done, except that **the release workflow has never run** | `auth.rs`, `tls.rs`, `server.rs`, `ssrf.rs`, `rate_limit.rs`, `reload.rs`; `.github/workflows/`, `scripts/check.sh` | `api_tls_tests.rs`, `reload_tests.rs`, `persistence_tests.rs`, `release_test.py` |
+| 8 | Engineering quality | Done; **no version has been released yet** | `auth.rs`, `tls.rs`, `server.rs`, `ssrf.rs`, `rate_limit.rs`, `reload.rs`; `.github/workflows/`, `scripts/check.sh` | `api_tls_tests.rs`, `reload_tests.rs`, `persistence_tests.rs`, `release_test.py` |
 | 9 | Multi-site | Done | `upstream.rs`, `multisite.rs`, `agent_watch.rs` | `multisite_tests.rs` |
 | 10 | Root cause analysis | Done | `root_cause.rs`, `timeline.rs`, `incident_api.rs` | `root_cause_tests.rs`, `incident_api_tests.rs` |
 | 11 | Change audit and drift | Done | `inventory.rs`, `drift.rs` | `drift_tests.rs` |
@@ -40,11 +40,12 @@ contradicted the code and were removed; they are in the git history.
 
 | What | What there is instead |
 |------|-----------------------|
-| A release on GitHub (images, binaries, SBOM, signature) | `release_test.py`, `actionlint`, and the `Dockerfile`: its image for amd64 runs the whole stack (`scripts/compose_smoke.sh`, 2026-12-25), and the steps of arm64 were run without Docker (2026-12-24) |
+| Publishing a release: the login and the push to GHCR, the signature, and making the GitHub release public | The rest of the workflow, rehearsed on GitHub (2026-12-27): the CI, the stack, the binaries, the SBOM, the image for amd64 and arm64, and the GitHub release as a draft. `release_test.py` |
+| The image for arm64 on a computer of that kind | It is built in each rehearsal, and its binary answered `/health` under QEMU (2026-12-24) |
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |
-| macOS outside of the CI: captures as root, the permission for the local network, a network with neighbours and VLANs | The CI job `systems`, with every change: clippy, the Rust tests, the token manager, the backup drill and the E2E on macOS 15. The parsers, with examples of what its commands print |
+| macOS outside of the CI: captures as root, the permission for the local network, a network with neighbours and VLANs | The CI job `systems`, with every change: clippy, the Rust tests, the token manager, the backup drill and the E2E on macOS 15, on an Intel Mac. On one with Apple silicon, the E2E of its binary, in each rehearsal and release. The parsers, with examples of what its commands print |
 | The service of Windows and that of macOS ([OPERATIONS.md](OPERATIONS.md#running-as-a-service)) | On Windows, the objects of the task without registering it, and its command by hand. On macOS, nothing |
 
 ## Known limitations

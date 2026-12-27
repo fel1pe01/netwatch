@@ -137,7 +137,8 @@ mod tests {
         (outcome, format!("{heard}|{rest}"))
     }
 
-    #[tokio::test]
+    // Nothing here goes through the network: the clock only moves when somebody waits for it
+    #[tokio::test(start_paused = true)]
     async fn every_protocol_gets_to_the_handshake() {
         let smtp = "220-mx.example\r\n220 ready\r\n250-mx.example\r\n250-SIZE 1\r\n250 STARTTLS\r\n220 go\r\nTLS";
         assert_eq!(
@@ -161,7 +162,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_refusal_says_what_the_server_answered() {
         let refused = "220 ready\r\n250 mx.example\r\n502 5.5.1 not here\r\n";
         assert_eq!(

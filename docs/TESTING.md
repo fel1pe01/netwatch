@@ -92,6 +92,14 @@ makes of the configuration when there is a bot. The CI docker job and
 `./scripts/check_workflows.sh`, which passes `actionlint` to `.github/workflows/`.
 With `--skip-docker`, `check.sh` runs neither: after a change in those files, run them apart.
 
+### Secrets
+
+`./scripts/check_secrets.sh` (Docker needed) looks for credentials with `gitleaks` in every commit, also in the
+deleted lines: whoever clones the repository has them. The CI security job and `scripts/check.sh` (step `secrets`)
+run it. What it finds in the tests and is not a secret, such as the keys of `tests/fixtures/tls/`, is in
+`.gitleaks.toml` with the reason. If it finds a real one, change that credential first: deleting the line, or even
+the commit, does not take it back.
+
 ### Docker Compose stack
 
 `./scripts/compose_smoke.sh` builds `netwatch-smoke:local` (`--no-build` reuses
@@ -114,9 +122,10 @@ of Objective 16: `scripts/restore_stack.sh` restores into that clean stack what
 an Alertmanager silence must be back) and the script prints the RTO and the age
 of the newest restored Prometheus sample. It always ends with `down -v`. The
 real Telegram API is never called.
-The CI runs it every week and on demand (job `stack`), not for each change: it
-pulls about 1 GB of images. Run it after touching `compose.yaml`, `prometheus/`,
-`grafana/`, `alertmanager/`, `scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
+The CI runs it (workflow `Stack`) in the pull requests that touch something of what it
+tests, every week and before a release, and not for each change: it pulls about 1 GB of
+images. Run it after touching `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`,
+`scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
 
 ### Telegram and Alertmanager tests
 
@@ -456,8 +465,9 @@ cargo test --doc
 ## Continuous Integration
 
 The project uses GitHub Actions (`.github/workflows/ci.yml`): format, web tests, clippy, Rust tests, doc tests, release build, script tests and
-backup drill; in other jobs, `cargo audit` and `cargo deny`, the E2E smoke test and the Docker build with the checks
-of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) runs every week and on demand.
+backup drill; in other jobs, `cargo audit`, `cargo deny` and the search for secrets, the E2E smoke test and the
+Docker build with the checks of the Prometheus rules and of the workflows. The whole stack (`compose_smoke.sh`) has a
+workflow of its own, `stack.yml`.
 
 The job `systems` runs clippy, the Rust tests and those of the token manager on Windows and on macOS, and there also
 the backup drill and the E2E. What only one system has is only tested on it: packet captures and `SIGHUP`, for
@@ -467,6 +477,24 @@ all that fails there.
 `scripts/ci_run.py` goes before the commands that fail for a reason that has to be read. It leaves their output as
 it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
 test of `cargo test` that failed with what it said, or the last lines of anything else.
+
+A cancelled macOS job may have nothing to do with the code. Since November 2026, GitHub is often [short of Macs with
+Apple silicon](https://github.com/actions/runner-images/issues/15291): if it has none in 15 minutes, it cancels the job
+("The job was not acquired by Runner of type hosted") and skips what depends on it. "Re-run failed jobs", in the page
+of the run, repeats only those. That is why the CI passes the tests on an Intel one: only a rehearsal or a release needs
+one of the others, to build the binary for it and pass it the E2E.
+
+### Seeing the CI before the pull request
+
+The CI runs on `main` and in the pull requests. A branch with a name that starts by `rehearsal/` runs it too, and
+with it everything that a release does except publishing: the stack of Compose, the binaries of Windows and macOS,
+the image for amd64 and arm64, and the GitHub release, as a draft that it deletes. It takes about 45 minutes, and more
+when GitHub is short of Macs.
+
+```bash
+git push origin HEAD:rehearsal/my-change
+git push origin --delete rehearsal/my-change   # when it has ended
+```
 
 ### Checking Windows and macOS from Linux
 
@@ -510,6 +538,16 @@ echo 'int usleep(unsigned); int fsync(int f) { return usleep(43000); } int fdata
 LD_PRELOAD=/tmp/slow-disk.so cargo test --locked --all-targets --all-features --no-fail-fast
 ```
 
+It may also be a limit that a busy computer exceeds now and then. What the tests here do about it:
+
+- Wait for what is checked, not for a while: ask every few milliseconds, for up to a minute. It ends as soon as it
+  is there, so a generous limit costs nothing.
+- To see that something does not happen, a fixed wait is fine: a slow computer cannot make that test fail.
+- What only waits for timers has `#[tokio::test(start_paused = true)]`: the clock moves when there is nothing else to
+  do. It does not mix with SQLite or with the network, whose time is real.
+- A timeout of zero does not mean "at once": tokio looks first at whether the work is done, and its clock counts
+  whole milliseconds.
+
 ### Local CI Replica
 
 ```bash
@@ -518,7 +556,7 @@ LD_PRELOAD=/tmp/slow-disk.so cargo test --locked --all-targets --all-features --
 
 # Options
 ./scripts/check.sh --quick           # fmt, check, test, clippy only
-./scripts/check.sh --skip-docker     # Skip the image, promtool and actionlint
+./scripts/check.sh --skip-docker     # Skip the image, promtool, actionlint and gitleaks
 ./scripts/check.sh --skip-audit      # Skip cargo audit/deny
 ./scripts/check.sh --skip-e2e        # Skip e2e smoke test
 ./scripts/check.sh --fail-fast       # Stop on first failure
@@ -555,6 +593,8 @@ use chrono::{DateTime, Utc, TimeZone};
 let fixed_time = Utc.with_ymd_and_hms(2024, 1, 15, 10, 30, 0).unwrap();
 // Use in tests instead of Utc::now()
 ```
+
+For timers, see [A test that fails only in the CI](#a-test-that-fails-only-in-the-ci).
 
 ## Debugging Tests
 

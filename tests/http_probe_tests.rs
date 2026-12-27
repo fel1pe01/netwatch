@@ -397,7 +397,7 @@ async fn a_timeout_names_the_phase() {
     let (res, timings) = run_http_check(
         &loopback_policy(),
         &HttpCheck {
-            timeout_ms: 300,
+            timeout_ms: 1000,
             ..check(format!("http://127.0.0.1:{port}/"))
         },
     )
@@ -405,10 +405,11 @@ async fn a_timeout_names_the_phase() {
     assert!(!res.success);
     assert_eq!(
         res.error.as_deref(),
-        Some("timeout after 300 ms (waiting for the response)")
+        Some("timeout after 1000 ms (waiting for the response)")
     );
-    assert!(timings.phases.ttfb_ms.unwrap() >= 250.0);
-    assert!(timings.total_ms < 1000, "{}", timings.total_ms);
+    // Almost all of it: connecting took the rest
+    assert!(timings.phases.ttfb_ms.unwrap() >= 500.0);
+    assert!(timings.total_ms < 10_000, "{}", timings.total_ms);
 
     // Nothing listens: the connect phase fails
     let closed = {

@@ -1,0 +1,24 @@
+# What gitleaks (scripts/check_secrets.sh) takes for a secret in this repository, and is not. Each
+# entry says why. A real one does not go here: change it where it is used, because whoever cloned
+# the repository has it.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "PKI of the tests: its keys protect nothing (tests/fixtures/tls/README.md)"
+targetRules = ["private-key"]
+paths = ['''^tests/fixtures/tls/(ca|client|rsa-pkcs1|server|server-sec1|wildcard)\.key$''']
+
+[[allowlists]]
+description = "Grafana with its default password, in a stack that lasts as long as its test"
+targetRules = ["curl-auth-user"]
+condition = "AND"
+paths = ['''^scripts/compose_smoke\.sh$''']
+regexes = ['''^admin:admin$''']
+
+[[allowlists]]
+description = "An invented token, to test that no error quotes it"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^src/config_file_test\.rs$''']
+regexes = ['''^nw_q7Zt0cM1vX9aLr3KdW5yBn8HsPf2EjGuR4oTbY6iUe$''']

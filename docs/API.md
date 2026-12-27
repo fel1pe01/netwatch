@@ -1200,7 +1200,7 @@ Viewer role. The machines this host has exchanged packets with in its own networ
 
 #### GET /api/v1/subnets
 
-Viewer role. Subnets of the local interfaces: `{ "total": 1, "items": [ { "id": "subnet-192-168-1-0-24", "cidr": "192.168.1.0/24", "evidence": "routing_table", "confidence": 1.0, "interfaces": ["iface-eth0"], "observed_at": "..." } ] }`. The prefix comes from the connected route of the interface (`evidence: routing_table`, confidence 1.0); without one it is assumed (`/24` IPv4, `/64` IPv6, `evidence: assumed_prefix`, confidence 0.5).
+Viewer role. Subnets of the local interfaces: `{ "total": 1, "items": [ { "id": "subnet-192-168-1-0-24", "cidr": "192.168.1.0/24", "evidence": "routing_table", "confidence": 1.0, "interfaces": ["iface-eth0"], "observed_at": "..." } ] }`. The prefix comes from the connected route of the interface (`evidence: routing_table`, confidence 1.0); without one it is assumed (`/24` IPv4, `/8` for the loopback, `/64` IPv6, `evidence: assumed_prefix`, confidence 0.5).
 
 #### GET /api/v1/gateways
 

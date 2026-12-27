@@ -204,9 +204,10 @@ virtual: para vigilar un Windows o un Mac hay que ejecutarlo en él.
 
 **Qué se ha comprobado.** En Linux, todo. En un Windows 10 de 64 bits en español, los tests y el binario
 (compilado desde WSL, con MinGW). Con cada cambio, la CI ejecuta los tests en un Windows Server 2025, con el
-compilador de Microsoft, y en un macOS 15 con procesador de Apple; en este, también el E2E y el simulacro de backup
-(job `systems`). Fuera de la CI nadie lo ha usado en un Mac: queda por probar allí lo que pide permisos (capturas
-como root, la red local) y el servicio.
+compilador de Microsoft, y en un macOS 15 con procesador Intel; en este, también el E2E y el simulacro de backup
+(job `systems`). En un Mac con procesador de Apple pasa el E2E su binario, con cada versión y cada ensayo de una; los
+tests también pasaban allí, donde los ejecutaba la CI hasta el 2026-12-27. Fuera de la CI nadie lo ha usado en un Mac:
+queda por probar allí lo que pide permisos (capturas como root, la red local) y el servicio.
 
 ### Windows
 

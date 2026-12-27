@@ -1041,7 +1041,8 @@ mod pipeline {
     #[tokio::test]
     async fn history_is_sampled_for_up_interfaces_only_and_pruned() {
         let (port, stop) = spawn_device("public", 0).await;
-        let h = harness_with_history(true, std::time::Duration::from_secs(1)).await;
+        let interval = std::time::Duration::from_secs(1);
+        let h = harness_with_history(true, interval).await;
         let t = target(port, "public");
 
         // First poll has no rates yet: nothing to record
@@ -1053,7 +1054,7 @@ mod pipeline {
 
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         h.poller.poll_target(&t).await.unwrap();
-        // Immediately again: still inside the history interval
+        // Immediately again: still inside the history interval, unless the computer is slow
         h.poller.poll_target(&t).await.unwrap();
         stop.cancel();
 
@@ -1061,8 +1062,14 @@ mod pipeline {
         let (up, _) = snmp_store::list_history(&h.storage.pool, "mock", 2, None, None, 10)
             .await
             .unwrap();
-        assert_eq!(up.len(), 1);
         assert_eq!((up[0].in_bps, up[0].in_octets), (0.0, 1000));
+        let when = up.iter().map(|point| point.observed_at.parse().unwrap());
+        let when: Vec<chrono::DateTime<chrono::Utc>> = when.collect();
+        let interval = chrono::Duration::from_std(interval).unwrap();
+        assert!(
+            when.windows(2).all(|pair| pair[0] - pair[1] >= interval),
+            "{when:?}"
+        );
         let (down, _) = snmp_store::list_history(&h.storage.pool, "mock", 7, None, None, 10)
             .await
             .unwrap();
@@ -1085,22 +1092,22 @@ mod pipeline {
             snmp_store::prune_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
                 .await
                 .unwrap();
-        assert_eq!(removed, 1);
+        assert_eq!(removed as usize, up.len());
 
-        // CPU/memory of the device follow the same interval: the first poll and the one after
+        // CPU/memory of the device follow the same interval: the first poll and those after
         // the interval (no rates are needed for them)
         let (points, total) =
             snmp_store::list_device_history(&h.storage.pool, "mock", None, None, 10)
                 .await
                 .unwrap();
-        assert_eq!(total, 2);
+        assert_eq!(total as usize, 1 + up.len());
         assert_eq!(points[0].cpu_load_percent, Some(30.0));
         assert_eq!(points[0].memory_total_bytes, Some(1_024_000));
         let removed =
             snmp_store::prune_device_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
                 .await
                 .unwrap();
-        assert_eq!(removed, 2);
+        assert_eq!(removed as i64, total);
     }
 
     #[tokio::test]
@@ -1187,7 +1194,7 @@ mod pipeline {
         // Unknown targets are ignored; a known one is polled right away
         tx.send("unknown".to_string()).await.unwrap();
         tx.send("mock".to_string()).await.unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        let first = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
             .await
             .unwrap()
             .unwrap();

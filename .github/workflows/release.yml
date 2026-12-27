@@ -1,28 +1,36 @@
-# Release pipeline. A tag vX.Y.Z runs every check of the CI, publishes the image for amd64 and
-# arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the binaries.
-# By hand ("Run workflow") it checks and builds the same, and publishes nothing: to try it.
+# Release pipeline. A tag vX.Y.Z runs every check of the CI and the whole stack, publishes the image
+# for amd64 and arm64 on GHCR with its SBOM and its signature, and makes a GitHub release with the
+# binaries. To try it, push a branch rehearsal/<whatever>, or use "Run workflow": it checks and
+# builds the same, and publishes nothing. Its GitHub release is a draft that it deletes.
 #
 # The jobs that can publish, and the one whose binaries they sign, name by commit or digest the
 # actions and the images that build: whoever takes over one of them can move its tags, and would
 # sign as this workflow. They do not read the caches of the CI either, which other workflows write.
-#
-# NOT VERIFIED on GitHub: it has never run there. What can be checked without it: actionlint,
-# tests/release_test.py, and the steps of the Dockerfile for both architectures.
 name: Release
 
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    branches: ["rehearsal/**"]
   workflow_dispatch:
 
 # Each job asks for what it needs beyond this
 permissions:
   contents: read
 
+# A rehearsal gives way to the next one of its branch. A release is never left halfway
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 jobs:
   checks:
     name: CI
     uses: ./.github/workflows/ci.yml
+
+  stack:
+    name: Stack
+    uses: ./.github/workflows/stack.yml
 
   # Before anything slow. Those that publish ask again: a run can be repeated days later, when
   # there are newer versions
@@ -31,14 +39,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compare the tag with Cargo.toml
         run: ./scripts/release_version.sh
 
-  # Those of Linux are built with the image, and signed with these
+  # Those of Linux are built with the image, and signed with these. After the checks, and not at the
+  # same time: these run actions by their tag, and any job can replace an artifact of its run
   binaries:
     name: Binary (${{ matrix.system }})
-    needs: [checks, version]
+    needs: [checks, stack, version]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -52,8 +61,9 @@ jobs:
             runner: macos-15
             target: aarch64-apple-darwin
             file: netwatch
+          # On an Intel Mac: the others may not run it, and GitHub is often short of them
           - system: macos-x86_64
-            runner: macos-15
+            runner: macos-15-intel
             target: x86_64-apple-darwin
             file: netwatch
     defaults:
@@ -85,10 +95,13 @@ jobs:
           version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
           mkdir dist
           cp "target/$TARGET/release/$FILE" "dist/netwatch-v$version-$SYSTEM"
-          # A Mac with Apple silicon may not run what is for Intel
-          if [ "$SYSTEM" != macos-x86_64 ]; then
-            "dist/netwatch-v$version-$SYSTEM" --version | tr -d '\r' | grep -x "netwatch $version"
-          fi
+          "dist/netwatch-v$version-$SYSTEM" --version | tr -d '\r' | grep -x "netwatch $version"
+      # The CI passes the tests on an Intel Mac. On one with Apple silicon, these are the only ones
+      - name: E2E smoke test
+        if: runner.os == 'macOS'
+        env:
+          NETWATCH_BIN: target/${{ matrix.target }}/release/netwatch
+        run: python3 scripts/ci_run.py ./scripts/e2e_smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.system }}
@@ -97,7 +110,7 @@ jobs:
 
   image:
     name: Build, push, sign
-    needs: [checks, version, binaries]
+    needs: [checks, stack, version, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -181,7 +194,7 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
       - name: Log in to GHCR
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -195,11 +208,11 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           sbom: generator=${{ env.SBOM_SCANNER }}
-          push: ${{ github.event_name == 'push' }}
+          push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Sign the image and the checksums (keyless)
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -213,12 +226,14 @@ jobs:
 
   release:
     name: GitHub release
-    if: github.event_name == 'push'
     needs: [image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write      # create the GitHub release
+    env:
+      # A rehearsal has a name of its own: with that of a version, it would change its release
+      TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || format('rehearsal-{0}', github.run_id) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -231,9 +246,20 @@ jobs:
         with:
           name: release
           path: dist
+      # It makes a draft, uploads the files and looks at what has arrived. Publishing it is the last
+      # thing it does, and the only one that a rehearsal does not. Only who can write here sees a draft
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          tag_name: ${{ env.TAG }}
+          # The notes need it when there is no tag. When there is one, it does not count
+          target_commitish: ${{ github.event.repository.default_branch }}
+          draft: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
           generate_release_notes: true
           make_latest: ${{ steps.version.outputs.latest }}
           fail_on_unmatched_files: true
           files: dist/*
+      - name: Delete the draft of a rehearsal
+        if: always() && !(github.event_name == 'push' && github.ref_type == 'tag')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "$TAG" --yes

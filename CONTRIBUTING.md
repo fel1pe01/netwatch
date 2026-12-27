@@ -43,28 +43,40 @@ A change is not done until `cargo fmt --check`, `cargo clippy --all-targets --al
 ## Tests
 
 Each test uses its own `tempfile::tempdir()` database. SNMP behaviour is tested against an in-process
-`async-snmp` agent (no external simulator). Tests that rely on fixed sleeps can be flaky on a heavily
-loaded machine; re-run the single test before assuming a regression.
+`async-snmp` agent (no external simulator). A test waits for what it checks, with room to spare: one that
+fails now and then is a bug to fix. `docs/TESTING.md` says how to reproduce the slow disk of the CI.
 
 ## Releases
 
 `.github/workflows/release.yml` makes them from a tag. Whoever can push a tag `v*` can sign as this
-workflow, also with a changed copy of it: before the first release, on GitHub, Settings → Rules → New
-tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restrict deletions".
+workflow, also with a changed copy of it: before the first release, on GitHub, Settings → Rules →
+Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations", "Restrict updates" and
+"Restrict deletions".
 
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
    to `main`.
-2. Try it without publishing: Actions → Release → Run workflow. It passes every check of the CI and
-   builds the image for amd64 and arm64, and the binaries of Linux, Windows and macOS.
+2. Try it without publishing: push a branch `rehearsal/<whatever>`, or Actions → Release → Run
+   workflow. It passes every check of the CI and the stack of Compose, and builds the image for amd64
+   and arm64, and the binaries of Linux, Windows and macOS. With them it makes the GitHub release as a
+   draft, which only who can write to the repository sees, and deletes it.
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
+4. Only the first time: GHCR makes the image private, and nobody else can pull it. In its page on GitHub
+   (Packages), Package settings → Change visibility → Public. That cannot be undone.
 
-It has never run on GitHub. Expect to have to fix something in step 2, such as a permission.
+If GitHub cancels a macOS job because it has no machine for it ([why](docs/TESTING.md#continuous-integration)),
+"Re-run failed jobs" goes on from there, also with a tag: nothing is published before every binary is built.
+
+No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
+login and the push to GHCR, the signature, and making the GitHub release public. If one of them fails, fix it and
+release the next version: the tag of a release does not move.
 
 The jobs that can publish, and the one whose binaries they sign, name each action by its commit, with
-the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the `Dockerfile`). Nothing updates
-them: look at them before a release. To change one, change both parts:
+the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the
+`Dockerfile`). Dependabot proposes the new actions once a month (`.github/dependabot.yml`): look at what changed
+in them before you merge it. Nothing proposes the images: look at them before a release. To change one by hand,
+change both parts:
 
 ```bash
 git ls-remote --tags https://github.com/<owner>/<action>   # the commit; with ^{}, if there are two lines

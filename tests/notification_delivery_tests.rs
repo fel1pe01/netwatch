@@ -32,8 +32,8 @@ enum Reply {
     },
     BadGatewayHtml,
     BadRequest,
-    /// Answers OK after this long (a slow Telegram).
-    Slow(Duration),
+    /// Answers OK, but not until it is told to (a slow Telegram).
+    Late(Arc<tokio::sync::Notify>),
 }
 
 #[derive(Clone, Default)]
@@ -49,8 +49,9 @@ impl Mock {
         texts.map(|t| t.as_str().unwrap().to_string()).collect()
     }
 
-    async fn wait_for(&self, count: usize, within: Duration) -> Vec<String> {
-        let deadline = Instant::now() + within;
+    /// What has arrived, once there are `count` messages (or a minute passes).
+    async fn wait_for(&self, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if self.received.lock().unwrap().len() >= count {
                 break;
@@ -76,8 +77,8 @@ async fn send_message(
     let reply = mock.script.lock().unwrap().pop_front().unwrap_or(Reply::Ok);
     match reply {
         Reply::Ok => Json(sent).into_response(),
-        Reply::Slow(delay) => {
-            tokio::time::sleep(delay).await;
+        Reply::Late(when) => {
+            when.notified().await;
             Json(sent).into_response()
         }
         Reply::TooManyRequests { retry_after } => (
@@ -129,7 +130,7 @@ fn notifier(base: &str, max_retries: u32) -> TelegramNotifier {
             enabled: true,
             max_retries,
             retry_backoff_seconds: 0,
-            timeout_seconds: 10,
+            timeout_seconds: 120,
             ..Default::default()
         },
         base,
@@ -201,7 +202,8 @@ fn failure() -> CheckEvidence {
 
 #[tokio::test]
 async fn a_slow_telegram_does_not_block_the_incident_engine() {
-    let (base, mock) = spawn_mock(vec![Reply::Slow(Duration::from_secs(3))]).await;
+    let answers = Arc::new(tokio::sync::Notify::new());
+    let (base, mock) = spawn_mock(vec![Reply::Late(answers.clone())]).await;
     let mut manager = NotificationManager::new();
     manager.set_telegram(notifier(&base, 0));
     let manager = Arc::new(manager);
@@ -220,19 +222,20 @@ async fn a_slow_telegram_does_not_block_the_incident_engine() {
             .await
             .unwrap();
     }
-    let started = Instant::now();
-    while let Ok(event) = rx.try_recv() {
-        engine.process_event(event).await.unwrap();
-    }
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the engine waited for Telegram: {:?}",
-        started.elapsed()
-    );
+    // Telegram does not answer until the engine has finished, and its client waits longer than this
+    let finishes = async {
+        while let Ok(event) = rx.try_recv() {
+            engine.process_event(event).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), finishes)
+        .await
+        .expect("the engine waits for Telegram");
     assert_eq!(store.list_open().await.unwrap().len(), 2);
+    answers.notify_one();
 
     // Both are delivered later, in order, with the entity id escaped.
-    let texts = mock.wait_for(2, Duration::from_secs(10)).await;
+    let texts = mock.wait_for(2).await;
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert!(texts[0].contains("(servicio · http)\n"), "{}", texts[0]);
     assert!(texts[0].contains("<b>Incidencia nueva</b>"));
@@ -289,7 +292,7 @@ async fn an_incident_that_gets_worse_is_told_again() {
     assert_eq!(open[0].description.as_deref(), Some("20 times too fast"));
     assert_eq!(open[0].evidence.len(), 2);
 
-    let texts = mock.wait_for(2, Duration::from_secs(10)).await;
+    let texts = mock.wait_for(2).await;
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert!(
         texts[0].contains("🟠 <b>Incidencia nueva</b> · aviso"),
@@ -335,7 +338,7 @@ async fn an_incident_that_gets_worse_is_told_again() {
     engine.process_deferred().await.unwrap();
     assert_eq!(severity().await, IncidentSeverity::Critical);
     assert_eq!(store.list_open().await.unwrap().len(), 2);
-    let texts = mock.wait_for(4, Duration::from_secs(10)).await;
+    let texts = mock.wait_for(4).await;
     assert_eq!(texts.len(), 4, "{texts:?}");
     assert!(texts[3].contains("<b>Incidencia peor</b>"), "{}", texts[3]);
     // What happens later to an incident answers to its first message
@@ -418,7 +421,7 @@ async fn api_transitions_are_notified() {
     let closed = store.find_by_id(&incident.id).await.unwrap().unwrap();
     assert_eq!(closed.state, IncidentState::Closed);
 
-    let texts = mock.wait_for(3, Duration::from_secs(10)).await;
+    let texts = mock.wait_for(3).await;
     assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(texts[0].contains("<b>Incidencia reconocida</b>"));
     assert!(

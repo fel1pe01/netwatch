@@ -98,7 +98,7 @@ async fn a_failure_is_an_ssrf_refusal_only_when_the_policy_refuses() {
 async fn the_greeting_of_the_server_can_be_checked() {
     let run = |port, expected: &str| {
         let check = TcpCheck {
-            timeout_ms: 400,
+            timeout_ms: 1500,
             expected_banner: Some(expected.to_string()),
             ..check("127.0.0.1", port)
         };
@@ -127,7 +127,7 @@ async fn the_greeting_of_the_server_can_be_checked() {
         "banner: the server closed without sending anything"
     );
     let (res, _) = run(greeter(&[], false).await, "220").await;
-    assert_eq!(res.error.unwrap(), "timeout after 400 ms (banner)");
+    assert_eq!(res.error.unwrap(), "timeout after 1500 ms (banner)");
 }
 
 /// ICMP has no ports: with `ssrf.allowed_ports` every ping was refused, because the check

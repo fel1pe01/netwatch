@@ -44,7 +44,8 @@ CHECKS = [
     ("web", "npm run test:web", r"^web/|^tests/web_ui\.test\.cjs$|^package(-lock)?\.json$"),
     ("scripts", "python3 -m unittest discover -s tests -p '*_test.py' -v",
      r"^scripts/([^/]+\.py|((backup|restore)_stack|backup_crypto)\.sh)$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"
-     r"|^\.github/workflows/|^Dockerfile$|^scripts/release_version\.sh$|^docs/ROADMAP\.md$|^alertmanager/"),
+     r"|^\.github/workflows/|^Dockerfile$|^scripts/(release_version|check_secrets)\.sh$|^docs/ROADMAP\.md$"
+     r"|^alertmanager/"),
     ("backup", "./scripts/backup_restore_drill.sh",
      r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_crypto|backup_restore_drill)\.sh$"),
     ("e2e", "./scripts/e2e_smoke.sh",
@@ -52,6 +53,7 @@ CHECKS = [
     ("promtool", "./scripts/check_observability.sh",
      r"^compose\.yaml$|^(prometheus|alertmanager)/|^scripts/check_observability\.sh$"),
     ("actionlint", "./scripts/check_workflows.sh", r"^\.github/workflows/|^scripts/check_workflows\.sh$"),
+    ("secrets", "./scripts/check_secrets.sh", r"^\.gitleaks\.toml$|^scripts/check_secrets\.sh$"),
     ("compose", "./scripts/compose_smoke.sh",
      r"^compose\.yaml$|^(prometheus|grafana|alertmanager)/|^scripts/((backup|restore)_stack|backup_crypto|compose_smoke)\.sh$"
      r"|^scripts/compose_smoke/"),
@@ -100,7 +102,7 @@ def blocked(step: str) -> str | None:
                 return "el puerto 8080 está ocupado"
     if step == "web" and not (ROOT / "node_modules").is_dir():
         return "faltan las dependencias: npm ci && npx playwright install --only-shell chromium"
-    if step in ("promtool", "actionlint", "compose", "image"):
+    if step in ("promtool", "actionlint", "secrets", "compose", "image"):
         if not shutil.which("docker"):
             return "no hay Docker"
         try:

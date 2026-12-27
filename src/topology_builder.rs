@@ -409,6 +409,8 @@ pub(crate) fn subnet_of(
         return Some((network.trunc(), 1.0));
     }
     let assumed = match ip {
+        // The one that needs no guess, and that has no route in the main table
+        IpAddr::V4(ip) if ip.is_loopback() => IpNet::V4(Ipv4Net::new(ip, 8).ok()?),
         IpAddr::V4(ip) => IpNet::V4(Ipv4Net::new(ip, 24).ok()?),
         IpAddr::V6(ip) => IpNet::V6(Ipv6Net::new(ip, 64).ok()?),
     };

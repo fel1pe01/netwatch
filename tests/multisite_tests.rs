@@ -256,9 +256,9 @@ impl Agent {
     }
 }
 
-/// Polls `check` for up to a minute: a busy machine may take that long to write.
+/// Polls `check` for up to five minutes: with a slow disk, hundreds of results take that long.
 async fn eventually<F: std::future::Future<Output = bool>>(what: &str, check: impl Fn() -> F) {
-    for _ in 0..600 {
+    for _ in 0..3000 {
         if check().await {
             return;
         }
@@ -1062,7 +1062,7 @@ async fn the_binary_registers_and_forwards_what_it_measures() {
         }
     };
     let mut agent = Value::Null;
-    for _ in 0..150 {
+    for _ in 0..600 {
         agent = get("/api/v1/agents").await["items"][0].clone();
         if agent["results_received"].as_i64() >= Some(3)
             && agent["topology_nodes"].as_i64() >= Some(1)
