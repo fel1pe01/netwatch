@@ -1,6 +1,5 @@
-# Unit tests for prometheus/rules/netwatch.yml:
-#   docker run --rm --entrypoint promtool -v "$PWD/prometheus:/prometheus:ro" \
-#     prom/prometheus:v2.53.0 test rules /prometheus/tests/netwatch_rules_test.yml
+# Unit tests for prometheus/rules/netwatch.yml. ./scripts/check_observability.sh passes them, with
+# the Prometheus of compose.yaml
 rule_files:
   - ../rules/netwatch.yml
 
