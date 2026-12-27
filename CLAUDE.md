@@ -51,8 +51,9 @@ Detalles de `scripts/check.sh` (ver `--help`):
 - Con el working tree sucio da `3` salvo con `--allow-dirty`. Los modos `--quick` y `--no-clean` también
   dan `3`.
 - Avisa si tu `rustc` no coincide con el `RUST_TOOLCHAIN` fijado en la CI.
-- `--skip-docker` no solo deja de construir la imagen: tampoco pasa `promtool` ni `actionlint`, y la CI sí. Si
-  Docker responde, ejecútalos aparte: `./scripts/check_observability.sh` y `./scripts/check_workflows.sh`.
+- `--skip-docker` no solo deja de construir la imagen: tampoco pasa `promtool`, `actionlint` ni `gitleaks`, y la
+  CI sí. Si Docker responde, ejecútalos aparte: `./scripts/check_observability.sh`, `./scripts/check_workflows.sh`
+  y `./scripts/check_secrets.sh`.
 
 ## Cuándo está terminado
 
@@ -62,11 +63,12 @@ que toques, añade estas comprobaciones:
 | Si tocas… | Ejecuta además |
 |---|---|
 | `web/` | `npm run test:web` (los assets van con `include_str!`, así que hay que recompilar para verlos) |
-| `scripts/*.py`, `scripts/release_version.sh`, `.github/workflows/` o `docs/ROADMAP.md` | tests de scripts Python |
+| `scripts/*.py`, `scripts/release_version.sh`, `scripts/check_secrets.sh`, `.github/workflows/` o `docs/ROADMAP.md` | tests de scripts Python |
 | CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
 | `storage.rs`, `migrations/`, `scripts/backup.sh`, `scripts/restore.sh` o `scripts/backup_crypto.sh` | `./scripts/backup_restore_drill.sh` |
 | `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, cada semana y a mano) y, si es uno de los scripts o está en `alertmanager/`, los tests de scripts Python |
 | `compose.yaml`, `prometheus/` o `alertmanager/` | `./scripts/check_observability.sh` (necesita Docker) |
+| `.gitleaks.toml` o `scripts/check_secrets.sh` | `./scripts/check_secrets.sh` (necesita Docker). La CI lo pasa siempre: un secreto de prueba nuevo hay que añadirlo ahí, con su motivo |
 | `.github/workflows/` | `./scripts/check_workflows.sh` (necesita Docker) |
 | `Dockerfile` | `docker build --pull -t netwatch:check .` (necesita Docker) y los tests de scripts Python |
 

@@ -92,6 +92,14 @@ makes of the configuration when there is a bot. The CI docker job and
 `./scripts/check_workflows.sh`, which passes `actionlint` to `.github/workflows/`.
 With `--skip-docker`, `check.sh` runs neither: after a change in those files, run them apart.
 
+### Secrets
+
+`./scripts/check_secrets.sh` (Docker needed) looks for credentials with `gitleaks` in every commit, also in the
+deleted lines: whoever clones the repository has them. The CI security job and `scripts/check.sh` (step `secrets`)
+run it. What it finds in the tests and is not a secret, such as the keys of `tests/fixtures/tls/`, is in
+`.gitleaks.toml` with the reason. If it finds a real one, change that credential first: deleting the line, or even
+the commit, does not take it back.
+
 ### Docker Compose stack
 
 `./scripts/compose_smoke.sh` builds `netwatch-smoke:local` (`--no-build` reuses
@@ -518,7 +526,7 @@ LD_PRELOAD=/tmp/slow-disk.so cargo test --locked --all-targets --all-features --
 
 # Options
 ./scripts/check.sh --quick           # fmt, check, test, clippy only
-./scripts/check.sh --skip-docker     # Skip the image, promtool and actionlint
+./scripts/check.sh --skip-docker     # Skip the image, promtool, actionlint and gitleaks
 ./scripts/check.sh --skip-audit      # Skip cargo audit/deny
 ./scripts/check.sh --skip-e2e        # Skip e2e smoke test
 ./scripts/check.sh --fail-fast       # Stop on first failure

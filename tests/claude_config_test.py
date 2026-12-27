@@ -134,6 +134,8 @@ class Plan(unittest.TestCase):
             "config.example.yaml": {"test"},
             "Cargo.lock": CODE | {"deny", "audit"},
             ".cargo/audit.toml": {"deny", "audit"},
+            ".gitleaks.toml": {"secrets"},
+            "scripts/check_secrets.sh": {"scripts", "secrets"},
             "docs/API.md": set(),
         }
         for file, expected in cases.items():

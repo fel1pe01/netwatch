@@ -156,6 +156,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # check_secrets.sh mira todos los commits
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -174,6 +176,10 @@ jobs:
 
       - name: Run dependency checks
         run: cargo deny check advisories bans licenses sources
+
+      - name: Look for secrets
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci_run.py ./scripts/check_secrets.sh
 
   e2e:
     name: E2E smoke test

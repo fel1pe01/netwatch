@@ -45,4 +45,5 @@ Only the latest commit on `main` receives fixes. There are no long-term support 
 
 ## Dependency hygiene
 
-`cargo deny check` and `cargo audit` run in CI and in `./scripts/check.sh`.
+`cargo deny check` and `cargo audit` run in CI and in `./scripts/check.sh`, and so does the search for
+secrets in every commit (`./scripts/check_secrets.sh`).

@@ -85,9 +85,9 @@ If Docker is unavailable or you want to skip the Docker build:
 ./scripts/check.sh --skip-docker
 ```
 
-This skips everything that takes Docker: the image, `check_observability.sh` (`promtool` and `amtool`) and
-`check_workflows.sh` (`actionlint`). The summary names the three, and the validation does not count as incomplete
-(exit code 0), but the CI does run them.
+This skips everything that takes Docker: the image, `check_observability.sh` (`promtool` and `amtool`),
+`check_workflows.sh` (`actionlint`) and `check_secrets.sh` (`gitleaks`). The summary names the four, and the
+validation does not count as incomplete (exit code 0), but the CI does run them.
 
 ### Validation Modes
 

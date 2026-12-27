@@ -31,7 +31,8 @@ Modos parciales (el resultado será INCOMPLETO, código de salida 3):
 
 Omisiones explícitas (se aceptan y se listan en el resumen, salida 0):
   --skip-docker   Sin nada de lo que usa Docker: construir la imagen, promtool y amtool
-                  (check_observability.sh) y actionlint (check_workflows.sh)
+                  (check_observability.sh), actionlint (check_workflows.sh) y gitleaks
+                  (check_secrets.sh)
   --skip-audit    No ejecuta cargo audit ni cargo deny
   --skip-e2e      No ejecuta el smoke test E2E
 
@@ -381,8 +382,8 @@ docker_answers() {
 if [ "$QUICK" -eq 1 ]; then
   record docker SKIP 0 "--quick"
 elif [ "$SKIP_DOCKER" -eq 1 ]; then
-  # Cada uno con su nombre: ninguno de los tres se ha comprobado
-  for name in docker promtool actionlint; do skip_explicit "$name" "--skip-docker"; done
+  # Cada uno con su nombre: ninguno se ha comprobado
+  for name in docker promtool actionlint secrets; do skip_explicit "$name" "--skip-docker"; done
 elif [ ! -f Dockerfile ]; then
   missing docker "no existe Dockerfile"
 elif ! command -v docker >/dev/null 2>&1; then
@@ -407,6 +408,8 @@ else
   step promtool ./scripts/check_observability.sh
   [ "$STEP_RC" -gt 0 ] && show_tail
   step actionlint ./scripts/check_workflows.sh
+  [ "$STEP_RC" -gt 0 ] && show_tail
+  step secrets ./scripts/check_secrets.sh
   if [ "$STEP_RC" -gt 0 ]; then show_tail; fi
 fi
 
