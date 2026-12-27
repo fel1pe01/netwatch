@@ -49,9 +49,10 @@ fails now and then is a bug to fix. `docs/TESTING.md` says how to reproduce the 
 ## Releases
 
 `.github/workflows/release.yml` makes them from a tag. Whoever can push a tag `v*` can sign as this
-workflow, also with a changed copy of it: before the first release, on GitHub, Settings → Rules →
-Rulesets → New ruleset → New tag ruleset, for `v*`, with "Restrict creations", "Restrict updates" and
-"Restrict deletions".
+workflow, also with a changed copy of it. Here only an administrator can, since 2026-12-27. A fork needs the
+same rule before its first release: on GitHub, Settings → Rules → Rulesets → New ruleset → New tag ruleset,
+"Active", for `v*`, with "Restrict creations", "Restrict updates" and "Restrict deletions". Its bypass list
+must have the role "Repository admin", with "Always allow": if it is empty, nobody can make a tag.
 
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
    to `main`.
