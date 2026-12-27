@@ -440,8 +440,12 @@ async fn events_lost_by_a_slow_subscriber_are_counted() {
     writer_handle.await.unwrap();
 }
 
+/// The counter of retries is of the whole process: the tests that look at it take turns.
+static RETRIES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn the_writer_keeps_every_row_while_the_database_is_locked() {
+    let _turn = RETRIES.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("netwatch.sqlite");
     // Short busy timeout so the lock surfaces as SQLITE_BUSY quickly.
@@ -502,6 +506,88 @@ async fn the_writer_keeps_every_row_while_the_database_is_locked() {
         .expect("writer drains its queue")
         .unwrap();
     assert_eq!(count().await, 20);
+}
+
+#[tokio::test]
+async fn the_writer_keeps_every_row_while_the_disk_is_full() {
+    let _turn = RETRIES.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("netwatch.sqlite");
+    drop(storage(&dir).await);
+    // SQLite answers the same with a full disk as with a database that may not grow. The limit is
+    // of each connection: with only one, the writer has it
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let pragma = |statement: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .get::<i64, _>(0)
+        }
+    };
+    let pages = pragma("PRAGMA page_count".into()).await;
+    let limit = pragma(format!("PRAGMA max_page_count = {}", pages + 2)).await;
+    assert_eq!(limit, pages + 2);
+    const SQLITE_FULL: &str = "13";
+    let refused = sqlx::query("CREATE TABLE big AS SELECT randomblob(100000)")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.as_database_error().unwrap().code().unwrap(),
+        SQLITE_FULL
+    );
+
+    let (writer, tx) = CheckResultWriter::new(pool.clone(), 4);
+    let writer_handle = tokio::spawn(writer.run());
+    let retries_before = STORAGE_WRITE_RETRIES_TOTAL.get();
+    let producer = {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            for i in 0..200 {
+                tx.send(CheckResultMessage::WriteCheckResult(check_result(
+                    &format!("svc-{i}"),
+                    "tcp",
+                    true,
+                    5,
+                )))
+                .await
+                .unwrap();
+            }
+        })
+    };
+    // What fits is written, and from there on everybody waits
+    let full = async {
+        while STORAGE_WRITE_RETRIES_TOTAL.get() < retries_before + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), full)
+        .await
+        .expect("the database gets full");
+    let stored = pragma("SELECT COUNT(*) FROM check_results".into()).await;
+    assert!(stored < 200, "{stored} rows in a full database");
+    assert!(!producer.is_finished(), "producers must wait");
+
+    // There is room again: nothing is lost
+    pragma(format!("PRAGMA max_page_count = {}", pages + 10_000)).await;
+    tokio::time::timeout(Duration::from_secs(20), producer)
+        .await
+        .expect("producers resume")
+        .unwrap();
+    tx.send(CheckResultMessage::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), writer_handle)
+        .await
+        .expect("writer drains its queue")
+        .unwrap();
+    let stored = pragma("SELECT COUNT(DISTINCT entity_id) FROM check_results".into()).await;
+    assert_eq!(stored, 200);
 }
 
 #[tokio::test]
