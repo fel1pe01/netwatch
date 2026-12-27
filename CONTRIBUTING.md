@@ -64,17 +64,17 @@ must have the role "Repository admin", with "Always allow": if it is empty, nobo
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`, on the commit of `main`. The pipeline stops if the tag is
    not the version of `Cargo.toml` (`scripts/release_version.sh`), and `latest` only moves if no tag is
    newer.
-4. Only the first time: GHCR makes the image private, and nobody else can pull it. In its page on GitHub
-   (Packages), Package settings → Change visibility → Public. That cannot be undone.
+4. Only the first time: look whether anybody can pull the image, without signing in. If not, in its page on
+   GitHub (Packages), Package settings → Change visibility → Public. That cannot be undone.
 
 GitHub is often short of those Macs, and then it cancels that job of the rehearsal
-([why](docs/TESTING.md#continuous-integration)): "Re-run failed jobs" asks for another. A release needs none. If
-something else fails for no fault of the code, the same button goes on from there, also with a tag: nothing is
-published before every binary is built.
+([why](docs/TESTING.md#continuous-integration)): "Re-run failed jobs", in the page of the run, asks for another. A
+release needs none of them, but it does need Intel ones, and now and then there is none either: it happened to 0.1.0.
+The same button goes on from there: nothing is published before every binary is built.
 
-No version has been released yet. Step 2 passed on GitHub on 2026-12-27; what only a tag runs has never run: the
-login and the push to GHCR, the signature, and making the GitHub release public. If one of them fails, fix it and
-release the next version: the tag of a release does not move.
+What only a tag runs is the login and the push to GHCR, the signature, and making the GitHub release public. It ran for
+the first time with 0.1.0, on 2026-12-27. If one of them fails, fix it and release the next version: the tag of a
+release does not move.
 
 The jobs that can publish, and the one whose binaries they sign, name each action by its commit, with
 the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the

@@ -158,6 +158,7 @@ Un solo test: `cargo test --test http_integration_tests`. Detalle: [TESTING.md](
 
 ```bash
 cp .env.example .env
+docker compose build netwatch                  # tu copia del código; sin esto, se descarga la última versión
 docker compose --profile core up -d            # solo netwatch (puerto 8085 → 8080)
 docker compose --profile full up -d            # + prometheus, grafana, alertmanager, kafka
 docker compose ps

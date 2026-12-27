@@ -62,9 +62,9 @@ runs on this one and cross-compiles, and only the packages of the image are inst
 
 ### Releases
 
-A tag `vX.Y.Z` publishes them ([how](../CONTRIBUTING.md#releases)); there is none yet (2026-12-24).
-Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and arm64, `SHA256SUMS` and the
-binaries:
+They are [on GitHub](https://github.com/fel1pe01/netwatch/releases); the first one is 0.1.0, of 2026-12-27. A tag `vX.Y.Z` publishes them
+([how](../CONTRIBUTING.md#releases)). Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and
+arm64, `SHA256SUMS` and the binaries:
 
 | `netwatch-vX.Y.Z-…` | For |
 |---|---|
@@ -84,6 +84,9 @@ cosign verify "${WORKFLOW[@]}" ghcr.io/fel1pe01/netwatch:X.Y.Z
 cosign verify-blob "${WORKFLOW[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```
+
+A download does not keep that a file can be executed: on Linux and macOS, `chmod +x netwatch-vX.Y.Z-…` before
+the first run.
 
 That signature is not the one that Windows and macOS look for, which takes a paid certificate of
 theirs: SmartScreen warns before the first run ("More info", "Run anyway"), and macOS refuses what a
@@ -303,10 +306,12 @@ docker compose --profile observability up -d
 docker compose --profile full up -d
 
 # Custom config
-docker compose --profile observability up -d \
-  -f compose.yaml \
-  -f docker-compose.override.yaml
+docker compose -f compose.yaml -f docker-compose.override.yaml \
+  --profile observability up -d
 ```
+
+If there is no image of netwatch on the computer, Compose downloads that of the latest release, and only builds one
+if it cannot. To start what is in this copy of the code, `docker compose build netwatch` first.
 
 ### Port Mapping
 
@@ -896,10 +901,10 @@ cargo build --release
 ### Docker
 
 ```bash
-# Pull latest image
+# The image of the latest release
 docker compose pull
 
-# Rebuild if building locally
+# Or that of this copy of the code
 docker compose build --no-cache
 
 # Restart

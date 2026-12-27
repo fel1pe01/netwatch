@@ -589,8 +589,8 @@ Sustituye a M.1 y M.3.
 
 ## O. Estado verificado a 2026-12-27
 
-Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la sección N) y se fusionó en el PR 4, y
-rama `feat/licence`. Sustituye a N.1 y N.3.
+Ramas `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la sección N) y se fusionó en el PR 4,
+`feat/licence` (PR 8, de la que salió la versión 0.1.0) y `chore/update-dependencies`. Sustituye a N.1 y N.3.
 
 ### O.1 Comprobaciones
 
@@ -605,6 +605,7 @@ rama `feat/licence`. Sustituye a N.1 y N.3.
 | `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 1 aviso de un crate sin mantenimiento (`chrono`), que `.cargo/deny.toml` ignora con su motivo |
 | CI de GitHub en `main` (`b6b8a26`) | correcta en Linux, Windows Server 2025 y macOS 15 |
 | Workflow de release en GitHub, ensayado con una rama | correcto, sin publicar nada: la CI, el stack de Compose con la imagen del `Dockerfile`, los binarios de Linux, Windows y macOS, el SBOM, la imagen para amd64 y arm64, y la página de la versión como borrador, que se borra |
+| La versión 0.1.0 (`24306b9`), comprobada desde fuera | las sumas y las firmas son correctas, y `cosign` rechaza un fichero cambiado y otra procedencia. El binario de Linux pasa el E2E y el simulacro de backup; el de Windows arranca y responde en un Windows 10; el de Apple Silicon es el mismo fichero que pasó el E2E en el ensayo. Cualquiera puede descargar la imagen, que lleva los mismos binarios de Linux y las dos licencias |
 | La topología en Mermaid 13.0.0 (Chromium, a mano): el texto de los tests, el de este equipo y uno con scripts, HTML y sintaxis de Mermaid en los nombres | se dibujan enteras, y nada de los nombres se ejecuta |
 
 ### O.2 Hallazgos nuevos, corregidos en esta rama
@@ -622,14 +623,12 @@ rama `feat/licence`. Sustituye a N.1 y N.3.
 | OPS-004 | Dos tests que siempre habían pasado fallaron en un ensayo de la release, porque medían el tiempo: uno en Windows, donde cada escritura puede tardar más de 40 ms, y otro que daba cero segundos, un límite que no siempre corta | `5c1df3d` y `e13c0fa`: esperan a lo que comprueban, y los que solo dependen de temporizadores llevan su propio reloj. Pasan todos con un disco tres veces más lento que el de ese Windows y con dos núcleos |
 | OPS-005 | A GitHub le faltan desde noviembre máquinas Mac con Apple Silicon, y cancela el trabajo que lleva 15 minutos esperando una: el 2026-12-27, en cinco ejecuciones. Un pull request podía salir en rojo sin que fallara nada. Además, el binario para los Mac con Intel no se había arrancado nunca, porque se construía en uno de esos | `217bcb5`, `6a76d75` y `b2c0301`: los tests de la CI y los dos binarios se hacen en un Mac con Intel. Uno de los otros solo hace falta en el ensayo, para pasar el E2E al binario de Apple Silicon: publicar una versión ya no depende de que GitHub tenga uno. `docs/TESTING.md` dice qué hacer si GitHub cancela |
 | OPS-006 | El README decía MIT o Apache 2.0 y `Cargo.toml` solo MIT, y no había ningún fichero con la licencia. La etiqueta de la imagen habría nombrado una de las dos | `80bf231`: las dos, a elección de quien lo use, con sus textos en el repositorio y en la imagen. Un test comprueba que se diga lo mismo en todas partes |
+| OBS-010 | `netwatch_info` valía siempre 0, y la documentación decía 1. Se vio al arrancar el binario publicado: los tests solo buscaban su nombre | `0191d5a` |
 
 Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno no se pierde ningún resultado.
 
 ### O.3 Pendiente
 
-- **Lo que solo se ejecuta al publicar una versión:** la entrada en `ghcr.io`, la subida de la imagen, la firma y hacer
-  pública la página de la versión. El repositorio no tiene ninguna etiqueta, y hasta la primera no hay ninguna imagen que
-  descargar. La regla que protege `v*` está activa en GitHub desde el 2026-12-27 (`CONTRIBUTING.md`, «Releases»).
 - **Sin verificar, porque hace falta un Mac, una cuenta o un equipo real:**
   - macOS fuera de la CI: las capturas como root, el permiso para la red local y una red con vecinos y VLAN.
   - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.

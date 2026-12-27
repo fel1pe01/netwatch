@@ -482,7 +482,7 @@ A cancelled macOS job may have nothing to do with the code. Since November 2026,
 Apple silicon](https://github.com/actions/runner-images/issues/15291): if it has none in 15 minutes, it cancels the job
 ("The job was not acquired by Runner of type hosted"). "Re-run failed jobs", in the page of the run, asks for another.
 That is why the CI passes the tests on an Intel one, and a release builds there the binaries for both: only a rehearsal
-needs one of the others, to pass the E2E to the binary for it.
+needs one of the others, to pass the E2E to the binary for it. It is short of the Intel ones only now and then.
 
 ### Seeing the CI before the pull request
 
