@@ -740,7 +740,7 @@ test_metrics_before_checks() {
     start_server
 
     # AppMetrics (netwatch_info, netwatch_uptime_seconds) must always be present
-    assert_metrics_contains "netwatch_info" "Metrics: netwatch_info present"
+    assert_metrics_contains "netwatch_info 1" "Metrics: netwatch_info present"
     assert_metrics_contains "netwatch_uptime_seconds" "Metrics: netwatch_uptime_seconds present"
     assert_metrics_contains 'netwatch_incidents_open{severity="critical"}' "Metrics: open incidents gauge present"
     assert_metrics_contains 'netwatch_silences_active' "Metrics: active silences gauge present"
