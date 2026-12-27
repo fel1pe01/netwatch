@@ -64,8 +64,10 @@ tag ruleset for `v*`, with "Restrict creations", "Restrict updates" and "Restric
 It has never run on GitHub. Expect to have to fix something in step 2, such as a permission.
 
 The jobs that can publish, and the one whose binaries they sign, name each action by its commit, with
-the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the `Dockerfile`). Nothing updates
-them: look at them before a release. To change one, change both parts:
+the version in a comment, and each image that builds by its digest (`release.yml` and the `builder` of the
+`Dockerfile`). Dependabot proposes the new actions once a month (`.github/dependabot.yml`): look at what changed
+in them before you merge it. Nothing proposes the images: look at them before a release. To change one by hand,
+change both parts:
 
 ```bash
 git ls-remote --tags https://github.com/<owner>/<action>   # the commit; with ^{}, if there are two lines

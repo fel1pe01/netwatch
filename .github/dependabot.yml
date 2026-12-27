@@ -1,0 +1,47 @@
+# Una vez al mes, un pull request por cada tipo de dependencia, que pasa la CI como cualquier otro.
+# Nada se fusiona solo. `cooldown`: una versión comprometida suele retirarse en unos días.
+#
+# No está el compilador, que se cambia a mano y a la vez en ci.yml y en el Dockerfile, ni las
+# imágenes que release.yml nombra por su digest (CONTRIBUTING.md, «Releases»).
+version: 2
+updates:
+  # También las que release.yml nombra por su commit, con la versión del comentario
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Lo que haría `cargo update`: pasar a una versión incompatible se decide aparte
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    versioning-strategy: lockfile-only
+    groups:
+      crates:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+
+  # Las del stack: el workflow Stack prueba el pull request entero
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      stack:
+        patterns: ["*"]
