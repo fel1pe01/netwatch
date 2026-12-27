@@ -141,9 +141,11 @@ pub(crate) fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     let content =
         fs::read(path).with_context(|| format!("Failed to read certificate file: {}", path))?;
 
+    // The error of the parser may quote the file, and whoever got the option wrong put the key here:
+    // it is not told, neither here nor in that of the key
     let certs = CertificateDer::pem_slice_iter(&content)
         .collect::<Result<Vec<_>, _>>()
-        .context("Failed to parse certificates")?;
+        .map_err(|_| anyhow::anyhow!("Failed to parse certificates from {}", path))?;
 
     if certs.is_empty() {
         anyhow::bail!("No certificates found in {}", path);
@@ -157,8 +159,7 @@ fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
     let content =
         fs::read(path).with_context(|| format!("Failed to read private key file: {}", path))?;
 
-    // Any of PKCS#8, PKCS#1 (RSA) and SEC1 (EC), whichever comes first in the file. The error of
-    // the parser may quote the line that it did not understand, so it is not told
+    // Any of PKCS#8, PKCS#1 (RSA) and SEC1 (EC), whichever comes first in the file
     PrivateKeyDer::from_pem_slice(&content).map_err(|_| {
         anyhow::anyhow!(
             "Failed to parse private key from {} (tried PKCS#8, PKCS#1 RSA, SEC1 EC)",
@@ -251,17 +252,29 @@ mod tests {
     #[test]
     fn a_key_that_cannot_be_read_does_not_get_to_the_error() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("broken.key");
+        let file = dir.path().join("broken.key");
+        let path = file.to_str().unwrap();
+        // The parser quotes what it does not understand as a list of bytes
+        let secret = "c2VjcmV0";
+        let bytes = format!("{:?}", secret.as_bytes());
+        let bytes = bytes.trim_matches(['[', ']']);
         for content in [
             "-----BEGIN PRIVATE KEY-----\nc2VjcmV0!\n-----END PRIVATE KEY-----\n",
             "-----BEGIN PRIVATE KEY c2VjcmV0!\n",
+            // Without its line breaks, as when it comes from a variable
+            "-----BEGIN PRIVATE KEY-----c2VjcmV0-----END PRIVATE KEY-----\n",
             "c2VjcmV0!\n",
         ] {
-            fs::write(&path, content).unwrap();
-            let error = load_private_key(path.to_str().unwrap()).unwrap_err();
-            let told = format!("{error:?}");
-            assert!(told.contains("Failed to parse private key from"), "{told}");
-            assert!(!told.contains("c2VjcmV0"), "{told}");
+            fs::write(path, content).unwrap();
+            // Also with the key where the certificate goes
+            for error in [
+                load_private_key(path).unwrap_err(),
+                load_certs(path).unwrap_err(),
+            ] {
+                let told = format!("{error:?}");
+                assert!(told.contains(path), "{told}");
+                assert!(!told.contains(secret) && !told.contains(bytes), "{told}");
+            }
         }
     }
 
