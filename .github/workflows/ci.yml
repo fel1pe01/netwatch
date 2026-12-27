@@ -88,10 +88,10 @@ jobs:
         run: cargo build --locked --release
 
       - name: Run script tests
-        run: python3 -m unittest discover -s tests -p '*_test.py' -v
+        run: python3 scripts/ci_run.py python3 -m unittest discover -s tests -p '*_test.py' -v
 
       - name: Backup/restore drill
-        run: ./scripts/backup_restore_drill.sh
+        run: python3 scripts/ci_run.py ./scripts/backup_restore_drill.sh
 
   # Lo que cambia con el sistema: cómo lee la red, el ping, cómo se le para, los scripts con las
   # herramientas de macOS. Lo demás es igual en todos, y ya lo comprueba `check`. Ninguno de sus
