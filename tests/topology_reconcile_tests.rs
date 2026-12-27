@@ -146,6 +146,12 @@ async fn a_second_run_with_the_same_data_changes_nothing() {
         .unwrap();
     assert_eq!(subnet.target, "subnet-192-168-1-0-24");
     assert_eq!(subnet.confidence, 1.0, "prefix from the connected route");
+    assert!(has_edge(
+        &edges,
+        TopologyEdgeType::ConnectedTo,
+        "iface-lo",
+        "subnet-127-0-0-0-8"
+    ));
     assert!(edges.iter().all(|e| e.id.starts_with("nw:")));
 
     let second = builder
