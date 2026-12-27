@@ -40,7 +40,7 @@ contradicted the code and were removed; they are in the git history.
 
 | What | What there is instead |
 |------|-----------------------|
-| Publishing a release: the login and the push to GHCR, the signature and the page of the release | The rest of the workflow, rehearsed on GitHub (2026-12-27): the CI, the stack, the binaries, the SBOM and the image for amd64 and arm64. `release_test.py` |
+| Publishing a release: the login and the push to GHCR, the signature, and making the GitHub release public | The rest of the workflow, rehearsed on GitHub (2026-12-27): the CI, the stack, the binaries, the SBOM, the image for amd64 and arm64, and the GitHub release as a draft. `release_test.py` |
 | The image for arm64 on a computer of that kind | It is built in each rehearsal, and its binary answered `/health` under QEMU (2026-12-24) |
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
