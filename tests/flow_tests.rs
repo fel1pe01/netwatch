@@ -96,6 +96,11 @@ impl Collector {
         socket.send_to(datagram, self.addr).unwrap();
     }
 
+    /// Gives what has been sent the time to be read. It takes much less.
+    async fn received(&self) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
     async fn stop(self) {
         self.shutdown.cancel();
         self.task.await.unwrap();
@@ -451,7 +456,7 @@ async fn a_restart_keeps_the_last_minute_and_the_open_findings() {
             .unwrap();
         let collector = long(collector);
         collector.send(V5);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        collector.received().await;
         collector.stop().await;
         assert_eq!(stored_bytes(&storage.pool).await, f64::from(run) * V5_BYTES);
         let (found, _) = flows::list_findings(&storage.pool, &NO_FILTER, 10, 0)
@@ -518,7 +523,7 @@ async fn others_floods_and_rubbish_are_not_stored() {
     config.allowed_exporters = vec!["192.0.2.0/24".into()];
     let collector = Collector::start(&config, &storage.pool, &bus).await;
     collector.send(V5);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    collector.received().await;
     collector.stop().await;
     assert_eq!(stored_bytes(&storage.pool).await, 0.0);
 
@@ -537,7 +542,7 @@ async fn others_floods_and_rubbish_are_not_stored() {
     for _ in 0..200 {
         collector.send(V5);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    collector.received().await;
     collector.stop().await;
     let datagrams = stored_bytes(&storage.pool).await / V5_BYTES;
     assert!(
@@ -557,7 +562,7 @@ async fn small_conversations_are_added_up_and_old_traffic_goes() {
     let collector = Collector::start(&config, &storage.pool, &bus).await;
     collector.send(V9);
     collector.send(V9);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    collector.received().await;
     collector.stop().await;
 
     // 18 conversations: ten are stored and the rest is one row per protocol, so the totals

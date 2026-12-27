@@ -483,7 +483,7 @@ async fn synthetic_check_metrics_carry_no_target() {
     let scheduler_handle = tokio::spawn(async move { scheduler.run().await });
 
     let mut success = None;
-    for _ in 0..100 {
+    for _ in 0..1200 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         success = sqlx::query_scalar::<_, bool>(
             "SELECT success FROM check_results WHERE entity_id = 'web-private'",

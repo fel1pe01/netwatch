@@ -6,6 +6,9 @@ use predicates::prelude::*;
 use serde_json::Value;
 use std::net::TcpListener as StdTcpListener;
 
+/// How long to wait for what has to open a database first: that takes a while with a slow disk.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn netwatch_bin() -> Command {
     Command::cargo_bin("netwatch").unwrap()
 }
@@ -161,7 +164,7 @@ fn cli_serve_tells_what_it_ignores_even_if_it_does_not_start() {
     netwatch_bin()
         .arg("--config")
         .arg(&config)
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(PATIENCE)
         .assert()
         .failure()
         .stdout(predicates::str::contains(ignored))
@@ -181,7 +184,7 @@ fn cli_serve_refuses_an_invalid_telegram_api_base_url() {
         .current_dir(work.path())
         .env("NETWATCH_LISTEN", "127.0.0.1:0")
         .env("TELEGRAM_API_BASE_URL", "ftp://bots.example.com")
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(PATIENCE)
         .assert()
         .failure()
         .stderr(predicates::str::contains("telegram.api_base_url"));
@@ -209,7 +212,7 @@ fn cli_serve_leaves_the_database_alone_when_its_port_is_taken() {
             .arg(&config)
             .current_dir(work.path())
             .env("NETWATCH_LISTEN", &listen)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(PATIENCE)
             .assert()
             .failure()
             .stderr(predicates::str::contains(refusal));
@@ -247,7 +250,7 @@ fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
         .current_dir(work.path())
         .env("NETWATCH_LISTEN", "127.0.0.1:0")
         .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(PATIENCE)
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -323,7 +326,7 @@ fn cli_serve_https_when_tls_is_enabled() {
         .build()
         .unwrap();
     let url = format!("https://localhost:{port}/health");
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PATIENCE;
     let mut status = None;
     while Instant::now() < deadline {
         if let Some(exit) = child.try_wait().unwrap() {
@@ -363,7 +366,7 @@ fn cli_serve_refuses_tls_without_a_readable_certificate() {
         .current_dir(work.path())
         .env("NETWATCH_LISTEN", "127.0.0.1:0")
         .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(PATIENCE)
         .assert()
         .failure()
         .stderr(predicates::str::contains(
@@ -412,7 +415,7 @@ fn cli_serve_works_without_migrations_dir_in_cwd() {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PATIENCE;
     let mut body = String::new();
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().unwrap() {
@@ -483,7 +486,7 @@ fn cli_serve_refuses_empty_auth_token() {
         .env("NW_TEST_EMPTY_TOKEN", "")
         .env("NETWATCH_LISTEN", "127.0.0.1:0")
         .env("NETWATCH_STORAGE_PATH", work.path().join("db.sqlite"))
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(PATIENCE)
         .assert()
         .failure()
         .stderr(predicates::str::contains("empty token"));
@@ -716,7 +719,7 @@ fn cli_serve_exits_cleanly_when_it_is_stopped() {
             .stderr(std::process::Stdio::null()),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PATIENCE;
     let mut healthy = false;
     while Instant::now() < deadline && !healthy {
         if let Some(status) = child.try_wait().unwrap() {

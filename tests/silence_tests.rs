@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use chrono::{Duration, SecondsFormat, Utc};
 use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthConfig, AuthState, AuthUser, Role};
 use netwatch::config::Config;
@@ -34,6 +34,16 @@ fn new_silence(entity_id: Option<&str>, entity_type: Option<&str>, secs: i64) ->
         recurrence: None,
         ..Default::default()
     }
+}
+
+/// As if the time of every silence had passed, without waiting for it.
+async fn end_silences(storage: &Storage) {
+    let past = (Utc::now() - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let ended = sqlx::query("UPDATE silences SET expires_at = ?").bind(past);
+    assert_eq!(
+        ended.execute(&storage.pool).await.unwrap().rows_affected(),
+        1
+    );
 }
 
 fn event(entity: &str, event_type: EventType) -> Event {
@@ -150,7 +160,7 @@ async fn silenced_event_creates_no_incident_until_silence_ends() -> Result<()> {
     let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
 
     silences
-        .create(new_silence(Some("device-1"), None, 1))
+        .create(new_silence(Some("device-1"), None, 3600))
         .await
         .unwrap();
 
@@ -170,7 +180,7 @@ async fn silenced_event_creates_no_incident_until_silence_ends() -> Result<()> {
     assert_eq!(incidents.list_open().await?.len(), 1);
 
     // After expiry the persisting condition alerts without needing a new event
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    end_silences(&st).await;
     engine.process_deferred().await?;
     let open = incidents.list_open().await?;
     assert_eq!(open.len(), 2);
@@ -187,7 +197,7 @@ async fn recovery_during_silence_discards_deferred_alert() -> Result<()> {
     let silences = Arc::new(SilenceStore::new(st.pool.clone()));
     let mut engine = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
     silences
-        .create(new_silence(Some("device-1"), None, 1))
+        .create(new_silence(Some("device-1"), None, 3600))
         .await
         .unwrap();
 
@@ -198,7 +208,7 @@ async fn recovery_during_silence_discards_deferred_alert() -> Result<()> {
         .process_event(event("device-1", EventType::CheckCompleted))
         .await?;
 
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    end_silences(&st).await;
     engine.process_deferred().await?;
     assert!(incidents.list_open().await?.is_empty());
     Ok(())
@@ -211,7 +221,7 @@ async fn deferred_alert_survives_restart() -> Result<()> {
     let incidents = Arc::new(IncidentStore::new(st.pool.clone()));
     let silences = Arc::new(SilenceStore::new(st.pool.clone()));
     silences
-        .create(new_silence(Some("device-1"), None, 1))
+        .create(new_silence(Some("device-1"), None, 3600))
         .await
         .unwrap();
 
@@ -224,7 +234,7 @@ async fn deferred_alert_survives_restart() -> Result<()> {
         assert!(incidents.list_open().await?.is_empty());
     } // first engine dropped: simulated process restart
 
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    end_silences(&st).await;
     let bus = Arc::new(EventBus::new());
     let mut restarted = IncidentEngine::new(incidents.clone(), bus.subscribe(), 300);
     // The device may have recovered while nobody was looking: its checks decide.

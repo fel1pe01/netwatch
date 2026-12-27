@@ -531,6 +531,16 @@ echo 'int usleep(unsigned); int fsync(int f) { return usleep(43000); } int fdata
 LD_PRELOAD=/tmp/slow-disk.so cargo test --locked --all-targets --all-features --no-fail-fast
 ```
 
+It may also be a limit that a busy computer exceeds now and then. What the tests here do about it:
+
+- Wait for what is checked, not for a while: ask every few milliseconds, for up to a minute. It ends as soon as it
+  is there, so a generous limit costs nothing.
+- To see that something does not happen, a fixed wait is fine: a slow computer cannot make that test fail.
+- What only waits for timers has `#[tokio::test(start_paused = true)]`: the clock moves when there is nothing else to
+  do. It does not mix with SQLite or with the network, whose time is real.
+- A timeout of zero does not mean "at once": tokio looks first at whether the work is done, and its clock counts
+  whole milliseconds.
+
 ### Local CI Replica
 
 ```bash
@@ -576,6 +586,8 @@ use chrono::{DateTime, Utc, TimeZone};
 let fixed_time = Utc.with_ymd_and_hms(2024, 1, 15, 10, 30, 0).unwrap();
 // Use in tests instead of Utc::now()
 ```
+
+For timers, see [A test that fails only in the CI](#a-test-that-fails-only-in-the-ci).
 
 ## Debugging Tests
 

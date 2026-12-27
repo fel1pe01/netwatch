@@ -684,19 +684,27 @@ async fn test_scheduler_executes_checks_persists_results() {
     .await
     .unwrap();
 
-    // Run scheduler for a short time
     let scheduler_handle = tokio::spawn(async move {
         let _ = scheduler.run().await;
     });
 
-    // Wait for a few check intervals
-    sleep(Duration::from_millis(3000)).await;
-
-    // Shutdown scheduler
+    // Until each check has run three times: the second one announces the outage, and the third
+    // one does not
+    let ran = |check: &'static str| {
+        let count = "SELECT COUNT(*) FROM check_results WHERE entity_id = ?";
+        let count = sqlx::query_scalar::<_, i64>(count).bind(check);
+        count.fetch_one(&storage.pool)
+    };
+    let enough = async {
+        while ran("test-tcp-local").await.unwrap() < 3 || ran("test-tcp-success").await.unwrap() < 3
+        {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), enough)
+        .await
+        .expect("the checks run");
     scheduler_handle.abort();
-
-    // Wait for writer to process
-    sleep(Duration::from_millis(500)).await;
 
     // Verify check results were persisted
     let results = get_check_results(
@@ -993,7 +1001,7 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
 
     // One burst of 3 echo requests 0.2 s apart (the first tick fires immediately).
     let mut row = None;
-    for _ in 0..50 {
+    for _ in 0..600 {
         sleep(Duration::from_millis(100)).await;
         row = sqlx::query(
             "SELECT success, latency_ms, packet_loss_pct, jitter_ms, protocol \

@@ -79,6 +79,17 @@ fn fake_tcpdump(stream: &[u8]) -> TempDir {
     dir
 }
 
+/// Waits until the stand-in for tcpdump has written its packets, and a bit more for them to be read.
+async fn all_written(dir: &Path) {
+    for _ in 0..1200 {
+        if dir.join("written.txt").exists() {
+            return tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no packets are written");
+}
+
 struct Setup {
     url: String,
     storage: Arc<Storage>,
@@ -148,7 +159,7 @@ impl Setup {
 
     /// The row of a capture once it has ended.
     async fn ended(&self, path: &str) -> Value {
-        for _ in 0..200 {
+        for _ in 0..1200 {
             let (status, body) = self.get(path).await;
             assert_eq!(status, 200, "{body}");
             if body["state"] != "running" {
@@ -386,7 +397,7 @@ async fn one_at_a_time_and_it_can_be_stopped_and_deleted() {
         assert_eq!(setup.call(method, &path, None).await.0, 409);
     }
     // What it has when it is stopped is kept
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    all_written(setup.dir.path()).await;
     let (status, row) = setup
         .call(Method::POST, &format!("{path}/stop"), None)
         .await;
@@ -678,7 +689,7 @@ async fn a_server_that_is_stopped_keeps_the_capture() {
             .stderr(log),
     ));
     let url = format!("http://127.0.0.1:{port}");
-    for _ in 0..200 {
+    for _ in 0..1200 {
         if reqwest::get(format!("{url}/health")).await.is_ok() {
             break;
         }
@@ -694,7 +705,7 @@ async fn a_server_that_is_stopped_keeps_the_capture() {
     );
     let (status, body) = start.await;
     assert_eq!(status, 202, "{body}");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    all_written(dir.path()).await;
     process::stop(&process.0);
     let status = process.0.wait().unwrap();
     let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();

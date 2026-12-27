@@ -96,18 +96,22 @@ async fn start(config: SnmpConfig) -> Running {
     }
 }
 
-async fn sender(addr: SocketAddr, auth: Auth) -> Client {
+/// How long to wait for the answer to an inform: to one that is accepted, and to one that is not.
+const PATIENT: Duration = Duration::from_secs(60);
+const HURRIED: Duration = Duration::from_millis(500);
+
+async fn sender(addr: SocketAddr, auth: Auth, patience: Duration) -> Client {
     Client::builder(addr.to_string(), auth)
-        .request_timeout(Duration::from_millis(500))
+        .request_timeout(patience)
         .retry(Retry::none())
         .connect()
         .await
         .unwrap()
 }
 
-/// Waits until `count` notifications are stored (or two seconds pass) and returns them.
+/// Waits until `count` notifications are stored (or a minute passes) and returns them.
 async fn stored(r: &Running, count: i64) -> Vec<snmp_traps::TrapRecord> {
-    for _ in 0..40 {
+    for _ in 0..1200 {
         let (items, total) = snmp_traps::list(&r.storage.pool, &TrapFilter::default(), 500, 0)
             .await
             .unwrap();
@@ -122,6 +126,21 @@ async fn stored(r: &Running, count: i64) -> Vec<snmp_traps::TrapRecord> {
         .0
 }
 
+fn counted(why: &str) -> u64 {
+    SNMP_TRAPS_TOTAL.with_label_values(&[why]).get()
+}
+
+/// Waits until one more has been refused for this reason (or a minute passes).
+async fn one_more(why: &str, before: u64) {
+    for _ in 0..1200 {
+        if counted(why) > before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("none was refused: {why}");
+}
+
 fn if_index(i: u32) -> Oid {
     Oid::from(&[1, 3, 6, 1, 2, 1, 2, 2, 1, 1, i][..])
 }
@@ -131,7 +150,7 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
     let mut r = start(snmp_config(traps(100, vec![]), vec![target("sw1")])).await;
     let mut events = r.bus.subscribe();
 
-    let v2c = sender(r.addr, Auth::v2c(COMMUNITY)).await;
+    let v2c = sender(r.addr, Auth::v2c(COMMUNITY), PATIENT).await;
     v2c.send_trap(
         &oids::link_down(),
         12_345,
@@ -159,13 +178,13 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
     assert!(varbinds.iter().any(|v| v.value == "GigabitEthernet0/3"));
 
     // A link change of a known target asks for an immediate poll
-    let polled = tokio::time::timeout(Duration::from_secs(2), r.links.recv())
+    let polled = tokio::time::timeout(Duration::from_secs(60), r.links.recv())
         .await
         .unwrap();
     assert_eq!(polled.as_deref(), Some("sw1"));
 
     // And it is an event of the device
-    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+    let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
         .await
         .unwrap()
         .unwrap();
@@ -189,7 +208,7 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
     .await
     .unwrap();
     // SNMPv1 traps too
-    sender(r.addr, Auth::v1(COMMUNITY))
+    sender(r.addr, Auth::v1(COMMUNITY), PATIENT)
         .await
         .send_trap(&oids::cold_start(), 5, vec![])
         .await
@@ -231,7 +250,7 @@ async fn traps_and_informs_are_stored_announced_and_trigger_a_poll() {
 #[tokio::test]
 async fn wrong_communities_and_unknown_sources_are_dropped() {
     let r = start(snmp_config(traps(100, vec![]), vec![target("sw1")])).await;
-    let wrong = sender(r.addr, Auth::v2c("not-the-community")).await;
+    let wrong = sender(r.addr, Auth::v2c("not-the-community"), HURRIED).await;
     wrong.send_trap(&oids::link_up(), 1, vec![]).await.unwrap();
     // An inform that is not accepted is not acknowledged: the sender times out and retries later
     assert!(wrong
@@ -243,31 +262,25 @@ async fn wrong_communities_and_unknown_sources_are_dropped() {
     r.stop.cancel();
 
     // Without allowed_sources only the SNMP targets may send; with them, only those networks
-    let before = SNMP_TRAPS_TOTAL
-        .with_label_values(&["source_not_allowed"])
-        .get();
     for config in [
         snmp_config(traps(100, vec![]), vec![]),
         snmp_config(traps(100, vec!["10.0.0.0/8"]), vec![target("sw1")]),
     ] {
         let r = start(config).await;
-        sender(r.addr, Auth::v2c(COMMUNITY))
+        let before = counted("source_not_allowed");
+        sender(r.addr, Auth::v2c(COMMUNITY), PATIENT)
             .await
             .send_trap(&oids::link_up(), 1, vec![])
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        one_more("source_not_allowed", before).await;
         assert!(stored(&r, 0).await.is_empty());
         r.stop.cancel();
     }
-    let after = SNMP_TRAPS_TOTAL
-        .with_label_values(&["source_not_allowed"])
-        .get();
-    assert!(after >= before + 2, "{before} -> {after}");
 
     // An allowed network accepts sources that are not targets
     let r = start(snmp_config(traps(100, vec!["127.0.0.0/8"]), vec![])).await;
-    sender(r.addr, Auth::v2c(COMMUNITY))
+    sender(r.addr, Auth::v2c(COMMUNITY), PATIENT)
         .await
         .send_trap(&oids::warm_start(), 1, vec![])
         .await
@@ -307,12 +320,12 @@ fn users() -> Vec<TrapUser> {
 }
 
 /// A device. For traps, unlike informs, the one that sends is the authoritative engine.
-async fn device(addr: SocketAddr, auth: impl Into<Auth>) -> Client {
+async fn device(addr: SocketAddr, auth: impl Into<Auth>, patience: Duration) -> Client {
     let engine =
         AuthoritativeEngine::install(b"device-engine".to_vec(), |_| Ok::<(), Infallible>(()));
     Client::builder(addr.to_string(), auth)
         .local_authoritative_engine(engine.unwrap())
-        .request_timeout(Duration::from_millis(500))
+        .request_timeout(patience)
         .retry(Retry::fixed(1, Duration::from_millis(50)).unwrap())
         .connect()
         .await
@@ -328,14 +341,13 @@ async fn v3_notifications_need_the_credentials_of_a_user() {
     };
     let mut r = start(snmp_config(config, vec![target("sw1")])).await;
     let mut events = r.bus.subscribe();
-    let sent = |why: &str| SNMP_TRAPS_TOTAL.with_label_values(&[why]).get();
     let before = [
         "unknown_user",
         "wrong_password",
         "security_level",
         "version_not_accepted",
     ]
-    .map(|why| (why, sent(why)));
+    .map(|why| (why, counted(why)));
 
     // Nobody else is heard: neither a trap nor an inform, which is not acknowledged
     let authenticated = |user: &str, password: &str| {
@@ -367,7 +379,7 @@ async fn v3_notifications_need_the_credentials_of_a_user() {
     ];
     let addr = r.addr;
     futures::future::join_all(refused.into_iter().map(|(what, auth)| async move {
-        let device = device(addr, auth).await;
+        let device = device(addr, auth, HURRIED).await;
         device.send_trap(&oids::link_up(), 1, vec![]).await.unwrap();
         // SNMPv1 has no informs: that one fails before it is sent
         let inform = device.send_inform(&oids::link_up(), 1, vec![]).await;
@@ -377,17 +389,21 @@ async fn v3_notifications_need_the_credentials_of_a_user() {
     assert!(stored(&r, 0).await.is_empty());
 
     let index = vec![VarBind::new(if_index(3), Value::Integer(3))];
-    let good = device(r.addr, credentials("traps")).await;
+    let good = device(r.addr, credentials("traps"), PATIENT).await;
     good.send_trap(&oids::link_down(), 7, index).await.unwrap();
     assert_eq!(stored(&r, 1).await.len(), 1);
     good.send_inform(&oids::cold_start(), 8, vec![])
         .await
         .unwrap();
-    device(r.addr, authenticated("no-encryption", "auth-password"))
-        .await
-        .send_trap(&oids::warm_start(), 9, vec![])
-        .await
-        .unwrap();
+    device(
+        r.addr,
+        authenticated("no-encryption", "auth-password"),
+        PATIENT,
+    )
+    .await
+    .send_trap(&oids::warm_start(), 9, vec![])
+    .await
+    .unwrap();
     let mut items = stored(&r, 3).await;
     items.sort_by_key(|i| i.uptime_ticks);
     let seen: Vec<_> = items
@@ -414,15 +430,7 @@ async fn v3_notifications_need_the_credentials_of_a_user() {
     // What was refused is counted, the latest when the receiver stops
     r.stop.cancel();
     for (why, before) in before {
-        let mut counted = false;
-        for _ in 0..40 {
-            counted = sent(why) > before;
-            if counted {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(counted, "{why}");
+        one_more(why, before).await;
     }
 }
 
@@ -452,7 +460,7 @@ async fn informs_arrive_after_a_restart() {
         // The device remembers the engine of the receiver and does not ask for it again
         let device = match device_client.take() {
             Some(device) => device,
-            None => device(addr, credentials("traps")).await,
+            None => device(addr, credentials("traps"), PATIENT).await,
         };
         device
             .send_inform(&oids::link_up(), starts, vec![])
@@ -471,17 +479,18 @@ async fn informs_arrive_after_a_restart() {
 #[tokio::test]
 async fn rate_and_size_limits_hold() {
     let r = start(snmp_config(traps(2, vec![]), vec![target("sw1")])).await;
-    let limited_before = SNMP_TRAPS_TOTAL.with_label_values(&["rate_limited"]).get();
-    let client = sender(r.addr, Auth::v2c(COMMUNITY)).await;
-    for i in 0..10 {
+    let limited_before = counted("rate_limited");
+    let client = sender(r.addr, Auth::v2c(COMMUNITY), PATIENT).await;
+    let started = std::time::Instant::now();
+    for i in 0..20 {
         client.send_trap(&oids::link_up(), i, vec![]).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let accepted = stored(&r, 10).await.len();
-    // A burst of one second's worth (2), plus what refilled while sending
-    assert!((2..=4).contains(&accepted), "accepted {accepted}");
-    assert!(SNMP_TRAPS_TOTAL.with_label_values(&["rate_limited"]).get() > limited_before);
+    one_more("rate_limited", limited_before).await;
     r.stop.cancel();
+    let accepted = stored(&r, 2).await.len() as u64;
+    // A burst of one second's worth (2), plus what refilled meanwhile (2 each second)
+    let most = 2 + 2 * (started.elapsed().as_secs() + 1);
+    assert!((2..=most).contains(&accepted), "accepted {accepted}");
 
     let r = start(snmp_config(traps(100, vec![]), vec![target("sw1")])).await;
     let mut varbinds: Vec<VarBind> = (0..40)
@@ -496,7 +505,7 @@ async fn rate_and_size_limits_hold() {
         oid!(1, 3, 6, 1, 4, 1, 99999, 2, 0),
         Value::OctetString("x".repeat(400).into_bytes().into()),
     );
-    sender(r.addr, Auth::v2c(COMMUNITY))
+    sender(r.addr, Auth::v2c(COMMUNITY), PATIENT)
         .await
         .send_trap(&oid!(1, 3, 6, 1, 4, 1, 99999, 0, 2), 1, varbinds)
         .await
@@ -513,7 +522,7 @@ async fn rate_and_size_limits_hold() {
 #[tokio::test]
 async fn old_notifications_are_pruned() {
     let r = start(snmp_config(traps(100, vec![]), vec![target("sw1")])).await;
-    sender(r.addr, Auth::v2c(COMMUNITY))
+    sender(r.addr, Auth::v2c(COMMUNITY), PATIENT)
         .await
         .send_trap(&oids::link_up(), 1, vec![])
         .await
@@ -539,7 +548,7 @@ async fn the_api_lists_notifications_and_validates_its_parameters() {
     use netwatch::ssrf::{SsrfConfig, SsrfState};
 
     let r = start(snmp_config(traps(100, vec![]), vec![target("sw1")])).await;
-    sender(r.addr, Auth::v2c(COMMUNITY))
+    sender(r.addr, Auth::v2c(COMMUNITY), PATIENT)
         .await
         .send_trap(
             &oids::link_down(),

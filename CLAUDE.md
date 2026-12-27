@@ -233,10 +233,12 @@ externo.
   `127.0.0.1` hace falta `allow_loopback: true` o `allowed_cidrs`.
 - ICMP usa el binario `ping` del sistema (paquete `iputils-ping`), sin fallback a raw sockets.
 - El E2E falla si el puerto 8080 está ocupado (por ejemplo, por otro netwatch o por `web_demo.sh`).
-- Los tests que miden tiempos (planificador, motor de incidentes) pueden fallar con la máquina muy
-  cargada: repite el test aislado antes de dar por hecha una regresión. En un test nuevo no esperes con
-  un `sleep` fijo: cierra el escritor y espera su `JoinHandle`, y conserva el `TempDir` de la base
-  mientras alguien la use (si se borra antes, la API responde 503 en cuanto abre otra conexión).
+- Los tests esperan a lo que comprueban, con margen de sobra: pasan con un disco tres veces más lento que
+  el del Windows de la CI y con dos núcleos. Uno que falla a veces no es ruido: hay que arreglarlo
+  (`docs/TESTING.md`, «A test that fails only in the CI»). En uno nuevo no esperes con un `sleep` fijo ni
+  con un límite justo: cierra el escritor y espera su `JoinHandle`, o pregunta cada poco hasta un minuto; si
+  solo hay temporizadores, `#[tokio::test(start_paused = true)]`. Conserva el `TempDir` de la base mientras
+  alguien la use (si se borra antes, la API responde 503 en cuanto abre otra conexión).
   `scripts/known-failures.txt` solo etiqueta los fallos; los tests siguen ejecutándose.
 - Para ver Grafana embebido en la UI hace falta `GF_SECURITY_ALLOW_EMBEDDING=true`. Un contenedor
   creado antes de ese ajuste mantiene `X-Frame-Options: deny` hasta que se recrea.

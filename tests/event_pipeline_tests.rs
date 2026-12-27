@@ -372,7 +372,7 @@ async fn bus_events_are_recorded_in_the_event_history() {
     bus.emit(other_event("snmp")).await.unwrap();
 
     let mut stored = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..3000 {
         stored = get_events(
             &storage.pool,
             EventsFilter {
@@ -425,7 +425,7 @@ async fn events_lost_by_a_slow_subscriber_are_counted() {
         tokio::task::yield_now().await;
     }
     let writer_handle = tokio::spawn(writer.run());
-    for _ in 0..100 {
+    for _ in 0..3000 {
         if dropped() > before {
             break;
         }
@@ -478,12 +478,18 @@ async fn the_writer_keeps_every_row_while_the_database_is_locked() {
             }
         })
     };
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let retried = async {
+        while STORAGE_WRITE_RETRIES_TOTAL.get() <= retries_before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), retried)
+        .await
+        .expect("the writer tries again");
     assert!(
         !producer.is_finished(),
         "producers must wait while the writer cannot write"
     );
-    assert!(STORAGE_WRITE_RETRIES_TOTAL.get() > retries_before);
     let count = || async {
         sqlx::query("SELECT COUNT(*) AS n FROM check_results")
             .fetch_one(&storage.pool)
@@ -496,12 +502,12 @@ async fn the_writer_keeps_every_row_while_the_database_is_locked() {
     // The database comes back: everything queued is written, nothing is lost.
     locker.execute("ROLLBACK").await.unwrap();
     drop(locker);
-    tokio::time::timeout(Duration::from_secs(20), producer)
+    tokio::time::timeout(Duration::from_secs(60), producer)
         .await
         .expect("producers resume")
         .unwrap();
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(20), writer_handle)
+    tokio::time::timeout(Duration::from_secs(60), writer_handle)
         .await
         .expect("writer drains its queue")
         .unwrap();
@@ -568,7 +574,7 @@ async fn the_writer_keeps_every_row_while_the_disk_is_full() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), full)
+    tokio::time::timeout(Duration::from_secs(60), full)
         .await
         .expect("the database gets full");
     let stored = pragma("SELECT COUNT(*) FROM check_results".into()).await;
@@ -577,12 +583,12 @@ async fn the_writer_keeps_every_row_while_the_disk_is_full() {
 
     // There is room again: nothing is lost
     pragma(format!("PRAGMA max_page_count = {}", pages + 10_000)).await;
-    tokio::time::timeout(Duration::from_secs(20), producer)
+    tokio::time::timeout(Duration::from_secs(60), producer)
         .await
         .expect("producers resume")
         .unwrap();
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(20), writer_handle)
+    tokio::time::timeout(Duration::from_secs(60), writer_handle)
         .await
         .expect("writer drains its queue")
         .unwrap();

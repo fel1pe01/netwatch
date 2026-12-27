@@ -93,6 +93,8 @@ tempfile = "3.5"
 # SNMP agent used as an in-process mock device in tests
 async-snmp = { version = "0.18", features = ["agent"] }
 assert_cmd = "2.2.2"
+# A clock that the tests can stop: what they check does not depend on how busy the computer is
+tokio = { version = "1", features = ["test-util"] }
 futures = "0.3"
 predicates = "3.1.4"
 # reqwest with query feature for tests using RequestBuilder::query()

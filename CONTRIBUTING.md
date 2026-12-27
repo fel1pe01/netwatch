@@ -43,8 +43,8 @@ A change is not done until `cargo fmt --check`, `cargo clippy --all-targets --al
 ## Tests
 
 Each test uses its own `tempfile::tempdir()` database. SNMP behaviour is tested against an in-process
-`async-snmp` agent (no external simulator). Tests that rely on fixed sleeps can be flaky on a heavily
-loaded machine; re-run the single test before assuming a regression.
+`async-snmp` agent (no external simulator). A test waits for what it checks, with room to spare: one that
+fails now and then is a bug to fix. `docs/TESTING.md` says how to reproduce the slow disk of the CI.
 
 ## Releases
 

@@ -14,9 +14,9 @@ Esto es lo que exige el cambio actual, según la tabla «Cuándo está terminado
 
 1. Ejecútalo en segundo plano, porque tarda minutos: `python3 "${CLAUDE_SKILL_DIR}/verify.py" --run`.
    No edites nada mientras tanto: si el árbol cambia, los resultados no valen.
-2. Si falla un test, repítelo aislado antes de darlo por regresión
-   (`cargo test --locked --all-features NOMBRE`). Hay tests con esperas fijas que fallan con la máquina
-   cargada; los conocidos están en `scripts/known-failures.txt`.
+2. Si falla un test, repítelo aislado (`cargo test --locked --all-features NOMBRE`). Uno que solo falla a
+   veces no es ruido: en `docs/TESTING.md`, «A test that fails only in the CI», está cómo reproducirlo. Los
+   fallos conocidos están en `scripts/known-failures.txt`.
 3. Si los tests web fallan con `libasound.so.2`, le falta esa librería a Chromium en esta máquina: no es el
    código.
 4. Prueba a mano lo que salga como «sin comprobación automática».

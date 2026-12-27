@@ -160,14 +160,14 @@ async fn the_ssrf_policy_and_the_timeout_apply() {
     let (res, _) = run_tls_check(
         &loopback_policy(),
         &TlsCheck {
-            timeout_ms: 300,
+            timeout_ms: 1000,
             ..check("127.0.0.1", silent_port)
         },
     )
     .await;
     assert_eq!(
         res.error.as_deref(),
-        Some("timeout after 300 ms (tls handshake)")
+        Some("timeout after 1000 ms (tls handshake)")
     );
 }
 

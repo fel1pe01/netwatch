@@ -282,7 +282,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    #[tokio::test]
+    // With a clock of their own, which goes on when there is nothing else to do: these tests say the
+    // same in a computer that is busy
+    #[tokio::test(start_paused = true)]
     async fn a_slow_job_never_overlaps_with_itself() {
         let running = Arc::new(AtomicUsize::new(0));
         let max_seen = Arc::new(AtomicUsize::new(0));
@@ -363,7 +365,7 @@ mod tests {
         seen
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_job_that_fails_again_and_again_is_announced_once_and_so_is_its_recovery() {
         let error = |text: &str| (EventType::CollectorError, text.to_string());
         let recovered = (
@@ -400,7 +402,7 @@ mod tests {
         assert_eq!(events_of(|_| true, &["polls"], 200).await, vec![]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_panicking_run_does_not_block_the_job() {
         let runs = Arc::new(AtomicUsize::new(0));
         let mut scheduler = Scheduler::new(2);
