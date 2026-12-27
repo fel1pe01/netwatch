@@ -618,6 +618,7 @@ Rama `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la 
 | OPS-001 | El workflow de release no se había ejecutado nunca, y solo se podía probar con una etiqueta o desde la web de GitHub | `457bac0`: al empujar una rama `rehearsal/…` se ejecuta entero, salvo lo que publica |
 | OPS-002 | El stack de Compose solo se probaba una vez a la semana: un cambio que lo rompiera se descubría días después de fusionarlo | `457bac0`: también en los pull requests que tocan algo suyo y antes de cada versión |
 | OPS-003 | Si fallaba un test de scripts en la CI, quien no tenía cuenta en GitHub solo veía «exit code 1», y cada ejecución avisaba de actions hechas para Node.js 20, que GitHub retira | `0fbb517` y `35de52d` |
+| OPS-004 | Dos tests que siempre habían pasado fallaron en un ensayo de la release, porque medían el tiempo: uno en Windows, donde cada escritura puede tardar más de 40 ms, y otro que daba cero segundos, un límite que no siempre corta | `5c1df3d` y `e13c0fa`: esperan a lo que comprueban, y los que solo dependen de temporizadores llevan su propio reloj. Pasan todos con un disco tres veces más lento que el de ese Windows y con dos núcleos |
 
 Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno no se pierde ningún resultado.
 
