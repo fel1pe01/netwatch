@@ -339,6 +339,23 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     }
 }
 
+/// Prometheus replaces `$X` with a variable of its container, which gets none from compose.yaml, and
+/// knows no default values: `${X:-production}` is an empty label.
+#[test]
+fn the_labels_of_prometheus_have_a_value() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let config: Value = yaml_serde::from_str(
+        &std::fs::read_to_string(format!("{root}/prometheus/prometheus.yml")).unwrap(),
+    )
+    .unwrap();
+    let labels = config["global"]["external_labels"].as_object().unwrap();
+    assert!(!labels.is_empty());
+    for (name, value) in labels {
+        let value = value.as_str().unwrap();
+        assert!(!value.is_empty() && !value.contains('$'), "{name}: {value}");
+    }
+}
+
 /// Cardinality policy: state gauges only use fixed enumeration labels, never entity-like ones.
 #[test]
 fn state_gauges_use_only_enumeration_labels() {
