@@ -412,7 +412,7 @@ async fn webhook_accepts_real_payload_and_lists_it() {
     let (code, body) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -445,7 +445,7 @@ async fn webhook_forwards_to_telegram_when_enabled() {
     let (code, body) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -462,7 +462,7 @@ async fn webhook_does_not_forward_when_disabled() {
     let (code, body) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -477,7 +477,7 @@ async fn webhook_forward_failure_returns_502_for_retry() {
     let (code, _) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -487,14 +487,12 @@ async fn webhook_forward_failure_returns_502_for_retry() {
 }
 
 #[tokio::test]
-async fn webhook_requires_auth_when_enabled() {
+async fn webhook_needs_the_token_of_an_operator() {
     let srv = spawn(None).await;
-    let (code, _) = api_post(
-        &srv,
-        "/api/v1/alerts/webhook",
-        None,
-        alertmanager_payload("firing"),
-    )
-    .await;
-    assert_eq!(code, 401);
+    // What it receives can end up in Telegram, where a viewer cannot write
+    for (token, expected) in [(None, 401), (Some(VIEWER), 403), (Some(OPERATOR), 200)] {
+        let path = "/api/v1/alerts/webhook";
+        let (code, _) = api_post(&srv, path, token, alertmanager_payload("firing")).await;
+        assert_eq!(code, expected, "{token:?}");
+    }
 }

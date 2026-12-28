@@ -278,7 +278,7 @@ sin repetir lo que es igual:
 Con `telegram.forward_alertmanager: true`, cada `POST /api/v1/alerts/webhook` se formatea y se
 envía. Si Telegram falla, el webhook responde `502` para que Alertmanager reintente. No añadas
 otros `telegram_configs` a `alertmanager.yml`, o cada alerta llegará dos veces. Con
-`auth.enabled: true` el webhook necesita un token de Netwatch en
+`auth.enabled: true` el webhook necesita el token de un `operator` en
 `http_config.authorization.credentials` (o `credentials_file`).
 
 El mensaje lleva `🔥`, `⚠️` o `🔔` según la gravedad, o `✅ [RESOLVED]`; hasta 10 alertas, y cada valor

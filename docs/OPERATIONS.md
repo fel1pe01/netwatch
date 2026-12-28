@@ -592,7 +592,7 @@ that runs all of this stops, nobody tells: for that, let another Netwatch in ano
 central of a [multi-site deployment](#multi-site-deployment) does with its agents.
 
 Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`. Like every
-`/api/v1/*` path it needs a token when `auth.enabled: true`: put a Netwatch token
+`/api/v1/*` path it needs a token when `auth.enabled: true`: put the token of an `operator`
 in a file and uncomment `http_config.authorization.credentials_file` in
 `alertmanager/alertmanager.yml`, or (trusted network only) add the path to
 `auth.public_paths`. Otherwise Alertmanager gets `401` and nothing arrives.
@@ -612,6 +612,8 @@ Some messages end with their data as `key=value`. There is no JSON format.
 2026-12-23T17:15:21.056427Z  INFO netwatch: Topology changed: +8 -0 ~0 nodes, +7 -0 edges
 2026-12-23T17:15:42.835303Z  INFO netwatch: Shutdown signal received; shutting down gracefully...
 ```
+
+In Compose, Docker keeps the last 50 MB of each container (`x-logging` in `compose.yaml`).
 
 ### Log Levels
 
@@ -1016,8 +1018,11 @@ an older one still sends them.
   stored. What was stored before goes away with `scheduler.check_results_retention_days` and
   `scheduler.events_retention_days`: any `viewer` could read it, so change what was a secret.
 
-### Alerts and Indexes (2026-12-28)
+### Alerts, Tokens and Indexes (2026-12-28)
 
+- **Alertmanager needs the token of an `operator`** to send its notifications to
+  `/api/v1/alerts/webhook`: that of a `viewer` gets a `403`, and nothing arrives. Change it before
+  the upgrade. It is not needed if the path is one of `auth.public_paths`.
 - Run `./scripts/backup.sh` before the upgrade: the previous version does not start with a
   database that the new one has opened.
 - The migration `20261228000000` changes indexes, not rows. In a test with a million results, as many

@@ -35,7 +35,7 @@ receivers:
   # Netwatch stores these notifications (GET /api/v1/alerts/received) and, with
   # telegram.forward_alertmanager: true in netwatch's config, forwards them to
   # Telegram: a telegram_configs here would send them twice. With auth.enabled in
-  # netwatch, add to each webhook_configs:
+  # netwatch, add to each webhook_configs, with the token of an operator in the file:
   #   http_config:
   #     authorization:
   #       credentials_file: /etc/alertmanager/netwatch_token

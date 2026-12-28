@@ -1,7 +1,8 @@
+use crate::api::api_error;
 use anyhow::Result;
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{header::RETRY_AFTER, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -100,6 +101,23 @@ fn parse_proxies(entries: &[String]) -> Result<Vec<IpNet>> {
         .collect()
 }
 
+/// The answer to a client over the limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limited {
+    /// How long until it can ask again.
+    pub retry_after: Duration,
+}
+
+impl IntoResponse for Limited {
+    fn into_response(self) -> Response {
+        // Rounded up: a second too early would be refused again
+        let seconds = self.retry_after.as_secs() + 1;
+        let message = format!("Too many requests: try again in {seconds} s");
+        let error = api_error(StatusCode::TOO_MANY_REQUESTS, &message);
+        ([(RETRY_AFTER, seconds.to_string())], error).into_response()
+    }
+}
+
 struct Settings {
     config: RateLimitConfig,
     trusted: Vec<IpNet>,
@@ -193,65 +211,63 @@ impl RateLimiter {
         }
     }
 
-    /// Check if request should be rate limited. `peer` is the TCP peer of the
-    /// connection (`None` when the server does not provide it, e.g. in tests).
-    pub async fn check_rate_limit(
-        &self,
-        headers: &HeaderMap,
-        extensions: &axum::http::Extensions,
-        path: &str,
-    ) -> Result<()> {
-        let peer = extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(addr)| addr.ip());
-        self.check(headers, extensions, path, peer)
+    /// Counts a request, unless its path is excluded, and tells whether it is one too many.
+    pub fn check(&self, request: &Request) -> Result<(), Limited> {
+        let path = request.uri().path();
+        let excluded = self.settings.read().is_ok_and(|settings| {
+            let mut excluded = settings.config.excluded_paths.iter();
+            excluded.any(|excluded| path.starts_with(excluded))
+        });
+        if excluded {
+            return Ok(());
+        }
+        self.count(request, "")
     }
 
-    fn check(
-        &self,
-        headers: &HeaderMap,
-        extensions: &axum::http::Extensions,
-        path: &str,
-        peer: Option<IpAddr>,
-    ) -> Result<()> {
-        let (key, max_requests, window) = {
-            let settings = self
-                .settings
-                .read()
-                .map_err(|_| anyhow::anyhow!("rate limiter settings poisoned"))?;
-            if !settings.config.enabled
-                || settings
-                    .config
-                    .excluded_paths
-                    .iter()
-                    .any(|excluded| path.starts_with(excluded))
-            {
+    /// The same for a request without a valid token, whatever its path. They have their own
+    /// count: who insists does not fill the log, nor leaves without requests those who share its
+    /// address.
+    pub fn refused(&self, request: &Request) -> Result<(), Limited> {
+        self.count(request, "refused:")
+    }
+
+    fn count(&self, request: &Request, kind: &str) -> Result<(), Limited> {
+        // Without it the server does not say who asks
+        let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
+        let peer = peer.map(|ConnectInfo(address)| address.ip());
+        let (client, max_requests, window) = {
+            let settings = self.settings.read().unwrap_or_else(|e| e.into_inner());
+            if !settings.config.enabled {
                 return Ok(());
             }
             (
-                Self::extract_key(&settings, headers, extensions, peer),
+                Self::extract_key(&settings, request.headers(), request.extensions(), peer),
                 settings.config.max_requests,
                 Duration::from_secs(settings.config.window_seconds),
             )
         };
+        let key = format!("{kind}{client}");
         let now = Instant::now();
 
         let mut entry = self.buckets.entry(key).or_insert((0, now));
-        let (count, window_start) = entry.value_mut();
-
         // Reset count if window expired
-        if now.duration_since(*window_start) >= window {
-            *count = 0;
-            *window_start = now;
+        if now.duration_since(entry.1) >= window {
+            *entry = (0, now);
         }
+        entry.0 = entry.0.saturating_add(1);
 
-        *count += 1;
-
-        if *count > max_requests {
-            return Err(anyhow::anyhow!("Rate limit exceeded"));
+        let (count, window_start) = *entry;
+        if count <= max_requests {
+            return Ok(());
         }
-
-        Ok(())
+        // Once in a window, or whoever insists would fill the log
+        if count == max_requests.saturating_add(1) {
+            let path = request.uri().path();
+            warn!("Rate limit exceeded by {}: {:.200}", entry.key(), path);
+        }
+        Err(Limited {
+            retry_after: window.saturating_sub(now.duration_since(window_start)),
+        })
     }
 
     /// Get current rate limit status for a key
@@ -274,17 +290,10 @@ pub async fn rate_limit_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path().to_string();
-    let limited = rate_limiter
-        .check_rate_limit(request.headers(), request.extensions(), &path)
-        .await
-        .is_err();
-    if limited {
-        warn!("Rate limit exceeded for path: {}", path);
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    match rate_limiter.check(&request) {
+        Ok(()) => next.run(request).await,
+        Err(limited) => limited.into_response(),
     }
-
-    next.run(request).await
 }
 
 /// Rate limiter state for use with Axum State
@@ -293,7 +302,6 @@ pub type RateLimitState = Arc<RateLimiter>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderMap;
 
     fn config(max_requests: u32) -> RateLimitConfig {
         RateLimitConfig {
@@ -306,75 +314,58 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_rate_limiter_basic() {
-        let limiter = RateLimiter::new(config(5));
-        let headers = HeaderMap::new();
-        let extensions = axum::http::Extensions::new();
-
-        // First 5 requests should succeed
-        for _ in 0..5 {
-            assert!(limiter
-                .check_rate_limit(&headers, &extensions, "/test")
-                .await
-                .is_ok());
+    /// A request from this address that says it was forwarded for these ones.
+    fn request(path: &str, peer: &str, forwarded_for: &str) -> Request {
+        let mut request = Request::new(axum::body::Body::empty());
+        *request.uri_mut() = path.parse().unwrap();
+        let peer = SocketAddr::new(peer.parse().unwrap(), 50000);
+        request.extensions_mut().insert(ConnectInfo(peer));
+        if !forwarded_for.is_empty() {
+            let headers = request.headers_mut();
+            headers.insert("x-forwarded-for", forwarded_for.parse().unwrap());
         }
-
-        // 6th request should fail
-        assert!(limiter
-            .check_rate_limit(&headers, &extensions, "/test")
-            .await
-            .is_err());
+        request
     }
 
     #[tokio::test]
-    async fn test_rate_limiter_excluded_paths() {
+    async fn a_client_over_the_limit_learns_when_to_come_back() {
+        let limiter = RateLimiter::new(config(5));
+        let request = request("/test", "192.0.2.1", "");
+        for _ in 0..5 {
+            assert_eq!(limiter.check(&request), Ok(()));
+        }
+        let wait = limiter.check(&request).unwrap_err().retry_after;
+        assert!(wait <= Duration::from_secs(60), "{wait:?}");
+        assert!(wait > Duration::from_secs(1), "{wait:?}");
+    }
+
+    #[tokio::test]
+    async fn excluded_paths_do_not_count_and_what_is_refused_counts_apart() {
         let limiter = RateLimiter::new(RateLimitConfig {
             excluded_paths: vec!["/health".to_string()],
             ..config(1)
         });
-        let headers = HeaderMap::new();
-        let extensions = axum::http::Extensions::new();
-
-        // Health path should be excluded
-        assert!(limiter
-            .check_rate_limit(&headers, &extensions, "/health")
-            .await
-            .is_ok());
-        assert!(limiter
-            .check_rate_limit(&headers, &extensions, "/health")
-            .await
-            .is_ok());
-
-        // Other paths should be rate limited
-        assert!(limiter
-            .check_rate_limit(&headers, &extensions, "/test")
-            .await
-            .is_ok());
-        assert!(limiter
-            .check_rate_limit(&headers, &extensions, "/test")
-            .await
-            .is_err());
+        let health = request("/health", "192.0.2.1", "");
+        for _ in 0..3 {
+            assert!(limiter.check(&health).is_ok());
+        }
+        let test = request("/test", "192.0.2.1", "");
+        assert!(limiter.check(&test).is_ok());
+        assert!(limiter.check(&test).is_err());
+        assert!(limiter.refused(&health).is_ok());
+        assert!(limiter.refused(&health).is_err());
+        assert!(limiter.check(&health).is_ok());
     }
 
     #[tokio::test]
     async fn each_peer_has_its_own_bucket_and_forwarded_for_is_ignored_by_default() {
         let limiter = RateLimiter::new(config(1));
-        let ext = axum::http::Extensions::new();
-        let a: IpAddr = "192.0.2.1".parse().unwrap();
-        let b: IpAddr = "192.0.2.2".parse().unwrap();
-        let mut spoofed = HeaderMap::new();
-        spoofed.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
-
-        assert!(limiter
-            .check(&HeaderMap::new(), &ext, "/x", Some(a))
-            .is_ok());
+        assert!(limiter.check(&request("/x", "192.0.2.1", "")).is_ok());
         // Same peer, a made-up X-Forwarded-For: still the peer's bucket
-        assert!(limiter.check(&spoofed, &ext, "/x", Some(a)).is_err());
+        let spoofed = request("/x", "192.0.2.1", "203.0.113.9");
+        assert!(limiter.check(&spoofed).is_err());
         // Another peer is not affected
-        assert!(limiter
-            .check(&HeaderMap::new(), &ext, "/x", Some(b))
-            .is_ok());
+        assert!(limiter.check(&request("/x", "192.0.2.2", "")).is_ok());
     }
 
     #[tokio::test]
@@ -383,23 +374,11 @@ mod tests {
             trusted_proxies: vec!["10.0.0.0/8".to_string()],
             ..config(1)
         });
-        let ext = axum::http::Extensions::new();
-        let proxy: IpAddr = "10.1.2.3".parse().unwrap();
-        let with = |xff: &str| {
-            let mut h = HeaderMap::new();
-            h.insert("x-forwarded-for", xff.parse().unwrap());
-            h
-        };
+        let through = |forwarded_for| limiter.check(&request("/x", "10.1.2.3", forwarded_for));
         // The client prepends a fake entry; the proxy appends the real one
-        assert!(limiter
-            .check(&with("198.51.100.1, 203.0.113.7"), &ext, "/x", Some(proxy))
-            .is_ok());
-        assert!(limiter
-            .check(&with("203.0.113.7"), &ext, "/x", Some(proxy))
-            .is_err());
-        assert!(limiter
-            .check(&with("203.0.113.8, 10.9.9.9"), &ext, "/x", Some(proxy))
-            .is_ok());
+        assert!(through("198.51.100.1, 203.0.113.7").is_ok());
+        assert!(through("203.0.113.7").is_err());
+        assert!(through("203.0.113.8, 10.9.9.9").is_ok());
         assert_eq!(limiter.get_status("ip:203.0.113.7"), Some((2, 1)));
         assert_eq!(limiter.get_status("ip:203.0.113.8"), Some((1, 1)));
     }
@@ -427,22 +406,15 @@ mod tests {
     #[tokio::test]
     async fn reload_changes_the_limit() {
         let limiter = RateLimiter::new(config(1));
-        let ext = axum::http::Extensions::new();
-        let peer: IpAddr = "192.0.2.50".parse().unwrap();
-        assert!(limiter
-            .check(&HeaderMap::new(), &ext, "/x", Some(peer))
-            .is_ok());
-        assert!(limiter
-            .check(&HeaderMap::new(), &ext, "/x", Some(peer))
-            .is_err());
+        let request = request("/x", "192.0.2.50", "");
+        assert!(limiter.check(&request).is_ok());
+        assert!(limiter.check(&request).is_err());
         limiter.reload(config(10));
-        assert!(limiter
-            .check(&HeaderMap::new(), &ext, "/x", Some(peer))
-            .is_ok());
+        assert!(limiter.check(&request).is_ok());
     }
 
     #[tokio::test]
-    async fn middleware_answers_429_with_an_empty_body_once_the_limit_is_hit() {
+    async fn middleware_answers_429_once_the_limit_is_hit() {
         let limiter = Arc::new(RateLimiter::new(config(1)));
         let app = axum::Router::new()
             .route("/test", axum::routing::get(|| async { "ok" }))
@@ -460,6 +432,13 @@ mod tests {
 
         let second = reqwest::get(&url).await.unwrap();
         assert_eq!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(second.text().await.unwrap(), "");
+        let wait = second.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!((1..=60).contains(&wait.parse::<u64>().unwrap()), "{wait}");
+        let error: serde_json::Value = second.json().await.unwrap();
+        let message = format!("Too many requests: try again in {wait} s");
+        assert_eq!(error["error"], message);
     }
 }

@@ -78,10 +78,12 @@ async fn the_metrics_are_protected_unless_they_are_public() {
         config.rate_limit.max_requests = 2;
     })
     .await;
+    // Whoever insists without a good token has a limit too, which is not that of the rest
     assert_eq!(status(&url, "/metrics", None).await, 401);
-    assert_eq!(status(&url, "/metrics", Some("another")).await, 401);
-    let asked = [200, 200, 429];
-    for expected in asked {
+    for expected in [401, 429] {
+        assert_eq!(status(&url, "/metrics", Some("another")).await, expected);
+    }
+    for expected in [200, 200, 429] {
         assert_eq!(status(&url, "/metrics", Some(&token)).await, expected);
     }
     assert_eq!(status(&url, "/health", None).await, 200);

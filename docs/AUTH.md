@@ -276,7 +276,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 |---------|------|
 | `curl` / scripts | `-H "Authorization: Bearer $TOKEN"` |
 | Interfaz web | Campo **Token de API**, botón **Conectar** (ver [WEB.md](WEB.md)) |
-| Alertmanager → webhook | `http_config.authorization.credentials_file` con el token (tipo `Bearer` por defecto) en cada `webhook_configs` |
+| Alertmanager → webhook | `http_config.authorization.credentials_file` con el token de un `operator` (tipo `Bearer` por defecto) en cada `webhook_configs` |
 | Prometheus | No lo necesita: `/metrics` es pública por defecto. Si la quitas de `auth.public_paths`, `authorization.credentials_file` en su `scrape_configs`, con el token de un `viewer` (hasta el 2026-12-25 seguía abierta aunque se quitara) |
 
 Con `token_header` personalizado (por ejemplo `X-Netwatch-Token`) el valor
@@ -312,8 +312,8 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Crear y cancelar silencios | ❌ 403 | ✅ | ✅ |
 | Tráfico por host y servicio (`GET /api/v1/flows/*`, desde el 2026-12-23): quién habla con quién es un dato personal | ❌ 403 | ✅ | ✅ |
 | Capturas de paquetes (`/api/v1/captures`, desde el 2026-12-23): iniciar, ver, detener, descargar y borrar | ❌ 403 | ❌ 403 | ✅ |
-| Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
-| `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
+| Enviar mensajes o alertas a Telegram; webhook de Alertmanager, que puede reenviarlas (desde el 2026-12-28) | ❌ 403 | ✅ | ✅ |
+| `monitor/ping`, `monitor/tcp`, `capacity/report`, vista previa de Telegram | ✅ | ✅ | ✅ |
 
 - `viewer` no recibe direcciones MAC en el inventario, los vecinos ni la topología,
   tampoco dentro de un nombre o de una dirección IPv6

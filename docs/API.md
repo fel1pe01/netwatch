@@ -13,10 +13,8 @@ Default: `http://127.0.0.1:8080` (secure by default - binds to loopback only). W
 `tls.enabled` the API, the web UI and `/metrics` are served over HTTPS (TLS 1.2/1.3,
 HTTP/2 and HTTP/1.1, optional mTLS); see CONFIGURATION.md, section TLS.
 
-**Rate limiting:** `429 Too Many Requests` (empty body) once a client exceeds
-`rate_limit.max_requests` per `rate_limit.window_seconds`. A client is its TCP address;
-`X-Forwarded-For` counts only from `rate_limit.trusted_proxies`. `/health` and `/metrics`
-are excluded by default.
+**Rate limiting:** `429 Too Many Requests` once a client exceeds `rate_limit.max_requests` per
+`rate_limit.window_seconds` ([Rate Limiting](#rate-limiting)).
 
 ## Authentication
 
@@ -24,8 +22,8 @@ Token-based authentication is enabled by default (Bearer token). The `/health` a
 
 **Roles:**
 - **Administrator**: everything Operator can do, and [packet captures](#packet-captures)
-- **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages)
-- **Viewer**: reads; without MAC addresses ([what is hidden](#mac-addresses)). Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
+- **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages, the Alertmanager webhook)
+- **Viewer**: reads; without MAC addresses ([what is hidden](#mac-addresses)). Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, and preview Telegram messages
 - **Agent** (since 2026-12-23): a remote agent. It can only send to the [multi-site collector](#multi-site-agents-and-collector); everything else, reads included, answers `403`
 
 **Request header:** `Authorization: Bearer <token>`
@@ -1354,7 +1352,8 @@ At most 200 alerts per payload are kept (the rest is counted in
 
 **Authentication:** like any `/api/v1/*` path. With `auth.enabled: true`
 configure Alertmanager with `http_config.authorization.credentials` (or
-`credentials_file`) holding a Netwatch token, or add the path to
+`credentials_file`) holding the token of an `operator`, because what it sends can end up in
+Telegram (until 2026-12-28 that of a `viewer` was enough), or add the path to
 `auth.public_paths` on a trusted network.
 
 The notification is stored in memory (last 50, lost on restart). With
@@ -1508,12 +1507,20 @@ All error responses use uniform JSON format: `{"error": "..."}`
 
 ## Rate Limiting
 
-IP-based rate limiting is enabled by default (100 requests per 60 seconds). The `/health` and `/metrics` endpoints are excluded from rate limiting.
+By default each client may make 100 requests every 60 seconds (`rate_limit`). A client is its TCP
+address, and `X-Forwarded-For` counts only from `rate_limit.trusted_proxies`; with `key_type: user`
+it is the user of the token. `/health` and `/metrics` are excluded by default.
 
-**Response headers:**
-- `X-RateLimit-Limit`: Maximum requests per window
-- `X-RateLimit-Remaining`: Remaining requests in current window
-- `X-RateLimit-Reset`: Unix timestamp when the window resets
+One request more gets a `429`, with the seconds left until the next window in the `Retry-After`
+header:
+
+```json
+{ "error": "Too many requests: try again in 42 s" }
+```
+
+Requests without a valid token have a count of their own, with the same limit: over it they get a
+`429` instead of a `401`, whatever their path. The log has one line for each request that is refused
+within the limit, and one for each client that goes over it in a window.
 
 ---
 

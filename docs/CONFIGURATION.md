@@ -1164,6 +1164,9 @@ left and are skipped). Until 2026-12-23 the limiter keyed on `X-Forwarded-For` /
 every client without those headers shared one bucket. `max_requests: 0`,
 `window_seconds: 0`, an unknown `key_type` or an invalid CIDR stop the startup.
 
+Requests without a valid token are counted apart, by client address and with the same limit, also on
+the excluded paths: whoever insists gets a `429`, and does not fill the log.
+
 Behind a reverse proxy on the same host:
 
 ```yaml

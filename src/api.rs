@@ -115,7 +115,7 @@ use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -739,8 +739,13 @@ pub async fn capacity_report_handler(
 /// forward answers 502 so Alertmanager retries the delivery.
 pub async fn alertmanager_webhook_handler(
     State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
     Json(mut payload): Json<AlertmanagerPayload>,
 ) -> Result<Json<Value>, ApiError> {
+    // Nobody at all when the path is one of `auth.public_paths`
+    if user.is_some_and(|user| !user.can_access(Role::Operator)) {
+        return Err(api_error(StatusCode::FORBIDDEN, "Forbidden"));
+    }
     payload.bound();
     tracing::info!(
         status = %payload.status,
@@ -2615,7 +2620,7 @@ pub fn router(app_state: AppState) -> Router {
             rate_limit_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            app_state.auth_state.clone(),
+            app_state.clone(),
             auth_middleware,
         ))
         .with_state(app_state);
@@ -2822,46 +2827,44 @@ async fn ui_style() -> impl axum::response::IntoResponse {
 }
 
 async fn auth_middleware(
-    State(auth_state): State<Arc<AuthState>>,
+    State(state): State<AppState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    if !auth_state.is_enabled().await {
-        return Ok(next.run(request).await);
-    }
+) -> Response {
+    let auth = &state.auth_state;
     let path = request.uri().path();
-    if auth_state.is_public_path(path).await {
-        return Ok(next.run(request).await);
+    if !auth.is_enabled().await || auth.is_public_path(path).await {
+        return next.run(request).await;
     }
-    let header_name = auth_state.token_header().await;
-    let token = extract_bearer_token(request.headers(), &header_name).ok_or_else(|| {
-        warn!("Missing or invalid Authorization header for path: {}", path);
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "Unauthorized".to_string(),
-            }),
-        )
-    })?;
-    let user = auth_state.validate_token(&token).await.ok_or_else(|| {
-        warn!("Invalid token for path: {}", path);
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "Unauthorized".to_string(),
-            }),
-        )
-    })?;
+    let header = auth.token_header().await;
+    let Some(token) = extract_bearer_token(request.headers(), &header) else {
+        let why = "Missing or invalid Authorization header for path";
+        return refuse(&state, &request, why, StatusCode::UNAUTHORIZED);
+    };
+    let Some(user) = auth.validate_token(&token).await else {
+        let why = "Invalid token for path";
+        return refuse(&state, &request, why, StatusCode::UNAUTHORIZED);
+    };
     // Agent tokens (multi-site) reach the ingest endpoints and nothing else
-    if user.role == Role::Agent && !crate::multisite::agent_may_call(request.method(), path) {
-        warn!("Agent token used outside the ingest endpoints: {}", path);
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "Forbidden: agent tokens can only send to /api/v1/agents/*".to_string(),
-            }),
-        ));
+    if user.role == Role::Agent
+        && !crate::multisite::agent_may_call(request.method(), request.uri().path())
+    {
+        let why = "Agent token used outside the ingest endpoints";
+        return refuse(&state, &request, why, StatusCode::FORBIDDEN);
     }
     request.extensions_mut().insert(user);
-    Ok(next.run(request).await)
+    next.run(request).await
+}
+
+/// The answer to a request that does not get to the rest of the server, nor to its limiter.
+fn refuse(state: &AppState, request: &Request, why: &str, status: StatusCode) -> Response {
+    if let Err(limited) = state.rate_limiter.refused(request) {
+        return limited.into_response();
+    }
+    warn!("{why}: {:.200}", request.uri().path());
+    let answer = match status {
+        StatusCode::FORBIDDEN => "Forbidden: agent tokens can only send to /api/v1/agents/*",
+        _ => "Unauthorized",
+    };
+    api_error(status, answer).into_response()
 }
