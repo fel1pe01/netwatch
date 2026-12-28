@@ -12,7 +12,7 @@ use crate::events::{CheckEvidence, Event, EventType, Severity};
 use crate::notifications::{News, NotificationManager};
 use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
-use crate::storage::is_transient_storage_error;
+use crate::storage::{is_transient_storage_error, not_ahead};
 use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
 
@@ -762,12 +762,13 @@ impl IncidentStore {
                        AND last_state_change = 1 AND success = 1) \
              FROM json_each(?1) e \
              JOIN check_results c ON c.id = (SELECT id FROM check_results \
-                                             WHERE entity_id = e.value \
+                                             WHERE entity_id = e.value AND observed_at <= ?3 \
                                              ORDER BY observed_at DESC LIMIT 1) \
              WHERE c.observed_at > ?2",
         )
         .bind(serde_json::to_string(&dependencies.needed())?)
         .bind((now - ABANDONED).to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_all(&self.pool)
         .await?;
         let mut upstreams = HashMap::new();
@@ -855,12 +856,13 @@ impl IncidentStore {
     ) -> Result<bool, IncidentError> {
         let last: Option<(bool, i64)> = sqlx::query_as(
             "SELECT success, consecutive_failures FROM check_results \
-             WHERE entity_id = ? AND entity_type <> ? AND observed_at > ? \
+             WHERE entity_id = ? AND entity_type <> ? AND observed_at > ? AND observed_at <= ? \
              ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(&event.entity_id)
         .bind(format!("{:?}", event.entity_type))
         .bind((Utc::now() - FRESH).to_rfc3339())
+        .bind(not_ahead(Utc::now()))
         .fetch_optional(&self.pool)
         .await?;
         let threshold = i64::from(failures_threshold);
@@ -1820,6 +1822,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(active(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_result_from_the_future_does_not_end_the_outage_of_a_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        for failures in 1..=3 {
+            check(&engine, "gw", ago(3 - failures), failures).await;
+        }
+        check(&engine, "gw", ago(-180), 0).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 0);
+        assert_eq!(engine.silences.deferred().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

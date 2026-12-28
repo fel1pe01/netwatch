@@ -172,9 +172,10 @@ sudo install -o netwatch -g netwatch -m 600 config.yaml .env /var/lib/netwatch/
 # /etc/systemd/system/netwatch.service
 [Unit]
 Description=Netwatch
-# Otherwise every check fails while the computer starts
-Wants=network-online.target
-After=network-online.target
+# Otherwise every check fails while the computer starts. In one without a clock of its own (a
+# Raspberry Pi), also: systemctl enable systemd-time-wait-sync
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
 
 [Service]
 User=netwatch

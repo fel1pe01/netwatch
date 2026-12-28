@@ -426,9 +426,10 @@ pub async fn gateways_handler(State(state): State<AppState>) -> Result<Json<Valu
             .collect();
         let last_check: Option<(bool, Option<i64>, Option<f64>, String)> = sqlx::query_as(
             "SELECT success, latency_ms, packet_loss_pct, observed_at FROM check_results \
-             WHERE entity_id = ? ORDER BY observed_at DESC LIMIT 1",
+             WHERE entity_id = ? AND observed_at <= ? ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(&n.id)
+        .bind(crate::storage::not_ahead(Utc::now()))
         .fetch_optional(&state.storage.pool)
         .await
         .map_err(|e| {

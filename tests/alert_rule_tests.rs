@@ -277,6 +277,31 @@ async fn a_rule_stays_as_it_was_while_there_is_nothing_new() {
     assert_eq!(rules.active().await.len(), 2);
 }
 
+/// The clock was two hours ahead, and somebody has set it right.
+#[tokio::test]
+async fn results_from_the_future_neither_fire_nor_clear_a_rule() {
+    let in_a_row = |id: &str, failure_count| {
+        let mut rule = rule(AlertCondition::SustainedDegradation {
+            failure_count,
+            window_seconds: 60,
+        });
+        rule.id = id.to_string();
+        rule
+    };
+    let rules = vec![
+        rule(AlertCondition::Down),
+        in_a_row("two", 2),
+        in_a_row("three", 3),
+    ];
+    let mut rules = Rules::new(rules).await;
+    for (ago, latency) in [(30, None), (20, None), (-7200, None), (-7210, Some(20))] {
+        rules.check(ago, latency).await;
+    }
+    let events = rules.evaluate().await;
+    let keys: Vec<&str> = events.iter().map(|e| e.dedup_key.as_str()).collect();
+    assert_eq!(keys, ["alert:rule:web:http", "alert:two:web:http"]);
+}
+
 #[tokio::test]
 async fn failures_before_the_last_success_are_not_in_a_row() {
     let condition = AlertCondition::SustainedDegradation {

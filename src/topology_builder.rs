@@ -943,10 +943,11 @@ impl TopologyBuilder {
         let rows: Vec<(String, bool)> = sqlx::query_as(
             "SELECT c.entity_id, c.success FROM check_results c JOIN \
              (SELECT entity_id, MAX(observed_at) AS last FROM check_results \
-              WHERE observed_at >= ? GROUP BY entity_id) l \
+              WHERE observed_at >= ? AND observed_at <= ? GROUP BY entity_id) l \
              ON c.entity_id = l.entity_id AND c.observed_at = l.last",
         )
         .bind(since)
+        .bind(crate::storage::not_ahead(now))
         .fetch_all(self.store.pool())
         .await?;
         Ok(rows.into_iter().collect())

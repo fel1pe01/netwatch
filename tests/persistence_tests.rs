@@ -639,6 +639,39 @@ async fn test_pruning_preserves_recent_data() {
     assert!(events.items.iter().all(|e| e.entity_id == "entity-new"));
 }
 
+/// The clock was hours ahead and somebody has set it right: until it gets there, the last result
+/// is not the one with the last date.
+#[tokio::test]
+async fn a_result_from_the_future_is_not_the_last_one() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    for (id, minutes, success) in [
+        ("before", -5, false),
+        ("now", 0, true),
+        ("ahead", 180, false),
+    ] {
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             consecutive_failures, observed_at) VALUES (?, 'web', 'Service', 'x', 'tcp', ?, 7, ?)",
+        )
+        .bind(id)
+        .bind(success)
+        .bind((Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339())
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+    }
+    let pool = &storage.pool;
+    let state = load_last_check_state(pool, "web", "Service").await.unwrap();
+    assert!(state.unwrap().0);
+    let one = netwatch::storage::latest_check(pool, "web", "Service").await;
+    assert!(one.unwrap().unwrap().success);
+    let all = netwatch::storage::latest_checks(pool).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].success);
+}
+
 /// With months of rows, a list that sorts all of them to give the last ones takes seconds.
 #[tokio::test]
 async fn the_last_rows_of_a_list_come_from_an_index() {

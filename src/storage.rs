@@ -649,6 +649,13 @@ impl CheckResultWriter {
     }
 }
 
+/// The latest date that the last result can have. One with a later date was stored while the clock
+/// was ahead, and it would be the last one until that date comes. It is left out and not deleted:
+/// if it is the clock of now that is behind, everything is ahead.
+pub fn not_ahead(now: DateTime<Utc>) -> String {
+    (now + chrono::Duration::minutes(1)).to_rfc3339()
+}
+
 /// Load last known state for an entity from check_results
 pub async fn load_last_check_state(
     pool: &SqlitePool,
@@ -660,13 +667,14 @@ pub async fn load_last_check_state(
         r#"
         SELECT success, consecutive_failures, consecutive_successes
         FROM check_results
-        WHERE entity_id = ? AND entity_type = ?
+        WHERE entity_id = ? AND entity_type = ? AND observed_at <= ?
         ORDER BY observed_at DESC
         LIMIT 1
         "#,
     )
     .bind(entity_id)
     .bind(entity_type)
+    .bind(not_ahead(Utc::now()))
     .fetch_optional(pool)
     .await?;
 
@@ -728,9 +736,11 @@ pub async fn latest_checks(pool: &SqlitePool) -> Result<Vec<LatestCheck>> {
          SELECT c.entity_id, c.entity_type, c.protocol, c.target, c.success, c.latency_ms, \
                 c.error, c.consecutive_failures, c.observed_at \
          FROM entities JOIN check_results c ON c.rowid = \
-             (SELECT rowid FROM check_results WHERE entity_id = entities.id \
+             (SELECT rowid FROM check_results \
+              WHERE entity_id = entities.id AND observed_at <= ? \
               ORDER BY observed_at DESC LIMIT 1)",
     )
+    .bind(not_ahead(Utc::now()))
     .fetch_all(pool)
     .await?;
     rows.iter().map(LatestCheck::read).collect()
@@ -745,11 +755,12 @@ pub async fn latest_check(
     let row = sqlx::query(
         "SELECT entity_id, entity_type, protocol, target, success, latency_ms, error, \
                 consecutive_failures, observed_at \
-         FROM check_results WHERE entity_id = ? AND entity_type = ? \
+         FROM check_results WHERE entity_id = ? AND entity_type = ? AND observed_at <= ? \
          ORDER BY observed_at DESC LIMIT 1",
     )
     .bind(entity_id)
     .bind(entity_type)
+    .bind(not_ahead(Utc::now()))
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(LatestCheck::read).transpose()
@@ -772,13 +783,15 @@ pub async fn outage_announced(
               AND (state IN ('open', 'acknowledged')
                    OR resolved_by IS NOT 'auto' AND created_at > COALESCE(
                         (SELECT MAX(observed_at) FROM check_results
-                         WHERE entity_id = ?2 AND entity_type = ?3 AND success = 1), ''))
+                         WHERE entity_id = ?2 AND entity_type = ?3 AND success = 1
+                           AND observed_at <= ?4), ''))
         ) OR EXISTS (SELECT 1 FROM deferred_alerts WHERE dedup_key = ?1)
         "#,
     )
     .bind(format!("check_failed:{}", entity_id))
     .bind(entity_id)
     .bind(entity_type)
+    .bind(not_ahead(Utc::now()))
     .fetch_one(pool)
     .await?;
     Ok(announced)

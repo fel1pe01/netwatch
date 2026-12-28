@@ -9,7 +9,7 @@ use crate::incidents::{Incident, IncidentStore};
 use crate::multisite::{self, AgentView};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
 use crate::state_tracker::StateTrackerConfig;
-use crate::storage::{failing_jobs, latest_check, latest_checks, LatestCheck};
+use crate::storage::{failing_jobs, latest_check, latest_checks, not_ahead, LatestCheck};
 use crate::topology_builder::ServiceSpec;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -168,8 +168,9 @@ impl Overview {
         let changes: Vec<(String, String, String, bool)> = sqlx::query_as(
             "SELECT entity_id, entity_type, MAX(observed_at), success FROM check_results \
              INDEXED BY idx_check_results_state_changes \
-             WHERE last_state_change = 1 GROUP BY entity_id, entity_type",
+             WHERE last_state_change = 1 AND observed_at <= ? GROUP BY entity_id, entity_type",
         )
+        .bind(not_ahead(self.now))
         .fetch_all(pool)
         .await?;
         let recovered: HashMap<(String, String), String> = changes
@@ -314,11 +315,12 @@ async fn failing_since(pool: &SqlitePool, last: &LatestCheck) -> Result<Option<D
         "SELECT MIN(observed_at) FROM check_results \
          WHERE entity_id = ?1 AND entity_type = ?2 AND observed_at > COALESCE( \
              (SELECT observed_at FROM check_results \
-              WHERE entity_id = ?1 AND entity_type = ?2 AND success = 1 \
+              WHERE entity_id = ?1 AND entity_type = ?2 AND success = 1 AND observed_at <= ?3 \
               ORDER BY observed_at DESC LIMIT 1), '')",
     )
     .bind(&last.entity_id)
     .bind(&last.entity_type)
+    .bind(last.observed_at.to_rfc3339())
     .fetch_one(pool)
     .await?;
     Ok(first.map(|at| at.parse()).transpose()?)
@@ -425,6 +427,18 @@ mod tests {
         let entities = overview.entities.iter();
         let told = entities.map(|e| (e.id.as_str(), e.health, e.since.map(minutes)));
         told.collect()
+    }
+
+    /// Three hours ahead: the clock was wrong, and somebody has set it right.
+    #[tokio::test]
+    async fn results_from_the_future_do_not_say_how_things_are_now() {
+        let net = Net::new(&["down", "up"]).await;
+        net.checks("down", 0, ".xxx").await;
+        net.checks("down", -180, "xxx.").await;
+        net.checks("up", 0, "...").await;
+        net.checks("up", -180, ".xxx").await;
+        let expected = [("down", Health::Down, Some(2)), ("up", Health::Up, None)];
+        assert_eq!(told(&net.read().await), expected);
     }
 
     #[tokio::test]

@@ -159,10 +159,11 @@ pub async fn refresh(pool: &SqlitePool) -> Result<()> {
         "SELECT CASE WHEN success THEN 'up' ELSE 'down' END, COUNT(*) FROM ( \
            SELECT success, ROW_NUMBER() OVER ( \
              PARTITION BY entity_id, entity_type, protocol ORDER BY observed_at DESC) AS rn \
-           FROM check_results WHERE observed_at >= ? \
+           FROM check_results WHERE observed_at >= ? AND observed_at <= ? \
          ) WHERE rn = 1 GROUP BY 1",
     )
     .bind((now - chrono::Duration::hours(1)).to_rfc3339())
+    .bind(crate::storage::not_ahead(now))
     .fetch_all(pool)
     .await?;
     set_all(&MONITORED_CHECKS, &UP_DOWN, &checks);

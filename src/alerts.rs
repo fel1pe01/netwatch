@@ -12,7 +12,7 @@ use crate::events::{
     EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
 };
 use crate::slo::percentile_cont;
-use crate::storage::alert_announced;
+use crate::storage::{alert_announced, not_ahead};
 use crate::timeline::describe_change;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -80,10 +80,11 @@ impl AlertEngine {
                     error \
              FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY entity_id, protocol \
                                                 ORDER BY observed_at DESC) AS newest \
-                   FROM check_results WHERE observed_at >= ?) \
+                   FROM check_results WHERE observed_at >= ? AND observed_at <= ?) \
              WHERE newest = 1",
         )
         .bind((now - FRESH).to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_all(&self.pool)
         .await?;
         subjects.push(LatestCheck {
@@ -193,12 +194,13 @@ impl AlertEngine {
             } => {
                 let latencies: Vec<i64> = sqlx::query_scalar(
                     "SELECT latency_ms FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ? \
                        AND success = 1 AND latency_ms IS NOT NULL ORDER BY latency_ms",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_all(&self.pool)
                 .await?;
                 let latencies: Vec<f64> = latencies.into_iter().map(|ms| ms as f64).collect();
@@ -218,11 +220,12 @@ impl AlertEngine {
                 let (checks, failed): (i64, i64) = sqlx::query_as(
                     "SELECT COUNT(*), COUNT(CASE WHEN success = 0 THEN 1 END) \
                      FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ?",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_one(&self.pool)
                 .await?;
                 (checks > 0).then(|| {
@@ -240,12 +243,13 @@ impl AlertEngine {
             } => {
                 let results: Vec<bool> = sqlx::query_scalar(
                     "SELECT success FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ? \
                      ORDER BY observed_at DESC LIMIT ?",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .bind(i64::from(*failure_count))
                 .fetch_all(&self.pool)
                 .await?;
@@ -266,11 +270,12 @@ impl AlertEngine {
             } => {
                 let loss: Option<f64> = sqlx::query_scalar(
                     "SELECT AVG(packet_loss_pct) FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ?",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_one(&self.pool)
                 .await?;
                 loss.map(|loss| {
