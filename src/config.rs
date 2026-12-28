@@ -623,6 +623,14 @@ impl SyntheticCheck {
     }
 }
 
+/// The URL of an `http` or `https` check. Its target says the rest, and may also say the scheme.
+pub(crate) fn web_url(scheme: &str, target: &str) -> String {
+    match target.starts_with("http://") || target.starts_with("https://") {
+        true => target.to_string(),
+        false => format!("{scheme}://{target}"),
+    }
+}
+
 /// Default echo requests per `icmp` check run.
 pub const DEFAULT_ICMP_COUNT: u32 = 5;
 

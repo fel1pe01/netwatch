@@ -648,8 +648,15 @@ fn entity_labels_come_from_checks_and_snmp_targets() {
     let config: Config = serde_yaml_ng_or_json(
         r#"{
           "synthetic_checks": {"enabled": true, "interval": 30, "checks": [
-            {"id": "web", "name": "web", "check_type": "http", "target": "https://10.9.0.5/health",
-             "enabled": true, "tags": ["edge", "public"]}
+            {"id": "web", "name": "web", "check_type": "http", "target": "10.9.0.5/health",
+             "enabled": true, "tags": ["edge", "public"]},
+            {"id": "api", "name": "api", "check_type": "https", "target": "10.9.0.6:8443/v1?x=1",
+             "enabled": true},
+            {"id": "whole", "name": "whole", "check_type": "https", "target": "https://10.9.0.7/",
+             "enabled": true},
+            {"id": "db", "name": "db", "check_type": "tcp", "target": "10.9.0.8", "enabled": true},
+            {"id": "named", "name": "named", "check_type": "http", "target": "example.com/health",
+             "enabled": true}
           ]},
           "snmp": {"enabled": true, "targets": [
             {"id": "core-sw", "address": "10.8.0.2", "version": "v2c", "community": "x", "tags": ["core"]}
@@ -657,12 +664,17 @@ fn entity_labels_come_from_checks_and_snmp_targets() {
         }"#,
     );
     let labels = EntityLabels::from_config(&config);
-    let web = labels.target("web", "Service");
-    assert_eq!(
-        web.addresses,
-        vec!["10.9.0.5".parse::<std::net::IpAddr>().unwrap()]
-    );
-    assert_eq!(web.tags, vec!["edge", "public"]);
+    for (id, address) in [
+        ("web", "10.9.0.5"),
+        ("api", "10.9.0.6"),
+        ("whole", "10.9.0.7"),
+        ("db", "10.9.0.8"),
+    ] {
+        let address: std::net::IpAddr = address.parse().unwrap();
+        assert_eq!(labels.target(id, "Service").addresses, [address], "{id}");
+    }
+    assert!(labels.target("named", "Service").addresses.is_empty());
+    assert_eq!(labels.target("web", "Service").tags, vec!["edge", "public"]);
     let sw = labels.target("core-sw", "Device");
     assert_eq!(
         sw.addresses,

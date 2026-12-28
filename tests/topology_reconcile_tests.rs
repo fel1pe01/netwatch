@@ -384,7 +384,7 @@ async fn each_family_keeps_its_own_gateway() {
     let mut services = services();
     services.push(ServiceSpec {
         id: "admin".to_string(),
-        target: "192.168.1.1".to_string(),
+        target: "192.168.1.1:8080/login".to_string(),
         depends_on: None,
         ..services[0].clone()
     });

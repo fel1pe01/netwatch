@@ -1,5 +1,5 @@
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
-use crate::config::{Config, SyntheticCheck, SyntheticCheckType};
+use crate::config::{web_url, Config, SyntheticCheck, SyntheticCheckType};
 use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
@@ -594,7 +594,7 @@ impl Probe {
         let timeout_ms = check.timeout_ms.unwrap_or(5000);
         let http = |scheme: &str| {
             Self::Http(HttpCheck {
-                url: format!("{scheme}://{host}"),
+                url: web_url(scheme, &host),
                 timeout_ms,
                 expected_status: check.expected_status,
                 expected_body: check.expected_body.clone(),
