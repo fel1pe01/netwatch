@@ -78,12 +78,25 @@ const nestedFixtures = {
   "/api/v1/snmp/devices/history": { total: 1, limit: 200, items: [{ observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
   "/api/v1/flows/top": { enabled: false, window: "1h", group: "src", by: "bytes", total: { bytes: 2e6, packets: 10, flows: 2 }, other: { bytes: 0, packets: 0, flows: 0 }, items: [{ src: "192.0.2.10", bytes: 1500000, packets: 9, flows: 1, share_pct: 75, avg_bps: 3333, last_seen_at: "2026-01-01T00:00:00Z" }] },
 };
+// How everything is now (GET /api/v1/overview), the worst first
+const entity = (id, health, more = {}) => ({
+  id, entity_type: "Service", name: null, protocol: "tcp", target: `${id}.example`, health, since: null, checked_at: "2026-01-01T00:06:00Z", latency_ms: 5, error: null, silenced: false, ...more,
+});
+const overviewView = (entities, more = {}) => ({
+  now: "2026-01-01T00:06:00Z", entities: { total: entities.length, items: entities },
+  health: ["down", "failing", "recovering", "degraded", "unknown", "up"].map((health) => ({ health, count: entities.filter((one) => one.health === health).length })),
+  incidents: { total: 0, open: 0, items: [] }, anomalies: 0, silences: 0, failing_jobs: [], silent_agents: [], storage: null, ...more,
+});
 // What is known of a switch: checks of two protocols, the last ones first, and one of each failed.
 const switchCheck = (minute, protocol, latency_ms, error = null) => ({
   id: `${protocol}-${minute}`, entity_id: "core-sw-1", entity_type: "Device", target: "192.0.2.10", protocol, success: error === null, latency_ms, error,
   packet_loss_pct: protocol === "icmp" ? 0 : null, jitter_ms: null, observed_at: `2026-01-01T00:0${minute}:00Z`,
 });
 const detailFixtures = {
+  "/api/v1/overview": overviewView([
+    entity("core-sw-1", "down", { entity_type: "Device", protocol: "icmp", since: "2026-01-01T00:03:00Z", error: "3 of 5 lost", silenced: true }),
+    entity("core-sw-1", "up", { entity_type: "Device", protocol: "snmp" }), // the same id in two ways: the worst counts
+  ]),
   "/api/v1/topology": {
     nodes: [
       { id: "core-sw-1", label: "core", node_type: "device", state: "degraded", properties: { vendor: "<b>Example</b>", tags: ["core", "rack4"], ports: 48 } },
@@ -115,7 +128,7 @@ const captureRow = (id, state, more = {}) => ({
 const capturesView = (items, more = {}) => ({
   enabled: true, interfaces: ["eth0", "any"], max_duration_seconds: 300, max_bytes: 10485760, allow_payload: false, retention_hours: 24, items, total: items.length, limit: 50, offset: 0, ...more,
 });
-const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [] };
+const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [], overview: null, checks: null };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -165,7 +178,7 @@ before(async () => {
     const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
     if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
     if (about === "core-sw-2" && mock.second?.[url.pathname]) return reply(res, 200, mock.second[url.pathname]);
-    if (mock.detail && about) return reply(res, 200, { items: [], total: 0, limit: 50, offset: 0 });
+    if (mock.detail && about) return reply(res, 200, url.pathname === "/api/v1/overview" ? overviewView([]) : { items: [], total: 0, limit: 50, offset: 0 });
     if (url.pathname === "/api/v1/agents/results") return reply(res, 200, { total: 1, limit: 50, offset: 0, items: [{ agent_id: "agent-madrid", site_id: "madrid", entity_id: "web", success: true }] });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
     if (url.pathname === "/api/v1/agents") return reply(res, 200, mock.agents);
@@ -222,6 +235,8 @@ before(async () => {
       const offset = Number(url.searchParams.get("offset") || 0);
       return reply(res, 200, { items: [{ id: `dev-${offset}`, present: true, observed_at: "2026-01-01T00:00:00Z" }, { id: `dev-${offset + 1}`, present: false }], total: 5, limit: 2, offset });
     }
+    if (url.pathname === "/api/v1/overview") return reply(res, 200, mock.overview || overviewView([entity("router", "up"), entity("db", "failing")]));
+    if (url.pathname === "/api/v1/checks" && mock.checks) return reply(res, 200, { items: mock.checks, total: mock.checks.length, limit: 50, offset: 0 });
     if (url.pathname === "/api/v1/checks") return reply(res, 200, { items: [{ entity_id: "router", latency_ms: 12, observed_at: "2026-01-01T00:00:00Z" }], total: 1 });
     if (url.pathname === "/api/v1/snmp/interfaces/history") return reply(res, 200, { items: [{ observed_at: "2026-01-01T00:00:00Z", in_bps: 42, out_bps: 24 }], total: 1 });
     if (url.pathname === "/api/v1/silences" && req.method === "POST") return reply(res, 201, { id: "silence-1", reason: "mantenimiento" });
@@ -324,7 +339,7 @@ test("the detail of an entity joins what is known of it", async (t) => {
   assert.equal(await page.title(), "Netwatch | core-sw-1");
   const cards = await page.locator("#detail-summary .metric").evaluateAll((all) => all.map((card) => [...card.children].map((part) => part.textContent).join(" | ")));
   assert.deepEqual(cards, [
-    "Estado | degraded | Según la topología",
+    `Estado | caído | Desde ${await page.evaluate(() => new Date("2026-01-01T00:03:00Z").toLocaleString())} · 3 of 5 lost · silenciado`,
     "Disponibilidad | 99.99 % | 99999 de 100000 checks", // one failed: it is not 100 %
     "Latencia p95 | 12 ms | p50 9 ms · p99 48.3 ms",
     "Pérdida de paquetes | 2.5 % | Jitter 0.2 ms",
@@ -342,7 +357,7 @@ test("the detail of an entity joins what is known of it", async (t) => {
   assert.match((await rowTexts(page, "#detail-timeline"))[0].join(), /Incident opened \(critical\): Check failed: core$/);
   // It answers by SNMP: its resources and its ports too
   await page.locator("#detail-interfaces").getByText("1.5 Mbps").waitFor();
-  assert.deepEqual(await page.locator("#detail-resources svg text").filter({ hasText: "Máx." }).allTextContents(), ["Máx. 60.00 % · media 50.00 % · 2 muestras", "Máx. 50.00 % · media 37.50 % · 2 muestras"]);
+  assert.deepEqual(await page.locator("#detail-resources .facts").allTextContents(), ["Máx. 60.00 % · media 50.00 % · 2 muestras", "Máx. 50.00 % · media 37.50 % · 2 muestras"]);
 
   // The period counts for the availability and for what happened
   const last = (path) => mock.asked.filter((url) => url.pathname === path).at(-1).searchParams;
@@ -371,12 +386,12 @@ test("the checks that failed are seen in the chart, and each point explains itse
   assert.deepEqual(await page.locator("#detail-latency figcaption").allTextContents(), ["Latencia icmp", "Latencia snmp"]);
   const chart = (name) => page.getByRole("img", { name: `Latencia ${name} (ms)` });
   const icmp = page.locator("#detail-latency figure").nth(0), snmp = page.locator("#detail-latency figure").nth(1);
-  assert.match(await snmp.locator("svg text").first().textContent(), /^Máx\. 12\.00 ms · media 10\.00 ms · 5 muestras · 1 con error$/);
+  assert.match(await snmp.locator(".facts").textContent(), /^Máx\. 12\.00 ms · media 10\.00 ms · 5 muestras · 1 con error$/);
   assert.equal(await snmp.locator("path.failed").count(), 1);
   assert.equal(await snmp.locator("circle").count(), 4);
   assert.equal(await snmp.locator("polyline").count(), 2, "the failure breaks the line");
   // The latency of a check that failed is not one of the service
-  assert.match(await icmp.locator("svg text").first().textContent(), /^Máx\. 3\.00 ms · media 1\.67 ms · 4 muestras · 1 con error$/);
+  assert.match(await icmp.locator(".facts").textContent(), /^Máx\. 3\.00 ms · media 1\.67 ms · 4 muestras · 1 con error$/);
 
   const tip = snmp.locator(".tip");
   assert.equal(await tip.isVisible(), false);
@@ -414,8 +429,10 @@ test("an entity is reached from a table or by its name, and without one there is
   await page.getByRole("button", { name: "Ver", exact: true }).click();
   await page.getByText("Elige una entidad").waitFor();
   assert.equal(new URL(page.url()).hash, "#detail");
-  assert.deepEqual(await rowTexts(page, "#detail-known"), [["router", "Router", "device", "online"], ["interface", "<img src=x onerror=alert(1)>", "interface", "offline"]]);
-  assert.deepEqual(await page.locator("#detail-entities option").evaluateAll((all) => all.map((item) => item.value)), ["router", "interface"]);
+  assert.deepEqual(await rowTexts(page, "#detail-known"), [
+    ["router", "Router", "device", "bien"], ["interface", "<img src=x onerror=alert(1)>", "interface", "offline"], ["db", "db.example", "Service", "fallando"],
+  ]);
+  assert.deepEqual(await page.locator("#detail-entities option").evaluateAll((all) => all.map((item) => item.value)), ["router", "interface", "db"]);
   await page.locator("#detail-entity").fill(" nobody/here ");
   await page.keyboard.press("Enter");
   await page.getByText("nobody/here", { exact: true }).waitFor();
@@ -495,6 +512,195 @@ test("the automatic query does not cut short the one that takes long", async (t)
   await page.clock.runFor(16000);
   await next;
   assert.equal(asked, 2);
+});
+
+// A page whose clock is moved by hand: the automatic query comes when it is told to
+async function openWithClock(t, hash = "") {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.clock.install();
+  await page.goto(`${base}/${hash}`);
+  await connect(page);
+  return page;
+}
+
+async function nextQuery(page, path) {
+  const answered = page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  await page.clock.runFor(15000);
+  const response = await answered;
+  await response.finished();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  return new URL(response.url());
+}
+
+test("the automatic query takes nothing away from who is looking", async (t) => {
+  const page = await openWithClock(t, "#monitoring");
+  const path = "/api/v1/checks";
+  // What is half written is not asked for
+  await page.locator("#query").fill("limit=50&entity_id=ro");
+  assert.equal((await nextQuery(page, path)).search, "?limit=50&offset=0");
+  assert.equal(await page.locator("#query").inputValue(), "limit=50&entity_id=ro");
+  // What is the same is not painted again
+  const link = page.locator("#data-result a", { hasText: "router" });
+  await link.evaluate((node) => { node.dataset.mark = "the same one"; node.focus(); });
+  await nextQuery(page, path);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.mark), "the same one");
+  // Something new is, and what had the focus still has it
+  mock.checks = [{ entity_id: "new", latency_ms: 1, observed_at: "2026-01-01T00:01:00Z" }, { entity_id: "router", latency_ms: 12, observed_at: "2026-01-01T00:00:00Z" }];
+  t.after(() => { mock.checks = null; });
+  await nextQuery(page, path);
+  assert.equal(await page.locator("#data-result tbody tr").count(), 2);
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, document.activeElement.dataset.mark]), ["router", undefined]);
+  // What is being copied stays, until it is not selected any more
+  let asked = 0;
+  page.on("request", (request) => { if (request.url().includes(path)) asked++; });
+  await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-result td")));
+  await page.clock.runFor(16000);
+  assert.equal(asked, 0);
+  assert.equal(await page.locator("#updated").textContent(), "En pausa mientras haya texto seleccionado.");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await nextQuery(page, path);
+});
+
+test("the point of a chart that is being looked at stays with new data", async (t) => {
+  const page = await openWithClock(t);
+  const check = (minute, latency_ms) => ({ entity_id: "router", latency_ms, observed_at: `2026-01-01T00:0${minute}:00Z` });
+  mock.checks = [check(2, 20), check(1, 10)];
+  t.after(() => { mock.checks = null; });
+  await nextQuery(page, "/api/v1/checks");
+  await page.locator("#latency-chart svg").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await page.locator("#latency-chart .tip").textContent(), /^20\.00 ms/);
+  mock.checks = [check(3, 30), ...mock.checks];
+  await nextQuery(page, "/api/v1/checks");
+  assert.match(await page.locator("#latency-chart .facts").textContent(), /3 muestras$/);
+  assert.match(await page.locator("#latency-chart .tip").textContent(), /^20\.00 ms/);
+  await page.keyboard.press("ArrowRight");
+  assert.match(await page.locator("#latency-chart .tip").textContent(), /^30\.00 ms/);
+});
+
+test("the automatic query does not hide why an action failed", async (t) => {
+  mock.captures = capturesView([captureRow("gone", "completed", { packets: 1 })]);
+  t.after(() => { mock.captures = null; });
+  const page = await openWithClock(t, "#captures");
+  await page.getByRole("button", { name: /^Descargar/ }).click();
+  await page.getByText("HTTP 409: this capture has no file").waitFor();
+  await nextQuery(page, "/api/v1/captures");
+  assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
+  await page.locator("#refresh").click();
+  await page.locator("#notice").waitFor({ state: "hidden" });
+});
+
+test("back returns to what was on the screen, with its query", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Monitorización", exact: true }).click();
+  await page.locator("#resource").selectOption({ label: "Checks fallidos" });
+  await page.locator("#query").fill("limit=20&success=false");
+  await page.getByRole("button", { name: "Consultar" }).click();
+  const address = "#monitoring/Checks%20fallidos?limit=20&success=false";
+  assert.equal(new URL(page.url()).hash, address);
+  await page.locator("#data-result a", { hasText: "router" }).click();
+  await page.getByText("device · router").waitFor();
+  const seen = async () => [await page.locator("#data-title").textContent(), await page.locator("#query").inputValue()];
+  await page.goBack();
+  await page.locator("#data-result a", { hasText: "router" }).waitFor();
+  assert.deepEqual(await seen(), ["Checks fallidos", "limit=20&success=false"]);
+  await page.goBack();
+  assert.deepEqual(await seen(), ["Checks fallidos", "limit=50&offset=0&success=false"]);
+  await page.goBack();
+  assert.deepEqual(await seen(), ["Checks", "limit=50&offset=0"]);
+  await page.goBack();
+  assert.equal(await page.locator("#page-title").textContent(), "Resumen");
+  // It can also be shared
+  await page.goto(`${base}/${address}`);
+  await page.reload();
+  assert.deepEqual(await seen(), ["Checks fallidos", "limit=20&success=false"]);
+});
+
+test("an operation is sent once, and until its answer nothing else seems to be it", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  const path = "/api/v1/incidents/i-1", { answer } = slow(t, path);
+  let sent = 0;
+  page.on("request", (request) => { if (request.url().endsWith(path)) sent++; });
+  await page.getByRole("button", { name: "Operaciones", exact: true }).click();
+  await page.locator("#action").selectOption({ label: "Detalle de incidente" });
+  await page.locator("#action-id").fill("i-1");
+  const run = page.getByRole("button", { name: "Ejecutar operación" });
+  await run.click();
+  assert.equal(await page.locator("#action-result").textContent(), "Ejecutando «Detalle de incidente»…");
+  assert.equal(await run.isDisabled(), true);
+  await page.locator("#action-id").press("Enter");
+  answer();
+  await page.locator("#action-result").getByText("items").waitFor();
+  assert.equal(await run.isDisabled(), false);
+  assert.equal(sent, 1);
+});
+
+test("a map does not mix two networks, and keeps the chosen node", async (t) => {
+  mock.agents = agentsFixture;
+  t.after(() => { mock.agents = { total: 0, items: [] }; mock.broken = null; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Topología", exact: true }).click();
+  await page.getByRole("button", { name: "Router (device)" }).click();
+  await page.locator("#refresh").click();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await page.locator("#topology-graph .node.selected").getAttribute("aria-label"), "Router (device)");
+  assert.match(await page.locator("#topology-detail").textContent(), /"id": "router"/);
+  mock.broken = "/api/v1/agents/topology";
+  await page.locator("#topology-source").selectOption("agent-madrid");
+  await page.getByText(/HTTP 503/).waitFor();
+  assert.equal(await page.locator("#topology-graph .node").count(), 0);
+  assert.equal(await page.locator("#topology-detail").textContent(), "Selecciona un nodo.");
+  assert.equal(await page.locator("#topology-open").isVisible(), false);
+});
+
+test("what could not be read is not shown as having nothing", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const unread = "No se ha podido leer.";
+  for (const [path, ids] of [["/api/v1/incidents", ["detail-incidents"]], ["/api/v1/topology", ["detail-relations", "detail-properties"]], ["/api/v1/checks", ["detail-checks", "detail-latency"]], ["/api/v1/overview", []]]) {
+    mock.broken = path;
+    await page.locator("#refresh").click();
+    await page.getByText(/HTTP 503/).waitFor();
+    for (const id of ids) assert.equal(await page.locator(`#${id}`).textContent(), unread, id);
+  }
+  assert.equal(await page.locator("#detail-summary .metric").first().textContent(), `Estado—${unread}`);
+  mock.broken = null;
+  await page.locator("#refresh").click();
+  await page.locator("#detail-incidents").getByText("Old one").waitFor();
+  // Nobody checks an interface: only the topology says how it is
+  await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
+  await page.getByText("gateway · gateway-192.0.2.1").waitFor();
+  assert.equal(await page.locator("#detail-summary .metric").first().textContent(), "EstadoonlineSegún la topología");
+  assert.equal(await page.locator("#detail-incidents").textContent(), "Sin datos para esta consulta.");
+});
+
+test("another token does not see what the previous one sent or could do", async (t) => {
+  mock.captures = capturesView([captureRow("old", "completed")]);
+  t.after(() => { mock.captures = null; });
+  const page = await openTelegram(t);
+  const texts = ["tg-status", "tg-status-text", "tg-history", "tg-preview", "tg-received", "tg-received-count", "cap-status", "cap-text", "cap-count", "cap-list"];
+  const seen = () => Promise.all(texts.map((id) => page.locator(`#${id}`).textContent()));
+  const fresh = await browser.newPage();
+  await fresh.goto(base);
+  const before = await Promise.all(texts.map((id) => fresh.locator(`#${id}`).textContent()));
+  await fresh.close();
+  await page.locator("#tg-text").fill("Solo para mí");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram" }).click();
+  await page.locator("#tg-history li.ok").waitFor();
+  await page.getByRole("button", { name: "Capturas", exact: true }).click();
+  await page.getByText("Activadas", { exact: true }).waitFor();
+  assert.equal(await page.locator("#cap-form").isVisible(), true);
+  await page.getByRole("button", { name: "Resumen", exact: true }).click();
+  await page.locator("#token").fill("of-someone-else");
+  await page.locator("#connect").click();
+  await page.getByText(/HTTP 401/).waitFor();
+  assert.deepEqual(await seen(), before);
+  assert.notEqual(await page.locator("#cap-form").getAttribute("hidden"), null);
+  assert.equal(await page.locator("#tg-send").isDisabled(), true);
 });
 
 test("another token does not see what the previous one left on the screen", async (t) => {
@@ -587,11 +793,11 @@ test("resource queries display rows and SNMP history chart", async (t) => {
   assert.match(await page.locator("#data-result").textContent(), /24/);
   assert.deepEqual(await page.locator("#history-chart figcaption").allTextContents(), ["Tráfico de entrada", "Tráfico de salida"]);
   assert.equal(await page.locator("#history-chart svg circle").count(), 2);
-  assert.match(await page.locator("#history-chart svg text").first().textContent(), /^Máx\. 42 bps · media 42 bps · 1 muestras$/);
+  assert.match(await page.locator("#history-chart .facts").first().textContent(), /^Máx\. 42 bps · media 42 bps · 1 muestra$/);
 
   await page.locator("#resource").selectOption({ label: "Histórico de CPU y memoria" });
   await page.getByText("Memoria usada").waitFor();
-  assert.deepEqual(await page.locator("#history-chart svg text").allTextContents(), ["Máx. 40.00 % · media 40.00 % · 1 muestras", "Máx. 25.00 % · media 25.00 % · 1 muestras"]);
+  assert.deepEqual(await page.locator("#history-chart .facts").allTextContents(), ["Máx. 40.00 % · media 40.00 % · 1 muestra", "Máx. 25.00 % · media 25.00 % · 1 muestra"]);
   // A percentage is drawn against 100: the lower one is lower
   const heights = await page.locator("#history-chart svg circle").evaluateAll((dots) => dots.map((dot) => Number(dot.getAttribute("cy"))));
   assert.ok(heights[0] < heights[1] && heights[0] > 30, `${heights}`);

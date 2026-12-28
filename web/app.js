@@ -99,7 +99,8 @@ let reading = new AbortController(); // of what the current page is asking for
 let refreshing = 0;             // how many of its queries have no answer yet
 let token = "";
 let tokenHeader = "Authorization";
-let lastRows = [];
+let session = 0;                // another one with each token: see forgetSession
+let applied = "";               // the query of the data page, which may be half written in its field
 let telegramConfigured = false;
 // Grafana/Prometheus. The server (GET /api/v1/observability) gives the browser
 // URL, shortcuts and a health probe; without it (e.g. no token yet) these
@@ -139,9 +140,11 @@ function element(tag, className, text) {
   return node;
 }
 
-function showNotice(message) {
+// What an action answers stays until the next one: the automatic query does not take it away
+function showNotice(message, from = "action") {
   $("notice").textContent = message;
   $("notice").hidden = !message;
+  $("notice").dataset.from = message ? from : "";
 }
 
 function display(value) {
@@ -174,6 +177,34 @@ async function request(path, method, body, signal) {
     throw new Error(`HTTP ${response.status}: ${display(result.error || result.message || result)}`);
   }
   return result;
+}
+
+// What a button does or, without a text for that, what it says
+const nameOf = (node) => node.getAttribute("aria-label") || node.getAttribute("href") || node.textContent;
+const working = new Set();      // the names of the buttons whose request has no answer yet
+
+// What a button asks for, once at a time. If the token changes meanwhile, nobody sees the answer
+async function act(button, work, done, failed = (error, name) => showNotice(`«${name}» no se ha podido hacer: ${error.message}`)) {
+  const mine = session, name = nameOf(button);
+  let result, problem;
+  showNotice("");
+  working.add(name);
+  button.disabled = true;
+  try { result = await work(); } catch (error) { problem = error; }
+  working.delete(name);
+  // It may have been painted again
+  document.querySelectorAll("main button").forEach((one) => { if (nameOf(one) === name) one.disabled = false; });
+  if (mine !== session) return;
+  await (problem ? failed(problem, name) : done(result));
+}
+
+function actionButton(label, name, onClick, style = "small") {
+  const button = element("button", style, label);
+  button.type = "button";
+  button.setAttribute("aria-label", name);
+  button.disabled = working.has(name);
+  button.addEventListener("click", () => onClick(button));
+  return button;
 }
 
 // For what the current page shows
@@ -301,31 +332,51 @@ function reachable(container) {
   container.setAttribute("aria-label", container.closest(".card").querySelector("h2, h3").textContent);
 }
 
-function table(container, rows, columns) {
+// What is the same is not painted again: every 15 seconds, whoever is looking at it would lose the
+// selection, the focus and the cursor of a chart
+const painted = new WeakMap();
+
+function repaint(container, data, paint) {
+  const now = JSON.stringify([data]);
+  if (container.hasChildNodes() && painted.get(container) === now) return;
+  const { scrollTop, scrollLeft } = container, focused = document.activeElement;
+  const held = focused !== container && container.contains(focused) ? nameOf(focused) : null;
   container.replaceChildren();
-  if (!rows.length) {
-    container.append(element("p", "empty", "Sin datos para esta consulta."));
-    return;
-  }
-  const objects = rows.map((row) => row && typeof row === "object" && !Array.isArray(row) ? row : { valor: row });
-  const present = new Set(objects.flatMap(Object.keys));
-  const keys = columns ? columns.filter((key) => present.has(key)) : [...present];
-  const result = document.createElement("table");
-  const head = result.createTHead().insertRow();
-  keys.forEach((key) => { const th = element("th", "", key); th.scope = "col"; head.append(th); });
-  const body = result.createTBody();
-  objects.forEach((object) => {
-    const row = body.insertRow();
-    keys.forEach((key) => {
-      const cell = row.insertCell(), value = object[key];
-      // What an agent sends has the ids of its own network
-      if (!entityKeys.test(key) || !value || "agent_id" in object) { fillCell(cell, key, value); return; }
-      const link = element("a", "", value);
-      link.href = detailAddress(value);
-      cell.append(link);
+  paint();
+  painted.set(container, now);
+  container.scrollTo(scrollLeft, scrollTop);
+  if (held !== null) [...container.querySelectorAll("a, button, [tabindex]")].find((node) => nameOf(node) === held)?.focus({ preventScroll: true });
+}
+
+const UNREAD = "No se ha podido leer.";
+
+// Without rows (null) it could not be read, which is not the same as having none
+function table(container, rows, columns) {
+  repaint(container, [rows, columns], () => {
+    if (!rows?.length) {
+      container.append(element("p", "empty", rows ? "Sin datos para esta consulta." : UNREAD));
+      return;
+    }
+    const objects = rows.map((row) => row && typeof row === "object" && !Array.isArray(row) ? row : { valor: row });
+    const present = new Set(objects.flatMap(Object.keys));
+    const keys = columns ? columns.filter((key) => present.has(key)) : [...present];
+    const result = document.createElement("table");
+    const head = result.createTHead().insertRow();
+    keys.forEach((key) => { const th = element("th", "", key); th.scope = "col"; head.append(th); });
+    const body = result.createTBody();
+    objects.forEach((object) => {
+      const row = body.insertRow();
+      keys.forEach((key) => {
+        const cell = row.insertCell(), value = object[key];
+        // What an agent sends has the ids of its own network
+        if (!entityKeys.test(key) || !value || "agent_id" in object) { fillCell(cell, key, value); return; }
+        const link = element("a", "", value);
+        link.href = detailAddress(value);
+        cell.append(link);
+      });
     });
+    container.append(result);
   });
-  container.append(result);
   reachable(container);
 }
 
@@ -355,17 +406,21 @@ const CHART_MARKS = 60; // with more points than these, only the line is drawn
 // says little: it is a red mark on the axis, and it breaks the line. The details of a point are
 // shown with the mouse and with the arrow keys. It has to be in the page, to know its width.
 function lineChart(container, series, unit, name = "Serie de valores") {
-  container.replaceChildren();
-  const points = series.filter((point) => Number.isFinite(point.value) || point.failed);
-  if (!points.length) { container.append(element("p", "empty", "Sin muestras disponibles.")); return; }
+  const width = Math.max(container.clientWidth, 260), { looking } = container.dataset; // the old one forgets it when it goes
+  repaint(container, [series, unit, name, width], () => paintChart(container, series, unit, name, width, looking));
+}
+
+function paintChart(container, series, unit, name, width, looking) {
+  const points = series?.filter((point) => Number.isFinite(point.value) || point.failed);
+  if (!points?.length) { container.append(element("p", "empty", points ? "Sin muestras disponibles." : UNREAD)); return; }
   const measured = (point) => Number.isFinite(point.value) && !point.failed;
   const values = points.filter(measured).map((point) => point.value);
-  const width = Math.max(container.clientWidth, 400), height = 190, pad = 30, base = height - pad;
+  const height = 170, pad = 30, base = height - pad;
   const max = Math.max(...values, 0);
   const top = unit === "%" ? 100 : Math.max(max, 1); // a percentage is read against the whole
   const show = (value) => unit === "bps" ? formatNumber("bps", value) : `${value.toFixed(2)} ${unit}`;
   const x = (index) => points.length === 1 ? width / 2 : pad + index * (width - 2 * pad) / (points.length - 1);
-  const y = (value) => base - Math.min(value / top, 1) * (base - pad);
+  const y = (value) => base - Math.min(value / top, 1) * (base - 10);
   const svg = svgElement("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", tabindex: 0, "aria-label": `${name} (${unit})` });
   const text = (content, attrs) => {
     const node = svgElement("text", { fill: "#91a5b8", "font-size": 11, ...attrs });
@@ -385,16 +440,16 @@ function lineChart(container, series, unit, name = "Serie de valores") {
     else if (points.length <= CHART_MARKS || alone.has(index)) svg.append(svgElement("circle", { cx: x(index), cy: y(point.value), r: 4, fill: "#55d9c0", stroke: "#101d2b", "stroke-width": 2 }));
   });
   const failures = points.length - values.length;
-  text([
+  const facts = [
     ...(values.length ? [`Máx. ${show(max)}`, `media ${show(values.reduce((sum, value) => sum + value, 0) / values.length)}`] : []),
-    `${points.length} muestras`, ...(failures ? [`${failures} con error`] : [])
-  ].join(" · "), { x: pad, y: 15 });
+    points.length === 1 ? "1 muestra" : `${points.length} muestras`, ...(failures ? [`${failures} con error`] : [])
+  ];
   if (points.length > 1) {
     text(points[0].at || "", { x: pad, y: height - 10 });
     text(points.at(-1).at || "", { x: width - pad, y: height - 10, "text-anchor": "end" });
   }
 
-  const cursor = svgElement("line", { y1: pad, y2: base, stroke: "#91a5b8", visibility: "hidden" });
+  const cursor = svgElement("line", { y1: 10, y2: base, stroke: "#91a5b8", visibility: "hidden" });
   const tip = element("p", "tip");
   tip.hidden = true;
   tip.setAttribute("aria-live", "polite");
@@ -410,8 +465,9 @@ function lineChart(container, series, unit, name = "Serie de valores") {
     tip.style.left = at < width / 2 ? `${at + 8}px` : "auto";
     tip.style.right = at < width / 2 ? "auto" : `${width - at + 8}px`;
     tip.hidden = false;
+    container.dataset.looking = point.at;
   };
-  const leave = () => { tip.hidden = true; cursor.setAttribute("visibility", "hidden"); };
+  const leave = () => { tip.hidden = true; cursor.setAttribute("visibility", "hidden"); delete container.dataset.looking; };
   svg.addEventListener("pointermove", (event) => {
     const { x: at } = new DOMPoint(event.clientX, 0).matrixTransform(svg.getScreenCTM().inverse());
     select(points.length === 1 ? 0 : Math.round((at - pad) * (points.length - 1) / (width - 2 * pad)));
@@ -423,18 +479,24 @@ function lineChart(container, series, unit, name = "Serie de valores") {
     if (step) { event.preventDefault(); select(selected + step); }
   });
   svg.append(cursor);
-  container.append(svg, tip);
+  container.append(element("p", "facts", facts.join(" · ")), svg, tip);
+  // With new data, whoever was looking at a point goes on looking at it
+  const same = points.findIndex((point) => point.at === looking);
+  if (same >= 0) select(same);
 }
 
-// charts: [title, points, unit]
+// charts: [title, points, unit]; null if they could not be read
 function drawCharts(container, charts) {
-  const figures = charts.map(([title]) => {
-    const figure = element("figure");
-    figure.append(element("figcaption", "", title), element("div", "chart"));
-    return figure;
-  });
-  container.replaceChildren(...figures);
-  charts.forEach(([title, points, unit], index) => lineChart(figures[index].lastChild, points, unit, title));
+  if (!charts) { container.replaceChildren(element("p", "empty", UNREAD)); return; }
+  const titles = charts.map(([title]) => title);
+  if ([...container.children].map((figure) => figure.firstChild.textContent).join("\n") !== titles.join("\n")) {
+    container.replaceChildren(...titles.map((title) => {
+      const figure = element("figure");
+      figure.append(element("figcaption", "", title), element("div", "chart"));
+      return figure;
+    }));
+  }
+  charts.forEach(([title, points, unit], index) => lineChart(container.children[index].lastChild, points, unit, title));
 }
 
 function historyCharts(path, rows) {
@@ -462,7 +524,10 @@ function milliseconds(value) {
 // One panel per target with a bar per site, the fastest first. Bars share a scale only
 // inside their panel: the comparison is between sites, not between targets.
 function compareSites(container, rows) {
-  container.replaceChildren();
+  repaint(container, rows, () => paintSites(container, rows));
+}
+
+function paintSites(container, rows) {
   const targets = new Map();
   rows.forEach((row) => {
     const key = `${row.target} · ${row.protocol}`;
@@ -508,10 +573,28 @@ function compareSites(container, rows) {
 }
 
 function graph(data) {
-  const container = $("topology-graph");
-  container.replaceChildren();
-  const nodes = data.nodes || [], edges = data.edges || [];
+  const container = $("topology-graph"), nodes = data.nodes || [], edges = data.edges || [];
+  const chosen = container.querySelector(".node.selected")?.dataset.id;
   $("topology-count").textContent = `${nodes.length} nodos · ${edges.length} relaciones`;
+  repaint(container, [nodes, edges], () => paintGraph(container, nodes, edges));
+  if (!chosen) return;
+  const node = nodes.find(({ id }) => id === chosen);
+  if (node) selectNode(node); else forgetNode();
+}
+
+function selectNode(node) {
+  document.querySelectorAll("#topology-graph .node").forEach((item) => item.classList.toggle("selected", item.dataset.id === node.id));
+  $("topology-detail").textContent = JSON.stringify(node, null, 2);
+  $("topology-open").href = detailAddress(node.id);
+  $("topology-open").hidden = $("topology-source").value !== ""; // of another network
+}
+
+function forgetNode() {
+  restore("topology-detail");
+  $("topology-open").hidden = true;
+}
+
+function paintGraph(container, nodes, edges) {
   if (!nodes.length) { container.append(element("p", "empty", "No hay topología disponible todavía.")); return; }
   const columns = Math.max(2, Math.ceil(Math.sqrt(nodes.length)));
   const width = Math.max(700, columns * 190);
@@ -532,19 +615,12 @@ function graph(data) {
   const colors = { online: "#45d6b3", degraded: "#e9b55b", offline: "#f07878", unknown: "#8397a7" };
   nodes.forEach((node) => {
     const pos = positions.get(node.id);
-    const group = svgElement("g", { class: "node", tabindex: 0, role: "button", "aria-label": `${node.label} (${node.node_type})` });
+    const group = svgElement("g", { class: "node", tabindex: 0, role: "button", "aria-label": `${node.label} (${node.node_type})`, "data-id": node.id });
     group.append(svgElement("circle", { cx: pos.x, cy: pos.y, r: 23, fill: "#142d3c", stroke: colors[node.state] || colors.unknown, "stroke-width": 2 }));
     const label = svgElement("text", { x: pos.x, y: pos.y + 42, "text-anchor": "middle" });
     label.textContent = String(node.label || node.id).slice(0, 24); group.append(label);
-    const select = () => {
-      svg.querySelectorAll(".node.selected").forEach((item) => item.classList.remove("selected"));
-      group.classList.add("selected");
-      $("topology-detail").textContent = JSON.stringify(node, null, 2);
-      $("topology-open").href = detailAddress(node.id);
-      $("topology-open").hidden = $("topology-source").value !== ""; // of another network
-    };
-    group.addEventListener("click", select);
-    group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(); } });
+    group.addEventListener("click", () => selectNode(node));
+    group.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectNode(node); } });
     svg.append(group);
   });
   container.append(svg);
@@ -552,7 +628,8 @@ function graph(data) {
 
 // ---- Navigation -------------------------------------------------------------
 
-function setCategory(category, updateHash = true) {
+// Shows a page. `name` and `query` are those of one of its resources; without them, the first one
+function setCategory(category, name, query) {
   current = category;
   supersede();
   showNotice("");
@@ -564,36 +641,54 @@ function setCategory(category, updateHash = true) {
   $("page-title").textContent = category.name;
   $("breadcrumb").textContent = category.name.toUpperCase();
   $("page-description").textContent = category.description;
-  const address = category.id === "detail" ? detailAddress(entity) : `#${category.id}`;
   document.title = `Netwatch | ${category.id === "detail" && entity || category.name}`;
-  if (updateHash && location.hash !== address) history.replaceState(null, "", address);
   document.querySelectorAll(".page").forEach((page) => { page.hidden = true; });
   const page = category.resources ? "data" : (["grafana", "prometheus"].includes(category.id) ? "external" : category.id);
   $(page).hidden = false;
   if (category.resources) {
     $("resource").replaceChildren();
-    category.resources.forEach(([name], index) => option($("resource"), name, index));
-    resourceChanged();
+    category.resources.forEach(([label], index) => option($("resource"), label, index));
+    $("resource").value = Math.max(category.resources.findIndex(([label]) => label === name), 0);
+    resourceChanged(query);
   }
   if (page === "external") openExternal(category.id);
   if (page === "detail") $("detail-entity").value = entity;
   refresh();
 }
 
-// "#incidents", or "#detail/web" for the detail of an entity
-function categoryFromHash() {
-  const [id, ...rest] = location.hash.slice(1).split("/");
-  if (id === "detail") {
-    try { entity = decodeURIComponent(rest.join("/")); } catch { entity = ""; } // a "%" by hand
-  }
-  return categories.find((category) => category.id === id);
+// "#incidents", "#detail/web" or, for a resource of a page, "#monitoring/Checks%20fallidos?limit=20"
+function openAddress() {
+  const [route, query] = location.hash.slice(1).split(/\?(.*)/s);
+  const [id, ...rest] = route.split("/");
+  const category = categories.find((one) => one.id === id) || categories[0];
+  let name = "";
+  try { name = decodeURIComponent(rest.join("/")); } catch { /* A "%" written by hand. */ }
+  if (id === "detail") entity = name;
+  setCategory(category, name, query);
 }
 
-function resourceChanged() {
+// The address of what is on the screen: "Back" returns to it, and it can be shared
+function remember() {
+  let address = current.id === "detail" ? detailAddress(entity) : `#${current.id}`;
+  if (current.resources) {
+    const [name, , usual] = current.resources[Number($("resource").value)];
+    if (applied !== usual) address += `/${encodeURIComponent(name)}?${applied}`;
+    else if (name !== current.resources[0][0]) address += `/${encodeURIComponent(name)}`;
+  }
+  if (location.hash !== address) history.pushState(null, "", address);
+}
+
+function goTo(category) {
+  setCategory(category);
+  remember();
+}
+
+function resourceChanged(query) {
   const resource = current.resources[Number($("resource").value)];
   $("data-title").textContent = resource[0];
   $("data-description").textContent = resource[1];
-  $("query").value = resource[2];
+  applied = query ?? resource[2];
+  $("query").value = applied;
   $("data-result").replaceChildren();
   $("data-meta").textContent = "";
   $("table-filter").value = "";
@@ -603,8 +698,12 @@ function resourceChanged() {
   supersede();
 }
 
-function queryParams() {
-  return new URLSearchParams($("query").value.trim().replace(/^\?/, ""));
+// What is written in the field of the query is asked for from now on
+function applyQuery() {
+  applied = $("query").value.trim().replace(/^\?/, "");
+  remember();
+  showNotice("");
+  refresh();
 }
 
 function updatePager(data) {
@@ -615,16 +714,21 @@ function updatePager(data) {
 }
 
 function movePage(direction) {
-  const params = queryParams();
+  const params = new URLSearchParams(applied);
   const limit = Number(params.get("limit")) || 50;
   const offset = Math.max(0, (Number(params.get("offset")) || 0) + direction * limit);
   params.set("limit", String(limit));
   params.set("offset", String(offset));
   $("query").value = params.toString();
-  refresh();
+  applyQuery();
 }
 
 // ---- Refresh ----------------------------------------------------------------
+
+// cards: what metricCard takes
+function drawCards(container, cards) {
+  repaint(container, cards, () => container.append(...cards.map((card) => metricCard(...card))));
+}
 
 function metricCard(name, value, label, state) {
   const card = element("article", `metric ${state || ""}`.trim());
@@ -645,34 +749,62 @@ async function refreshOverview(version) {
   const { answers, errors } = await requestAll(["/health", "/api/v1/devices?limit=1", "/api/v1/checks?limit=50", "/api/v1/checks?limit=1&success=false", "/api/v1/incidents?limit=5", "/api/v1/incidents?limit=1&state=open"]);
   if (version !== generation) return [];
   const [health, devices, checks, { total: failed } = {}, incidents, { total: open } = {}] = answers.map((answer) => answer || undefined);
-  $("summary").replaceChildren(
-    metricCard("Agente", health?.status || "Sin conexión", "Estado HTTP", health?.status === "ok" ? "good" : "alert"),
-    metricCard("Dispositivos", devices?.total, "Inventario"),
-    metricCard("Checks", checks?.total, "Resultados registrados"),
-    metricCard("Checks fallidos", failed, "Resultados con error", failed > 0 ? "alert" : ""),
-    metricCard("Incidentes", incidents?.total, "Todos los estados"),
-    metricCard("Abiertos", open, "Incidentes sin reconocer", open > 0 ? "alert" : "")
-  );
-  table($("recent-incidents"), incidents?.items || [], ["title", "severity", "state", "created_at"]);
-  lineChart($("latency-chart"), (checks?.items || []).slice().reverse().map(latencyPoint), "ms", "Latencia de los últimos checks");
+  drawCards($("summary"), [
+    ["Agente", health?.status || "Sin conexión", "Estado HTTP", health?.status === "ok" ? "good" : "alert"],
+    ["Dispositivos", devices?.total, "Inventario"],
+    ["Checks", checks?.total, "Resultados registrados"],
+    ["Checks fallidos", failed, "Resultados con error", failed > 0 ? "alert" : ""],
+    ["Incidentes", incidents?.total, "Todos los estados"],
+    ["Abiertos", open, "Incidentes sin reconocer", open > 0 ? "alert" : ""]
+  ]);
+  table($("recent-incidents"), incidents?.items, ["title", "severity", "state", "created_at"]);
+  lineChart($("latency-chart"), checks?.items.toReversed().map(latencyPoint), "ms", "Latencia de los últimos checks");
   loadObservability().then(renderServiceTiles); // non-fatal: never adds to errors
   return errors;
 }
 
-// What the views have painted with the data of a session
-const SESSION_DATA = ["summary", "recent-incidents", "latency-chart", "topology-graph", "data-result", "data-meta", "compare-chart",
-  "history-chart", "cap-list", "tg-received", "detail-known", "detail-entities", "detail-name", "detail-kind",
-  "detail-summary", "detail-latency", "detail-checks", "detail-resources", "detail-interfaces", "detail-timeline",
+// What the views have painted with the data of a session, and what was there before it
+const SESSION_DATA = ["summary", "recent-incidents", "latency-chart", "service-tiles", "topology-graph", "topology-source", "data-result",
+  "data-meta", "compare-chart", "history-chart", "cap-list", "cap-interface", "tg-received", "detail-known", "detail-entities", "detail-name",
+  "detail-kind", "detail-summary", "detail-latency", "detail-checks", "detail-resources", "detail-interfaces", "detail-timeline",
   "detail-incidents", "detail-anomalies", "detail-relations", "detail-properties"];
-const initialText = new Map(["topology-detail", "action-result", "tg-preview"].map((id) => [id, $(id).textContent]));
+const initial = new Map(["topology-detail", "topology-count", "action-result", "tg-preview", "tg-status", "tg-status-text", "tg-received-count",
+  "tg-history", "cap-status", "cap-text", "cap-count"].map((id) => [id, $(id).cloneNode(true)]));
+
+function restore(id) {
+  const { className, childNodes } = initial.get(id).cloneNode(true);
+  $(id).className = className;
+  $(id).replaceChildren(...childNodes);
+}
 
 // Another token may be of someone who cannot see what the previous one could
 function forgetSession() {
+  session++;
   supersede();
-  lastRows = [];
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
-  initialText.forEach((text, id) => { $(id).textContent = text; });
-  $("topology-open").hidden = true;
+  initial.forEach((_, id) => restore(id));
+  ["topology-open", "topology-source-label", "cap-form"].forEach((id) => { $(id).hidden = true; });
+  observability = null;
+  observabilityAt = 0;
+  telegramConfigured = false;
+  allowSending();
+}
+
+// How an entity is (`health` of /api/v1/overview), and its colour
+const HEALTH = {
+  down: ["caído", "bad"], failing: ["fallando", "warn"], recovering: ["recuperándose", "warn"], degraded: ["con incidentes", "warn"],
+  unknown: ["sin datos", ""], up: ["bien", "ok"]
+};
+
+// The state of an entity as it is now if it is checked or, if it is not, as the topology says
+function stateCard(checked, node) {
+  if (!checked) return ["Estado", node?.state, node ? "Según la topología" : "Nadie lo comprueba", { online: "good", offline: "alert" }[node?.state]];
+  const { health, since, checked_at: at, error, silenced } = checked, [name, tone] = HEALTH[health];
+  const facts = [
+    ["down", "failing"].includes(health) ? `Desde ${formatDate(since)}` : at ? `Último check: ${formatDate(at)}` : "Todavía sin checks",
+    error, silenced && "silenciado"
+  ];
+  return ["Estado", name, facts.filter(Boolean).join(" · "), { ok: "good", bad: "alert" }[tone]];
 }
 
 const PERIOD_HOURS = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 };
@@ -681,18 +813,20 @@ async function refreshDetail(version) {
   const about = entity ? `&entity_id=${encodeURIComponent(entity)}` : "";
   const period = $("detail-window").value;
   const since = new Date(Date.now() - PERIOD_HOURS[period] * 3600000).toISOString();
-  const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`];
+  const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`, `/api/v1/overview?limit=500${about}`];
   if (entity) {
     urls.push(`/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
       `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`);
   }
-  const { answers: [topology, checks, slo, incidents, anomalies, timeline], errors } = await requestAll(urls);
+  const { answers: [topology, checks, overview, slo, incidents, anomalies, timeline], errors } = await requestAll(urls);
   if (version !== generation) return [];
   const nodes = new Map((topology?.nodes || []).map((node) => [node.id, node]));
   const results = checks?.items || [];
-  const known = [...nodes.values()].map(({ id, label, node_type, state }) => ({ entity_id: id, label, node_type, state }));
-  new Map(results.map((check) => [check.entity_id, check])).forEach(({ target, entity_type }, id) => {
-    if (!nodes.has(id)) known.push({ entity_id: id, label: target, node_type: entity_type, state: null });
+  const checked = new Map(overview?.entities.items.toReversed().map((one) => [one.id, one])); // of two with the same id, the worst
+  const how = (id, state) => checked.has(id) ? HEALTH[checked.get(id).health][0] : state;
+  const known = [...nodes.values()].map(({ id, label, node_type, state }) => ({ entity_id: id, label, node_type, state: how(id, state) }));
+  new Map([...results.map((check) => [check.entity_id, check]), ...checked]).forEach(({ target, entity_type }, id) => {
+    if (!nodes.has(id)) known.push({ entity_id: id, label: target, node_type: entity_type, state: how(id, null) });
   });
   const suggestions = $("detail-entities");
   if (document.activeElement !== $("detail-entity") || !suggestions.options.length) { // not while choosing
@@ -701,7 +835,7 @@ async function refreshDetail(version) {
   }
   $("detail-list").hidden = entity !== "";
   $("detail-body").hidden = entity === "";
-  if (!entity) { table($("detail-known"), known, ["entity_id", "label", "node_type", "state"]); return errors; }
+  if (!entity) { table($("detail-known"), known.length || topology ? known : null, ["entity_id", "label", "node_type", "state"]); return errors; }
 
   if ($("detail-body").dataset.entity !== entity) { // these two are asked for later
     $("detail-resources").replaceChildren();
@@ -715,28 +849,27 @@ async function refreshDetail(version) {
   const { report } = slo || {}, latency = report?.latency_ms;
   const underway = incidents?.items.filter(({ state }) => ["open", "acknowledged"].includes(state)).length;
   const unusual = anomalies?.items.filter((anomaly) => !anomaly.ended_at).length;
-  const state = node?.state || (results.length ? (results[0].success ? "online" : "offline") : null);
-  $("detail-summary").replaceChildren(
-    metricCard("Estado", state, node ? "Según la topología" : "Según el último check", { online: "good", offline: "alert" }[state]),
-    metricCard("Disponibilidad", percentage(report?.availability == null ? null : 100 * report.availability), report ? `${report.successful_checks} de ${report.total_checks} checks` : ""),
-    metricCard("Latencia p95", latency ? milliseconds(latency.p95) : null, latency ? `p50 ${milliseconds(latency.p50)} · p99 ${milliseconds(latency.p99)}` : "Sin medidas"),
-    metricCard("Pérdida de paquetes", percentage(report?.packet_loss_pct), report?.jitter_ms == null ? "De los checks ICMP" : `Jitter ${milliseconds(report.jitter_ms)}`, report?.packet_loss_pct > 0 ? "alert" : ""),
-    metricCard("Incidentes en curso", underway, incidents ? `${incidents.total} en total` : "", underway > 0 ? "alert" : ""),
-    metricCard("Anomalías en curso", unusual, anomalies ? `${anomalies.total} en total` : "", unusual > 0 ? "alert" : "")
-  );
+  drawCards($("detail-summary"), [
+    overview ? stateCard(checked.get(entity), node) : ["Estado", null, UNREAD],
+    ["Disponibilidad", percentage(report?.availability == null ? null : 100 * report.availability), report ? `${report.successful_checks} de ${report.total_checks} checks` : ""],
+    ["Latencia p95", latency ? milliseconds(latency.p95) : null, latency ? `p50 ${milliseconds(latency.p50)} · p99 ${milliseconds(latency.p99)}` : "Sin medidas"],
+    ["Pérdida de paquetes", percentage(report?.packet_loss_pct), report?.jitter_ms == null ? "De los checks ICMP" : `Jitter ${milliseconds(report.jitter_ms)}`, report?.packet_loss_pct > 0 ? "alert" : ""],
+    ["Incidentes en curso", underway, incidents ? `${incidents.total} en total` : "", underway > 0 ? "alert" : ""],
+    ["Anomalías en curso", unusual, anomalies ? `${anomalies.total} en total` : "", unusual > 0 ? "alert" : ""]
+  ]);
   const protocols = new Map();
   results.slice().reverse().forEach((check) => protocols.set(check.protocol, [...(protocols.get(check.protocol) || []), check]));
-  drawCharts($("detail-latency"), [...protocols].map(([protocol, list]) => [`Latencia ${protocol}`, list.map(latencyPoint), "ms"]));
+  drawCharts($("detail-latency"), checks && [...protocols].map(([protocol, list]) => [`Latencia ${protocol}`, list.map(latencyPoint), "ms"]));
   const relations = (topology?.edges || []).filter((edge) => edge.source === entity || edge.target === entity).map((edge) => {
     const other = edge.source === entity ? edge.target : edge.source;
     return { relation: `${edge.edge_type} ${edge.source === entity ? "→" : "←"}`, entity_id: other, label: nodes.get(other)?.label, state: nodes.get(other)?.state, provenance: edge.provenance };
   });
-  table($("detail-relations"), relations);
-  table($("detail-properties"), Object.entries(node?.properties || {}).map(([property, value]) => ({ property, value })));
-  table($("detail-timeline"), timeline?.items || [], ["timestamp", "kind", "entity_id", "summary"]);
-  table($("detail-incidents"), incidents?.items || [], ["title", "severity", "state", "created_at", "resolved_at", "id"]);
-  table($("detail-anomalies"), anomalies?.items || [], ["severity", "kind", "protocol", "description", "started_at", "ended_at", "id"]);
-  table($("detail-checks"), results, ["observed_at", "protocol", "target", "success", "latency_ms", "packet_loss_pct", "jitter_ms", "error"]);
+  table($("detail-relations"), topology && relations);
+  table($("detail-properties"), topology && Object.entries(node?.properties || {}).map(([property, value]) => ({ property, value })));
+  table($("detail-timeline"), timeline?.items, ["timestamp", "kind", "entity_id", "summary"]);
+  table($("detail-incidents"), incidents?.items, ["title", "severity", "state", "created_at", "resolved_at", "id"]);
+  table($("detail-anomalies"), anomalies?.items, ["severity", "kind", "protocol", "description", "started_at", "ended_at", "id"]);
+  table($("detail-checks"), checks?.items, ["observed_at", "protocol", "target", "success", "latency_ms", "packet_loss_pct", "jitter_ms", "error"]);
 
   const polled = protocols.has("snmp");
   $("detail-snmp").hidden = !polled;
@@ -744,26 +877,26 @@ async function refreshDetail(version) {
   const target = `target_id=${encodeURIComponent(entity)}`, history = "/api/v1/snmp/devices/history";
   const snmp = await requestAll([`${history}?${target}`, `/api/v1/snmp/interfaces?${target}`]);
   if (version !== generation) return [];
-  drawCharts($("detail-resources"), historyCharts(history, rowsOf(snmp.answers[0] || [])));
-  table($("detail-interfaces"), rowsOf(snmp.answers[1] || []), ["if_index", "if_name", "if_descr", "oper_status", "speed_bps", "in_bps", "out_bps", "in_utilization_pct", "out_utilization_pct", "in_errors", "out_errors", "observed_at"]);
+  const [past, ports] = snmp.answers.map((answer) => answer && rowsOf(answer));
+  drawCharts($("detail-resources"), past && historyCharts(history, past));
+  table($("detail-interfaces"), ports, ["if_index", "if_name", "if_descr", "oper_status", "speed_bps", "in_bps", "out_bps", "in_utilization_pct", "out_utilization_pct", "in_errors", "out_errors", "observed_at"]);
   return errors.concat(snmp.errors);
 }
 
 async function refreshData(version) {
   const [, path, , columns, toRows] = current.resources[Number($("resource").value)];
-  const query = $("query").value.trim().replace(/^\?/, "");
-  const data = await read(path + (query ? `?${query}` : ""));
+  const data = await read(path + (applied ? `?${applied}` : ""));
   if (version !== generation) return;
-  lastRows = toRows ? rowsOf(data).flatMap(toRows) : rowsOf(data);
-  table($("data-result"), lastRows, columns);
-  compareSites($("compare-chart"), path === "/api/v1/sites/compare" ? lastRows : []);
+  const rows = toRows ? rowsOf(data).flatMap(toRows) : rowsOf(data);
+  table($("data-result"), rows, columns);
+  compareSites($("compare-chart"), path === "/api/v1/sites/compare" ? rows : []);
   applyFilter();
   updatePager(data);
   const paged = Number.isFinite(data.total) && Number.isFinite(data.limit);
-  $("data-meta").textContent = (paged ? `${data.total} en total · mostrando ${lastRows.length} desde ${data.offset ?? 0} (límite ${data.limit})` : `${lastRows.length} filas.`)
+  $("data-meta").textContent = (paged ? `${data.total} en total · mostrando ${rows.length} desde ${data.offset ?? 0} (límite ${data.limit})` : `${rows.length} filas.`)
     + (data.enabled === false ? " Desactivado en la configuración." : "")
     + (data.truncated ? " Hay más, que no caben aquí." : "");
-  drawCharts($("history-chart"), historyCharts(path, lastRows));
+  drawCharts($("history-chart"), historyCharts(path, rows));
 }
 
 // The topology of this instance or of the remote agent chosen in the selector, which
@@ -773,9 +906,10 @@ async function refreshTopology(version) {
   if (version !== generation) return;
   const select = $("topology-source"), chosen = select.value;
   const remote = agents.filter((agent) => agent.topology_nodes !== null);
-  select.replaceChildren();
-  option(select, "Esta instancia", "");
-  remote.forEach((agent) => option(select, `${agent.agent_id} (${agent.site_id})`, agent.agent_id));
+  repaint(select, remote.map((agent) => [agent.agent_id, agent.site_id]), () => { // it may be open
+    option(select, "Esta instancia", "");
+    remote.forEach((agent) => option(select, `${agent.agent_id} (${agent.site_id})`, agent.agent_id));
+  });
   select.value = remote.some((agent) => agent.agent_id === chosen) ? chosen : "";
   $("topology-source-label").hidden = remote.length === 0;
   const data = await read(select.value ? `/api/v1/agents/topology?agent_id=${encodeURIComponent(select.value)}` : "/api/v1/topology");
@@ -806,12 +940,12 @@ async function refresh() {
     $("connection").textContent = "Conectado";
     $("connection").className = "status ok";
     $("updated").textContent = `Última consulta: ${new Date().toLocaleTimeString()}`;
-    showNotice("");
+    if ($("notice").dataset.from === "refresh") showNotice("");
   } catch (error) {
     if (version !== generation) return;
     $("connection").textContent = "Error de consulta";
     $("connection").className = "status bad";
-    showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+    if ($("notice").dataset.from !== "action") showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`, "refresh");
   } finally {
     refreshing--;
   }
@@ -885,30 +1019,37 @@ function addHistory(kind, summary, ok, detail) {
   while (list.children.length > 20) list.lastElementChild.remove();
 }
 
-async function previewAlert(payload) {
-  const result = await request("/api/v1/telegram/alertmanager?dry_run=true", "POST", payload);
-  renderTelegram($("tg-preview"), result.text);
-  return result.text;
+function previewAlert(button, payload) {
+  return act(button, () => request("/api/v1/telegram/alertmanager?dry_run=true", "POST", payload), ({ text }) => renderTelegram($("tg-preview"), text));
 }
 
-async function sendAlert(payload, label) {
+function sendAlert(button, payload, label) {
   if (!confirm(`¿Enviar la alerta «${label}» al canal de Telegram?`)) return;
-  try {
-    const result = await request("/api/v1/telegram/alertmanager", "POST", payload);
-    renderTelegram($("tg-preview"), result.text);
-    addHistory("Alerta", label, true);
-    showNotice("");
-  } catch (error) {
-    addHistory("Alerta", label, false, error.message);
-    showNotice(`No se pudo enviar la alerta: ${error.message}`);
-  }
+  sendToChat(button, "Alerta", label, () => request("/api/v1/telegram/alertmanager", "POST", payload), ({ text }) => renderTelegram($("tg-preview"), text));
+}
+
+async function sendToChat(button, kind, summary, work, done) {
+  await act(button, work, (result) => {
+    addHistory(kind, summary, true);
+    done(result);
+  }, (error) => {
+    addHistory(kind, summary, false, error.message);
+    showNotice(`No se ha podido enviar: ${error.message}`);
+  });
+  allowSending();
+}
+
+function allowSending() {
+  ["tg-send", "tg-alert-send"].forEach((id) => { $(id).disabled = !telegramConfigured || working.has(nameOf($(id))); });
 }
 
 function renderReceived(data) {
-  const container = $("tg-received");
-  container.replaceChildren();
-  const items = data.items || [];
+  const container = $("tg-received"), items = data.items || [];
   $("tg-received-count").textContent = `${items.length} recibidas`;
+  repaint(container, items, () => paintReceived(container, items));
+}
+
+function paintReceived(container, items) {
   if (!items.length) {
     container.append(element("p", "empty", "No se ha recibido ninguna notificación desde el arranque."));
     return;
@@ -927,15 +1068,10 @@ function renderReceived(data) {
     fillCell(row.insertCell(), "forwarded", item.forwarded);
     const actions = row.insertCell();
     actions.className = "cell-actions";
-    const preview = element("button", "small", "Vista previa");
-    preview.type = "button";
-    preview.setAttribute("aria-label", `Vista previa de ${item.alertname}`);
-    preview.addEventListener("click", () => previewAlert(item.payload).catch((error) => showNotice(error.message)));
-    const send = element("button", "small primary", "Enviar");
-    send.type = "button";
-    send.setAttribute("aria-label", `Enviar ${item.alertname} a Telegram`);
-    send.addEventListener("click", () => sendAlert(item.payload, item.alertname));
-    actions.append(preview, send);
+    actions.append(
+      actionButton("Vista previa", `Vista previa de ${item.alertname}`, (button) => previewAlert(button, item.payload)),
+      actionButton("Enviar", `Enviar ${item.alertname} a Telegram`, (button) => sendAlert(button, item.payload, item.alertname), "small primary")
+    );
   });
   container.append(result);
 }
@@ -950,7 +1086,7 @@ async function refreshTelegram(version) {
     ? `Destino ${status.chat} · formato ${status.parse_mode} · reenvío automático de Alertmanager ${status.forward_alertmanager ? "activado" : "desactivado"}.`
     : "Define TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID y activa telegram.enabled para enviar. La vista previa funciona igualmente.";
   telegramConfigured = Boolean(status.configured);
-  ["tg-send", "tg-alert-send"].forEach((id) => { $(id).disabled = !telegramConfigured; });
+  allowSending();
   renderReceived(received);
 }
 
@@ -961,14 +1097,12 @@ const CAPTURE_DOWNLOAD_MS = 300000;
 let captureTimer;
 
 // The list says what happened, so it is read again also when the action fails.
-async function captureAction(button, action) {
-  let problem = "";
-  button.disabled = true;
-  try { await action(); } catch (error) { problem = error.message; }
-  button.disabled = false;
-  if (current.id !== "captures") return;
-  await refresh();
-  if (problem) showNotice(problem);
+function captureAction(button, action) {
+  const again = async () => { if (current.id === "captures") await refresh(); };
+  return act(button, action, again, async (error, name) => {
+    await again();
+    showNotice(`«${name}» no se ha podido hacer: ${error.message}`);
+  });
 }
 
 // A link cannot carry the token: the file is read here and handed to the browser.
@@ -991,13 +1125,9 @@ function captureButtons(capture) {
       ["Borrar", () => request(path, "DELETE"), "¿Borrar los paquetes de esta captura? No se pueden recuperar."]
     ]
   }[capture.state] || [];
-  return actions.map(([label, action, question]) => {
-    const button = element("button", "small", label);
-    button.type = "button";
-    button.setAttribute("aria-label", `${label} la captura «${capture.reason}»`);
-    button.addEventListener("click", () => { if (!question || confirm(question)) captureAction(button, action); });
-    return button;
-  });
+  return actions.map(([label, action, question]) => actionButton(label, `${label} la captura «${capture.reason}»`, (button) => {
+    if (!question || confirm(question)) captureAction(button, action);
+  }));
 }
 
 function captureTable(items, enabled) {
@@ -1045,7 +1175,7 @@ async function refreshCaptures(version) {
   $("cap-payload-label").hidden = !data.allow_payload;
   if (!data.allow_payload) $("cap-payload").checked = false;
   $("cap-count").textContent = `${data.total} en total`;
-  $("cap-list").replaceChildren(captureTable(data.items, data.enabled));
+  repaint($("cap-list"), [data.items, data.enabled], () => $("cap-list").append(captureTable(data.items, data.enabled)));
   // Do not wait for the next automatic query to see the one in progress end
   clearTimeout(captureTimer);
   const running = data.items.find((capture) => capture.state === "running");
@@ -1116,8 +1246,10 @@ function serviceState(id) {
 
 async function loadObservability(force = false) {
   if (!force && observability && Date.now() - observabilityAt < OBSERVABILITY_TTL_MS) return observability;
+  const mine = session;
   try {
     const data = await request("/api/v1/observability");
+    if (mine !== session) return observability;
     observability = Object.fromEntries((data.services || []).filter((s) => SERVICE_DEFAULTS[s.id]).map((s) => [s.id, s]));
     observabilityAt = Date.now();
     observabilityError = "";
@@ -1136,6 +1268,11 @@ function updateServiceNav() {
 }
 
 function renderServiceTiles() {
+  const known = Object.keys(SERVICE_DEFAULTS).map((id) => [id, serviceState(id), observability?.[id]?.health?.detail]);
+  repaint($("service-tiles"), known, paintServiceTiles);
+}
+
+function paintServiceTiles() {
   const tiles = Object.keys(SERVICE_DEFAULTS).map((id) => {
     const info = serviceInfo(id);
     const [tone, label] = SERVICE_STATES[serviceState(id)];
@@ -1144,7 +1281,7 @@ function renderServiceTiles() {
     head.append(element("strong", "", info.name), element("span", `badge ${tone}`.trim(), label));
     const open = element("button", "", `Abrir ${info.name}`);
     open.type = "button";
-    open.addEventListener("click", () => setCategory(categories.find((c) => c.id === id)));
+    open.addEventListener("click", () => goTo(categories.find((c) => c.id === id)));
     tile.append(head, element("p", "hint", observability?.[id]?.health?.detail || "Conecta con un token para comprobar su estado."), open);
     return tile;
   });
@@ -1275,7 +1412,7 @@ function restoreSession() {
 categories.forEach((category) => {
   const button = document.createElement("button");
   button.type = "button"; button.dataset.id = category.id; button.textContent = category.name;
-  button.addEventListener("click", () => setCategory(category));
+  button.addEventListener("click", () => goTo(category));
   $("navigation").append(button);
 });
 operations.forEach(([name], index) => option($("action"), name, index));
@@ -1288,22 +1425,19 @@ function actionChanged() {
 $("action").addEventListener("change", actionChanged);
 $("action-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const [, method, template, example] = operations[Number($("action").value)];
+  const [name, method, template, example] = operations[Number($("action").value)];
   const id = $("action-id").value.trim();
   if (template.includes("{id}") && !id) { showNotice("Introduce el identificador requerido."); return; }
   let body;
   try { if (example !== null) body = JSON.parse($("action-body").value); } catch (error) { showNotice(`JSON inválido: ${error.message}`); return; }
   if (method !== "GET" && !confirm(`¿Ejecutar ${method} ${template.replace("{id}", id)}?`)) return;
-  const asked = token;
-  const show = (text, notice) => {
-    if (token !== asked) return; // see forgetSession
-    $("action-result").textContent = text;
-    showNotice(notice);
-  };
-  try {
-    const result = await request(template.replace("{id}", encodeURIComponent(id)), method, body);
-    show(JSON.stringify(result, null, 2), "");
-  } catch (error) { show(`Error: ${error.message}`, error.message); }
+  $("action-result").textContent = `Ejecutando «${name}»…`;
+  await act(event.submitter, () => request(template.replace("{id}", encodeURIComponent(id)), method, body), (result) => {
+    $("action-result").textContent = JSON.stringify(result, null, 2);
+  }, (error) => {
+    $("action-result").textContent = `Error: ${error.message}`;
+    showNotice(error.message);
+  });
 });
 $("connect").addEventListener("click", () => {
   const header = $("token-header").value.trim();
@@ -1321,22 +1455,27 @@ $("remember-token").addEventListener("change", () => {
     : "El token solo se mantiene en esta página.";
   saveSession();
 });
-$("resource").addEventListener("change", () => { resourceChanged(); refresh(); });
-$("topology-source").addEventListener("change", refresh);
-$("detail-window").addEventListener("change", refresh);
+$("resource").addEventListener("change", () => { resourceChanged(); applyQuery(); });
+$("topology-source").addEventListener("change", () => { // nothing of the last network stays under the name of this one
+  forgetNode();
+  $("topology-graph").replaceChildren();
+  restore("topology-count");
+  refresh();
+});
+$("detail-window").addEventListener("change", () => refresh());
 $("detail-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const address = detailAddress($("detail-entity").value.trim());
   if (location.hash === address) refresh(); else location.hash = address;
 });
-$("query-form").addEventListener("submit", (event) => { event.preventDefault(); refresh(); });
+$("query-form").addEventListener("submit", (event) => { event.preventDefault(); applyQuery(); });
 $("table-filter").addEventListener("input", applyFilter);
 $("page-prev").addEventListener("click", () => movePage(-1));
 $("page-next").addEventListener("click", () => movePage(1));
 $("external-form").addEventListener("submit", (event) => { event.preventDefault(); useExternalUrl(); });
 $("external-reset").addEventListener("click", () => { $("external-url").value = ""; useExternalUrl(); });
 $("external-reload").addEventListener("click", () => { showFrame(current.id, true); checkExternal(true); });
-$("refresh").addEventListener("click", refresh);
+$("refresh").addEventListener("click", () => { showNotice(""); refresh(); });
 
 $("tg-text").addEventListener("input", previewCustom);
 $("tg-format").addEventListener("change", previewCustom);
@@ -1353,37 +1492,36 @@ $("tg-message-form").addEventListener("submit", async (event) => {
   if ([...text].length > TELEGRAM_MAX) { showNotice(`El mensaje supera ${TELEGRAM_MAX} caracteres.`); return; }
   if (!confirm("¿Enviar este mensaje al canal de Telegram?")) return;
   const summary = text.split("\n")[0].slice(0, 80);
-  $("tg-send").disabled = true;
-  try {
-    await request("/api/v1/telegram/messages", "POST", { text, format: $("tg-format").value, disable_notification: $("tg-silent").checked });
-    addHistory("Mensaje", summary, true);
+  const message = { text, format: $("tg-format").value, disable_notification: $("tg-silent").checked };
+  sendToChat($("tg-send"), "Mensaje", summary, () => request("/api/v1/telegram/messages", "POST", message), () => {
     $("tg-text").value = "";
     previewCustom();
-    showNotice("");
-  } catch (error) {
-    addHistory("Mensaje", summary, false, error.message);
-    showNotice(`No se pudo enviar el mensaje: ${error.message}`);
-  } finally {
-    $("tg-send").disabled = !telegramConfigured;
-  }
+  });
 });
 $("tg-alert-preview").addEventListener("click", () => {
   if (!$("tg-alertname").value.trim()) { showNotice("Indica el nombre de la alerta."); return; }
-  previewAlert(alertPayload()).then(() => showNotice("")).catch((error) => showNotice(`No se pudo generar la vista previa: ${error.message}`));
+  previewAlert($("tg-alert-preview"), alertPayload());
 });
 $("tg-alert-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  sendAlert(alertPayload(), $("tg-alertname").value.trim());
+  sendAlert($("tg-alert-send"), alertPayload(), $("tg-alertname").value.trim());
 });
 
 $("cap-form").addEventListener("submit", (event) => { event.preventDefault(); startCapture(); });
 
-window.addEventListener("hashchange", () => {
-  const category = categoryFromHash();
-  if (category && (category !== current || category.id === "detail")) setCategory(category, false);
-});
-// One that takes long is not given up to ask for the same again
-setInterval(() => { if ($("auto-refresh").checked && !document.hidden && !refreshing) refresh(); }, 15000);
+window.addEventListener("hashchange", openAddress);
+
+function selecting() {
+  const selection = getSelection();
+  return !selection.isCollapsed && selection.containsNode(document.querySelector("main"), true);
+}
+
+// One that takes long is not given up to ask for the same again, and what is being copied stays
+setInterval(() => {
+  if (!$("auto-refresh").checked || document.hidden || refreshing) return;
+  if (selecting()) { $("updated").textContent = "En pausa mientras haya texto seleccionado."; return; }
+  refresh();
+}, 15000);
 restoreSession();
 actionChanged();
-setCategory(categoryFromHash() || current, false);
+openAddress();

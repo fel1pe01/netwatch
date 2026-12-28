@@ -18,10 +18,11 @@
    No lo actives en equipos compartidos. Al conectar con otro token se borra de
    la página lo que se había mostrado con el anterior.
 3. La actualización automática consulta cada 15 segundos mientras la pestaña
-   está visible. Puedes desactivarla o pulsar **Actualizar**. No es streaming:
-   los datos dependen también del intervalo de los trabajos configurados. Una
-   advertencia indica si falla alguna consulta; los datos anteriores pueden
-   quedar visibles y estar desactualizados.
+   está visible, y espera mientras haya texto seleccionado. Puedes desactivarla o
+   pulsar **Actualizar**. No es streaming: los datos dependen también del intervalo
+   de los trabajos configurados. Si falla alguna consulta, un aviso dice por qué y
+   lo que no se ha podido leer lo pone («No se ha podido leer»): no es lo mismo que
+   no tener datos.
 
 La página y sus recursos son públicos para que el navegador pueda cargarlos;
 esto no hace pública la API. Si auth está activada, las consultas requieren un
@@ -114,9 +115,11 @@ manualmente cuando ya no lo necesites.
 ## Navegación
 
 Cada categoría tiene su propia dirección (`/#topology`, `/#telegram`,
-`/#incidents`…): puedes recargar, usar favoritos o compartir el enlace (el
-token nunca forma parte de la URL). La categoría activa se marca con
-`aria-current` para lectores de pantalla.
+`/#incidents`…), y también cada recurso con sus parámetros
+(`/#monitoring/Checks%20fallidos?limit=20&success=false`): puedes recargar, usar
+favoritos, volver con **Atrás** o compartir el enlace (el token nunca forma parte
+de la URL). La categoría activa se marca con `aria-current` para lectores de
+pantalla.
 
 - **Resumen**: estado HTTP del agente, dispositivos, checks totales y
   **fallidos** (`success=false`), incidentes totales y **abiertos**
@@ -130,7 +133,8 @@ token nunca forma parte de la URL). La categoría activa se marca con
   remoto ha enviado la suya (multi-sitio), **Red descubierta por** permite verla.
   **Ver el detalle**, junto al nodo elegido, abre todo lo que se sabe de él (no
   aparece en la topología de un agente remoto: sus ids son de su red).
-- **Detalle** reúne lo que se sabe de una entidad: estado, disponibilidad,
+- **Detalle** reúne lo que se sabe de una entidad: cómo está ahora (según sus
+  checks o, si nadie la comprueba, según la topología), disponibilidad,
   latencia, pérdida de paquetes, incidentes y anomalías en curso, una gráfica por
   protocolo de los 200 últimos checks, la cronología, sus relaciones y sus
   propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
