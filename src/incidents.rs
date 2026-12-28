@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use thiserror::Error;
@@ -12,6 +12,7 @@ use crate::events::{CheckEvidence, Event, EventType, Severity};
 use crate::notifications::{News, NotificationManager};
 use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
+use crate::storage::is_transient_storage_error;
 use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
 
@@ -984,6 +985,20 @@ pub async fn transition(
 /// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
 pub const SUBSCRIBER: &str = "incident_engine";
 
+/// Alerts and recoveries that wait here for the database. From there on they wait in the bus,
+/// which counts those that do not fit.
+const MAX_PENDING: usize = 10_000;
+
+/// `netwatch_incident_retries_total`: while it grows, no incident is opened nor ended.
+pub static INCIDENT_RETRIES_TOTAL: once_cell::sync::Lazy<prometheus::IntCounter> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter!(
+            "netwatch_incident_retries_total",
+            "Times that the incident engine tried again because SQLite was unavailable"
+        )
+        .expect("failed to create counter")
+    });
+
 /// How long an alert waits for the outage of something the entity depends on to be confirmed:
 /// that entity already fails, but not `consecutive_failures_threshold` times in a row.
 const UNCONFIRMED_WAIT: chrono::Duration = chrono::Duration::minutes(3);
@@ -1027,6 +1042,10 @@ pub struct IncidentEngine {
     notification_manager: Option<Arc<NotificationManager>>,
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
     entity_labels: Arc<EntityLabels>,
+    /// What the database has not taken yet, in the order in which it happened.
+    pending: VecDeque<Event>,
+    /// Times that the first of `pending` has been tried in vain.
+    retries: u32,
 }
 
 impl IncidentEngine {
@@ -1046,6 +1065,8 @@ impl IncidentEngine {
             store,
             notification_manager: None,
             entity_labels: Arc::new(EntityLabels::default()),
+            pending: VecDeque::new(),
+            retries: 0,
         }
     }
 
@@ -1073,19 +1094,25 @@ impl IncidentEngine {
     pub async fn run(mut self) -> Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
+            let room = self.pending.len() < MAX_PENDING;
             tokio::select! {
-                events = self.next_events() => {
+                events = self.next_events(), if room => {
                     let Some(events) = events else {
                         break;
                     };
-                    let mut situation = None;
-                    for event in events {
-                        if let Err(e) = self.handle_event(event, &mut situation).await {
-                            tracing::error!("Incident engine error processing event: {}", e);
-                        }
+                    // Behind what waits: it is tried again with the next tick
+                    let waiting = !self.pending.is_empty();
+                    self.pending.extend(events);
+                    if !waiting {
+                        self.process_pending().await;
                     }
                 }
                 _ = tick.tick() => {
+                    self.process_pending().await;
+                    // One of those that wait may be the recovery of a deferred alert
+                    if !self.pending.is_empty() {
+                        continue;
+                    }
                     if let Err(e) = self.process_deferred().await {
                         tracing::error!("Incident engine error re-evaluating deferred alerts: {}", e);
                     }
@@ -1093,6 +1120,36 @@ impl IncidentEngine {
             }
         }
         Ok(())
+    }
+
+    /// An alert is emitted once, so the one that the database does not take now is kept for the
+    /// next time, with all that came after it: a recovery cannot go before its failure. Doing it
+    /// again is safe: an incident that is already open absorbs its alert.
+    async fn process_pending(&mut self) {
+        let mut situation = None;
+        while let Some(event) = self.pending.front().cloned() {
+            let key = event.dedup_key.clone();
+            match self.handle_event(event, &mut situation).await {
+                Ok(()) => {}
+                Err(e) if is_transient_storage_error(&e) => {
+                    self.retries += 1;
+                    INCIDENT_RETRIES_TOTAL.inc();
+                    if self.retries == 1 || self.retries.is_multiple_of(10) {
+                        tracing::warn!(
+                            "Storage unavailable for the incident of {} (retry {}): {}; {} events wait",
+                            key,
+                            self.retries,
+                            e,
+                            self.pending.len()
+                        );
+                    }
+                    return;
+                }
+                Err(e) => tracing::error!("Incident engine error processing {}: {}", key, e),
+            }
+            self.pending.pop_front();
+            self.retries = 0;
+        }
     }
 
     /// Everything that waits in the bus, so that a burst of alerts is judged against the same
@@ -1303,8 +1360,9 @@ impl IncidentEngine {
             }
             ended = ended.max(upstream.recovered_at.filter(|at| *at > raised_at - settle));
         }
-        // An alert from before the restart: the entity may have recovered meanwhile
-        if raised_at < self.started_at {
+        // An alert from before the restart: the entity may have recovered meanwhile. Unless the
+        // clock has been put back since then: everything would seem to be from before
+        if raised_at < self.started_at && self.started_at <= now {
             ended = ended.max(Some(self.started_at));
         }
         let Some(ended) = ended else {
@@ -1749,6 +1807,19 @@ mod tests {
         for failures in 1..=3 {
             check(&engine, "gw", ago(124 - failures), failures).await;
         }
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_was_ahead_at_the_start_holds_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        // Two hours, until something put it right
+        engine.started_at = ago(-120);
         engine
             .process_event(alert(EventType::CheckFailed, ago(0)))
             .await

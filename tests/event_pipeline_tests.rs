@@ -515,6 +515,66 @@ async fn the_writer_keeps_every_row_while_the_database_is_locked() {
 }
 
 #[tokio::test]
+async fn an_outage_and_a_recovery_wait_for_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("netwatch.sqlite");
+    let storage = Storage::connect_with_options(path.to_str().unwrap(), 50)
+        .await
+        .unwrap();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let bus = EventBus::new();
+    let engine = IncidentEngine::new(store.clone(), bus.subscribe(), 300);
+    let engine = tokio::spawn(engine.run());
+    let announce = |entity: &'static str, success| {
+        let evidence = evidence(success);
+        bus.emit_check_state_change(entity.to_string(), EntityType::Service, evidence)
+    };
+    let state = |entity: &'static str| {
+        let store = store.clone();
+        async move {
+            let key = format!("check_failed:{entity}");
+            let incident = store.find_by_dedup_key(&key).await.unwrap();
+            incident.map(|incident| incident.state)
+        }
+    };
+    let wait_for = |entity: &'static str, expected: IncidentState| async move {
+        for _ in 0..3000 {
+            if state(entity).await.as_ref() == Some(&expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{entity} is not {expected:?}: {:?}", state(entity).await);
+    };
+    announce("old", false).await.unwrap();
+    wait_for("old", IncidentState::Open).await;
+
+    // Each of these is emitted only once
+    let mut locker = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    locker.execute("BEGIN EXCLUSIVE").await.unwrap();
+    let retries = netwatch::incidents::INCIDENT_RETRIES_TOTAL.get();
+    announce("web", false).await.unwrap();
+    announce("old", true).await.unwrap();
+    for _ in 0..3000 {
+        if netwatch::incidents::INCIDENT_RETRIES_TOTAL.get() > retries {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(netwatch::incidents::INCIDENT_RETRIES_TOTAL.get() > retries);
+    assert_eq!(state("web").await, None);
+    assert_eq!(state("old").await, Some(IncidentState::Open));
+
+    locker.execute("ROLLBACK").await.unwrap();
+    drop(locker);
+    wait_for("old", IncidentState::Resolved).await;
+    assert_eq!(state("web").await, Some(IncidentState::Open));
+    engine.abort();
+}
+
+#[tokio::test]
 async fn the_writer_keeps_every_row_while_the_disk_is_full() {
     let _turn = RETRIES.lock().await;
     let dir = tempfile::tempdir().unwrap();

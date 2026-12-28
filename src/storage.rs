@@ -352,7 +352,8 @@ pub static STORAGE_WRITE_FAILURES_TOTAL: once_cell::sync::Lazy<prometheus::IntCo
 
 /// SQLite failures that end once the database is usable again: busy/locked by
 /// another connection or process, read-only, I/O error, disk full, cannot open,
-/// or the connection pool timing out. Codes are SQLite primary result codes.
+/// or the connection pool timing out. Codes are SQLite primary result codes. The one that says so
+/// may be the cause of the error, as in those of the incidents and the silences.
 pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
     const BUSY: i32 = 5;
     const LOCKED: i32 = 6;
@@ -360,7 +361,8 @@ pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
     const IOERR: i32 = 10;
     const FULL: i32 = 13;
     const CANTOPEN: i32 = 14;
-    match error.downcast_ref::<sqlx::Error>() {
+    let cause = error.chain().find_map(|e| e.downcast_ref::<sqlx::Error>());
+    match cause {
         Some(sqlx::Error::PoolTimedOut) | Some(sqlx::Error::Io(_)) => true,
         Some(sqlx::Error::Database(db)) => db
             .code()

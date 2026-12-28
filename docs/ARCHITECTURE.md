@@ -143,6 +143,9 @@ graph LR
   transient errors such as a locked database (`netwatch_storage_write_retries_total`);
   a write that fails for good (constraint violation, malformed row) is dropped and
   counted (`netwatch_storage_write_failures_total`).
+- The incident engine waits for the database too. An alert is emitted only once, so the one
+  that cannot be stored is kept, with everything that came after it, and tried again every
+  5 seconds (`netwatch_incident_retries_total`).
 - A subscriber that falls behind the broadcast channel loses the oldest events. The
   loss is counted (`netwatch_eventbus_dropped_events_total{subscriber}`) and alerted
   (`NetwatchEventsDropped`), not prevented.
@@ -180,6 +183,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_synthetic_check_total_duration_seconds` | histogram | `protocol` |
 | `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`, `netwatch_scheduler_skipped_total` | counter | `job` (stored by Prometheus as `exported_job`: the scrape sets its own `job`) |
 | `netwatch_storage_write_retries_total`, `netwatch_storage_write_failures_total` | counter | — |
+| `netwatch_incident_retries_total` | counter | — |
 | `netwatch_eventbus_dropped_events_total` | counter | `subscriber` |
 | `netwatch_notifications_total` | counter | `channel`, `outcome` |
 | `netwatch_notification_retries_total` | counter | `channel` |
