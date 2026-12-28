@@ -212,6 +212,7 @@ docker compose config -q
 | `netwatch.sqlite: database is locked` | Múltiples instancias mismo vol | Usar un solo replica; WAL mode ayuda pero no elimina |
 | `Connection refused` a prometheus/grafana | Servicio no levantado | `docker compose ps` ver salud; `depends_on` no garantiza readiness |
 | Grafana en blanco dentro de la interfaz (`no incrustable`) | Contenedor creado antes de `GF_SECURITY_ALLOW_EMBEDDING=true` | `docker compose --profile observability up -d grafana` |
+| `netwatch-kafka` se reinicia sin parar, con `Invalid cluster.id` | La imagen de Kafka de la versión 0.1.0 guardaba mal el identificador de sus datos, y las nuevas no lo aceptan | [Corregirlo](OPERATIONS.md#upgrading), o no arrancar Kafka: netwatch no lo usa |
 | Un cambio en la configuración no se aplica | Se lee al arrancar | `docker compose restart netwatch`. Para `auth`, `rate_limit` y el certificado TLS basta `docker compose --profile core kill -s HUP netwatch` ([límites en Compose](OPERATIONS.md#changing-the-configuration-without-a-restart)). Si cambia una variable, `docker compose --profile core up -d netwatch` |
 | Telegram no envía | Vars no inyectadas | Verificar `.env` y las variables `TELEGRAM_*` del servicio `netwatch` en `compose.yaml`; más en [TELEGRAM.md](TELEGRAM.md#si-algo-no-va) |
 

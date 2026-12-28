@@ -916,6 +916,17 @@ docker compose --profile full up -d
 
 To start what is in this copy of the code instead, `docker compose build --no-cache netwatch` before the last one.
 
+The data of the Kafka of 0.1.0 needs one more step before the last command. That image, 3.7.0, wrote its identifier
+wrong, as `Some(…)`, and the newer ones refuse it: the container restarts again and again, with `Invalid cluster.id`
+in its log. This corrects it:
+
+```bash
+docker compose stop kafka
+docker compose run --rm --entrypoint sed kafka -i 's/Some(\(.*\))/\1/' /var/lib/kafka/data/meta.properties
+```
+
+Netwatch does not use Kafka: without it, the profiles are `core` and `observability` instead of `full`.
+
 ### Database Migrations
 
 Migrations run automatically on startup:
