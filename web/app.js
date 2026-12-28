@@ -292,6 +292,15 @@ function fillCell(cell, key, value) {
   cell.textContent = String(value);
 }
 
+// What does not fit is reached with the keyboard too, and says what it is
+function reachable(container) {
+  const scrolls = container.scrollHeight > container.clientHeight || container.scrollWidth > container.clientWidth;
+  if (!scrolls) { ["tabindex", "role", "aria-label"].forEach((name) => container.removeAttribute(name)); return; }
+  container.tabIndex = 0;
+  container.setAttribute("role", "region");
+  container.setAttribute("aria-label", container.closest(".card").querySelector("h2, h3").textContent);
+}
+
 function table(container, rows, columns) {
   container.replaceChildren();
   if (!rows.length) {
@@ -317,6 +326,7 @@ function table(container, rows, columns) {
     });
   });
   container.append(result);
+  reachable(container);
 }
 
 function applyFilter() {
@@ -905,7 +915,7 @@ function renderReceived(data) {
   }
   const result = document.createElement("table");
   const head = result.createTHead().insertRow();
-  ["Recibida", "Estado", "Alerta", "Receptor", "Alertas", "Reenviada", ""].forEach((name) => head.append(element("th", "", name)));
+  ["Recibida", "Estado", "Alerta", "Receptor", "Alertas", "Reenviada", "Acciones"].forEach((name) => { const th = element("th", "", name); th.scope = "col"; head.append(th); });
   const body = result.createTBody();
   items.forEach((item) => {
     const row = body.insertRow();
@@ -994,7 +1004,7 @@ function captureTable(items, enabled) {
   if (!items.length) return element("p", "empty", "Todavía no se ha capturado nada.");
   const result = document.createElement("table");
   const head = result.createTHead().insertRow();
-  ["Inicio", "Estado", "Interfaz", "Filtro", "Motivo", "Usuario", "Paquetes", "Tamaño", "Se borra", ""].forEach((name) => { const th = element("th", "", name); th.scope = "col"; head.append(th); });
+  ["Inicio", "Estado", "Interfaz", "Filtro", "Motivo", "Usuario", "Paquetes", "Tamaño", "Se borra", "Acciones"].forEach((name) => { const th = element("th", "", name); th.scope = "col"; head.append(th); });
   const body = result.createTBody();
   items.forEach((capture) => {
     const row = body.insertRow();

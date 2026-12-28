@@ -31,7 +31,7 @@
 
     <section id="overview" class="page">
       <div class="metrics-grid" id="summary"></div>
-      <div class="service-tiles" id="service-tiles" aria-label="Grafana y Prometheus"></div>
+      <div class="service-tiles" id="service-tiles" role="group" aria-label="Grafana y Prometheus"></div>
       <div class="section-heading"><div><p class="eyebrow">ESTADO DE LA RED</p><h2>Actividad reciente</h2></div></div>
       <div class="two-columns"><article class="card"><h3>Latencia de los últimos checks</h3><div id="latency-chart" class="chart"></div></article><article class="card"><h3>Incidentes recientes</h3><div id="recent-incidents" class="table-wrap compact"></div></article></div>
     </section>
@@ -39,8 +39,8 @@
     <section id="topology" class="page" hidden>
       <div class="card"><div class="section-heading"><div><h2>Mapa de topología</h2><p>Nodos y relaciones del último ciclo de descubrimiento.</p></div><span id="topology-count" class="pill"></span></div>
         <label id="topology-source-label" class="topology-source" hidden>Red descubierta por <select id="topology-source"></select></label>
-        <div class="legend" aria-label="Leyenda de estados"><span class="badge ok">online</span><span class="badge warn">degraded</span><span class="badge bad">offline</span><span class="badge">unknown</span></div>
-        <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><p><a id="topology-open" class="button-link" hidden>Ver el detalle</a></p><pre id="topology-detail">Selecciona un nodo.</pre>
+        <div class="legend" role="group" aria-label="Leyenda de estados"><span class="badge ok">online</span><span class="badge warn">degraded</span><span class="badge bad">offline</span><span class="badge">unknown</span></div>
+        <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><p><a id="topology-open" class="button-link" hidden>Ver el detalle</a></p><pre id="topology-detail" tabindex="0">Selecciona un nodo.</pre>
       </div>
     </section>
 
@@ -92,7 +92,7 @@
         <article class="card">
           <h2>Mensaje personalizado</h2>
           <p>Se envía con el bot de Netwatch al chat o canal configurado. Requiere permisos de operador.</p>
-          <div class="templates" aria-label="Plantillas"><button type="button" class="chip" data-template="maintenance">Mantenimiento</button><button type="button" class="chip" data-template="resolved">Servicio restablecido</button><button type="button" class="chip" data-template="investigating">Investigando</button></div>
+          <div class="templates" role="group" aria-label="Plantillas"><button type="button" class="chip" data-template="maintenance">Mantenimiento</button><button type="button" class="chip" data-template="resolved">Servicio restablecido</button><button type="button" class="chip" data-template="investigating">Investigando</button></div>
           <form id="tg-message-form" class="stack">
             <label>Mensaje <textarea id="tg-text" rows="7" maxlength="4096" required placeholder="Escribe el mensaje para el canal"></textarea></label>
             <div class="row"><span id="tg-count" class="hint">0 / 4096</span>
@@ -126,7 +126,7 @@
     <section id="actions" class="page" hidden>
       <div class="card"><h2>Operaciones de la API</h2><p>Selecciona una operación, completa los identificadores y revisa el JSON antes de ejecutarla. Las acciones de incidentes y silencios requieren permisos de operador.</p>
         <form id="action-form"><label>Operación <select id="action"></select></label><label>Identificador <input id="action-id" placeholder="ID cuando sea necesario"></label><label>Cuerpo JSON <textarea id="action-body" rows="9" spellcheck="false"></textarea></label><button class="primary">Ejecutar operación</button></form>
-        <h3>Resultado</h3><pre id="action-result">Todavía no se ha ejecutado ninguna operación.</pre>
+        <h3>Resultado</h3><pre id="action-result" tabindex="0">Todavía no se ha ejecutado ninguna operación.</pre>
       </div>
     </section>
 

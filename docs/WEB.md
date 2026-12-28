@@ -334,7 +334,10 @@ respuestas de API simuladas: comprueban autenticación, gráficas, topología, d
 navegación por URL, formato/paginación/filtro de tablas, consultas,
 operaciones, capturas (inicio, parada, descarga, borrado y permisos), Grafana/Prometheus (carga sin escribir URL, estados no incrustable y sin conexión, dirección por navegador, tarjetas del resumen) y la página de Telegram (escape del texto plano, vista
 previa HTML segura, confirmación, alertas en formato Alertmanager, reenvío de
-recibidas, errores y estado no configurado). Los endpoints reales de Telegram
+recibidas, errores y estado no configurado). Además, `axe-core` busca en todas las páginas del menú, con el ancho
+de un escritorio y el de un móvil, barreras de accesibilidad que se puedan medir: contraste, controles sin nombre,
+zonas a las que no llega el teclado. Con `SHOTS=<directorio> npm run test:web` queda ahí una imagen de cada
+página, con datos de prueba. Los endpoints reales de Telegram
 se prueban en Rust en `tests/telegram_api_tests.rs` contra una Bot API simulada, y
 `/api/v1/observability` en `tests/observability_api_tests.rs` contra un Grafana y
 un Prometheus simulados. No sustituyen una prueba con instancias reales; la

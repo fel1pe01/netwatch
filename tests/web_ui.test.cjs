@@ -4,7 +4,7 @@ const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomBytes } = require("node:crypto");
 const { createServer } = require("node:http");
-const { readFileSync } = require("node:fs");
+const { mkdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { chromium } = require("playwright");
 
@@ -960,3 +960,44 @@ test("telegram sending is disabled when the bot is not configured", async (t) =>
   assert.equal(await page.getByRole("button", { name: "Enviar a Telegram" }).isDisabled(), true);
   assert.equal(await page.getByRole("button", { name: "Enviar alerta" }).isDisabled(), true);
 });
+
+// What a machine can tell of whether a page can be read and used without a mouse: contrast, names,
+// headers, what the keyboard reaches. Every page of the menu, so that a new one is looked at too.
+// With SHOTS=<directory>, it also leaves there a picture of each one.
+for (const [device, viewport] of [["desk", { width: 1440, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
+  test(`no page has a barrier that can be measured: ${device}`, async (t) => {
+    const axe = readFileSync(require.resolve("axe-core/axe.min.js"), "utf8");
+    const captures = [captureRow("a", "running"), captureRow("b", "completed", { packets: 9, bytes: 900 }), captureRow("c", "failed", { error: "No such device" })];
+    Object.assign(mock, { detail: true, agents: agentsFixture, captures: capturesView(captures), observability: observabilityView({ url: serviceOrigin() }) });
+    t.after(() => Object.assign(mock, { detail: false, agents: { total: 0, items: [] }, captures: null, observability: null }));
+    const page = await browser.newPage({ viewport });
+    t.after(() => page.close());
+    const found = [];
+    const look = async (name) => {
+      if (process.env.SHOTS) {
+        mkdirSync(process.env.SHOTS, { recursive: true });
+        await page.screenshot({ path: join(process.env.SHOTS, `${device}-${name}.png`), fullPage: true });
+      }
+      await page.evaluate(axe); // not a <script>: the policy of the page forbids it
+      const { violations, incomplete } = await page.evaluate(() => axe.run({ runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"] }));
+      // What it cannot decide is not a failure, but for a name that nobody would hear
+      const barriers = [...violations, ...incomplete.filter(({ id }) => id === "aria-prohibited-attr")];
+      barriers.forEach(({ id, nodes }) => nodes.forEach((node) => found.push(`${name}: ${id} in ${node.target.join(" ")}`)));
+      if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) found.push(`${name}: wider than the screen`);
+    };
+    await page.goto(base);
+    await page.getByText(/HTTP 401/).waitFor();
+    await look("without-token");
+    await connect(page);
+    const menu = await page.locator("#navigation button").evaluateAll((all) => all.map((button) => [button.dataset.id, button.textContent]));
+    assert.ok(menu.length > 10);
+    for (const [id, name] of menu) {
+      await page.goto(`${base}/#${id === "detail" ? "detail/core-sw-1" : id}`);
+      await page.locator("#page-title").getByText(name, { exact: true }).waitFor();
+      if (["grafana", "prometheus"].includes(id)) await page.locator("#external-status").getByText(/operativo|sin conexión/).waitFor();
+      else if (id !== "actions") await page.getByText("Conectado", { exact: true }).waitFor();
+      await look(id);
+    }
+    assert.deepEqual(found, []);
+  });
+}
