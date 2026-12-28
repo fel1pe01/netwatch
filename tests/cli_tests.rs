@@ -150,6 +150,44 @@ fn cli_version() {
         .stdout(predicates::str::contains("netwatch"));
 }
 
+/// Without looking at the configuration: a wrong one cannot be in the way.
+#[test]
+fn cli_licenses() {
+    let shown = netwatch_bin()
+        .args(["--config", "missing.yaml", "licenses"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown == include_str!("../THIRD-PARTY-NOTICES.txt"));
+    for own in [
+        include_str!("../LICENSE-MIT"),
+        include_str!("../LICENSE-APACHE"),
+    ] {
+        assert!(shown.contains(own.trim_end()), "{own}");
+    }
+}
+
+/// `netwatch licenses | head`
+#[test]
+fn cli_licenses_until_nobody_reads() {
+    use std::io::Read;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"))
+        .arg("licenses")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It does not fit in a pipe, so there is more to write when this end closes
+    let mut start = [0; 12];
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut start).unwrap();
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 /// An option that does not exist may be why another one is missing.
 #[test]
 fn cli_serve_tells_what_it_ignores_even_if_it_does_not_start() {

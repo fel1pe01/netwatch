@@ -45,7 +45,7 @@ CHECKS = [
     ("scripts", "python3 -m unittest discover -s tests -p '*_test.py' -v",
      r"^scripts/([^/]+\.py|((backup|restore)_stack|backup_crypto)\.sh)$|^tests/[^/]+_test\.py$|^\.claude/|^CLAUDE\.md$"
      r"|^\.github/workflows/|^Dockerfile$|^scripts/(release_version|check_secrets)\.sh$|^docs/ROADMAP\.md$"
-     r"|^alertmanager/"),
+     r"|^alertmanager/|^Cargo\.(toml|lock)$|^THIRD-PARTY-NOTICES\.txt$"),
     ("backup", "./scripts/backup_restore_drill.sh",
      r"^src/storage\.rs$|^migrations/|^scripts/(backup|restore|backup_crypto|backup_restore_drill)\.sh$"),
     ("e2e", "./scripts/e2e_smoke.sh",

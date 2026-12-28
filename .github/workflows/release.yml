@@ -212,9 +212,10 @@ jobs:
           done
           "dist/netwatch-v$VERSION-linux-x86_64" --version | grep -x "netwatch $VERSION"
           cd dist
-          # All of them and nothing else: the SBOM is that of the two of Linux
+          # All of them, with the licences of their crates inside, and nothing else: the SBOM is that
+          # of the two of Linux
           for system in linux-x86_64 linux-aarch64 windows-x86_64.exe macos-aarch64 macos-x86_64; do
-            [ -s "netwatch-v$VERSION-$system" ]
+            grep -q "END OF TERMS AND CONDITIONS" "netwatch-v$VERSION-$system"
           done
           [ "$(find . -type f | wc -l)" -eq 7 ]
           sha256sum -- * > SHA256SUMS

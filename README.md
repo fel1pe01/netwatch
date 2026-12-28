@@ -94,7 +94,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 | Área | Estado |
 |------|--------|
-| CLI (`config validate`, `monitor ping/tcp`, `discover local`, `topology export`, `inventory drift/export`, `capacity report`, `incident report`, `capture`) | ✅ |
+| CLI (`config validate`, `monitor ping/tcp`, `discover local`, `topology export`, `inventory drift/export`, `capacity report`, `incident report`, `capture`, `licenses`) | ✅ |
 | API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `topology/snapshots`, `topology/diff`, `neighbors`, `inventory/drift`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/neighbors`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses` (causas probables: listar y confirmar), `incidents/<id>/report`, `timeline`, `alerts/rules`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección a la que conectan, también tras una redirección. DNS: 10 tipos de registro, respuestas esperadas, servidor propio y DNSSEC; TCP: saludo del servidor; TLS: caducidad, cadena y STARTTLS (SMTP, IMAP, POP3 y FTP) | ✅ |
 | Descubrimiento de interfaces, rutas y vecinos del equipo, drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
@@ -187,4 +187,5 @@ Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 
 
 ## Licencia
 
-[MIT](LICENSE-MIT) o [Apache 2.0](LICENSE-APACHE), la que prefieras.
+[MIT](LICENSE-MIT) o [Apache 2.0](LICENSE-APACHE), la que prefieras. Las del código que el programa lleva dentro están en
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), y `netwatch licenses` las enseña.

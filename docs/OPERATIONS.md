@@ -102,6 +102,9 @@ docker buildx imagetools inspect ghcr.io/fel1pe01/netwatch:X.Y.Z \
 cargo audit bin netwatch-vX.Y.Z-linux-x86_64    # those with known vulnerabilities
 ```
 
+Since 0.1.1 the texts of their licences are inside too, so they go with every copy: `netwatch licenses` shows
+them. In the image they are also in `/usr/share/doc/netwatch/`.
+
 ## Running Locally
 
 ### Quick Start

@@ -38,6 +38,7 @@ curl http://127.0.0.1:8080/health              # {"status":"ok"}
 | `netwatch capacity report [--format markdown\|json]` | Informe de planificación de capacidad |
 | `netwatch incident report <ID> [--format markdown\|json]` | Informe reproducible de un incidente (ver [CLI.md](CLI.md)) |
 | `netwatch capture --interface <IF> --seconds <N> --output <FICHERO>` | Captura paquetes con `tcpdump`, solo las cabeceras (necesita root o `CAP_NET_RAW`; no en Windows; ver [CLI.md](CLI.md)) |
+| `netwatch licenses` | Las licencias de Netwatch y del código que lleva dentro |
 
 Ejemplos:
 

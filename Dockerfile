@@ -42,6 +42,8 @@ COPY src ./src
 # Embedded into the binary by sqlx::migrate! (not needed at runtime)
 COPY migrations ./migrations
 COPY web ./web
+# `netwatch licenses` shows it
+COPY THIRD-PARTY-NOTICES.txt ./
 
 # Build the actual application
 RUN cargo auditable build --locked --release \
@@ -76,7 +78,7 @@ RUN mkdir -p /data && chown netwatch:netwatch /data
 # Copy binary from builder
 COPY --from=builder /usr/local/bin/netwatch /usr/local/bin/netwatch
 # For whoever passes the image on
-COPY LICENSE-APACHE LICENSE-MIT /usr/share/doc/netwatch/
+COPY LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.txt /usr/share/doc/netwatch/
 # It starts in this architecture, with the libraries of this image
 RUN ["netwatch", "--version"]
 

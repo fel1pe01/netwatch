@@ -104,7 +104,7 @@ Dockerfile             # Multi-stage, non-root, healthcheck
 - **Logs via `tracing`** — never `println!` except CLI command output.
 - **Metrics cardinality bounded** — only `protocol` label on health check metrics; no IPs, hosts, targets as labels.
 - **SSRF protection** — all outbound HTTP/DNS/TCP/TLS go through `SsrfPolicy`; config in `ssrf:` section.
-- **New dependencies** — justify and verify not redundant; `cargo deny` enforces bans/licenses.
+- **New dependencies** — justify and verify not redundant; `cargo deny` enforces bans/licenses. When the crates of the program change, `scripts/third_party_notices.py` writes `THIRD-PARTY-NOTICES.txt` again (`netwatch licenses` shows it).
 - **Public API / config format changes** — update docs (`docs/*.md`, `README.md`) and tests.
 - **All network/SNMP/config input is untrusted** — validate, limit sizes, enforce timeouts.
 - **Migrations are append-only** — never edit files already applied.
