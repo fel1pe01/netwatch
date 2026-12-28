@@ -624,6 +624,7 @@ Ramas `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la
 | OPS-005 | A GitHub le faltan desde noviembre máquinas Mac con Apple Silicon, y cancela el trabajo que lleva 15 minutos esperando una: el 2026-12-27, en cinco ejecuciones. Un pull request podía salir en rojo sin que fallara nada. Además, el binario para los Mac con Intel no se había arrancado nunca, porque se construía en uno de esos | `217bcb5`, `6a76d75` y `b2c0301`: los tests de la CI y los dos binarios se hacen en un Mac con Intel. Uno de los otros solo hace falta en el ensayo, para pasar el E2E al binario de Apple Silicon: publicar una versión ya no depende de que GitHub tenga uno. `docs/TESTING.md` dice qué hacer si GitHub cancela |
 | OPS-006 | El README decía MIT o Apache 2.0 y `Cargo.toml` solo MIT, y no había ningún fichero con la licencia. La etiqueta de la imagen habría nombrado una de las dos | `80bf231`: las dos, a elección de quien lo use, con sus textos en el repositorio y en la imagen. Un test comprueba que se diga lo mismo en todas partes |
 | OBS-010 | `netwatch_info` valía siempre 0, y la documentación decía 1. Se vio al arrancar el binario publicado: los tests solo buscaban su nombre | `0191d5a` |
+| OPS-007 | Los pasos para actualizar el stack de Compose no hacían nada: todos los servicios tienen perfil, y sin ninguno Compose responde «no service selected». La tabla de perfiles decía además que `observability` y `messaging` arrancan netwatch | `7575da1`: cada comando lleva su perfil. Actualizar empieza ahora por una copia, porque lo que escribe Prometheus 3 no lo lee el 2.53 que había |
 
 Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno no se pierde ningún resultado.
 
@@ -634,6 +635,8 @@ Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno n
   - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
   - La imagen de arm64 en un equipo de ese tipo.
   - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
+- **Los textos de las licencias de los crates.** Los binarios y la imagen llevan la lista de los que usan (el SBOM), pero no
+  los textos, y casi todas esas licencias piden que acompañen a cada copia. Hacen falta para la próxima versión.
 
 ---
 
