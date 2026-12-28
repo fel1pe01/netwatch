@@ -214,7 +214,8 @@ async fn probe(
                     ));
                 }
                 let next = url.join(&location).map_err(|e| {
-                    Failure::Phase("redirect", format!("invalid Location {location:?}: {e}"))
+                    let location = connect::quoted(&redact_str(&location));
+                    Failure::Phase("redirect", format!("invalid Location {location}: {e}"))
                 })?;
                 if origin(&next) != origin(&url) {
                     for name in CREDENTIAL_HEADERS {

@@ -10,6 +10,7 @@
 //! are ignored); a breaking change bumps [`SCHEMA_VERSION`], and a collector answers 400
 //! to a schema it does not know.
 
+use crate::check_recorder::MAX_ERROR_CHARS;
 use crate::storage::{CheckResult, EventV2};
 use crate::topology::{TopologyEdge, TopologyNode};
 use chrono::{DateTime, Duration, Utc};
@@ -32,7 +33,6 @@ const MAX_RESULT_ID: usize = 64;
 const MAX_ENTITY: usize = 256;
 const MAX_TARGET: usize = 512;
 const MAX_PROTOCOL: usize = 16;
-const MAX_ERROR_CHARS: usize = 1024;
 const MAX_VERSION: usize = 64;
 const MAX_HASH: usize = 128;
 const MAX_HOSTNAME: usize = 253;

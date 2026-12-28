@@ -18,6 +18,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
+/// Of an error, what is stored and told: a server can answer with as much text as it wants.
+pub const MAX_ERROR_CHARS: usize = 1024;
+
 /// A check that has just run.
 #[derive(Debug, Clone)]
 pub struct CheckOutcome {
@@ -111,11 +114,15 @@ impl CheckRecorder {
     ) -> StateTransition {
         let type_name = format!("{:?}", entity_type);
         let CheckOutcome {
-            evidence,
+            mut evidence,
             observed_at,
             quality,
             phases,
         } = outcome;
+        // It may carry what the other end said
+        evidence.error = evidence
+            .error
+            .map(|error| error.chars().take(MAX_ERROR_CHARS).collect());
         let transition =
             self.tracker
                 .lock()

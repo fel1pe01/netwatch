@@ -406,6 +406,30 @@ async fn bus_events_are_recorded_in_the_event_history() {
 }
 
 #[tokio::test]
+async fn what_a_server_answers_is_cut() {
+    let (tx, mut written) = tokio::sync::mpsc::channel(4);
+    let bus = Arc::new(EventBus::new());
+    let mut events = bus.subscribe();
+    let once = StateTrackerConfig {
+        consecutive_failures_threshold: 1,
+        consecutive_successes_threshold: 1,
+    };
+    let recorder = CheckRecorder::new(once, tx, bus);
+    let mut evidence = evidence(false);
+    evidence.error = Some("ñ".repeat(1_000_000));
+    let outcome = CheckOutcome::new(evidence, Utc::now());
+    recorder.record("web", &EntityType::Service, outcome).await;
+
+    let Some(CheckResultMessage::WriteCheckResult(result)) = written.recv().await else {
+        panic!("no result");
+    };
+    let told = events.try_recv().unwrap().evidence.check_result.unwrap();
+    for error in [result.error, told.error] {
+        assert_eq!(error.unwrap(), "ñ".repeat(1024));
+    }
+}
+
+#[tokio::test]
 async fn events_lost_by_a_slow_subscriber_are_counted() {
     let dir = tempfile::tempdir().unwrap();
     let storage = storage(&dir).await;
