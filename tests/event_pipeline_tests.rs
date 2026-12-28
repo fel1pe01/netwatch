@@ -302,6 +302,62 @@ async fn an_outage_that_never_got_its_incident_is_announced_after_a_restart() {
     assert_eq!(active(&store).await.len(), 1);
 }
 
+#[tokio::test]
+async fn what_is_taken_out_of_the_configuration_leaves_no_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let bus = Arc::new(EventBus::new());
+    let mut rx = bus.subscribe();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+    let silences = SilenceStore::new(storage.pool.clone());
+    silences
+        .create(NewSilence {
+            entity_id: Some("silenced".to_string()),
+            reason: "it goes away".to_string(),
+            created_by: "test".to_string(),
+            starts_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    for entity in ["web", "silenced"] {
+        checks.run(entity, false, 3).await;
+    }
+    checks.stop().await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 2);
+    assert_eq!(active(&store).await.len(), 1);
+    assert_eq!(silences.deferred().await.unwrap().len(), 1);
+
+    // The server starts without either of them
+    let nothing = netwatch::config::Config::default();
+    for events in [2, 0] {
+        netwatch::unwatched::end_orphans(&storage.pool, &bus, &nothing, &[])
+            .await
+            .unwrap();
+        assert_eq!(drain(&mut engine, &mut rx).await.len(), events);
+    }
+    assert!(active(&store).await.is_empty());
+    assert!(silences.deferred().await.unwrap().is_empty());
+    let ended = store.find_by_dedup_key("check_failed:web").await;
+    let ended = ended.unwrap().unwrap();
+    let reason = ended.transitions.last().unwrap().reason.as_deref();
+    assert_eq!(reason, Some("web is no longer checked"));
+
+    // It is put back, and it goes on failing: nobody had said that it was all right
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    checks
+        .recorder
+        .restore(&storage.pool, "web", &EntityType::Service)
+        .await
+        .unwrap();
+    checks.run("web", false, 3).await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 1);
+    assert_eq!(active(&store).await.len(), 1);
+}
+
 /// A run of the server with a job that fails while `broken` is true, until the engine has seen
 /// `events` events.
 async fn run_job(

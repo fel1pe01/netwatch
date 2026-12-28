@@ -1009,6 +1009,10 @@ async fn main() -> Result<()> {
     let upstream_shutdown = CancellationToken::new();
     let upstream_handle = forwarder.map(|f| tokio::spawn(f.run(upstream_shutdown.clone())));
 
+    // What is no longer in the configuration would leave its alerts for ever
+    netwatch::unwatched::end_orphans(&storage.pool, &event_bus, &config, &scheduler.job_names())
+        .await?;
+
     // Start scheduler in background
     let scheduler_handle = tokio::spawn(async move {
         if let Err(e) = scheduler.run().await {

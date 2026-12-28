@@ -985,6 +985,10 @@ pub async fn transition(
 /// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
 pub const SUBSCRIBER: &str = "incident_engine";
 
+/// Who resolves an incident when nobody does, and why, unless the event gives another reason.
+pub const ENGINE: &str = "auto";
+pub const RECOVERED: &str = "Condition recovered";
+
 /// Alerts and recoveries that wait here for the database. From there on they wait in the bus,
 /// which counts those that do not fit.
 const MAX_PENDING: usize = 10_000;
@@ -1478,10 +1482,13 @@ impl IncidentEngine {
         let Some(existing) = self.store.find_by_dedup_key(&key).await? else {
             return Ok(());
         };
+        let reason = event.metadata.get(crate::unwatched::REASON);
+        let reason = reason.and_then(|reason| reason.as_str());
+        let reason = reason.unwrap_or(RECOVERED);
         let resolved = self.store.modify(&existing.id, |incident| {
             let was_active = incident.is_active();
             if was_active {
-                incident.resolve("auto".to_string(), Some("Condition recovered".to_string()))?;
+                incident.resolve(ENGINE.to_string(), Some(reason.to_string()))?;
             }
             Ok(was_active)
         });

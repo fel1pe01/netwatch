@@ -2,7 +2,7 @@
 //! and end. For now, only to the Telegram chat (`TELEGRAM_CHAT_ID`).
 
 use crate::config::TelegramNotifierConfig;
-use crate::incidents::{Incident, IncidentState};
+use crate::incidents::{Incident, IncidentState, ENGINE, RECOVERED};
 use crate::telegram_api::{ApiError, BotApi, Bucket, Keyboard, Message};
 use crate::telegram_bot::buttons::{About, Action, Ask};
 use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
@@ -313,8 +313,11 @@ fn tell(news: News, incident: &Incident, clock: &Clock) -> String {
         let actor = last.and_then(|t| t.actor.as_deref());
         let reason = last.and_then(|t| t.reason.as_deref());
         match actor {
-            // The engine: the only reason it gives is this one
-            Some("auto") => page.line("Ha vuelto a la normalidad por sí sola"),
+            Some(ENGINE) if reason.is_none_or(|reason| reason == RECOVERED) => {
+                page.line("Ha vuelto a la normalidad por sí sola")
+            }
+            // What was failing is out of the configuration: nobody knows how it is
+            Some(ENGINE) => page.line("Se cierra porque ya no se vigila"),
             _ => {
                 let by = actor.map_or("desconocido".to_string(), actor_name);
                 page.line(format!("Por: {by}"));
@@ -517,6 +520,10 @@ mod tests {
         let told = tell(News::Resolved, &incident, &Clock::default());
         assert!(told.starts_with("✅ <b>Incidencia resuelta</b> · duró 12 min\n"));
         assert!(told.contains("Ha vuelto a la normalidad por sí sola"));
+        let last = incident.transitions.last_mut().unwrap();
+        last.reason = Some("<web> is no longer checked".to_string());
+        let told = tell(News::Resolved, &incident, &Clock::default());
+        assert!(told.contains("Se cierra porque ya no se vigila"), "{told}");
     }
 
     #[test]

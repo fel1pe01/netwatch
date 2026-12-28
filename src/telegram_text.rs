@@ -339,7 +339,7 @@ pub fn type_name(entity_type: &str) -> String {
 /// Who did something. What the engine does by itself is not somebody.
 pub fn actor_name(actor: &str) -> String {
     match actor {
-        "auto" => "Netwatch".to_string(),
+        crate::incidents::ENGINE => "Netwatch".to_string(),
         _ => field(actor, 80),
     }
 }

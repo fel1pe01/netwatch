@@ -501,7 +501,7 @@ List events with pagination. Requires authentication (Viewer role minimum).
 | `event_type` | When |
 |--------------|------|
 | `check_failed`, `check_completed` | What is checked went down (after `scheduler.consecutive_failures_threshold` failures) or came back |
-| `threshold_breached`, `threshold_recovered` | An alert rule, an SLO objective, a resource that runs out or, on a central, an agent that says nothing; also `threshold_recovered` when a finding of `flows` ends |
+| `threshold_breached`, `threshold_recovered` | An alert rule, an SLO objective, a resource that runs out or, on a central, an agent that says nothing; also `threshold_recovered` when a finding of `flows` ends, or when [nobody looks any more](#get-apiv1incidents) at what an alert is about (`metadata.reason` says why) |
 | `anomaly_detected` | A detector of `anomaly` or of `flows` |
 | `topology_changed` | The structure of the graph changed (see [`/api/v1/topology`](#get-apiv1topology)) |
 | `route_changed` | Routes of this host appeared or disappeared: `evidence.raw` lists them as `ip route` writes them, in `added` and `removed` (50 of each at most; `metadata.summary` has the total) |
@@ -543,6 +543,8 @@ A job of Netwatch that keeps failing also has its incident, `Job failing: <job>`
 - An entity whose dependents passed checks while it was already failing (a router that ignores pings) is not blamed for anything, and neither is one that has not been checked for an hour.
 
 An incident that opened up to 15 minutes before the outage of what it depends on was confirmed stays open and is marked as its symptom while the outage lasts: `labels.suppressed` is `"true"`, `labels.root_cause_entity` is the entity to blame and `correlation_id` is `suppressed_by:<entity>`.
+
+**An incident ends when what opened it does.** Netwatch resolves it (`resolved_by` is `auto`) as soon as the check passes or the rule clears, and the reason in `transitions` is `Condition recovered`. If a check, an SNMP target, a rule or an objective is taken out of the configuration (or turned off), nothing would ever end its alerts: since 2026-12-28 the next start of the server ends them, and the reason says so (`web is no longer checked`). The same goes for a default gateway once another one takes its place. That is not a recovery: if the check is put back and still fails, a new incident opens.
 
 #### GET /api/v1/incidents/:incident_id
 

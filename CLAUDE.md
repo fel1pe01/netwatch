@@ -121,7 +121,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   eventos) → `incidents.rs`, que correlaciona con las aristas de topología (`topology::Dependencies`):
   la alerta que explica una caída de la que depende la entidad se guarda en `deferred_alerts`, como
   las silenciadas, y se vuelve a mirar cada 5 s. No se descarta: `CheckFailed` solo se emite una vez
-  por caída.
+  por caída. `unwatched.rs` termina, al arrancar, las alertas de lo que ya no está en la configuración, y
+  las de una puerta de enlace que ha dejado de serlo.
   `root_cause.rs` deduce las causas probables de los checks guardados y la topología (agrupa lo que
   falla a la vez por lo que tiene en común), `timeline.rs` junta lo ocurrido en una lista e
   `incident_report.rs` genera los informes de incidente; sus rutas están en `incident_api.rs`.

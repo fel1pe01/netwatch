@@ -434,7 +434,7 @@ pub(crate) fn describe_change(evidence: &str, metadata: &str) -> String {
 
 /// Who did something, or only that somebody did. What netwatch does by itself (`auto`) nobody did.
 fn told_who(who: &str, names: bool) -> &str {
-    match names || who == "auto" {
+    match names || who == crate::incidents::ENGINE {
         true => who,
         false => "somebody",
     }

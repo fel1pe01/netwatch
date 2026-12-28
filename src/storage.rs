@@ -722,7 +722,8 @@ pub async fn latest_check(
 
 /// Whether the outage of an entity is already known to the incident engine: its incident is
 /// still active, was opened and closed by hand since the last successful check, or waits for a
-/// silence to end. It is false for an outage whose event never reached the engine.
+/// silence to end. It is false for an outage whose event never reached the engine, and for one
+/// that the engine closed because nobody looked at the entity (`unwatched.rs`).
 pub async fn outage_announced(
     pool: &SqlitePool,
     entity_id: &str,
@@ -734,7 +735,7 @@ pub async fn outage_announced(
             SELECT 1 FROM incidents
             WHERE dedup_key = ?1
               AND (state IN ('open', 'acknowledged')
-                   OR created_at > COALESCE(
+                   OR resolved_by IS NOT 'auto' AND created_at > COALESCE(
                         (SELECT MAX(observed_at) FROM check_results
                          WHERE entity_id = ?2 AND entity_type = ?3 AND success = 1), ''))
         ) OR EXISTS (SELECT 1 FROM deferred_alerts WHERE dedup_key = ?1)

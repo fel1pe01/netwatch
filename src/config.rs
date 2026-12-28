@@ -610,6 +610,20 @@ impl SyntheticCheck {
         Ok(())
     }
 
+    /// The protocol that its results have.
+    pub fn protocol(&self) -> &'static str {
+        match self.check_type {
+            SyntheticCheckType::Http if self.target.starts_with("https://") => "https",
+            SyntheticCheckType::Https if self.target.starts_with("http://") => "http",
+            SyntheticCheckType::Http => "http",
+            SyntheticCheckType::Https => "https",
+            SyntheticCheckType::Dns => "dns",
+            SyntheticCheckType::Tcp => "tcp",
+            SyntheticCheckType::Tls => "tls",
+            SyntheticCheckType::Icmp => "icmp",
+        }
+    }
+
     /// The `dns` check it describes.
     pub fn dns(&self) -> std::result::Result<crate::monitoring::DnsCheck, String> {
         crate::monitoring::DnsCheck::new(

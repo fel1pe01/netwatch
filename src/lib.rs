@@ -124,5 +124,6 @@ pub mod topology_neighbors;
 pub mod topology_store;
 #[path = "traffic.rs"]
 pub mod traffic;
+pub mod unwatched;
 #[path = "upstream.rs"]
 pub mod upstream;

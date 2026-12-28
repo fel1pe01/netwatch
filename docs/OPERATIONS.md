@@ -964,7 +964,9 @@ sqlite3 -header -column "file:netwatch.sqlite?mode=ro" \
 The log says the reason of each one at level `debug` (`Alert check_failed:web deferred:
 gateway-10.9.0.1 is down`). If the link of the host itself goes down, its routes disappear with
 it: the last default gateway stays in the topology, and is still checked, until there is another
-default route or it has not been checked for an hour.
+default route or it has not been checked for an hour. Once another one takes its place, the
+incident of the old one is resolved with the reason `gateway-10.9.0.1 is no longer the default
+gateway`.
 
 ### Events of SNMP Notifications (2026-12-24)
 

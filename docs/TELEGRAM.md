@@ -244,6 +244,9 @@ capacidad, el inventario, los detectores de tráfico, los trabajos de Netwatch q
 y, en un central, los agentes que dejan de dar señales. Lo que cubre un silencio, o explica la caída
 de algo de lo que depende, espera ([API.md](API.md)).
 
+Al resolverse sola, el aviso dice «Ha vuelto a la normalidad por sí sola». Si lo que fallaba ya no está
+en la configuración, dice «Se cierra porque ya no se vigila»: nadie ha comprobado que funcione.
+
 ### Recordatorio de lo que nadie atiende
 
 Con `telegram.reminder_minutes: 60`, cada hora llega la lista de las incidencias que siguen sin

@@ -772,7 +772,7 @@ impl Screens {
     /// Who did something, for who reads it.
     pub(super) fn who(&self, actor: &str) -> String {
         match self.reader {
-            Reader::Model if actor != "auto" => "alguien".to_string(),
+            Reader::Model if actor != crate::incidents::ENGINE => "alguien".to_string(),
             _ => actor_name(actor),
         }
     }

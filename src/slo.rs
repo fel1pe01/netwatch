@@ -371,7 +371,7 @@ impl SloObjective {
         100.0 / (100.0 - self.target)
     }
 
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!(
             "slo_burn:{}:{}",
             self.entity_id,

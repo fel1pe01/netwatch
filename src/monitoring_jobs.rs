@@ -14,7 +14,8 @@ use crate::monitoring::{
 use crate::scheduler::{all_of, Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
 use crate::storage::{
-    has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
+    alerts_announced, has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage,
+    UpsertRouteMessage,
 };
 use crate::topology_builder::{gateway_node_id, watched_routes};
 use anyhow::{Context, Result};
@@ -113,6 +114,7 @@ pub async fn register_monitoring_jobs(
         let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
         let storage = storage.clone();
         let recorder = recorder.clone();
+        let bus = event_bus.clone();
         let known = Arc::new(tokio::sync::Mutex::new(KnownGateways::default()));
         scheduler.add_job(Job {
             name: "gateway_checks".to_string(),
@@ -120,6 +122,7 @@ pub async fn register_monitoring_jobs(
             task: Arc::new(move || {
                 let storage = storage.clone();
                 let recorder = recorder.clone();
+                let bus = bus.clone();
                 let known = known.clone();
                 Box::pin(async move {
                     let routes = crate::discovery::routing::discover_routes()
@@ -127,7 +130,19 @@ pub async fn register_monitoring_jobs(
                         .context("the routing table is unreadable")?;
                     let routes = watched_routes(&storage.pool, routes).await?;
                     let mut known = known.lock().await;
+                    if known.left.is_none() {
+                        let alert = format!("check_failed:{}", gateway_node_id(""));
+                        let alerts = alerts_announced(&storage.pool, &alert).await?;
+                        let ip = |key: String| key.strip_prefix(&alert).map(str::to_string);
+                        known.left = Some(alerts.into_iter().filter_map(ip).collect());
+                    }
                     let gateways = known.update(&routes);
+                    for gateway in known.replaced() {
+                        let id = gateway_node_id(&gateway);
+                        let why = "is no longer the default gateway";
+                        crate::unwatched::end_of(&storage.pool, &bus, &id, why).await?;
+                        known.left.get_or_insert_default().remove(&gateway);
+                    }
                     for entity_id in known.never_seen() {
                         recorder
                             .restore(&storage.pool, &entity_id, &EntityType::Gateway)
@@ -234,6 +249,9 @@ struct KnownGateways {
     current: BTreeSet<String>,
     /// Entity id -> whether it has ever answered a ping.
     answered: HashMap<String, bool>,
+    /// Those that were one before: nothing looks at them any more, and their alerts have to end.
+    /// `None` until the ones that a previous run of the process announced are read.
+    left: Option<BTreeSet<String>>,
 }
 
 impl KnownGateways {
@@ -250,13 +268,30 @@ impl KnownGateways {
                 .filter(of_family)
                 .peekable();
             if found.peek().is_some() {
-                self.current.retain(|gateway| !of_family(gateway));
+                let (before, others) = std::mem::take(&mut self.current)
+                    .into_iter()
+                    .partition(of_family);
+                self.current = others;
                 self.current.extend(found);
+                self.left
+                    .get_or_insert_default()
+                    .extend::<BTreeSet<_>>(before);
             }
         }
         let ids = self.ids();
         self.answered.retain(|id, _| ids.contains(id));
         self.current.iter().cloned().collect()
+    }
+
+    /// Those whose place another one of their family has taken. The rest may be back when their
+    /// link is.
+    fn replaced(&self) -> Vec<String> {
+        let taken = |gateway: &&String| {
+            let ipv6 = gateway.contains(':');
+            !self.current.contains(*gateway) && self.current.iter().any(|g| g.contains(':') == ipv6)
+        };
+        let left = self.left.iter().flatten();
+        left.filter(taken).cloned().collect()
     }
 
     fn ids(&self) -> Vec<String> {
@@ -695,6 +730,25 @@ mod tests {
         known.update(&[]);
         assert_eq!(known.never_seen(), ["gateway-fe80::2%eth0"]);
         assert_eq!(known.answered.len(), 1);
+    }
+
+    #[test]
+    fn a_gateway_is_replaced_when_there_is_another_one() {
+        let mut known = KnownGateways {
+            // What the previous run of the process left announced
+            left: Some(["10.0.0.9", "fe80::9%eth0"].map(String::from).into()),
+            ..KnownGateways::default()
+        };
+        let by = |gateway| route("0.0.0.0", Some(gateway), None);
+        known.update(&[]);
+        assert!(known.replaced().is_empty(), "the link may be down");
+        known.update(&[by("10.0.0.1")]);
+        assert_eq!(known.replaced(), ["10.0.0.9"]);
+        known.update(&[by("10.0.0.2")]);
+        assert_eq!(known.replaced(), ["10.0.0.1", "10.0.0.9"]);
+        // It is one again
+        known.update(&[by("10.0.0.1"), by("10.0.0.2")]);
+        assert_eq!(known.replaced(), ["10.0.0.9"]);
     }
 
     #[test]
