@@ -163,6 +163,16 @@ pub async fn record_success(
     // Inventory: make the device visible in /api/v1/devices. A device already discovered with
     // the same IP is updated instead of duplicated (the IP is the unique key there).
     let ip = target.address.to_string();
+    let id = format!("snmp:{target_id}");
+    // The address of a target can be changed in the configuration, and its id is still the same
+    sqlx::query(
+        "UPDATE devices SET ip = ?2 WHERE id = ?1 AND ip IS NOT ?2 \
+         AND NOT EXISTS (SELECT 1 FROM devices WHERE ip = ?2)",
+    )
+    .bind(&id)
+    .bind(&ip)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO devices (id, hostname, ip, device_type, source, confidence, observed_at, \
          created_at, updated_at, last_seen) VALUES (?, ?, ?, ?, 'snmp', 'high', ?, ?, ?, ?) \
@@ -172,7 +182,7 @@ pub async fn record_success(
          observed_at = excluded.observed_at, updated_at = excluded.updated_at, \
          last_seen = excluded.last_seen",
     )
-    .bind(format!("snmp:{}", target_id))
+    .bind(&id)
     .bind(system.sys_name.as_deref().or(Some(target_id)))
     .bind(&ip)
     .bind(target.device_type.as_deref().unwrap_or("network_device"))
@@ -216,11 +226,7 @@ pub async fn record_success(
         .bind(&m.if_descr)
         .bind(i64::from(m.if_type))
         .bind(i64::from(m.if_mtu))
-        // ifHighSpeed is in Mbit/s and is authoritative above ~4 Gbit/s (ifSpeed saturates)
-        .bind(match m.if_high_speed {
-            Some(mbps) if mbps > 0 => int(mbps.saturating_mul(1_000_000)),
-            _ => int(m.if_speed),
-        })
+        .bind(int(m.speed_bps()))
         .bind(i64::from(m.if_admin_status))
         .bind(i64::from(m.if_oper_status))
         .bind(int(m.if_in_octets))

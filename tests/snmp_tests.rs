@@ -1159,6 +1159,69 @@ mod pipeline {
     }
 
     #[tokio::test]
+    async fn a_device_that_answers_is_not_down_when_its_data_cannot_be_stored() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut h = harness(true).await;
+        sqlx::query("DROP TABLE snmp_devices")
+            .execute(&h.storage.pool)
+            .await
+            .unwrap();
+        let error = h.poller.poll_target(&target(port, "public")).await;
+        stop.cancel();
+        // The job fails, and it is the scheduler that tells it
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("storing the SNMP data of mock"), "{error}");
+        assert!(error.contains("snmp_devices"), "{error}");
+        assert!(written(h.rx.recv().await.unwrap()).success);
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_device_can_change() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let h = harness(true).await;
+        let pool = &h.storage.pool;
+        let mut t = target(port, "public");
+        let collector = SnmpCollector::new(1, 100);
+        let poll = collector.poll(&t).await.unwrap();
+        stop.cancel();
+        let inventory = || async {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT ip, id FROM devices WHERE hostname = 'core-sw-1' ORDER BY ip",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        let row = |ip: &str, id: &str| (ip.to_string(), id.to_string());
+        sqlx::query(
+            "INSERT INTO devices (id, ip, device_type, source, confidence, observed_at, \
+             created_at, updated_at) VALUES ('other', '10.0.0.3', 'host', 'arp', 'low', '', '', '')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        for (address, expected) in [
+            ("10.0.0.1", vec![row("10.0.0.1", "snmp:mock")]),
+            ("10.0.0.2", vec![row("10.0.0.2", "snmp:mock")]),
+            // Another device had it: it is that one
+            (
+                "10.0.0.3",
+                vec![row("10.0.0.2", "snmp:mock"), row("10.0.0.3", "other")],
+            ),
+        ] {
+            t.address = address.parse().unwrap();
+            let now = chrono::Utc::now();
+            snmp_store::record_success(pool, &t, address, &poll, &[], now)
+                .await
+                .unwrap();
+            assert_eq!(inventory().await, expected);
+        }
+        let stored = &snmp_store::list_devices(pool, None, None).await.unwrap()[0];
+        assert_eq!(stored.address, "10.0.0.3");
+    }
+
+    #[tokio::test]
     async fn ssrf_policy_blocks_targets_without_sending_traffic() {
         let (port, stop) = spawn_device("public", 0).await;
         let mut h = harness(false).await; // loopback not allowed

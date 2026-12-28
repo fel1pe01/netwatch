@@ -8,12 +8,12 @@ use crate::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
 };
 use crate::scheduler::{Job, Scheduler};
-use crate::snmp::{RateCalculator, SnmpCollector, SnmpTarget};
+use crate::snmp::{Counter, RateCalculator, SnmpCollector, SnmpTarget};
 use crate::snmp_store::{self, InterfaceSample};
 use crate::ssrf::SsrfPolicy;
 use crate::state_tracker::StateTrackerConfig;
 use crate::storage::{CheckResultMessage, Storage};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
@@ -119,7 +119,8 @@ impl SnmpPoller {
             .await
     }
 
-    /// One poll of one target: SSRF check, collection, persistence, check result and event.
+    /// One poll of one target: SSRF check, collection, persistence, check result and event. That
+    /// the device does not answer is a result; an error is that the poll could not be stored.
     pub async fn poll_target(&self, target: &SnmpTarget) -> Result<()> {
         let started = Instant::now();
         let observed_at = Utc::now();
@@ -137,10 +138,10 @@ impl SnmpPoller {
         };
         let latency_ms = started.elapsed().as_millis();
 
-        let error = match outcome {
+        let (error, stored) = match outcome {
             Ok(poll) => {
                 let samples = self.compute_rates(target, &poll, observed_at).await;
-                match snmp_store::record_success(
+                let stored = snmp_store::record_success(
                     &self.pool,
                     target,
                     &address,
@@ -148,39 +149,30 @@ impl SnmpPoller {
                     &samples,
                     observed_at,
                 )
-                .await
-                {
-                    Ok(()) => {
-                        self.maybe_record_history(&target.id, &samples, &poll.host, observed_at)
-                            .await;
-                        None
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to store SNMP data for {}: {}", target.id, e);
-                        Some(format!("storing results failed: {}", e))
-                    }
+                .await;
+                if stored.is_ok() {
+                    self.maybe_record_history(&target.id, &samples, &poll.host, observed_at)
+                        .await;
                 }
+                (None, stored)
             }
             Err(e) => {
                 let message = e.to_string();
-                if let Err(db) = snmp_store::record_failure(
+                let stored = snmp_store::record_failure(
                     &self.pool,
                     &target.id,
                     &address,
                     &message,
                     observed_at,
                 )
-                .await
-                {
-                    tracing::error!("Failed to record SNMP failure for {}: {}", target.id, db);
-                }
-                Some(message)
+                .await;
+                (Some(message), stored)
             }
         };
 
         self.record_check(target, &address, latency_ms, error, observed_at)
             .await;
-        Ok(())
+        stored.with_context(|| format!("storing the SNMP data of {}", target.id))
     }
 
     async fn compute_rates(
@@ -201,14 +193,13 @@ impl SnmpPoller {
         poll.interfaces
             .iter()
             .map(|m| {
+                let speed = m.speed_bps();
+                let fastest = (speed > 0).then_some(speed as f64 / 8.0);
                 let mut bps = |dir: &str, value: u64| {
+                    let key = format!("{}{}:{}", prefix, m.if_index, dir);
+                    let bits = m.counter_bits;
                     rates
-                        .calculate_rate_bits(
-                            format!("{}{}:{}", prefix, m.if_index, dir),
-                            value,
-                            now,
-                            m.counter_bits,
-                        )
+                        .rate(key, Counter { value, bits }, now, fastest)
                         .map(|r| r * 8.0)
                 };
                 let in_bps = bps("in", m.if_in_octets);
