@@ -455,6 +455,13 @@ impl Screens {
 
     /// How everything is, what has problems and what else there is to know.
     pub(super) fn glance(&self, page: &mut Page, overview: &Overview) {
+        if let Some(trouble) = self.storage.trouble() {
+            let since = self.clock.since(trouble.since, overview.now);
+            page.line(format!("🚨 <b>No puedo guardar nada</b> {since}"));
+            page.line(field(&trouble.error, 300));
+            page.line("Lo que sigue es de antes");
+            page.blank();
+        }
         page.line(headline(overview));
         let troubled = overview.troubled().count();
         if troubled > 0 {

@@ -14,7 +14,7 @@ use crate::storage::{
     CheckResultsFilter, DeviceRow, DevicesFilter, EventV2, EventsFilter, InterfaceRow,
     InterfacesFilter, PaginatedResponse, RouteRow, RoutesFilter, Storage,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 
 /// Uniform error response for all API errors
 #[derive(Serialize)]
@@ -201,8 +201,18 @@ impl AppState {
     }
 }
 
-pub async fn health_handler() -> Json<Value> {
-    Json(json!({"status": "ok"}))
+/// GET /health - whether netwatch does its work, which is over if it cannot store anything. Anyone
+/// can ask, so it does not say why.
+pub async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    match state.storage.trouble() {
+        None => (StatusCode::OK, Json(json!({"status": "ok"}))),
+        Some(trouble) => {
+            let since = trouble.since.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let error = format!("nothing can be stored since {since}");
+            let answer = Json(json!({"status": "error", "error": error}));
+            (StatusCode::SERVICE_UNAVAILABLE, answer)
+        }
+    }
 }
 
 // Query parameters for inventory endpoints

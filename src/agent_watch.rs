@@ -81,7 +81,8 @@ fn silent(
     };
     let message = format!(
         "The agent {} of the site {} has given no sign of life since {}: nobody watches what it \
-         watched, or it cannot reach this central",
+         watched (it also says nothing when its database takes nothing), or it cannot reach this \
+         central",
         agent.agent_id,
         agent.site_id,
         seen.format("%Y-%m-%d %H:%M UTC")

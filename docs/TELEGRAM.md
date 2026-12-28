@@ -286,6 +286,10 @@ recortado a 300 caracteres. Se admiten hasta 200 alertas por petición.
 
 ### Cuando el que falla es Netwatch
 
+Si su base de datos lleva dos minutos sin aceptar nada (el disco está lleno, por ejemplo), no puede abrir
+incidencias, y lo dice en el chat al empezar y al acabar: «🚨 Netwatch no puede guardar nada». `/estado` lo
+dice también, antes de lo demás.
+
 Si se para o se cuelga, no puede avisar ni contestar en el bot. En Docker Compose, con el perfil
 `observability` o `full`, lo cuenta Alertmanager por su cuenta, con el mismo bot y en el mismo chat: un
 minuto después de que Prometheus deje de recibir respuesta («🔴 Netwatch no responde»), cada 4 horas

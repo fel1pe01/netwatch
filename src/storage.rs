@@ -8,6 +8,7 @@ use sqlx::{
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -16,9 +17,42 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 pub struct Storage {
     pub pool: SqlitePool,
+    trouble: RwLock<Option<Trouble>>,
+}
+
+/// Nothing can be stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trouble {
+    pub since: DateTime<Utc>,
+    pub error: String,
+}
+
+impl Trouble {
+    pub fn new(since: DateTime<Utc>) -> Self {
+        let error = String::new();
+        Self { since, error }
+    }
+}
+
+/// Fails if the database takes nothing. It writes in it a number of the file that nobody uses.
+pub async fn try_to_write(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let write = sqlx::query("PRAGMA user_version = 1");
+    write.execute(pool).await.map(drop)
 }
 
 impl Storage {
+    /// Why nothing can be stored, as far as `storage_watch.rs` knows. `None` while it can.
+    pub fn trouble(&self) -> Option<Trouble> {
+        let trouble = self.trouble.read();
+        trouble.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Returns what was said before.
+    pub fn set_trouble(&self, now: Option<Trouble>) -> Option<Trouble> {
+        let trouble = self.trouble.write();
+        std::mem::replace(&mut *trouble.unwrap_or_else(|e| e.into_inner()), now)
+    }
+
     /// Connect with default busy_timeout (5000ms)
     pub async fn connect(path: &str) -> Result<Self> {
         Self::connect_with_options(path, 5000).await
@@ -48,7 +82,8 @@ impl Storage {
         // a Docker volume.
         MIGRATOR.run(&pool).await.context("running migrations")?;
 
-        let storage = Storage { pool };
+        let trouble = RwLock::default();
+        let storage = Storage { pool, trouble };
         // Ensure the local device exists for legacy health check jobs
         storage.ensure_local_device().await?;
 

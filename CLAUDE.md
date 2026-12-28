@@ -110,7 +110,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer` y `agent`, que solo puede
   enviar al colector multi-sitio), `rate_limit.rs` y `tls.rs`.
 - **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter`, poda de datos antiguos y
-  `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`.
+  `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`. `storage_watch.rs` avisa en el chat y en `/health`
+  cuando la base no acepta nada: ninguna incidencia podría decirlo.
 - **Jobs:** `scheduler.rs` los ejecuta. Un job devuelve su error (no lo registra y sigue): tras
   `scheduler.consecutive_failures_threshold` fallos seguidos se abre un incidente del job.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y

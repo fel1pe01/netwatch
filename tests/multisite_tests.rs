@@ -872,6 +872,29 @@ async fn a_silent_agent_is_stale_and_old_results_are_pruned() {
     assert_eq!(left["total"], 1);
 }
 
+/// It measures nothing, and nobody would know it if it went on saying that it is there.
+#[tokio::test]
+async fn an_agent_without_its_database_gives_no_sign_of_life() {
+    use sqlx::Connection;
+    let central = central(collecting()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = Agent::open(dir.path(), &central.url, "madrid").await;
+    let path = dir.path().join("madrid.sqlite");
+    let path = path.to_str().unwrap();
+    agent.storage = Storage::connect_with_options(path, 50).await.unwrap();
+    let forwarder = agent.forwarder();
+    forwarder.register().await.unwrap();
+    forwarder.heartbeat().await.unwrap();
+
+    let mut other = sqlx::SqliteConnection::connect(path).await.unwrap();
+    let hold = sqlx::query("BEGIN IMMEDIATE");
+    hold.execute(&mut other).await.unwrap();
+    match forwarder.heartbeat().await {
+        Err(Failure::Storage(why)) => assert!(why.contains("locked"), "{why}"),
+        answer => panic!("{answer:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_full_outbox_drops_the_oldest_results() {
     let dir = tempfile::tempdir().unwrap();

@@ -103,6 +103,7 @@ pub mod state_metrics;
 pub mod state_tracker;
 #[path = "storage.rs"]
 pub mod storage;
+pub mod storage_watch;
 pub mod telegram_api;
 pub mod telegram_bot;
 #[path = "telegram_config.rs"]

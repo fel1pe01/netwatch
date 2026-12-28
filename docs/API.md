@@ -64,6 +64,8 @@ Health check endpoint for liveness/readiness probes. **Public endpoint - no auth
 
 **Status Codes:**
 - `200 OK` - Service is healthy
+- `503 Service Unavailable` - Its database has taken nothing for two minutes (since 2026-12-28). Nothing is
+  measured nor announced until it does: `{"status": "error", "error": "nothing can be stored since 2026-12-28T14:05:00Z"}`
 
 ---
 

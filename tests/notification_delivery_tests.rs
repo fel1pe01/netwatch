@@ -488,3 +488,57 @@ fn invalid_api_base_urls_are_rejected() {
         assert!(config.validate().is_ok(), "{good}");
     }
 }
+
+/// Without its database netwatch opens no incident, so the chat has to know it in another way.
+#[tokio::test]
+async fn a_database_that_takes_nothing_is_told_and_so_is_its_return() {
+    use sqlx::{Connection, SqliteConnection};
+    let (base, mock) = spawn_mock(vec![]).await;
+    let mut manager = NotificationManager::new();
+    manager.set_telegram(notifier(&base, 0));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let path = path.to_str().unwrap();
+    let storage = Arc::new(Storage::connect_with_options(path, 50).await.unwrap());
+    let state = AppState::new(
+        storage.clone(),
+        Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+        Arc::new(AuthState::new(AuthConfig::default())),
+        Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        Arc::new(Config::default()),
+    );
+    let health = || async {
+        let (status, body) = netwatch::api::health_handler(State(state.clone())).await;
+        (status.as_u16(), body.0)
+    };
+    let mut other = SqliteConnection::connect(path).await.unwrap();
+    let ask = |sql: &'static str| sqlx::query(sql);
+    ask("BEGIN IMMEDIATE").execute(&mut other).await.unwrap();
+    let patience = Duration::from_secs(2);
+    let watch = netwatch::storage_watch::watch(storage.clone(), Arc::new(manager), patience);
+    let watch = tokio::spawn(watch);
+
+    assert_eq!(health().await, (200, json!({"status": "ok"})), "too soon");
+    let told = mock.wait_for(1).await;
+    assert!(
+        told[0].starts_with("🚨 <b>Netwatch no puede guardar nada</b>\n"),
+        "{told:?}"
+    );
+    assert!(told[0].contains("database is locked"), "{told:?}");
+    let (status, answer) = health().await;
+    assert_eq!(status, 503);
+    let error = answer["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("nothing can be stored since 20"),
+        "{error}"
+    );
+
+    ask("ROLLBACK").execute(&mut other).await.unwrap();
+    let told = mock.wait_for(2).await;
+    assert!(
+        told[1].starts_with("✅ <b>Netwatch vuelve a guardar</b> · "),
+        "{told:?}"
+    );
+    assert_eq!(health().await, (200, json!({"status": "ok"})));
+    watch.abort();
+}

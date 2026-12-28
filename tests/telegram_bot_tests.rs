@@ -7,6 +7,7 @@ use chrono::Utc;
 use netwatch::config::Config;
 use netwatch::incidents::{IncidentSeverity, IncidentState, IncidentStore};
 use netwatch::silences::SilenceStore;
+use netwatch::storage::Trouble;
 use netwatch::telegram_bot::{parse_command, AUTH_DENIED};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -147,6 +148,21 @@ async fn it_does_not_say_that_all_is_well_without_knowing_it() {
         "{}",
         menu.text
     );
+
+    // Nothing is stored any more: what it knows is getting old
+    let mut trouble = Trouble::new(Utc::now());
+    trouble.error = "disk <full>".to_string();
+    lab.storage.set_trouble(Some(trouble));
+    let menu = lab.ask("/estado").await;
+    assert!(
+        menu.text
+            .starts_with("🚨 <b>No puedo guardar nada</b> desde "),
+        "{}",
+        menu.text
+    );
+    assert!(menu
+        .text
+        .contains("\ndisk &lt;full&gt;\nLo que sigue es de antes\n"));
     lab.close().await;
 }
 

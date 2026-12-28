@@ -10,6 +10,7 @@ use crate::multisite::{
     valid_ident, AgentInfo, Batch, IngestSummary, RegisterAnswer, TopologyReport, MAX_BATCH_LIMIT,
     MAX_BODY_BYTES, SCHEMA_VERSION,
 };
+use crate::storage::try_to_write;
 use crate::topology::{TopologyEdge, TopologyNode};
 use crate::topology_store::TopologyStore;
 use once_cell::sync::Lazy;
@@ -645,7 +646,10 @@ impl Forwarder {
         Ok(())
     }
 
+    /// Tells the central that this agent is watching, which is not so if its database takes
+    /// nothing: then it says nothing, and the central misses it.
     pub async fn heartbeat(&self) -> Result<(), Failure> {
+        try_to_write(&self.pool).await.map_err(storage)?;
         self.call("heartbeat", reqwest::Method::POST, &self.info().await)
             .await?;
         Ok(())

@@ -3,12 +3,14 @@
 
 use crate::config::TelegramNotifierConfig;
 use crate::incidents::{Incident, IncidentState, ENGINE, RECOVERED};
+use crate::storage::Trouble;
 use crate::telegram_api::{ApiError, BotApi, Bucket, Keyboard, Message};
 use crate::telegram_bot::buttons::{About, Action, Ask};
 use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
 use crate::telegram_text::{
     actor_name, clip, escape, field, lasted, severity_icon, severity_name, type_name, Clock, Page,
 };
+use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -257,6 +259,28 @@ impl TelegramNotifier {
         Message::html(text).with_keyboard(self.keyboard(news, incident))
     }
 
+    /// The message about the database, that takes nothing or has taken something again.
+    fn storage_message(&self, trouble: &Trouble, ended: Option<DateTime<Utc>>) -> Message {
+        let mut page = match ended {
+            None => {
+                let mut page = Page::new("🚨 <b>Netwatch no puede guardar nada</b>");
+                page.line(field(&trouble.error, 500));
+                page.line(
+                    "Mientras dure no mide, no abre incidencias ni avisa de nada más. Mira si \
+                     queda disco, los permisos de la base de datos y si otro programa la usa.",
+                );
+                page
+            }
+            Some(at) => Page::new(format!(
+                "✅ <b>Netwatch vuelve a guardar</b> · {} sin hacerlo",
+                lasted(at - trouble.since)
+            )),
+        };
+        let since = escape(&self.clock.full(trouble.since));
+        page.line(format!("<i>Desde {since}</i>"));
+        Message::html(page.finish())
+    }
+
     fn keyboard(&self, news: News, incident: &Incident) -> Keyboard {
         let (Some(buttons), Ok(id)) = (self.buttons, Uuid::parse_str(&incident.id)) else {
             return Vec::new();
@@ -391,6 +415,14 @@ impl NotificationManager {
                 message: telegram.message(news, incident),
                 incident: Some((incident.id.clone(), news == News::Opened)),
             });
+        }
+    }
+
+    /// Queues what happens to the database, which no incident can say: it takes nothing or, if it
+    /// has `ended`, it does again.
+    pub fn tell_storage(&self, trouble: &Trouble, ended: Option<DateTime<Utc>>) {
+        if let Some(telegram) = &self.telegram {
+            self.send(telegram.storage_message(trouble, ended));
         }
     }
 

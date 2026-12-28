@@ -1026,6 +1026,13 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Tell when the database takes nothing, which no incident could
+    let storage_watch_handle = tokio::spawn(netwatch::storage_watch::watch(
+        storage.clone(),
+        notification_manager.clone(),
+        netwatch::storage_watch::PATIENCE,
+    ));
+
     // Start incident engine in background
     let incident_engine_handle = tokio::spawn(async move {
         if let Err(e) = incident_engine.run().await {
@@ -1116,6 +1123,7 @@ async fn main() -> Result<()> {
     }
     // Jobs already running get a moment to hand their results to the writer.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    storage_watch_handle.abort();
     incident_engine_handle.abort();
     event_recorder_handle.abort();
     // The writer processes everything sent before Shutdown (FIFO) and exits. Bounded

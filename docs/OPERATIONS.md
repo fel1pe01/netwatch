@@ -475,6 +475,13 @@ curl http://localhost:8080/health
 docker exec netwatch wget -qO- http://localhost:8080/health
 ```
 
+It answers `503` when the database has taken nothing for two minutes, because the disk is full, its
+permissions have changed or another program holds it. Every check waits then, and no incident can be
+opened, so Netwatch tells it in another way: in the chat of Telegram, when it begins and when it ends,
+in the summary of the bot and in the log (`Nothing can be stored since`). An agent of a multi-site
+deployment stops giving signs of life, and its central opens the incident. What was already measured is
+stored when the database is back.
+
 ### Metrics Endpoint
 
 ```bash
