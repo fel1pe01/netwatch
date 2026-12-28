@@ -596,8 +596,10 @@ async fn main() -> Result<()> {
             });
         }
         notification_manager.set_telegram(notifier);
+        notification_manager.set_storage(&storage);
     }
     let notification_manager = Arc::new(notification_manager);
+    notification_manager.start();
 
     // Initialize incident store and engine
     let incident_store = Arc::new(IncidentStore::new(storage.pool.clone()));

@@ -325,8 +325,10 @@ no el texto.
 - Si Telegram contesta con un error se repite hasta `max_retries` veces: tras un `429`, cuando lo
   pide; tras un `5xx`, a los 5, 10, 20 s… (`retry_backoff_seconds`). Nunca se esperan más de 5
   minutos. Los demás `4xx` no se repiten.
-- La cola está en memoria: lo que no se haya entregado al parar se pierde. Al arrancar tampoco se
-  cuentan las novedades de antes; con el evento `started` se ve lo que quedó abierto.
+- Lo que falta por contar de las incidencias se guarda en la base de datos: si Netwatch se para sin
+  haberlo entregado, lo cuenta al arrancar, en orden, si no ha pasado un día. Un corte justo después de
+  enviar un mensaje puede repetirlo. Lo demás (el recordatorio, el resumen y las novedades) no se guarda;
+  con el evento `started` se ve lo que quedó abierto.
 - `netwatch_notifications_total{channel, outcome}` (`sent`, `failed`, `dropped`) y
   `netwatch_notification_retries_total{channel}` lo miden. Avisan las reglas
   `NetwatchNotificationsFailing` (algo no se entregó) y `NetwatchNotificationsWaiting` (no hay
