@@ -677,6 +677,8 @@ async fn main() -> Result<()> {
     let prune_storage = storage.clone();
     let collector = config.collector.clone();
     let flows_retention_days = config.flows.retention_days;
+    let snmp_retention_days = config.snmp.history_retention_days;
+    let traps_retention_days = config.snmp.traps.retention_days;
     let job = netwatch::scheduler::Job {
         name: "retention_prune".to_string(),
         interval: prune_interval,
@@ -698,6 +700,8 @@ async fn main() -> Result<()> {
                 let remote = netwatch::multisite::prune(pool, keep_remote_since);
                 let flows =
                     netwatch::flows::prune(pool, now, flows_retention_days, events_retention_days);
+                let snmp = netwatch::snmp_store::prune_history(pool, now, snmp_retention_days);
+                let traps = netwatch::snmp_traps::prune(pool, now, traps_retention_days);
                 let anomalies = netwatch::anomaly::prune(pool, now, events_retention_days);
                 let captures = netwatch::capture::prune(pool, now, events_retention_days);
                 all_of([
@@ -706,6 +710,8 @@ async fn main() -> Result<()> {
                     neighbors.await.map(drop).context("neighbours"),
                     remote.await.map(drop).context("remote results"),
                     flows.await.map(drop).context("flow records"),
+                    snmp.await.map(drop).context("SNMP history"),
+                    traps.await.map(drop).context("SNMP notifications"),
                     anomalies.await.map(drop).context("anomalies"),
                     captures.await.map(drop).context("captures"),
                 ])

@@ -10,6 +10,7 @@
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::mac::reveals_mac;
 use crate::snmp::{auth_protocol, priv_protocol, SnmpSecurityLevel};
+use crate::storage::prune_in_batches;
 use anyhow::{anyhow, bail, Context, Result};
 use async_snmp::notification::{
     oids, Notification, NotificationAcceptance, NotificationReceiver, ReceivedNotification,
@@ -36,7 +37,6 @@ pub const MAX_VARBINDS: usize = 32;
 pub const MAX_VALUE_CHARS: usize = 256;
 /// Rows kept in `snmp_traps`, whatever the retention.
 pub const MAX_STORED: i64 = 100_000;
-const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// How often what the SNMP library refused goes into the metrics.
 const COUNT_EVERY: Duration = Duration::from_secs(10);
 /// Shortest SNMPv3 password (RFC 3414, 11.2).
@@ -553,21 +553,25 @@ pub async fn store(pool: &SqlitePool, record: &TrapRecord) -> Result<()> {
 }
 
 /// Deletes notifications older than `retention_days` and keeps at most [`MAX_STORED`] rows.
-pub async fn prune(pool: &SqlitePool, retention_days: u32, now: DateTime<Utc>) -> Result<u64> {
-    let cutoff = ts(now - chrono::Duration::days(i64::from(retention_days)));
-    let old = sqlx::query("DELETE FROM snmp_traps WHERE received_at < ?")
-        .bind(cutoff)
-        .execute(pool)
-        .await?
-        .rows_affected();
-    let excess = sqlx::query(
-        "DELETE FROM snmp_traps WHERE id IN (SELECT id FROM snmp_traps \
-         ORDER BY received_at DESC LIMIT -1 OFFSET ?)",
+pub async fn prune(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    retention_days: u32,
+) -> Result<u64, sqlx::Error> {
+    let old = prune_in_batches(
+        pool,
+        "DELETE FROM snmp_traps WHERE rowid IN \
+         (SELECT rowid FROM snmp_traps WHERE received_at < ?1 ORDER BY received_at LIMIT ?2)",
+        ts(now - chrono::Duration::days(i64::from(retention_days))),
     )
-    .bind(MAX_STORED)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .await?;
+    let excess = prune_in_batches(
+        pool,
+        "DELETE FROM snmp_traps WHERE rowid IN \
+         (SELECT rowid FROM snmp_traps ORDER BY received_at DESC LIMIT ?2 OFFSET ?1)",
+        MAX_STORED,
+    )
+    .await?;
     Ok(old + excess)
 }
 
@@ -657,7 +661,6 @@ pub struct TrapReceiver {
     pool: SqlitePool,
     bus: Arc<EventBus>,
     targets: Arc<HashMap<IpAddr, String>>,
-    retention_days: u32,
     link_changes: Option<mpsc::Sender<String>>,
     /// What [`TrapReceiver::count_refused`] has already counted
     counted: [u32; 5],
@@ -750,7 +753,6 @@ impl TrapReceiver {
             pool,
             bus,
             targets,
-            retention_days: traps.retention_days,
             link_changes,
             counted: [0; 5],
         })
@@ -781,7 +783,6 @@ impl TrapReceiver {
 
     /// Receives until `shutdown` is cancelled.
     pub async fn run(mut self, shutdown: CancellationToken) {
-        let mut last_prune: Option<Instant> = None;
         let mut count = tokio::time::interval(COUNT_EVERY);
         let library = self.receiver.clone();
         loop {
@@ -801,12 +802,6 @@ impl TrapReceiver {
                     tracing::warn!("SNMP notification receiver: {}", e);
                     // A persistent socket error must not turn into a busy loop
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-            if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
-                last_prune = Some(Instant::now());
-                if let Err(e) = prune(&self.pool, self.retention_days, Utc::now()).await {
-                    tracing::error!("Failed to prune SNMP notifications: {}", e);
                 }
             }
         }

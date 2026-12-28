@@ -4,6 +4,7 @@
 use crate::snmp::{
     vendor_from_object_id, HostResources, InterfaceMetrics, Lldp, SnmpPoll, SnmpTarget, VlanInfo,
 };
+use crate::storage::prune_in_batches;
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -664,34 +665,27 @@ pub async fn list_device_history(
     Ok((rows, total))
 }
 
-/// Deletes device CPU/memory history older than `retention_days`.
-pub async fn prune_device_history(
-    pool: &SqlitePool,
-    retention_days: u32,
-    now: DateTime<Utc>,
-) -> Result<u64> {
-    let cutoff = now - chrono::Duration::days(i64::from(retention_days));
-    Ok(
-        sqlx::query("DELETE FROM snmp_device_history WHERE observed_at < ?")
-            .bind(ts(cutoff))
-            .execute(pool)
-            .await?
-            .rows_affected(),
-    )
-}
-
-/// Deletes interface history older than `retention_days`.
+/// Deletes the history of interfaces and of devices (CPU and memory) older than `retention_days`.
 pub async fn prune_history(
     pool: &SqlitePool,
-    retention_days: u32,
     now: DateTime<Utc>,
-) -> Result<u64> {
-    let cutoff = now - chrono::Duration::days(i64::from(retention_days));
-    Ok(
-        sqlx::query("DELETE FROM snmp_interface_history WHERE observed_at < ?")
-            .bind(ts(cutoff))
-            .execute(pool)
-            .await?
-            .rows_affected(),
+    retention_days: u32,
+) -> Result<u64, sqlx::Error> {
+    let before = ts(now - chrono::Duration::days(i64::from(retention_days)));
+    let interfaces = prune_in_batches(
+        pool,
+        "DELETE FROM snmp_interface_history WHERE rowid IN \
+         (SELECT rowid FROM snmp_interface_history WHERE observed_at < ?1 \
+          ORDER BY observed_at LIMIT ?2)",
+        before.clone(),
     )
+    .await?;
+    let devices = prune_in_batches(
+        pool,
+        "DELETE FROM snmp_device_history WHERE rowid IN \
+         (SELECT rowid FROM snmp_device_history WHERE observed_at < ?1 LIMIT ?2)",
+        before,
+    )
+    .await?;
+    Ok(interfaces + devices)
 }

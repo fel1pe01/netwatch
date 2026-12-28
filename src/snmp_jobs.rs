@@ -21,15 +21,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
-/// How often interface traffic history is written and for how long it is kept.
-#[derive(Debug, Clone, Copy)]
-pub struct HistoryConfig {
-    /// Zero disables history
-    pub interval: Duration,
-    pub retention_days: u32,
-}
-
-const PRUNE_EVERY: chrono::Duration = chrono::Duration::hours(1);
 const ENTITY_TYPE: EntityType = EntityType::Device;
 const PROTOCOL: &str = "snmp";
 
@@ -41,12 +32,12 @@ pub struct SnmpPoller {
     policy: Arc<SsrfPolicy>,
     rates: Mutex<RateCalculator>,
     last_uptime: Mutex<HashMap<String, u64>>,
-    history: HistoryConfig,
+    history_interval: Duration,
     last_history: Mutex<HashMap<String, chrono::DateTime<Utc>>>,
-    last_prune: Mutex<Option<chrono::DateTime<Utc>>>,
 }
 
 impl SnmpPoller {
+    /// `history_interval` is how often a point of the history is written; zero for none.
     pub fn new(
         collector: Arc<SnmpCollector>,
         pool: SqlitePool,
@@ -54,7 +45,7 @@ impl SnmpPoller {
         check_result_tx: mpsc::Sender<CheckResultMessage>,
         policy: Arc<SsrfPolicy>,
         tracker_config: StateTrackerConfig,
-        history: HistoryConfig,
+        history_interval: Duration,
     ) -> Self {
         Self {
             collector,
@@ -63,14 +54,13 @@ impl SnmpPoller {
             policy,
             rates: Mutex::new(RateCalculator::new()),
             last_uptime: Mutex::new(HashMap::new()),
-            history,
+            history_interval,
             last_history: Mutex::new(HashMap::new()),
-            last_prune: Mutex::new(None),
         }
     }
 
-    /// Writes a history point (interfaces, and CPU/memory of the device) if `history.interval`
-    /// elapsed since the last one for this target, and prunes old history about once an hour.
+    /// Writes a history point (interfaces, and CPU/memory of the device) if `history_interval`
+    /// elapsed since the last one for this target.
     async fn maybe_record_history(
         &self,
         target_id: &str,
@@ -78,10 +68,11 @@ impl SnmpPoller {
         host: &crate::snmp::HostResources,
         now: chrono::DateTime<Utc>,
     ) {
-        if self.history.interval.is_zero() {
+        if self.history_interval.is_zero() {
             return;
         }
-        let interval = chrono::Duration::from_std(self.history.interval).unwrap_or(PRUNE_EVERY);
+        let interval =
+            chrono::Duration::from_std(self.history_interval).unwrap_or(chrono::Duration::MAX);
         {
             let mut last = self.last_history.lock().await;
             if last.get(target_id).is_some_and(|t| now - *t < interval) {
@@ -98,17 +89,6 @@ impl SnmpPoller {
                 target_id,
                 e
             );
-        }
-        let mut last_prune = self.last_prune.lock().await;
-        if last_prune.is_none_or(|t| now - t >= PRUNE_EVERY) {
-            *last_prune = Some(now);
-            let retention = self.history.retention_days;
-            if let Err(e) = snmp_store::prune_history(&self.pool, retention, now).await {
-                tracing::error!("Failed to prune SNMP history: {}", e);
-            }
-            if let Err(e) = snmp_store::prune_device_history(&self.pool, retention, now).await {
-                tracing::error!("Failed to prune SNMP device history: {}", e);
-            }
         }
     }
 
@@ -323,10 +303,7 @@ pub async fn register_snmp_jobs(
         check_result_tx,
         policy.clone(),
         (&config.scheduler).into(),
-        HistoryConfig {
-            interval: Duration::from_secs(config.snmp.history_interval_seconds),
-            retention_days: config.snmp.history_retention_days,
-        },
+        Duration::from_secs(config.snmp.history_interval_seconds),
     ));
 
     for target in &config.snmp.targets {

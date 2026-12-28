@@ -78,7 +78,7 @@ next run that works: the incident engine opens and resolves an incident of the j
 | `agent_watch` | `collector.enabled`, or something announced | 60 s |
 | `telegram_digest` (reminder of what nobody attends, daily summary, events) | Telegram is configured and one of the three is on | 60 s |
 | `state_metrics` | `metrics.enabled` | 30 s |
-| `retention_prune` | always | `scheduler.retention_prune_interval` (3600 s) |
+| `retention_prune` (old rows of every table that grows, in batches) | always | `scheduler.retention_prune_interval` (3600 s) |
 | `capture_expiry` (deletes old capture files) | `capture.enabled`, or its directory exists | 60 s |
 
 ### Path of a Check Result

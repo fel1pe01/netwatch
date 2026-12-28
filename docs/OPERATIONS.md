@@ -1016,6 +1016,16 @@ an older one still sends them.
   stored. What was stored before goes away with `scheduler.check_results_retention_days` and
   `scheduler.events_retention_days`: any `viewer` could read it, so change what was a secret.
 
+### Alerts and Indexes (2026-12-28)
+
+- Run `./scripts/backup.sh` before the upgrade: the previous version does not start with a
+  database that the new one has opened.
+- The migration `20261228000000` changes indexes, not rows. In a test with a million results, as many
+  from agents and 300 000 events it took between 3 and 9 seconds, and 84 MB more of disk.
+- The first start resolves the incidents of the checks, SNMP targets, rules and objectives that are
+  no longer in the configuration, which nothing else would have ended. Each one sends its
+  notification, which says that it is no longer watched.
+
 ### Rolling Upgrade (Zero Downtime)
 
 Not currently supported (single instance). Plan maintenance window.

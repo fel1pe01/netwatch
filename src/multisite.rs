@@ -11,7 +11,7 @@
 //! to a schema it does not know.
 
 use crate::check_recorder::MAX_ERROR_CHARS;
-use crate::storage::{CheckResult, EventV2};
+use crate::storage::{prune_in_batches, CheckResult, EventV2};
 use crate::topology::{TopologyEdge, TopologyNode};
 use chrono::{DateTime, Duration, Utc};
 use once_cell::sync::Lazy;
@@ -1221,16 +1221,21 @@ fn relate_sites(views: &mut [SiteView]) {
 /// topology stay. Returns how many rows went.
 pub async fn prune(pool: &SqlitePool, before: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     let before = before.to_rfc3339();
-    let results = sqlx::query("DELETE FROM remote_check_results WHERE observed_at < ?")
-        .bind(&before)
-        .execute(pool)
-        .await?
-        .rows_affected();
-    let events = sqlx::query("DELETE FROM remote_events WHERE event_ts < ?")
-        .bind(&before)
-        .execute(pool)
-        .await?
-        .rows_affected();
+    let results = prune_in_batches(
+        pool,
+        "DELETE FROM remote_check_results WHERE rowid IN \
+         (SELECT rowid FROM remote_check_results WHERE observed_at < ?1 \
+          ORDER BY observed_at LIMIT ?2)",
+        before.clone(),
+    )
+    .await?;
+    let events = prune_in_batches(
+        pool,
+        "DELETE FROM remote_events WHERE rowid IN \
+         (SELECT rowid FROM remote_events WHERE event_ts < ?1 ORDER BY event_ts LIMIT ?2)",
+        before,
+    )
+    .await?;
     Ok(results + events)
 }
 

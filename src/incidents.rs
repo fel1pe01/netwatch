@@ -619,8 +619,9 @@ impl IncidentStore {
         entities: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Incident>, IncidentError> {
+        // By when they changed, and not by when they opened (`+`): almost all are old
         let rows = sqlx::query_as::<_, IncidentRow>(
-            "SELECT * FROM incidents WHERE updated_at >= ?1 AND created_at <= ?2 \
+            "SELECT * FROM incidents WHERE updated_at >= ?1 AND +created_at <= ?2 \
                AND (?3 IS NULL OR entity_id IN (SELECT value FROM json_each(?3))) \
              ORDER BY MAX(created_at, COALESCE( \
                  (SELECT MAX(value ->> 'timestamp') FROM json_each(transitions) \

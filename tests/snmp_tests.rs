@@ -8,7 +8,7 @@ use netwatch::snmp::{
     Hardware, Lldp, LldpNeighbor, SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget,
     SnmpVersion, VlanInfo,
 };
-use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
+use netwatch::snmp_jobs::SnmpPoller;
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -916,10 +916,7 @@ mod pipeline {
                 consecutive_failures_threshold: 1,
                 consecutive_successes_threshold: 1,
             },
-            HistoryConfig {
-                interval: history_interval,
-                retention_days: 14,
-            },
+            history_interval,
         );
         Harness {
             poller,
@@ -1088,12 +1085,6 @@ mod pipeline {
         .await
         .unwrap();
         assert!(none.is_empty());
-        let removed =
-            snmp_store::prune_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
-                .await
-                .unwrap();
-        assert_eq!(removed as usize, up.len());
-
         // CPU/memory of the device follow the same interval: the first poll and those after
         // the interval (no rates are needed for them)
         let (points, total) =
@@ -1103,11 +1094,11 @@ mod pipeline {
         assert_eq!(total as usize, 1 + up.len());
         assert_eq!(points[0].cpu_load_percent, Some(30.0));
         assert_eq!(points[0].memory_total_bytes, Some(1_024_000));
-        let removed =
-            snmp_store::prune_device_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
-                .await
-                .unwrap();
-        assert_eq!(removed as i64, total);
+
+        let prune = |at| snmp_store::prune_history(&h.storage.pool, at, 14);
+        assert_eq!(prune(now).await.unwrap(), 0);
+        let removed = prune(now + chrono::Duration::days(15)).await.unwrap();
+        assert_eq!(removed as i64, total + up.len() as i64);
     }
 
     #[tokio::test]

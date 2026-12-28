@@ -281,7 +281,7 @@ snmp:
 | `interval` | `60` | Seconds between polls of each target (must be > 0 with targets) |
 | `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
 | `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point; source of `GET /api/v1/capacity/devices`) |
-| `history_retention_days` | `14` | Days of history kept (1-365; pruned about once an hour) |
+| `history_retention_days` | `14` | Days of history kept (1-365; the `retention_prune` job deletes the older one, also when SNMP is turned off) |
 | `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id`. A check can have the same `id`: they are the same element, with one incident until both answer |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
 | `targets[].port` | `161` | |
@@ -327,7 +327,7 @@ snmp:
 | `users` | `[]` | SNMPv3 users accepted, see below. With `enabled` there must be communities or users |
 | `allowed_sources` | `[]` | IPs or CIDRs (IPv4/IPv6) allowed to send. Empty: only the `address` of the `snmp.targets` |
 | `max_per_second` | `50` | 1-10000, all sources together (token bucket, burst of one second); the excess is dropped |
-| `retention_days` | `7` | 1-365. Stored notifications older than this are deleted (about once an hour), and at most 100 000 are kept |
+| `retention_days` | `7` | 1-365. Stored notifications older than this are deleted by the `retention_prune` job, which also leaves 100 000 at most |
 
 | `users[]` field | Default | Description |
 |-----------------|---------|-------------|
@@ -385,7 +385,7 @@ scheduler:
 | `check_results_retention_days` | u32 | `30` | Retention period for check_results in days, 1 to 1000000. The check that confirmed an outage that still lasts is kept until it ends |
 | `events_retention_days` | u32 | `90` | Retention period for events in days, 1 to 1000000 |
 | `inventory_retention_days` | u32 | `30` | Retention period for absent inventory (interfaces/routes) in days, 1 to 1000000 |
-| `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds, more than 0 |
+| `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds, more than 0. It deletes 10 000 rows at a time, so that what is being measured can be stored meanwhile |
 
 ### Capacity Planning Configuration
 

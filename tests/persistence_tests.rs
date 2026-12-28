@@ -639,6 +639,78 @@ async fn test_pruning_preserves_recent_data() {
     assert!(events.items.iter().all(|e| e.entity_id == "entity-new"));
 }
 
+/// With months of rows, a list that sorts all of them to give the last ones takes seconds.
+#[tokio::test]
+async fn the_last_rows_of_a_list_come_from_an_index() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    for list in [
+        "check_results ORDER BY observed_at DESC",
+        "check_results WHERE success = '1' ORDER BY observed_at DESC",
+        "check_results WHERE protocol = 'tcp' ORDER BY observed_at DESC",
+        "check_results WHERE entity_id = 'web' ORDER BY observed_at DESC",
+        "events_v2 WHERE event_type = 'x' ORDER BY event_ts DESC",
+        "events_v2 WHERE entity_id = 'web' ORDER BY event_ts DESC",
+        "incidents ORDER BY created_at DESC",
+        "remote_check_results ORDER BY observed_at DESC, agent_id, result_id",
+        "remote_events ORDER BY event_ts DESC, agent_id, event_id",
+    ] {
+        let plan = format!("EXPLAIN QUERY PLAN SELECT * FROM {list} LIMIT 50");
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(plan))
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.3.contains("TEMP B-TREE")),
+            "{list}: {plan:?}"
+        );
+    }
+}
+
+/// What does not fit in one deletion goes in the next ones, and what is kept does not stop them.
+#[tokio::test]
+async fn pruning_deletes_many_rows_little_by_little() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20005) ";
+    let day = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-' || (40 + i % 7) || ' days')";
+    for insert in [
+        format!(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             observed_at) {rows} SELECT 'c' || i, 'web', 'Service', 'x', 'tcp', 1, {day} FROM n"
+        ),
+        format!(
+            "INSERT INTO events_v2 (id, event_type, event_ts, observed_ts, entity_id, \
+             entity_type, severity, state, source, dedup_key) {rows} \
+             SELECT 'e' || i, 'x', {day}, 'x', 'web', 'Service', 'info', 'x', 'x', 'x' FROM n"
+        ),
+        format!(
+            "INSERT INTO flow_stats {rows} SELECT unixepoch() - (40 + i % 7) * 86400, 'x', 'x', \
+             'x', 6, i, 1, 2, 1, 1, 1, 1 FROM n"
+        ),
+        // An outage that lasts
+        "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+         last_state_change, observed_at) VALUES \
+         ('began', 'db', 'Service', 'x', 'tcp', 0, 1, '2000-01-01T00:00:00+00:00'), \
+         ('last', 'db', 'Service', 'x', 'tcp', 0, 0, '9999-01-01T00:00:00+00:00')"
+            .to_string(),
+    ] {
+        let insert = sqlx::query(sqlx::AssertSqlSafe(insert));
+        insert.execute(&storage.pool).await.unwrap();
+    }
+    let deleted = prune_old_data(&storage.pool, 30, 30).await.unwrap();
+    assert_eq!(deleted, (20_005, 20_005));
+    let flows = netwatch::flows::prune(&storage.pool, Utc::now(), 30, 30).await;
+    assert_eq!(flows.unwrap(), 20_005);
+    let kept: Vec<String> = sqlx::query_scalar("SELECT id FROM check_results ORDER BY id")
+        .fetch_all(&storage.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["began", "last"]);
+}
+
 /// Without the check that confirmed it, an outage longer than the retention would be nowhere.
 #[tokio::test]
 async fn pruning_keeps_when_an_outage_that_lasts_began() {

@@ -792,6 +792,34 @@ pub async fn has_passed_a_check(pool: &SqlitePool, entity_id: &str) -> Result<bo
     .await?)
 }
 
+/// Rows that one deletion takes at most. SQLite has a single writer: a month of results that goes
+/// at once makes the rest wait for longer than they do.
+const PRUNE_BATCH: i64 = 10_000;
+
+/// Repeats a deletion until there is nothing left to delete, and between one and the next leaves
+/// the database to the others for as long as it has had it. `sql` has two parameters: what is
+/// kept, and how many rows it may take. Returns how many rows went.
+pub(crate) async fn prune_in_batches<T>(
+    pool: &SqlitePool,
+    sql: &'static str,
+    keep: T,
+) -> Result<u64, sqlx::Error>
+where
+    T: for<'q> sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Clone + Send,
+{
+    let mut total = 0;
+    loop {
+        let started = std::time::Instant::now();
+        let deletion = sqlx::query(sql).bind(keep.clone()).bind(PRUNE_BATCH);
+        let deleted = deletion.execute(pool).await?.rows_affected();
+        if deleted == 0 {
+            return Ok(total);
+        }
+        total += deleted;
+        tokio::time::sleep(started.elapsed()).await;
+    }
+}
+
 /// Prune old check_results and events_v2 based on retention config
 pub async fn prune_old_data(
     pool: &SqlitePool,
@@ -802,27 +830,29 @@ pub async fn prune_old_data(
     let events_cutoff = Utc::now() - chrono::Duration::days(events_retention_days as i64);
 
     // When an outage that still lasts began is not forgotten, however long ago it was
-    let check_deleted = sqlx::query(
-        "DELETE FROM check_results WHERE observed_at < ?1 \
-           AND NOT (last_state_change = 1 AND success = 0 \
-                    AND EXISTS (SELECT 1 FROM check_results n \
-                                WHERE n.entity_id = check_results.entity_id \
-                                  AND n.observed_at >= ?1) \
-                    AND NOT EXISTS (SELECT 1 FROM check_results n \
-                                    WHERE n.entity_id = check_results.entity_id \
-                                      AND n.last_state_change = 1 \
-                                      AND n.observed_at > check_results.observed_at))",
+    let check_deleted = prune_in_batches(
+        pool,
+        "DELETE FROM check_results WHERE rowid IN \
+         (SELECT c.rowid FROM check_results c WHERE c.observed_at < ?1 \
+            AND NOT (c.last_state_change = 1 AND c.success = 0 \
+                     AND EXISTS (SELECT 1 FROM check_results n \
+                                 WHERE n.entity_id = c.entity_id AND n.observed_at >= ?1) \
+                     AND NOT EXISTS (SELECT 1 FROM check_results n \
+                                     WHERE n.entity_id = c.entity_id \
+                                       AND n.last_state_change = 1 \
+                                       AND n.observed_at > c.observed_at)) \
+          ORDER BY c.observed_at LIMIT ?2)",
+        check_cutoff.to_rfc3339(),
     )
-    .bind(check_cutoff.to_rfc3339())
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .await?;
 
-    let events_deleted = sqlx::query("DELETE FROM events_v2 WHERE event_ts < ?")
-        .bind(events_cutoff.to_rfc3339())
-        .execute(pool)
-        .await?
-        .rows_affected();
+    let events_deleted = prune_in_batches(
+        pool,
+        "DELETE FROM events_v2 WHERE rowid IN \
+         (SELECT rowid FROM events_v2 WHERE event_ts < ?1 ORDER BY event_ts LIMIT ?2)",
+        events_cutoff.to_rfc3339(),
+    )
+    .await?;
 
     Ok((check_deleted, events_deleted))
 }
