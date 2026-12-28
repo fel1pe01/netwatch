@@ -465,6 +465,26 @@ mod burn_alerts {
     }
 
     #[tokio::test]
+    async fn a_couple_of_failures_are_not_a_trend() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone());
+        // Netwatch has just been installed: two failures of three checks are 67 times too fast
+        for (minutes_ago, success) in [(3, true), (2, false), (1, false)] {
+            insert_check(&st, "device-1", "icmp", success, minutes_ago).await;
+        }
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        insert_check(&st, "device-1", "icmp", false, 0).await;
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.event_type, EventType::ThresholdBreached);
+        assert_eq!(event.severity, netwatch::events::Severity::Critical);
+    }
+
+    #[tokio::test]
     async fn healthy_or_missing_data_emits_nothing() {
         let dir = tempdir().unwrap();
         let st = storage(&dir).await;

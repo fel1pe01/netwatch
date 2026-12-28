@@ -12,7 +12,7 @@ use crate::drift::{self, Finding};
 use crate::mac::reveals_mac;
 use crate::multisite;
 use crate::silences::{Silence, SilenceStore};
-use crate::slo::{classify_burn, BurnStatus, SloObjective};
+use crate::slo::{burn, Burn, BurnStatus, SloObjective};
 use crate::snmp_store;
 use crate::storage::{
     failing_jobs, get_check_results, get_devices, get_events, get_interfaces, get_routes,
@@ -87,16 +87,11 @@ impl Screens {
             of(Duration::hours(6)),
             of(Duration::days(30)),
         )?;
-        let burn = hour.error_budget.zip(hours.error_budget);
-        let burn = burn.map(|(short, long)| {
-            let thresholds = slo.thresholds(self.config.slo.thresholds());
-            let (short, long) = (short.consumed_ratio, long.consumed_ratio);
-            (classify_burn(short, long, &thresholds), short, long)
-        });
+        let thresholds = slo.thresholds(self.config.slo.thresholds());
         Ok(Judged {
             availability: month.availability,
             spent: month.error_budget.map(|budget| budget.consumed_ratio),
-            burn,
+            burn: burn(&hour, &hours, &thresholds),
         })
     }
 
@@ -106,8 +101,8 @@ impl Screens {
         now: DateTime<Utc>,
     ) -> Result<String> {
         let judged = self.judge_objective(slo, now).await?;
-        let icon = match (judged.burn, judged.spent) {
-            (Some((BurnStatus::FastBurn, ..)), _) => "🔴",
+        let icon = match (judged.burn.map(|burn| burn.status), judged.spent) {
+            (Some(BurnStatus::FastBurn), _) => "🔴",
             _ if judged.at_risk() => "🟠",
             (_, Some(_)) => "🟢",
             (_, None) => "⚪",
@@ -130,7 +125,7 @@ impl Screens {
                 ));
             }
         }
-        if let Some((_, short, long)) = judged.burn {
+        if let Some(Burn { short, long, .. }) = judged.burn {
             told.push_str(&format!(
                 "\n   Se gasta a {}× en 1 h y a {}× en 6 h (1× es lo justo para cumplir)",
                 number(short, 1),
@@ -793,14 +788,14 @@ pub(super) struct Judged {
     availability: Option<f64>,
     /// Of the error budget of 30 days: 1 is all of it
     pub(super) spent: Option<f64>,
-    /// How fast it is spent, in an hour and in six
-    burn: Option<(BurnStatus, f64, f64)>,
+    /// How fast it is spent
+    burn: Option<Burn>,
 }
 
 impl Judged {
     /// It is not met, or it will not be if it goes on like this.
     pub(super) fn at_risk(&self) -> bool {
-        let burns = |(status, ..): (BurnStatus, f64, f64)| status != BurnStatus::Ok;
+        let burns = |burn: Burn| burn.status != BurnStatus::Ok;
         self.burn.is_some_and(burns) || self.spent.is_some_and(|spent| spent > 1.0)
     }
 }

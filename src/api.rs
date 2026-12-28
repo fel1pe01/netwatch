@@ -1383,7 +1383,7 @@ pub async fn slo_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<SloParams>,
 ) -> Result<Json<Value>, ApiError> {
-    use crate::slo::{classify_burn, compute_slo, SloQuery};
+    use crate::slo::{burn, compute_slo, SloQuery};
     if params.entity_id.trim().is_empty() || params.entity_id.len() > 200 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid entity_id"));
     }
@@ -1425,10 +1425,7 @@ pub async fn slo_handler(
     });
     let thresholds = objective.map_or(slo.thresholds(), |o| o.thresholds(slo.thresholds()));
     let rate = |r: &crate::slo::SloReport| r.error_budget.map(|b| b.consumed_ratio);
-    let status = match (rate(&short), rate(&long)) {
-        (Some(s), Some(l)) => Some(classify_burn(s, l, &thresholds)),
-        _ => None,
-    };
+    let status = burn(&short, &long, &thresholds).map(|burn| burn.status);
     Ok(Json(json!({
         "window": window_name,
         "report": report,

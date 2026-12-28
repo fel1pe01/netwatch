@@ -131,6 +131,34 @@ pub fn classify_burn(short: f64, long: f64, thresholds: &BurnThresholds) -> Burn
     }
 }
 
+/// Failed checks that make a trend. When there are few in a window, as after installing netwatch,
+/// a single one that fails is already dozens of times too fast.
+const MIN_FAILURES: u64 = 3;
+
+/// How fast the error budget is being consumed, seen in an hour and in six.
+#[derive(Debug, Clone, Copy)]
+pub struct Burn {
+    pub status: BurnStatus,
+    pub short: f64,
+    pub long: f64,
+}
+
+/// `None` if one of the two windows has no checks.
+pub fn burn(short: &SloReport, long: &SloReport, thresholds: &BurnThresholds) -> Option<Burn> {
+    let failed = long.total_checks.saturating_sub(long.successful_checks);
+    let short = short.error_budget?.consumed_ratio;
+    let long = long.error_budget?.consumed_ratio;
+    let status = match failed < MIN_FAILURES {
+        true => BurnStatus::Ok,
+        false => classify_burn(short, long, thresholds),
+    };
+    Some(Burn {
+        status,
+        short,
+        long,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SloReport {
     pub entity_id: String,
@@ -417,13 +445,12 @@ impl SloMonitor {
             };
             let short = run(Duration::hours(1)).await?;
             let long = run(Duration::hours(6)).await?;
-            let (Some(sb), Some(lb)) = (short.error_budget, long.error_budget) else {
+            let Some(burn) = burn(&short, &long, &obj.thresholds(self.thresholds)) else {
                 // No data in a window: neither fire nor recover on silence of the collector.
                 *tally.entry("no_data").or_default() += 1;
                 continue;
             };
-            let thresholds = obj.thresholds(self.thresholds);
-            let status = classify_burn(sb.consumed_ratio, lb.consumed_ratio, &thresholds);
+            let status = burn.status;
             *tally.entry(status.as_str()).or_default() += 1;
             let key = obj.key();
             let previous = match self.last.get(&key) {
@@ -439,7 +466,7 @@ impl SloMonitor {
                 None => BurnStatus::Ok,
             };
             if status != previous {
-                let event = self.build_event(obj, status, sb.consumed_ratio, lb.consumed_ratio);
+                let event = self.build_event(obj, burn);
                 if let Err(e) = self.bus.emit(event).await {
                     tracing::error!("Failed to emit SLO burn event: {}", e);
                     continue;
@@ -453,7 +480,12 @@ impl SloMonitor {
         Ok(())
     }
 
-    fn build_event(&self, obj: &SloObjective, status: BurnStatus, short: f64, long: f64) -> Event {
+    fn build_event(&self, obj: &SloObjective, burn: Burn) -> Event {
+        let Burn {
+            status,
+            short,
+            long,
+        } = burn;
         let thresholds = obj.thresholds(self.thresholds);
         let (event_type, severity, threshold) = match status {
             BurnStatus::FastBurn => (
