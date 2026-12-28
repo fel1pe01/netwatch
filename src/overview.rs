@@ -1,11 +1,11 @@
 //! How everything is, at a glance: what is checked and how it goes, the incidents that are not
-//! over, what is unusual and what is silenced. It is what the Telegram bot, its daily summary and
-//! the model that answers questions start from.
+//! over, what is unusual and what is silenced. It is what the Telegram bot, its daily summary, the
+//! model that answers questions and the first page of the web start from.
 
 use crate::anomaly::{self, Anomaly, AnomalyFilter};
 use crate::config::Config;
 use crate::incident_report::redact_str;
-use crate::incidents::{Incident, IncidentStore};
+use crate::incidents::{Incident, IncidentState, IncidentStore};
 use crate::multisite::{self, AgentView};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
 use crate::state_tracker::StateTrackerConfig;
@@ -14,6 +14,7 @@ use crate::topology_builder::ServiceSpec;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -301,6 +302,62 @@ impl Overview {
     /// The agents that say nothing.
     pub fn silent_agents(&self) -> impl Iterator<Item = &AgentView> {
         self.agents.iter().filter(|agent| agent.status != "online")
+    }
+
+    /// Leaves only what is about an entity, besides what is about netwatch itself.
+    pub fn only(mut self, id: &str) -> Self {
+        self.entities.retain(|entity| entity.id == id);
+        self.incidents.retain(|incident| incident.entity_id == id);
+        self.anomalies.retain(|anomaly| anomaly.entity_id == id);
+        self
+    }
+
+    /// For the API: how many there are of everything, and the first `limit` entities and
+    /// incidents.
+    pub fn view(&self, limit: usize) -> Value {
+        use Health::*;
+        let health = [Down, Failing, Recovering, Degraded, Unknown, Up].into_iter();
+        let health: Vec<Value> = health
+            .map(|health| json!({"health": health, "count": self.count(health)}))
+            .collect();
+        let incidents = self.incidents.iter();
+        let open = incidents.clone().filter(|i| i.state == IncidentState::Open);
+        let incidents = incidents.clone().take(limit).map(|i| {
+            json!({
+                "id": i.id,
+                "title": i.title,
+                "severity": i.severity,
+                "state": i.state,
+                "entity_id": i.entity_id,
+                "entity_type": i.entity_type,
+                "created_at": i.created_at,
+                "acknowledged_by": i.acknowledged_by,
+            })
+        });
+        let silent = self.silent_agents().map(|agent| {
+            json!({
+                "agent_id": agent.agent_id,
+                "site_id": agent.site_id,
+                "last_seen_at": agent.last_seen_at,
+            })
+        });
+        json!({
+            "now": self.now,
+            "health": health,
+            "entities": {
+                "total": self.entities.len(),
+                "items": self.entities.iter().take(limit).collect::<Vec<_>>(),
+            },
+            "incidents": {
+                "total": self.incidents.len(),
+                "open": open.count(),
+                "items": incidents.collect::<Vec<_>>(),
+            },
+            "anomalies": self.anomalies.len(),
+            "silences": self.silences.len(),
+            "failing_jobs": self.failing_jobs,
+            "silent_agents": silent.collect::<Vec<_>>(),
+        })
     }
 
     /// What is not as it should, the worst first.

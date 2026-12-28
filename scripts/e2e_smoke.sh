@@ -635,6 +635,18 @@ test_http_placeholder_endpoints() {
         fail "HTTP ${ep}: expected { nodes, edges }, got: ${resp}"
     fi
 
+    # How everything is now: what the first page of the web and the bot start from
+    ep="/api/v1/overview"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.health | map(.health) == ["down", "failing", "recovering", "degraded", "unknown", "up"])
+              and .entities.total == (.health | map(.count) | add)
+              and (.incidents.items | type == "array") and .storage == null' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: the entities by how they are, and the incidents"
+    else
+        fail "HTTP ${ep}: unexpected answer: ${resp}"
+    fi
+
     # Its versions and the neighbours of this host (none in some containers)
     for ep in "/api/v1/anomalies" "/api/v1/topology/snapshots" "/api/v1/neighbors" "/api/v1/snmp/neighbors"; do
         assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"

@@ -102,6 +102,60 @@ netwatch_health_check_latency_seconds_bucket{protocol="icmp",le="0.05"} 10
 
 ---
 
+### Overview
+
+#### GET /api/v1/overview
+
+How everything is now, the worst first. It is what the first page of the web and the Telegram bot
+start from. Requires authentication (Viewer role minimum).
+
+**Query parameters:** `entity_id` (exact, 256 characters at most: only what is about that entity),
+`limit` (1-500, default 50: the most entities and incidents that are listed; the totals count all).
+
+**Response:**
+
+```json
+{
+  "now": "2026-12-28T10:00:00Z",
+  "health": [
+    { "health": "down", "count": 1 }, { "health": "failing", "count": 0 },
+    { "health": "recovering", "count": 0 }, { "health": "degraded", "count": 0 },
+    { "health": "unknown", "count": 1 }, { "health": "up", "count": 12 }
+  ],
+  "entities": { "total": 14, "items": [
+    { "id": "web", "entity_type": "Service", "name": "Shop", "protocol": "https",
+      "target": "https://shop.example", "health": "down", "since": "2026-12-28T09:41:00Z",
+      "checked_at": "2026-12-28T09:59:30Z", "latency_ms": null, "error": "connection refused",
+      "silenced": false }
+  ] },
+  "incidents": { "total": 1, "open": 1, "items": [
+    { "id": "…", "title": "Check failed: web", "severity": "critical", "state": "open",
+      "entity_id": "web", "entity_type": "Service", "created_at": "2026-12-28T09:43:00Z",
+      "acknowledged_by": null }
+  ] },
+  "anomalies": 0,
+  "silences": 0,
+  "failing_jobs": [],
+  "silent_agents": [],
+  "storage": null
+}
+```
+
+- `entities` are the checks and SNMP targets of the configuration, and the gateways while they are
+  checked. A device that answers to SNMP can have a check with its same id: then there are two.
+- `health` is `down` (as many failures in a row as `scheduler.consecutive_failures_threshold`),
+  `failing` (not that many yet), `recovering` (it answers, not enough times to say that it is over),
+  `degraded` (it answers, and has an incident that is not over), `unknown` (it should be checked, and
+  has no recent result) or `up`.
+- `since` is when it began to fail or, if it answers, when its last outage ended.
+- `incidents` are those that are open or acknowledged, the most serious first; `open` counts the ones
+  that nobody has acknowledged.
+- `silent_agents` are the agents that this instance collects from and that say nothing.
+- `storage` is `{"failing_since", "error"}` while the database takes nothing: the rest is then from
+  before (see [`/health`](#get-health)).
+
+---
+
 ### Network Discovery
 
 #### GET /api/v1/interfaces

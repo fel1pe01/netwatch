@@ -96,6 +96,70 @@ async fn seed_incident_of(storage: &Storage, key: &str, entity_id: &str) -> Stri
 }
 
 #[tokio::test]
+async fn the_overview_tells_the_worst_first() {
+    let check = |id: &str| {
+        json!({"id": id, "name": id, "check_type": "tcp", "target": "a.example", "port": 80,
+               "enabled": true})
+    };
+    let mut config = Config::default();
+    config.synthetic_checks.checks =
+        serde_json::from_value(json!([check("shop"), check("web"), check("new")])).unwrap();
+    let srv = spawn_with(true, config).await;
+    for (id, failures) in [("shop", 0), ("web", 3)] {
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             error, consecutive_failures, observed_at) \
+             VALUES (?1, ?1, 'Service', 'https://ana:secret@x/', 'tcp', ?2, ?3, ?4, ?5)",
+        )
+        .bind(id)
+        .bind(failures == 0)
+        .bind((failures > 0).then_some("refused"))
+        .bind(failures)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&srv.storage.pool)
+        .await
+        .unwrap();
+    }
+    let web = seed_incident_of(&srv.storage, "check_failed:web", "web").await;
+    seed_incident_of(&srv.storage, "other", "device-1").await;
+    let get = async |query: &str| {
+        let url = format!("{}/api/v1/overview{query}", srv.base_url);
+        let answer = Client::new().get(url).bearer_auth(VIEWER).send().await;
+        let answer = answer.unwrap();
+        (
+            answer.status().as_u16(),
+            answer.json::<Value>().await.unwrap(),
+        )
+    };
+
+    let (status, all) = get("").await;
+    assert_eq!(status, 200);
+    let entities = all["entities"]["items"].as_array().unwrap();
+    let told: Vec<_> = entities.iter().map(|e| (&e["id"], &e["health"])).collect();
+    let expected =
+        [("web", "down"), ("new", "unknown"), ("shop", "up")].map(|(a, b)| (json!(a), json!(b)));
+    assert_eq!(told, expected.each_ref().map(|(a, b)| (a, b)));
+    assert_eq!(entities[0]["error"], "refused");
+    assert!(!all.to_string().contains("secret"), "{all}");
+    assert_eq!(all["health"][0], json!({"health": "down", "count": 1}));
+    let incidents = &all["incidents"];
+    assert_eq!(
+        (&incidents["total"], &incidents["open"]),
+        (&json!(2), &json!(2))
+    );
+    assert_eq!(all["storage"], Value::Null);
+
+    let (_, one) = get("?entity_id=web&limit=1").await;
+    assert_eq!(one["entities"]["total"], 1);
+    assert_eq!(one["incidents"]["items"][0]["id"], json!(web));
+    assert_eq!(one["incidents"]["total"], 1);
+    let (_, few) = get("?limit=1").await;
+    assert_eq!(few["entities"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(few["entities"]["total"], 3);
+    assert_eq!(get("?limit=0").await.0, 400);
+}
+
+#[tokio::test]
 async fn incidents_list_get_and_filter() {
     let srv = spawn(true).await;
     let id = seed_incident(&srv.storage, "k1").await;

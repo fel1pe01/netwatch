@@ -7,6 +7,7 @@ use crate::incidents::IncidentStore;
 use crate::mac;
 use crate::metrics::AppMetrics;
 use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
+use crate::overview::Overview;
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
 use crate::ssrf::SsrfState;
 use crate::storage::{
@@ -1092,6 +1093,35 @@ pub struct IncidentListParams {
 #[derive(Deserialize, Default)]
 pub struct IncidentActionRequest {
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OverviewParams {
+    entity_id: Option<String>,
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/overview - how everything is now, the worst first: what the bot tells in the chat
+pub async fn overview_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<OverviewParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (limit, _) = page(params.limit, None)?;
+    let entity = optional_filter("entity_id", params.entity_id, 256)?;
+    let overview = Overview::read(&state.storage.pool, &state.config, Utc::now()).await;
+    let mut overview = overview.map_err(|e| {
+        tracing::error!("Failed to read how everything is: {:#}", e);
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+    })?;
+    if let Some(entity) = entity {
+        overview = overview.only(&entity);
+    }
+    let mut view = overview.view(limit as usize);
+    view["storage"] = json!(state.storage.trouble().map(|trouble| json!({
+        "failing_since": trouble.since,
+        "error": trouble.error,
+    })));
+    Ok(Json(view))
 }
 
 pub async fn incidents_list_handler(
@@ -2655,6 +2685,7 @@ async fn metrics_handler(State(state): State<AppState>) -> String {
 
 fn api_routes() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/overview", get(overview_handler))
         .route("/api/v1/devices", get(devices_handler))
         .route("/api/v1/hosts", get(hosts_handler))
         .route("/api/v1/vlans", get(vlans_handler))
