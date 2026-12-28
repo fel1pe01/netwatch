@@ -33,7 +33,9 @@ Install Node.js 20 or later, then run `npm ci`,
 browser tests use a local mock API; see [WEB.md](WEB.md#pruebas-de-la-interfaz)
 for their scope and the separate authenticated demo. If Chromium fails with
 `libasound.so.2: cannot open shared object file`, install the browser's system
-dependencies with `npx playwright install-deps chromium` (needs root).
+dependencies with `npx playwright install-deps chromium` (needs root). Two of them pass
+`axe-core` over every page of the menu, at the width of a desk and of a phone: low contrast, a control
+without a name or a place that the keyboard does not reach make them fail.
 
 ### Script tests (Python)
 
@@ -386,7 +388,8 @@ let db_path = dir.path().join("test.sqlite");
 let storage = Storage::connect(db_path.to_str().unwrap()).await?;
 ```
 
-Migrations run automatically via `sqlx::migrate!("./migrations")`.
+Migrations run automatically via `sqlx::migrate!("./migrations")`. `tests/persistence_tests.rs` compares each one with
+its hash in `tests/fixtures/migrations.sha384`: a file that is already there cannot change.
 
 ## Test Configuration
 

@@ -1359,3 +1359,39 @@ async fn neighbours_survive_the_migration_that_dates_what_has_no_date() {
     let deleted = netwatch::neighbor_store::prune(&storage.pool, now, 30).await;
     assert_eq!(deleted.unwrap(), 1);
 }
+
+/// sqlx keeps the hash of each migration that it applies, and does not open the database when the
+/// file has another one: whoever had run it is left without service. This is the list of all of
+/// them, in the format of `sha384sum`. A line that is added is a new migration; one that changes
+/// is an old one that somebody has edited.
+#[test]
+fn a_migration_in_the_repository_is_not_edited() {
+    let listed: std::collections::BTreeMap<i64, &str> = include_str!("fixtures/migrations.sha384")
+        .lines()
+        .map(|line| {
+            let (hash, file) = line.split_once("  migrations/").unwrap();
+            (file.split_once('_').unwrap().0.parse().unwrap(), hash)
+        })
+        .collect();
+    let migrations: std::collections::BTreeMap<i64, String> = netwatch::storage::MIGRATOR
+        .iter()
+        .map(|migration| {
+            let hash = migration.checksum.iter().map(|b| format!("{b:02x}"));
+            (migration.version, hash.collect())
+        })
+        .collect();
+    for (version, hash) in &listed {
+        let now = migrations.get(version).map(String::as_str);
+        assert_eq!(
+            now,
+            Some(*hash),
+            "migration {version} is not the one that is already applied in the databases: leave it \
+             as it was and add another file"
+        );
+    }
+    let last = listed.keys().next_back().unwrap();
+    if let Some(new) = migrations.keys().find(|v| !listed.contains_key(v)) {
+        assert!(new > last, "migration {new} goes before {last}");
+        panic!("add it: sha384sum migrations/{new}_*.sql >> tests/fixtures/migrations.sha384");
+    }
+}
