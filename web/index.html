@@ -19,27 +19,28 @@
       <div><p class="eyebrow">NETWATCH / <span id="breadcrumb">RESUMEN</span></p><h1 id="page-title">Resumen</h1><p id="page-description"></p></div>
       <div class="header-actions"><span id="connection" class="status">Sin consultar</span><button id="refresh" type="button">Actualizar</button></div>
     </header>
-    <section class="auth-panel" aria-label="Acceso a la API">
+    <details id="access" class="auth-panel" open><summary>Acceso a la API</summary><div class="auth-fields">
       <label>Token de API <input id="token" type="password" autocomplete="off" placeholder="Bearer token"></label>
       <label>Cabecera <input id="token-header" value="Authorization" autocomplete="off"></label>
       <button id="connect" type="button">Conectar</button>
       <label class="inline"><input id="remember-token" type="checkbox"> Recordar en esta pestaña</label>
       <label class="inline"><input id="auto-refresh" type="checkbox" checked> Actualizar cada 15 s</label>
       <span class="hint" id="token-hint">El token solo se mantiene en esta página.</span>
-    </section>
+    </div></details>
     <div id="notice" class="notice" role="status" hidden></div>
 
     <section id="overview" class="page">
       <div class="metrics-grid" id="summary"></div>
+      <article class="card"><h2>Qué no va bien</h2><div id="troubled" class="table-wrap compact"></div><p id="troubled-more" class="hint"></p></article>
+      <article class="card"><h2>Incidentes en curso</h2><div id="ongoing" class="table-wrap compact"></div></article>
+      <article class="card"><h2>Latencia de los últimos checks</h2><div id="latency-chart" class="chart"></div></article>
       <div class="service-tiles" id="service-tiles" role="group" aria-label="Grafana y Prometheus"></div>
-      <div class="section-heading"><div><p class="eyebrow">ESTADO DE LA RED</p><h2>Actividad reciente</h2></div></div>
-      <div class="two-columns"><article class="card"><h3>Latencia de los últimos checks</h3><div id="latency-chart" class="chart"></div></article><article class="card"><h3>Incidentes recientes</h3><div id="recent-incidents" class="table-wrap compact"></div></article></div>
     </section>
 
     <section id="topology" class="page" hidden>
       <div class="card"><div class="section-heading"><div><h2>Mapa de topología</h2><p>Nodos y relaciones del último ciclo de descubrimiento.</p></div><span id="topology-count" class="pill"></span></div>
         <label id="topology-source-label" class="topology-source" hidden>Red descubierta por <select id="topology-source"></select></label>
-        <div class="legend" role="group" aria-label="Leyenda de estados"><span class="badge ok">online</span><span class="badge warn">degraded</span><span class="badge bad">offline</span><span class="badge">unknown</span></div>
+        <div class="legend" role="group" aria-label="Leyenda de estados"><span class="badge ok">bien</span><span class="badge warn">fallando</span><span class="badge bad">caído</span><span class="badge">sin datos</span></div>
         <div id="topology-graph" class="graph"></div><p class="hint">Selecciona un nodo para ver sus propiedades. Las flechas muestran la dirección de la relación.</p><p><a id="topology-open" class="button-link" hidden>Ver el detalle</a></p><pre id="topology-detail" tabindex="0">Selecciona un nodo.</pre>
       </div>
     </section>
@@ -54,6 +55,7 @@
         <article id="detail-snmp" class="card" hidden><h3>SNMP</h3><div id="detail-resources" class="charts"></div><div id="detail-interfaces" class="table-wrap compact"></div></article>
         <article class="card"><h3>Cronología del periodo</h3><p class="hint">Lo ocurrido a la entidad y a aquello de lo que depende.</p><div id="detail-timeline" class="table-wrap compact"></div></article>
         <div class="two-columns even"><article class="card"><h3>Incidentes</h3><div id="detail-incidents" class="table-wrap compact"></div></article><article class="card"><h3>Anomalías</h3><div id="detail-anomalies" class="table-wrap compact"></div></article></div>
+        <article class="card"><h3>Silenciar sus avisos</h3><form id="silence-form" class="query-form"><label>Durante <select id="silence-minutes"><option value="60">1 hora</option><option value="240">4 horas</option><option value="720">12 horas</option><option value="1440">24 horas</option></select></label><label class="grow">Motivo <input id="silence-reason" maxlength="500" required autocomplete="off" placeholder="Cambio de router"></label><button>Silenciar</button></form><div id="detail-silences" class="table-wrap compact"></div></article>
         <div class="two-columns even"><article class="card"><h3>Relaciones</h3><div id="detail-relations" class="table-wrap compact"></div></article><article class="card"><h3>Propiedades</h3><div id="detail-properties" class="table-wrap compact"></div></article></div>
       </div>
     </section>
@@ -145,6 +147,15 @@
         </details>
       </div>
     </section>
+    <dialog id="incident" class="card" aria-labelledby="incident-title">
+      <div class="section-heading"><h2 id="incident-title"></h2><button id="incident-leave" type="button">Volver</button></div>
+      <div id="incident-notice" class="notice" role="alert" hidden></div>
+      <p id="incident-facts"></p>
+      <p id="incident-description"></p>
+      <div id="incident-actions" class="cell-actions"></div>
+      <h3>Causas probables</h3><div id="incident-causes" class="table-wrap compact"></div>
+      <h3>Qué se ha hecho</h3><div id="incident-history" class="table-wrap compact"></div>
+    </dialog>
     <footer>Actualización por consultas periódicas, no streaming. <span id="updated"></span></footer>
   </main>
 </body>

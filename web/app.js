@@ -4,13 +4,32 @@ const $ = (id) => document.getElementById(id);
 // Resources: [name, path, query, columns?, rows?]. Without columns, those of the answer; the ones
 // that no row has are left out. rows() turns an item with others inside into plain rows.
 const TREND_COLUMNS = ["status", "last_24h_pct", "threshold_pct", "headroom_pct", "days_to_threshold", "days_low", "days_high", "slope_per_day", "model", "r2", "buckets"];
+const CHECK_COLUMNS = ["observed_at", "entity_id", "protocol", "target", "success", "latency_ms", "packet_loss_pct", "jitter_ms", "consecutive_failures", "error"];
+const INCIDENT_COLUMNS = ["title", "severity", "state", "entity_id", "created_at", "acknowledged_by", "resolved_at", "resolved_by", "id"];
+const REMOTE = ["site_id", "agent_id"];
+const EVENT_COLUMNS = ["event_type", "severity", "entity_id", "entity_type", "evidence", "source"];
+const PORT_COLUMNS = ["if_index", "if_name", "if_descr", "oper_status", "admin_status", "speed_bps", "in_bps", "out_bps", "in_utilization_pct", "out_utilization_pct", "in_errors", "out_errors", "in_discards", "out_discards", "pvid", "observed_at"];
+const SILENCE_COLUMNS = ["reason", "entity_id", "entity_type", "subnet", "tag", "starts_at", "expires_at", "recurrence", "created_by", "cancelled_at", "cancelled_by", "id"];
 const categories = [
-  { id: "overview", name: "Resumen", description: "Una vista general del estado de tu red." },
-  { id: "topology", name: "Topología", description: "Explora los dispositivos y sus relaciones." },
+  { id: "overview", name: "Resumen", description: "Qué no va bien ahora, y desde cuándo." },
+  { id: "incidents", name: "Incidentes", description: "Incidentes, causas probables y mantenimiento.", resources: [
+    ["Incidentes", "/api/v1/incidents", "limit=50&offset=0", INCIDENT_COLUMNS], ["Incidentes abiertos", "/api/v1/incidents", "limit=50&offset=0&state=open", INCIDENT_COLUMNS],
+    ["Causas probables", "/api/v1/incidents/hypotheses", "window=24h&limit=50&offset=0", ["summary", "confidence_pct", "basis", "explains", "started_at", "ended_at", "decision", "id"], hypothesisRow],
+    ["Cronología", "/api/v1/timeline", "limit=100", ["timestamp", "kind", "entity_id", "summary"]],
+    ["Anomalías", "/api/v1/anomalies", "limit=50&offset=0", ["severity", "kind", "entity_id", "protocol", "description", "started_at", "ended_at", "false_positive", "feedback_by", "id"]],
+    ["Reglas de alerta", "/api/v1/alerts/rules", "", ["name", "enabled", "firing", "fires_when", "entity_type", "protocol", "severity", "cooldown_seconds", "description", "id"], alertRuleRow],
+    ["Silencios", "/api/v1/silences", "limit=50&offset=0", SILENCE_COLUMNS]
+  ] },
   { id: "detail", name: "Detalle", description: "Todo lo que se sabe de un dispositivo, una interfaz, un gateway o un servicio." },
+  { id: "topology", name: "Topología", description: "Explora los dispositivos y sus relaciones." },
+  { id: "monitoring", name: "Monitorización", description: "Resultados de checks y eventos persistidos.", resources: [
+    ["Checks", "/api/v1/checks", "limit=50&offset=0", CHECK_COLUMNS], ["Checks fallidos", "/api/v1/checks", "limit=50&offset=0&success=false", CHECK_COLUMNS],
+    ["Eventos", "/api/v1/events", "limit=50&offset=0", ["event_ts", ...EVENT_COLUMNS, "correlation_id", "id"], eventRow]
+  ] },
   { id: "inventory", name: "Inventario", description: "Dispositivos, interfaces, rutas y redes descubiertos.", resources: [
-    ["Dispositivos", "/api/v1/devices", "limit=50&offset=0"], ["Hosts", "/api/v1/hosts", "limit=50&offset=0"],
-    ["Interfaces", "/api/v1/interfaces", "limit=50&offset=0"], ["Rutas", "/api/v1/routes", "limit=50&offset=0"],
+    ["Dispositivos", "/api/v1/devices", "limit=50&offset=0", ["hostname", "ip", "mac", "device_type", "source", "confidence", "observed_at", "id"]],
+    ["Interfaces", "/api/v1/interfaces", "limit=50&offset=0", ["name", "state", "present", "mac", "mtu", "last_seen", "source", "device_id", "id"]],
+    ["Rutas", "/api/v1/routes", "limit=50&offset=0", ["destination", "gateway", "interface", "metric", "mask", "family", "present", "last_seen"]],
     ["Subredes", "/api/v1/subnets", "", ["cidr", "interfaces", "evidence", "confidence", "observed_at"]],
     ["Gateways", "/api/v1/gateways", "", ["ip", "interface", "default", "state", "latency_ms", "packet_loss_pct", "checked_at", "serves", "dependents", "observed_at"], gatewayRows],
     ["VLAN", "/api/v1/vlans", "", ["vlan_id", "name", "seen_on", "untagged_if_indexes", "egress_if_indexes", "pvid_if_indexes", "observed_at"], vlanRows],
@@ -18,22 +37,12 @@ const categories = [
     ["Diferencias con lo esperado", "/api/v1/inventory/drift", "", ["kind", "entity_type", "name", "field", "expected", "actual", "detail", "since", "confirmed"]],
     ["Versiones de la topología", "/api/v1/topology/snapshots", "limit=50&offset=0", ["timestamp", "nodes", "edges", "id"]]
   ] },
-  { id: "monitoring", name: "Monitorización", description: "Resultados de checks y eventos persistidos.", resources: [
-    ["Checks", "/api/v1/checks", "limit=50&offset=0"], ["Checks fallidos", "/api/v1/checks", "limit=50&offset=0&success=false"],
-    ["Eventos", "/api/v1/events", "limit=50&offset=0"]
-  ] },
-  { id: "incidents", name: "Incidentes", description: "Incidentes, causas probables y mantenimiento.", resources: [
-    ["Incidentes", "/api/v1/incidents", "limit=50&offset=0"], ["Incidentes abiertos", "/api/v1/incidents", "limit=50&offset=0&state=open"],
-    ["Causas probables", "/api/v1/incidents/hypotheses", "window=24h&limit=50&offset=0", ["summary", "confidence_pct", "basis", "explains", "started_at", "ended_at", "decision", "id"], hypothesisRow],
-    ["Cronología", "/api/v1/timeline", "limit=100", ["timestamp", "kind", "entity_id", "summary"]],
-    ["Anomalías", "/api/v1/anomalies", "limit=50&offset=0", ["severity", "kind", "entity_id", "protocol", "description", "started_at", "ended_at", "false_positive", "feedback_by", "id"]],
-    ["Reglas de alerta", "/api/v1/alerts/rules", "", ["name", "enabled", "firing", "fires_when", "entity_type", "protocol", "severity", "cooldown_seconds", "description", "id"], alertRuleRow],
-    ["Silencios", "/api/v1/silences", "limit=50&offset=0"]
-  ] },
   { id: "snmp", name: "SNMP y tráfico", description: "Inventario SNMP, estadísticas y avisos de los dispositivos.", resources: [
-    ["Dispositivos SNMP", "/api/v1/snmp/devices", ""], ["Interfaces SNMP", "/api/v1/snmp/interfaces", ""],
+    ["Dispositivos SNMP", "/api/v1/snmp/devices", "", ["target_id", "sys_name", "address", "site", "device_type", "vendor", "model", "software_version", "serial_number", "cpu_load_percent", "memory_used_bytes", "memory_total_bytes", "interface_count", "last_success_at", "last_error", "sys_location", "sys_contact", "sys_descr", "tags"]],
+    ["Interfaces SNMP", "/api/v1/snmp/interfaces", "", ["target_id", ...PORT_COLUMNS]],
     ["Vecinos LLDP", "/api/v1/snmp/neighbors", "limit=50&offset=0", ["target_id", "local_port", "sys_name", "port_descr", "port_id", "chassis_id", "sys_descr", "observed_at"]],
-    ["Ranking de tráfico", "/api/v1/traffic/top", ""], ["Histórico de interfaz", "/api/v1/snmp/interfaces/history", "target_id=&if_index="],
+    ["Ranking de tráfico", "/api/v1/traffic/top", "window=1h&by=avg_bps&limit=20", ["target_id", "device_name", "if_name", "if_index", "avg_bps", "in_bps", "out_bps", "peak_bps", "p95_bps", "volume_bytes", "avg_utilization_pct", "speed_bps", "samples", "last_sample_at"], trafficRow],
+    ["Histórico de interfaz", "/api/v1/snmp/interfaces/history", "target_id=&if_index=", ["observed_at", "in_bps", "out_bps", "in_octets", "out_octets", "in_errors", "out_errors"]],
     ["Histórico de CPU y memoria", "/api/v1/snmp/devices/history", "target_id=", ["observed_at", "cpu_load_percent", "memory_used_bytes", "memory_total_bytes"]],
     ["Traps e informs", "/api/v1/snmp/traps", "limit=50&offset=0", ["received_at", "source", "target_id", "version", "kind", "trap_name", "trap_oid", "if_index", "uptime_ticks", "varbinds"]]
   ] },
@@ -46,11 +55,13 @@ const categories = [
   { id: "sites", name: "Multi-sitio", description: "El mismo destino visto desde cada sitio y el estado de los agentes remotos.", resources: [
     ["Comparar sitios", "/api/v1/sites/compare", "window=1h", ["target", "protocol", "site_id", "up", "scope", "avg_latency_ms", "latency_diff_ms", "p95_latency_ms", "availability_pct", "availability_diff_pct", "samples", "agents", "last_observed_at"]],
     ["Agentes", "/api/v1/agents", "", ["agent_id", "site_id", "status", "last_seen_at", "last_result_at", "buffered", "results_received", "events_received", "topology_nodes", "version", "hostname", "config_hash", "registered_at", "first_seen_at"]],
-    ["Resultados remotos", "/api/v1/agents/results", "limit=50&offset=0"], ["Eventos remotos", "/api/v1/agents/events", "limit=50&offset=0"]
+    ["Resultados remotos", "/api/v1/agents/results", "limit=50&offset=0", [...REMOTE, ...CHECK_COLUMNS, "received_at"]],
+    ["Eventos remotos", "/api/v1/agents/events", "limit=50&offset=0", ["event_ts", ...REMOTE, ...EVENT_COLUMNS, "received_at"], eventRow]
   ] },
   { id: "capacity", name: "Capacidad y SLO", description: "Proyecciones y objetivos de disponibilidad.", resources: [
     ["Capacidad de interfaces", "/api/v1/capacity/interfaces", "", ["device_name", "target_id", "if_index", "if_name", "speed_bps", "current_utilization_pct", ...TREND_COLUMNS], trendRow],
-    ["Capacidad de CPU y memoria", "/api/v1/capacity/devices", "", ["device_name", "target_id", "resource", "current_pct", ...TREND_COLUMNS], deviceTrendRows], ["SLO", "/api/v1/slo", "entity_id=&target=99.9&window=24h"]
+    ["Capacidad de CPU y memoria", "/api/v1/capacity/devices", "", ["device_name", "target_id", "resource", "current_pct", ...TREND_COLUMNS], deviceTrendRows],
+    ["SLO", "/api/v1/slo", "entity_id=&target=99.9&window=24h", ["entity_id", "availability_pct", "objective_pct", "budget_used_pct", "burn_status", "rate_1h", "rate_6h", "successful_checks", "total_checks", "excluded_maintenance_checks", "p50_ms", "p95_ms", "p99_ms", "packet_loss_pct", "jitter_ms"], sloRow]
   ] },
   { id: "telegram", name: "Telegram", description: "Envía mensajes y alertas de Alertmanager al canal mediante el bot." },
   { id: "actions", name: "Operaciones", description: "Consultas ad hoc y gestión de incidentes y silencios." },
@@ -76,6 +87,57 @@ const operations = [
   ["Informe de capacidad", "POST", "/api/v1/capacity/report", { format: "json" }]
 ];
 
+// What the API says in English: its fields, its fixed words and why it refuses. What is not here is
+// shown as it comes
+const COLUMN_NAMES = {
+  acknowledged_by: "Lo atiende", actor: "Quién", actual: "Lo que hay", address: "Dirección", admin_status: "Habilitada", agent_id: "Agente", agents: "Agentes",
+  availability_diff_pct: "Diferencia de disponibilidad (%)", availability_pct: "Disponibilidad (%)", avg_bps: "Media", avg_latency_ms: "Latencia media (ms)", avg_utilization_pct: "Uso medio (%)",
+  basis: "Se basa en", buckets: "Horas con datos", budget_used_pct: "Margen de fallos gastado (%)", buffered: "Pendientes", burn_status: "Ritmo de fallos", bytes: "Bytes", cancelled_at: "Quitado",
+  cancelled_by: "Quitado por", chassis_id: "Chasis", checked_at: "Último check", cidr: "Red", confidence: "Confianza", confidence_pct: "Confianza (%)", config_hash: "Configuración", confirmed: "Confirmada",
+  consecutive_failures: "Fallos seguidos", cooldown_seconds: "Pausa entre avisos (s)", correlation_id: "Relacionado con", cpu_load_percent: "CPU (%)", created_at: "Creado", created_by: "Creado por",
+  current_pct: "Ahora (%)", current_utilization_pct: "Uso ahora (%)", days_high: "Días, como mucho", days_low: "Días, como poco", days_to_threshold: "Días hasta el umbral", decision: "Decisión",
+  default: "Predeterminado", dependents: "Dependen de él", description: "Descripción", destination: "Destino", detail: "Detalle", device_id: "Dispositivo", device_name: "Dispositivo", device_type: "Tipo",
+  dst: "Destino", edges: "Relaciones", egress_if_indexes: "Puertos que la llevan", enabled: "Activa", ended_at: "Fin", entity_id: "Entidad", entity_type: "Tipo de entidad", error: "Error", event_ts: "Fecha",
+  event_type: "Evento", events_received: "Eventos recibidos", evidence: "Evidencia", excluded_maintenance_checks: "En mantenimiento", expected: "Lo esperado", expires_at: "Hasta", explains: "Explica",
+  exporter: "Exportador", factor: "Factor", false_positive: "Falso positivo", family: "Familia", feedback_by: "Valorada por", field: "Campo", fires_when: "Salta cuando", firing: "Salta en",
+  first_seen: "Visto por primera vez", first_seen_at: "Visto por primera vez", flows: "Flujos", gateway: "Gateway", headroom_pct: "Margen (%)", health: "Estado", hostname: "Nombre", id: "Identificador",
+  if_descr: "Descripción", if_index: "Índice", if_name: "Interfaz", ignore_destinations: "Destinos que no cuentan", ignore_ports: "Puertos que no cuentan", ignore_sources: "Orígenes que no cuentan",
+  in_bps: "Entrada", in_discards: "Descartes de entrada", in_errors: "Errores de entrada", in_octets: "Contador de entrada", in_utilization_pct: "Uso de entrada (%)", interface: "Interfaz",
+  interface_count: "Interfaces", interfaces: "Interfaces", ip: "IP", jitter_ms: "Jitter (ms)", kind: "Tipo", label: "Nombre", last_24h_pct: "Últimas 24 h (%)", last_error: "Último error",
+  last_observed_at: "Última muestra", last_result_at: "Último resultado", last_sample_at: "Última muestra", last_seen: "Visto por última vez", last_seen_at: "Visto por última vez",
+  last_success_at: "Última respuesta", latency_diff_ms: "Diferencia de latencia (ms)", latency_ms: "Latencia (ms)", local_port: "Puerto local", mac: "MAC", mac_changed_at: "Cambio de MAC", mask: "Máscara",
+  memory_hours: "Memoria (h)", memory_total_bytes: "Memoria total", memory_used_bytes: "Memoria usada", metric: "Métrica", model: "Modelo", mtu: "MTU", name: "Nombre", node_type: "Tipo", nodes: "Nodos",
+  objective_pct: "Objetivo (%)", observed_at: "Fecha", oper_status: "Enlace", out_bps: "Salida", out_discards: "Descartes de salida", out_errors: "Errores de salida", out_octets: "Contador de salida",
+  out_utilization_pct: "Uso de salida (%)", p50_ms: "p50 (ms)", p95_bps: "p95", p95_latency_ms: "p95 (ms)", p95_ms: "p95 (ms)", p99_ms: "p99 (ms)", packet_loss_pct: "Pérdida (%)", packets: "Paquetes",
+  peak_bps: "Máximo", port: "Puerto", port_descr: "Descripción del puerto", port_id: "Puerto", present: "Presente", previous_mac: "MAC anterior", property: "Propiedad", protocol: "Protocolo",
+  provenance: "Origen", pvid: "VLAN del puerto", pvid_if_indexes: "Puertos que la usan sin etiqueta", r2: "Ajuste (R²)", rate_1h: "En 1 h (veces lo sostenible)", rate_6h: "En 6 h (veces lo sostenible)",
+  reachable: "Responde", reason: "Motivo", received_at: "Recibido", recurrence: "Se repite", registered_at: "Registrado", relation: "Relación", resolve_after_seconds: "Acaba tras (s)",
+  resolved_at: "Resuelto", resolved_by: "Resuelto por", resource: "Recurso", results_received: "Resultados recibidos", router: "Router", rule_id: "Regla", samples: "Muestras", scope: "Alcance",
+  seen_on: "Visto en", serial_number: "Número de serie", serves: "Da servicio a", service: "Servicio", severity: "Gravedad", share_pct: "Parte del total (%)", silenced: "Silenciado", since: "Desde",
+  site: "Sitio", site_id: "Sitio", slope_per_day: "Crece al día (puntos)", software_version: "Versión de software", source: "Origen", sources: "Orígenes", speed_bps: "Velocidad", src: "Origen",
+  started_at: "Inicio", starts_at: "Desde", state: "Estado", status: "Estado", subnet: "Subred", success: "Correcto", successful_checks: "Checks correctos", summary: "Resumen", sys_contact: "Contacto",
+  sys_descr: "Descripción", sys_location: "Ubicación", sys_name: "Nombre", tag: "Etiqueta", tags: "Etiquetas", target: "Destino", target_id: "Dispositivo", threshold: "Umbral", threshold_pct: "Umbral (%)",
+  timestamp: "Fecha", title: "Incidente", topology_nodes: "Nodos de su red", total_checks: "Checks", trap_name: "Aviso", trap_oid: "OID", type: "Tipo", untagged_if_indexes: "Puertos sin etiquetar",
+  up: "Responde", uptime_ticks: "Encendido (centésimas)", usual: "Lo habitual", value: "Valor", varbinds: "Datos", vendor: "Fabricante", version: "Versión", vlan_id: "VLAN", volume_bytes: "Volumen"
+};
+const VALUE_NAMES = {
+  acknowledged: "atendido", alert: "alerta", anomaly: "anomalía", anomaly_detected: "anomalía", cancelled: "cancelado", change: "un cambio", check_completed: "responde otra vez", check_failed: "no responde",
+  check_state_change: "cambio de estado", closed: "cerrado", collector: "colector", collector_error: "fallo de un trabajo", collector_recovered: "trabajo recuperado", config_change: "cambio en la red",
+  connected_to: "conectado a", connection_rate: "muchas conexiones", contains: "contiene", correlated: "coincidencia", critical: "crítica", degraded: "fallando", depends_on: "depende de",
+  device: "dispositivo", different: "distinto", dormant: "en espera", down: "caído", drift: "deriva", event: "evento", expired: "caducado", fast_burn: "muy rápido", firing: "activo", gateway_of: "gateway de",
+  growing: "creciendo", incident: "incidente", info: "informativa", insufficient_data: "faltan datos", interface: "interfaz", inventory_drift: "inventario distinto", inventory_restored: "inventario correcto",
+  job: "trabajo", l2_adjacency: "vecino de", lowerlayerdown: "sin su interfaz base", missing: "falta", new_destinations: "muchos destinos", notpresent: "ausente", observed: "sus checks", offline: "caído",
+  ok: "bien", online: "bien", open: "abierto", packet_capture: "captura de paquetes", partial: "en parte", pattern_break: "fuera de su patrón", pending: "pendiente", port_scan: "escaneo de puertos",
+  resolved: "resuelto", route_changed: "cambio de ruta", routes_through: "sale por", saturated: "lleno", scheduler: "planificador", service: "servicio", silence: "silencio", slow_burn: "rápido",
+  snmp_trap: "aviso SNMP", spike: "pico", stale: "sin noticias", subnet: "subred", system: "sistema", testing: "en pruebas", threshold_breached: "umbral superado", threshold_recovered: "umbral recuperado",
+  topology_changed: "cambio en la red", unexpected: "no esperado", unknown: "sin datos", unverified: "sin comprobar", up: "activo", volume: "mucho volumen", warning: "aviso"
+};
+const REFUSALS = { Unauthorized: "hace falta un token válido", Forbidden: "tu token no tiene permiso para esto" };
+// How IF-MIB numbers the state of a port
+const PORT_STATES = [null, "up", "down", "testing", "unknown", "dormant", "notPresent", "lowerLayerDown"];
+const named = (names, key) => Object.hasOwn(names, key) ? names[key] : key;
+const word = (value) => { const key = String(value).toLowerCase(); return Object.hasOwn(VALUE_NAMES, key) ? VALUE_NAMES[key] : String(value); };
+
 const templates = {
   maintenance: "🛠 Mantenimiento programado\nHoy de 22:00 a 23:00 puede haber cortes breves en la red. Avisaremos al terminar.",
   resolved: "✅ Servicio restablecido\nLa incidencia está resuelta y los checks vuelven a estar en verde.",
@@ -100,6 +162,7 @@ let refreshing = 0;             // how many of its queries have no answer yet
 let token = "";
 let tokenHeader = "Authorization";
 let session = 0;                // another one with each token: see forgetSession
+let folds = true;               // the panel of the token, once it works and if the screen is small
 let applied = "";               // the query of the data page, which may be half written in its field
 let telegramConfigured = false;
 // Grafana/Prometheus. The server (GET /api/v1/observability) gives the browser
@@ -142,8 +205,9 @@ function element(tag, className, text) {
 
 // What an action answers stays until the next one: the automatic query does not take it away
 function showNotice(message, from = "action") {
-  $("notice").textContent = message;
-  $("notice").hidden = !message;
+  const show = (id, text) => { $(id).textContent = text; $(id).hidden = !text; };
+  show("notice", message);
+  show("incident-notice", $("incident").open ? message : ""); // its window covers the other one
   $("notice").dataset.from = message ? from : "";
 }
 
@@ -174,17 +238,35 @@ async function request(path, method, body, signal) {
   let result;
   try { result = JSON.parse(text); } catch { throw new Error(`Respuesta no válida (${response.status}): ${text.slice(0, 200)}`); }
   if (!response.ok || (result && typeof result === "object" && result.error)) {
-    throw new Error(`HTTP ${response.status}: ${display(result.error || result.message || result)}`);
+    const why = display(result.error || result.message || result);
+    throw Object.assign(new Error(`HTTP ${response.status}: ${named(REFUSALS, why)}`), { status: response.status });
   }
   return result;
+}
+
+const DOWNLOAD_MS = 300000;
+
+// A link cannot carry the token: the file is read here and handed to the browser
+async function download(path, name) {
+  const response = await send(path, "GET", undefined, DOWNLOAD_MS);
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${named(REFUSALS, (await response.json().catch(() => ({}))).error || "no se ha podido descargar")}`);
+  const link = element("a");
+  link.href = URL.createObjectURL(await response.blob());
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
 }
 
 // What a button does or, without a text for that, what it says
 const nameOf = (node) => node.getAttribute("aria-label") || node.getAttribute("href") || node.textContent;
 const working = new Set();      // the names of the buttons whose request has no answer yet
 
+function tellFailure(error, name) {
+  showNotice(`«${name}» no se ha podido hacer: ${error.message}`);
+}
+
 // What a button asks for, once at a time. If the token changes meanwhile, nobody sees the answer
-async function act(button, work, done, failed = (error, name) => showNotice(`«${name}» no se ha podido hacer: ${error.message}`)) {
+async function act(button, work, done, failed = tellFailure) {
   const mine = session, name = nameOf(button);
   let result, problem;
   showNotice("");
@@ -196,6 +278,11 @@ async function act(button, work, done, failed = (error, name) => showNotice(`«$
   document.querySelectorAll("main button").forEach((one) => { if (nameOf(one) === name) one.disabled = false; });
   if (mine !== session) return;
   await (problem ? failed(problem, name) : done(result));
+}
+
+// For what changes something. The page is read again also if it fails: somebody else may have done it
+function change(button, work, done) {
+  return act(button, work, (result) => { done?.(result); refresh(); }, (error, name) => { tellFailure(error, name); refresh(); });
 }
 
 function actionButton(label, name, onClick, style = "small") {
@@ -273,15 +360,44 @@ function deviceTrendRows({ target_id, device_name, resources }) {
   return resources.map((resource) => ({ target_id, device_name, ...trendRow(resource) }));
 }
 
+// What there is in an object, without what it leaves empty: "target: db · error: timeout"
+function facts(value) {
+  return Object.entries(value).flatMap(([key, item]) => {
+    if (item === null || item === "" || item?.length === 0) return [];
+    if (Array.isArray(item)) return [`${key}: ${item.slice(0, 5).map(display).join(", ")}${item.length > 5 ? ` y ${item.length - 5} más` : ""}`];
+    return typeof item === "object" ? facts(item) : [`${key}: ${typeof item === "number" ? formatNumber("", item) : item}`];
+  });
+}
+
+// Those of this instance have their evidence as text, and those of an agent as an object
+function eventRow(event) {
+  let { evidence } = event;
+  try { if (typeof evidence === "string") evidence = JSON.parse(evidence); } catch { return event; }
+  return { ...event, evidence: evidence && typeof evidence === "object" ? facts(evidence).join(" · ") : evidence };
+}
+
+function trafficRow({ inbound, outbound, total, ...row }) {
+  return { ...row, ...total, in_bps: inbound.avg_bps, out_bps: outbound.avg_bps };
+}
+
+function sloRow({ report: { availability, error_budget: budget, latency_ms: latency, ...row }, burn }) {
+  const percent = (share) => share == null ? null : 100 * share;
+  return {
+    ...row, ...burn, burn_status: burn.status, availability_pct: percent(availability), objective_pct: percent(budget?.target),
+    budget_used_pct: percent(budget?.consumed_ratio), p50_ms: latency?.p50, p95_ms: latency?.p95, p99_ms: latency?.p99
+  };
+}
+
 // ---- Cell formatting -------------------------------------------------------
 
 const toneByValue = {
   ok: ["true", "up", "online", "ok", "resolved", "closed", "success", "active", "sent"],
-  warn: ["warning", "degraded", "acknowledged", "pending", "expired", "stale", "partial", "growing"],
-  bad: ["false", "down", "offline", "critical", "open", "firing", "error", "failed", "cancelled", "saturated"]
+  warn: ["warning", "degraded", "acknowledged", "pending", "expired", "stale", "partial", "growing", "slow_burn"],
+  bad: ["false", "down", "offline", "critical", "open", "firing", "error", "failed", "cancelled", "saturated", "fast_burn"]
 };
-const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|scope|oper_status|admin_status)$/;
-const dateKeys = /(_at|_ts|timestamp|last_seen|first_seen|observed|_time)$/;
+const badgeKeys = /^(state|status|severity|success|present|forwarded|enabled|up|scope|oper_status|admin_status|burn_status)$/;
+const wordKeys = /^(kind|type|basis|node_type|entity_type|event_type)$/;
+const dateKeys = /(_at|_ts|timestamp|last_seen|first_seen|observed|_time|since)$/;
 const quantityKeys = /(?:^|_)(bytes|bps)$/;
 const entityKeys = /^(entity_id|target_id)$/;
 
@@ -296,8 +412,14 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? null : date.toLocaleString();
 }
 
+// Two decimals, never rounded up: with a failure, the availability is not 100 %
+function floored(value) {
+  return Math.floor(value * 100 + 1e-6) / 100;
+}
+
 // 1500000 bps is shown as 1.5 Mbps; the exact number is in the title of the cell.
 function formatNumber(key, value) {
+  if (key.startsWith("availability")) value = floored(value);
   const [, unit] = quantityKeys.exec(key) || [];
   if (!unit) return Number.isInteger(value) ? String(value) : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
   const step = Math.min(Math.max(Math.floor(Math.log10(Math.abs(value) || 1) / 3), 0), 4);
@@ -310,9 +432,14 @@ function detailAddress(id) {
 
 function fillCell(cell, key, value) {
   if (value === null || value === undefined || value === "") { cell.append(element("span", "muted", "—")); return; }
-  if (typeof value === "boolean" || (badgeKeys.test(key) && typeof value !== "object")) {
-    const text = typeof value === "boolean" ? (value ? "sí" : "no") : String(value);
-    cell.append(element("span", `badge ${tone(value)}`.trim(), text));
+  if (key === "health") { const [name, colour] = HEALTH[value]; cell.append(element("span", `badge ${colour}`.trim(), name)); return; }
+  if (key === "oper_status") value = PORT_STATES[value] ?? value;
+  if (key === "admin_status") value = value === 1;
+  if (typeof value === "boolean") { cell.append(element("span", `badge ${tone(value)}`.trim(), value ? "sí" : "no")); return; }
+  if ((badgeKeys.test(key) || wordKeys.test(key)) && typeof value !== "object") {
+    const said = element("span", badgeKeys.test(key) ? `badge ${tone(value)}`.trim() : "", word(value));
+    if (said.textContent !== String(value)) said.title = value; // as the filters call it
+    cell.append(said);
     return;
   }
   const date = dateKeys.test(key) ? formatDate(value) : null;
@@ -329,7 +456,8 @@ function reachable(container) {
   if (!scrolls) { ["tabindex", "role", "aria-label"].forEach((name) => container.removeAttribute(name)); return; }
   container.tabIndex = 0;
   container.setAttribute("role", "region");
-  container.setAttribute("aria-label", container.closest(".card").querySelector("h2, h3").textContent);
+  const before = container.previousElementSibling;
+  container.setAttribute("aria-label", (before?.matches("h2, h3") ? before : container.closest(".card").querySelector("h2, h3")).textContent);
 }
 
 // What is the same is not painted again: every 15 seconds, whoever is looking at it would lose the
@@ -345,16 +473,22 @@ function repaint(container, data, paint) {
   paint();
   painted.set(container, now);
   container.scrollTo(scrollLeft, scrollTop);
-  if (held !== null) [...container.querySelectorAll("a, button, [tabindex]")].find((node) => nameOf(node) === held)?.focus({ preventScroll: true });
+  if (held !== null) focusOn(held, container);
+}
+
+// Where the focus was, if it is there: it may have been painted again
+function focusOn(name, container = document.querySelector("main")) {
+  [...container.querySelectorAll("a, button, [tabindex]")].find((node) => nameOf(node) === name)?.focus({ preventScroll: true });
 }
 
 const UNREAD = "No se ha podido leer.";
 
-// Without rows (null) it could not be read, which is not the same as having none
-function table(container, rows, columns) {
-  repaint(container, [rows, columns], () => {
+// Without rows (null) it could not be read, which is not the same as having none. actions(row) are
+// the buttons of a row; opens(row, button) is what its title does
+function table(container, rows, columns, { actions, opens, empty = "Sin datos para esta consulta." } = {}) {
+  repaint(container, [rows, columns, empty], () => {
     if (!rows?.length) {
-      container.append(element("p", "empty", rows ? "Sin datos para esta consulta." : UNREAD));
+      container.append(element("p", "empty", rows ? empty : UNREAD));
       return;
     }
     const objects = rows.map((row) => row && typeof row === "object" && !Array.isArray(row) ? row : { valor: row });
@@ -362,18 +496,25 @@ function table(container, rows, columns) {
     const keys = columns ? columns.filter((key) => present.has(key)) : [...present];
     const result = document.createElement("table");
     const head = result.createTHead().insertRow();
-    keys.forEach((key) => { const th = element("th", "", key); th.scope = "col"; head.append(th); });
+    const header = (name) => { const th = element("th", "", name); th.scope = "col"; head.append(th); return th; };
+    keys.forEach((key) => { header(named(COLUMN_NAMES, key)).title = key; }); // as the filters call it
+    if (actions) header("Acciones");
     const body = result.createTBody();
     objects.forEach((object) => {
       const row = body.insertRow();
       keys.forEach((key) => {
         const cell = row.insertCell(), value = object[key];
+        if (opens && key === "title") { cell.append(actionButton(value, `Ver el incidente «${value}»`, (button) => opens(object, button), "link")); return; }
         // What an agent sends has the ids of its own network
         if (!entityKeys.test(key) || !value || "agent_id" in object) { fillCell(cell, key, value); return; }
         const link = element("a", "", value);
         link.href = detailAddress(value);
         cell.append(link);
       });
+      if (!actions) return;
+      const cell = row.insertCell();
+      cell.className = "cell-actions";
+      cell.append(...actions(object));
     });
     container.append(result);
   });
@@ -512,9 +653,8 @@ function latencyPoint(check) {
 const SCOPES = { ok: "responde en todos los sitios", partial: "caído en parte de los sitios", down: "caído en todos los sitios" };
 const MAX_COMPARED_TARGETS = 12;
 
-// Two decimals, never rounded up: with a failure, the availability is not 100 %
 function percentage(value) {
-  return value == null ? null : `${(Math.floor(value * 100 + 1e-6) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })} %`;
+  return value == null ? null : `${floored(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} %`;
 }
 
 function milliseconds(value) {
@@ -610,12 +750,12 @@ function paintGraph(container, nodes, edges) {
     if (!a || !b) return;
     const dx = b.x - a.x, dy = b.y - a.y, distance = Math.hypot(dx, dy) || 1;
     const line = svgElement("line", { x1: a.x, y1: a.y, x2: b.x - dx / distance * 27, y2: b.y - dy / distance * 27, stroke: "#60829b", "stroke-width": 1.5, "marker-end": "url(#arrow)" });
-    const title = svgElement("title"); title.textContent = `${edge.edge_type}: ${edge.source} → ${edge.target} (${edge.provenance})`; line.append(title); svg.append(line);
+    const title = svgElement("title"); title.textContent = `${edge.source} → ${edge.target}: ${word(edge.edge_type)} (${edge.provenance})`; line.append(title); svg.append(line);
   });
   const colors = { online: "#45d6b3", degraded: "#e9b55b", offline: "#f07878", unknown: "#8397a7" };
   nodes.forEach((node) => {
     const pos = positions.get(node.id);
-    const group = svgElement("g", { class: "node", tabindex: 0, role: "button", "aria-label": `${node.label} (${node.node_type})`, "data-id": node.id });
+    const group = svgElement("g", { class: "node", tabindex: 0, role: "button", "aria-label": `${node.label} (${word(node.node_type)})`, "data-id": node.id });
     group.append(svgElement("circle", { cx: pos.x, cy: pos.y, r: 23, fill: "#142d3c", stroke: colors[node.state] || colors.unknown, "stroke-width": 2 }));
     const label = svgElement("text", { x: pos.x, y: pos.y + 42, "text-anchor": "middle" });
     label.textContent = String(node.label || node.id).slice(0, 24); group.append(label);
@@ -632,11 +772,13 @@ function paintGraph(container, nodes, edges) {
 function setCategory(category, name, query) {
   current = category;
   supersede();
+  $("incident").close();
   showNotice("");
   document.querySelectorAll("nav button").forEach((button) => {
     const active = button.dataset.id === category.id;
     button.classList.toggle("active", active);
     if (active) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
+    if (active) $("navigation").scrollLeft = button.offsetLeft - 60; // in a phone they are in one line
   });
   $("page-title").textContent = category.name;
   $("breadcrumb").textContent = category.name.toUpperCase();
@@ -689,13 +831,14 @@ function resourceChanged(query) {
   $("data-description").textContent = resource[1];
   applied = query ?? resource[2];
   $("query").value = applied;
-  $("data-result").replaceChildren();
-  $("data-meta").textContent = "";
   $("table-filter").value = "";
-  $("history-chart").replaceChildren();
-  $("compare-chart").replaceChildren();
-  updatePager(null);
+  clearData();
   supersede();
+}
+
+function clearData() {
+  ["data-result", "data-meta", "history-chart", "compare-chart"].forEach((id) => $(id).replaceChildren());
+  updatePager(null);
 }
 
 // What is written in the field of the query is asked for from now on
@@ -732,39 +875,139 @@ function drawCards(container, cards) {
 
 function metricCard(name, value, label, state) {
   const card = element("article", `metric ${state || ""}`.trim());
-  card.append(element("span", "", name), element("strong", "", display(value)), element("small", "", label));
+  const words = typeof value === "string" && !/^\d/.test(value); // a number is read from further away
+  card.append(element("span", "", name), element("strong", words ? "word" : "", display(value)), element("small", "", label));
   return card;
 }
 
-// The answers in order, null for what failed, and why it did
+// The answers and what went wrong, both in the order of the urls; null for what there is not
 async function requestAll(urls) {
   const results = await Promise.allSettled(urls.map(read));
-  return {
-    answers: results.map((result) => result.status === "fulfilled" ? result.value : null),
-    errors: results.filter((result) => result.status === "rejected").map((result) => result.reason.message)
-  };
+  const failures = results.map((result) => result.reason || null);
+  return { answers: results.map((result) => result.value ?? null), failures, errors: failures.filter(Boolean) };
+}
+
+// How netwatch itself is: if it does not work, the rest is worth nothing
+function ownCard(overview, error) {
+  if (!overview) return error.status ? ["Netwatch", "responde", "El aviso de arriba dice qué falla", "warn"] : ["Netwatch", "sin conexión", "No contesta", "alert"];
+  const { storage, failing_jobs: jobs, silent_agents: agents } = overview;
+  if (storage) return ["Netwatch", "no puede guardar", `Desde ${formatDate(storage.failing_since)}: ${storage.error}. Lo demás es de antes.`, "alert"];
+  if (jobs.length) return ["Netwatch", "con fallos", `No terminan bien: ${jobs.join(", ")}`, "alert"];
+  if (agents.length) return ["Netwatch", "bien", `Sin noticias de otros sitios: ${agents.map((agent) => agent.site_id).join(", ")}`, "warn"];
+  return ["Netwatch", "bien", "Mide, guarda y avisa", "good"];
 }
 
 async function refreshOverview(version) {
-  const { answers, errors } = await requestAll(["/health", "/api/v1/devices?limit=1", "/api/v1/checks?limit=50", "/api/v1/checks?limit=1&success=false", "/api/v1/incidents?limit=5", "/api/v1/incidents?limit=1&state=open"]);
+  const { answers: [overview, checks], failures, errors } = await requestAll(["/api/v1/overview?limit=100", "/api/v1/checks?limit=50"]);
   if (version !== generation) return [];
-  const [health, devices, checks, { total: failed } = {}, incidents, { total: open } = {}] = answers.map((answer) => answer || undefined);
+  const count = (...which) => overview?.health.filter(({ health }) => which.includes(health)).reduce((sum, one) => sum + one.count, 0);
+  const card = (name, value, label, some, none = "") => [name, value, overview ? label : UNREAD, !overview ? "" : value > 0 ? some : none];
+  const down = count("down"), unwell = count("failing", "recovering", "degraded"), unknown = count("unknown");
+  const watched = overview?.entities.total, incidents = overview?.incidents;
   drawCards($("summary"), [
-    ["Agente", health?.status || "Sin conexión", "Estado HTTP", health?.status === "ok" ? "good" : "alert"],
-    ["Dispositivos", devices?.total, "Inventario"],
-    ["Checks", checks?.total, "Resultados registrados"],
-    ["Checks fallidos", failed, "Resultados con error", failed > 0 ? "alert" : ""],
-    ["Incidentes", incidents?.total, "Todos los estados"],
-    ["Abiertos", open, "Incidentes sin reconocer", open > 0 ? "alert" : ""]
+    card("Caídos", down, "No responden", "alert", "good"),
+    card("Con problemas", unwell, "Han fallado, se recuperan o tienen un incidente", "warn"),
+    card("Sin datos recientes", unknown, "Se deberían comprobar y no hay resultados", "warn"),
+    card("Bien", count("up"), `De ${watched} que se comprueban`, ""),
+    card("Sin atender", incidents?.open, `De ${incidents?.total} incidentes en curso`, "alert"),
+    ownCard(overview, failures[0])
   ]);
-  table($("recent-incidents"), incidents?.items, ["title", "severity", "state", "created_at"]);
+  // Without the columns that would have nothing
+  const told = (one) => Object.fromEntries(Object.entries(one).filter(([, value]) => value !== null && value !== false));
+  const troubled = overview?.entities.items.filter(({ health }) => health !== "up")
+    .map(({ id, since, ...more }) => told({ entity_id: id, since: lasts(more.health) ? since : null, ...more }));
+  table($("troubled"), troubled, ["entity_id", "name", "health", "since", "error", "protocol", "checked_at", "silenced"], {
+    empty: watched ? `Todo lo que se comprueba responde (${watched}).` : "Todavía no se comprueba nada: añade checks en synthetic_checks o dispositivos en snmp.targets."
+  });
+  const more = overview ? down + unwell + unknown - troubled.length : 0;
+  $("troubled-more").textContent = more ? `Hay ${more} más: están en la lista de Detalle.` : "";
+  table($("ongoing"), incidents?.items.map(told), ["title", "severity", "state", "entity_id", "created_at", "acknowledged_by"], { ...INCIDENT_ROWS, empty: "No hay ningún incidente en curso." });
   lineChart($("latency-chart"), checks?.items.toReversed().map(latencyPoint), "ms", "Latencia de los últimos checks");
   loadObservability().then(renderServiceTiles); // non-fatal: never adds to errors
   return errors;
 }
 
+// ---- What can be done with what a row shows ------------------------------------
+
+const INCIDENT_CHANGES = {
+  open: [["Reconocer", "acknowledge"], ["Resolver", "resolve"]], acknowledged: [["Resolver", "resolve"]], resolved: [["Cerrar", "close"]]
+};
+const incidentPath = (id) => `/api/v1/incidents/${encodeURIComponent(id)}`;
+
+function incidentButtons(incident) {
+  return (INCIDENT_CHANGES[incident.state] || []).map(([label, action]) => actionButton(label, `${label} el incidente «${incident.title}»`, (button) => {
+    const reason = prompt(`${label} el incidente «${incident.title}». Motivo (opcional):`, "");
+    if (reason !== null) changeIncident(button, incident.id, action, reason.trim() ? { reason: reason.trim() } : {});
+  }));
+}
+
+// If its window is open, it shows how it has been left
+function changeIncident(button, id, action, body) {
+  return change(button, async () => {
+    await request(`${incidentPath(id)}/${action}`, "POST", body);
+    return $("incident").open ? loadIncident(id).catch(() => null) : null;
+  }, (loaded) => { if (loaded) showIncident(loaded); });
+}
+
+async function loadIncident(id) {
+  const [incident, causes] = await Promise.allSettled([request(incidentPath(id)), request(`${incidentPath(id)}/hypotheses`)]);
+  if (incident.status === "rejected") throw incident.reason;
+  return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map(hypothesisRow) };
+}
+
+function openIncident({ id }, button) {
+  const name = nameOf(button);
+  act(button, () => loadIncident(id), (loaded) => {
+    $("incident").showModal(); // before painting it, which needs its size
+    showIncident(loaded);
+    $("incident").addEventListener("close", () => focusOn(name), { once: true });
+  });
+}
+
+function showIncident({ incident, causes }) {
+  const { id, title, severity, state, entity_id: about, description, transitions } = incident;
+  $("incident-title").textContent = title;
+  const facts = element("span"), link = element("a", "", about);
+  link.href = detailAddress(about);
+  link.addEventListener("click", () => $("incident").close());
+  fillCell(facts, "severity", severity);
+  fillCell(facts, "state", state);
+  $("incident-facts").replaceChildren(facts, " ", link, ` · desde ${formatDate(incident.created_at)}`);
+  $("incident-description").textContent = description || "";
+  $("incident-actions").replaceChildren(...incidentButtons(incident), actionButton("Descargar el informe", `Descargar el informe del incidente «${title}»`,
+    (button) => act(button, () => download(`${incidentPath(id)}/report?format=markdown`, `incidente-${id}.md`), () => {})));
+  table($("incident-causes"), causes, ["summary", "confidence_pct", "basis", "explains", "decision"], {
+    empty: "No se ha encontrado ninguna.",
+    actions: (cause) => [["Confirmar", true], ["Descartar", false]]
+      .filter(([, confirmed]) => !cause.confirmed_by || cause.confirmed !== confirmed)
+      .map(([label, confirmed]) => actionButton(label, `${label} la causa «${cause.summary}»`,
+        (button) => changeIncident(button, id, "hypothesis/confirm", { hypothesis_id: cause.id, confirmed })))
+  });
+  const history = transitions.map(({ timestamp, to, actor, reason }) => ({ timestamp, state: to, actor, reason }));
+  table($("incident-history"), history, null, { empty: "Nadie ha hecho nada todavía." });
+}
+
+function silenceButtons(silence) {
+  if (silence.cancelled_at || Date.parse(silence.expires_at) <= Date.now()) return [];
+  return [actionButton("Quitar", `Quitar el silencio «${silence.reason}»`, (button) => {
+    if (confirm(`¿Quitar el silencio «${silence.reason}»? Lo que haya fallado mientras tanto se avisará.`)) change(button, () => request(`/api/v1/silences/${encodeURIComponent(silence.id)}`, "DELETE"));
+  })];
+}
+
+function anomalyButtons(anomaly) {
+  if (anomaly.false_positive) return [];
+  return [actionButton("Falso positivo", `Falso positivo: «${anomaly.description}» de ${anomaly.entity_id}`, (button) => {
+    if (confirm("¿Marcarla como falso positivo? No se volverá a avisar de ella en 30 días.")) change(button, () => request(`/api/v1/anomalies/${encodeURIComponent(anomaly.id)}/feedback`, "POST", { false_positive: true }));
+  })];
+}
+
+const INCIDENT_ROWS = { actions: incidentButtons, opens: openIncident };
+// By the path of the resource
+const ROWS = { "/api/v1/incidents": INCIDENT_ROWS, "/api/v1/silences": { actions: silenceButtons }, "/api/v1/anomalies": { actions: anomalyButtons } };
+
 // What the views have painted with the data of a session, and what was there before it
-const SESSION_DATA = ["summary", "recent-incidents", "latency-chart", "service-tiles", "topology-graph", "topology-source", "data-result",
+const SESSION_DATA = ["summary", "troubled", "troubled-more", "ongoing", "latency-chart", "incident-title", "incident-facts", "incident-description",
+  "incident-actions", "incident-causes", "incident-history", "detail-silences", "service-tiles", "topology-graph", "topology-source", "data-result",
   "data-meta", "compare-chart", "history-chart", "cap-list", "cap-interface", "tg-received", "detail-known", "detail-entities", "detail-name",
   "detail-kind", "detail-summary", "detail-latency", "detail-checks", "detail-resources", "detail-interfaces", "detail-timeline",
   "detail-incidents", "detail-anomalies", "detail-relations", "detail-properties"];
@@ -781,6 +1024,7 @@ function restore(id) {
 function forgetSession() {
   session++;
   supersede();
+  $("incident").close();
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
   initial.forEach((_, id) => restore(id));
   ["topology-open", "topology-source-label", "cap-form"].forEach((id) => { $(id).hidden = true; });
@@ -795,16 +1039,18 @@ const HEALTH = {
   down: ["caído", "bad"], failing: ["fallando", "warn"], recovering: ["recuperándose", "warn"], degraded: ["con incidentes", "warn"],
   unknown: ["sin datos", ""], up: ["bien", "ok"]
 };
+const lasts = (health) => ["down", "failing"].includes(health); // `since` is of this; of the others, of their last outage
+// What the topology says of what nobody checks, in the same words
+const TOPOLOGY_HEALTH = { online: "up", degraded: "failing", offline: "down" };
+const healthOfNode = (node) => TOPOLOGY_HEALTH[node.state] || "unknown";
 
 // The state of an entity as it is now if it is checked or, if it is not, as the topology says
 function stateCard(checked, node) {
-  if (!checked) return ["Estado", node?.state, node ? "Según la topología" : "Nadie lo comprueba", { online: "good", offline: "alert" }[node?.state]];
-  const { health, since, checked_at: at, error, silenced } = checked, [name, tone] = HEALTH[health];
-  const facts = [
-    ["down", "failing"].includes(health) ? `Desde ${formatDate(since)}` : at ? `Último check: ${formatDate(at)}` : "Todavía sin checks",
-    error, silenced && "silenciado"
-  ];
-  return ["Estado", name, facts.filter(Boolean).join(" · "), { ok: "good", bad: "alert" }[tone]];
+  if (!checked && !node) return ["Estado", null, "Nadie lo comprueba"];
+  const { health, since, checked_at: at, error, silenced } = checked || { health: healthOfNode(node) }, [name, tone] = HEALTH[health];
+  const facts = !checked ? ["Según la topología"]
+    : [lasts(health) ? `Desde ${formatDate(since)}` : at ? `Último check: ${formatDate(at)}` : "Todavía sin checks", error, silenced && "silenciado"];
+  return ["Estado", name, facts.filter(Boolean).join(" · "), { ok: "good", warn: "warn", bad: "alert" }[tone]];
 }
 
 const PERIOD_HOURS = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 };
@@ -816,17 +1062,16 @@ async function refreshDetail(version) {
   const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`, `/api/v1/overview?limit=500${about}`];
   if (entity) {
     urls.push(`/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
-      `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`);
+      `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`, "/api/v1/silences?active=true&limit=500");
   }
-  const { answers: [topology, checks, overview, slo, incidents, anomalies, timeline], errors } = await requestAll(urls);
+  const { answers: [topology, checks, overview, slo, incidents, anomalies, timeline, silences], errors } = await requestAll(urls);
   if (version !== generation) return [];
   const nodes = new Map((topology?.nodes || []).map((node) => [node.id, node]));
   const results = checks?.items || [];
   const checked = new Map(overview?.entities.items.toReversed().map((one) => [one.id, one])); // of two with the same id, the worst
-  const how = (id, state) => checked.has(id) ? HEALTH[checked.get(id).health][0] : state;
-  const known = [...nodes.values()].map(({ id, label, node_type, state }) => ({ entity_id: id, label, node_type, state: how(id, state) }));
-  new Map([...results.map((check) => [check.entity_id, check]), ...checked]).forEach(({ target, entity_type }, id) => {
-    if (!nodes.has(id)) known.push({ entity_id: id, label: target, node_type: entity_type, state: how(id, null) });
+  const known = [...nodes.values()].map((node) => ({ entity_id: node.id, label: node.label, node_type: node.node_type, health: checked.get(node.id)?.health || healthOfNode(node) }));
+  new Map([...results.map((check) => [check.entity_id, check]), ...checked]).forEach(({ target, entity_type, health }, id) => {
+    if (!nodes.has(id)) known.push({ entity_id: id, label: target, node_type: entity_type, health });
   });
   const suggestions = $("detail-entities");
   if (document.activeElement !== $("detail-entity") || !suggestions.options.length) { // not while choosing
@@ -835,7 +1080,7 @@ async function refreshDetail(version) {
   }
   $("detail-list").hidden = entity !== "";
   $("detail-body").hidden = entity === "";
-  if (!entity) { table($("detail-known"), known.length || topology ? known : null, ["entity_id", "label", "node_type", "state"]); return errors; }
+  if (!entity) { table($("detail-known"), known.length || topology ? known : null, ["entity_id", "label", "node_type", "health"]); return errors; }
 
   if ($("detail-body").dataset.entity !== entity) { // these two are asked for later
     $("detail-resources").replaceChildren();
@@ -844,7 +1089,7 @@ async function refreshDetail(version) {
   }
   const node = nodes.get(entity);
   $("detail-name").textContent = node?.label || entity;
-  $("detail-kind").textContent = node ? `${node.node_type} · ${entity}` : !topology || !checks ? ""
+  $("detail-kind").textContent = node ? `${word(node.node_type)} · ${entity}` : !topology || !checks ? ""
     : results.length ? "No está en la topología." : "No está en la topología ni tiene checks guardados: revisa el identificador.";
   const { report } = slo || {}, latency = report?.latency_ms;
   const underway = incidents?.items.filter(({ state }) => ["open", "acknowledged"].includes(state)).length;
@@ -862,13 +1107,18 @@ async function refreshDetail(version) {
   drawCharts($("detail-latency"), checks && [...protocols].map(([protocol, list]) => [`Latencia ${protocol}`, list.map(latencyPoint), "ms"]));
   const relations = (topology?.edges || []).filter((edge) => edge.source === entity || edge.target === entity).map((edge) => {
     const other = edge.source === entity ? edge.target : edge.source;
-    return { relation: `${edge.edge_type} ${edge.source === entity ? "→" : "←"}`, entity_id: other, label: nodes.get(other)?.label, state: nodes.get(other)?.state, provenance: edge.provenance };
+    const node = nodes.get(other);
+    return { relation: `${word(edge.edge_type)} ${edge.source === entity ? "→" : "←"}`, entity_id: other, label: node?.label, health: node && healthOfNode(node), provenance: edge.provenance };
   });
   table($("detail-relations"), topology && relations);
   table($("detail-properties"), topology && Object.entries(node?.properties || {}).map(([property, value]) => ({ property, value })));
   table($("detail-timeline"), timeline?.items, ["timestamp", "kind", "entity_id", "summary"]);
-  table($("detail-incidents"), incidents?.items, ["title", "severity", "state", "created_at", "resolved_at", "id"]);
-  table($("detail-anomalies"), anomalies?.items, ["severity", "kind", "protocol", "description", "started_at", "ended_at", "id"]);
+  table($("detail-incidents"), incidents?.items, ["title", "severity", "state", "created_at", "resolved_at"], INCIDENT_ROWS);
+  table($("detail-anomalies"), anomalies?.items, ["severity", "kind", "protocol", "description", "started_at", "ended_at", "false_positive"], { actions: anomalyButtons });
+  table($("detail-silences"), silences?.items.filter((silence) => silence.entity_id === entity), ["reason", "starts_at", "expires_at", "recurrence", "created_by"], {
+    actions: silenceButtons,
+    empty: checked.get(entity)?.silenced ? "Lo silencia otro más amplio, por etiqueta, tipo o subred: está en Incidentes, Silencios." : "No está silenciado."
+  });
   table($("detail-checks"), checks?.items, ["observed_at", "protocol", "target", "success", "latency_ms", "packet_loss_pct", "jitter_ms", "error"]);
 
   const polled = protocols.has("snmp");
@@ -879,21 +1129,27 @@ async function refreshDetail(version) {
   if (version !== generation) return [];
   const [past, ports] = snmp.answers.map((answer) => answer && rowsOf(answer));
   drawCharts($("detail-resources"), past && historyCharts(history, past));
-  table($("detail-interfaces"), ports, ["if_index", "if_name", "if_descr", "oper_status", "speed_bps", "in_bps", "out_bps", "in_utilization_pct", "out_utilization_pct", "in_errors", "out_errors", "observed_at"]);
+  table($("detail-interfaces"), ports, PORT_COLUMNS);
   return errors.concat(snmp.errors);
 }
 
 async function refreshData(version) {
   const [, path, , columns, toRows] = current.resources[Number($("resource").value)];
+  const missing = [...new URLSearchParams(applied)].filter(([, value]) => !value).map(([name]) => `${name}=`);
+  if (missing.length) {
+    clearData();
+    table($("data-result"), [], null, { empty: `Escribe arriba, en los parámetros, el valor de ${missing.join(" y de ")}` });
+    return;
+  }
   const data = await read(path + (applied ? `?${applied}` : ""));
   if (version !== generation) return;
   const rows = toRows ? rowsOf(data).flatMap(toRows) : rowsOf(data);
-  table($("data-result"), rows, columns);
+  table($("data-result"), rows, columns, ROWS[path]);
   compareSites($("compare-chart"), path === "/api/v1/sites/compare" ? rows : []);
   applyFilter();
   updatePager(data);
   const paged = Number.isFinite(data.total) && Number.isFinite(data.limit);
-  $("data-meta").textContent = (paged ? `${data.total} en total · mostrando ${rows.length} desde ${data.offset ?? 0} (límite ${data.limit})` : `${rows.length} filas.`)
+  $("data-meta").textContent = (paged ? `${data.total} en total · mostrando ${rows.length} desde ${data.offset ?? 0} (límite ${data.limit})` : rows.length === 1 ? "1 fila." : `${rows.length} filas.`)
     + (data.enabled === false ? " Desactivado en la configuración." : "")
     + (data.truncated ? " Hay más, que no caben aquí." : "");
   drawCharts($("history-chart"), historyCharts(path, rows));
@@ -926,7 +1182,7 @@ async function refresh() {
   try {
     if (current.id === "overview" || current.id === "detail") {
       const errors = await (current.id === "detail" ? refreshDetail : refreshOverview)(version);
-      if (errors.length) throw new Error([...new Set(errors)].join("\n"));
+      if (errors.length) throw Object.assign(new Error([...new Set(errors.map(({ message }) => message))].join("\n")), { status: errors[0].status });
     } else if (current.id === "topology") {
       await refreshTopology(version);
     } else if (current.id === "telegram") {
@@ -941,10 +1197,13 @@ async function refresh() {
     $("connection").className = "status ok";
     $("updated").textContent = `Última consulta: ${new Date().toLocaleTimeString()}`;
     if ($("notice").dataset.from === "refresh") showNotice("");
+    if (folds && token && matchMedia("(max-width: 650px)").matches) $("access").open = false;
+    folds = false;
   } catch (error) {
     if (version !== generation) return;
     $("connection").textContent = "Error de consulta";
     $("connection").className = "status bad";
+    if (error.status === 401) $("access").open = true;
     if ($("notice").dataset.from !== "action") showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`, "refresh");
   } finally {
     refreshing--;
@@ -1093,40 +1352,19 @@ async function refreshTelegram(version) {
 // ---- Packet captures ----------------------------------------------------------
 
 const CAPTURE_STATES = { running: ["warn", "en marcha"], completed: ["ok", "terminada"], failed: ["bad", "fallida"], deleted: ["", "borrada"] };
-const CAPTURE_DOWNLOAD_MS = 300000;
 let captureTimer;
-
-// The list says what happened, so it is read again also when the action fails.
-function captureAction(button, action) {
-  const again = async () => { if (current.id === "captures") await refresh(); };
-  return act(button, action, again, async (error, name) => {
-    await again();
-    showNotice(`«${name}» no se ha podido hacer: ${error.message}`);
-  });
-}
-
-// A link cannot carry the token: the file is read here and handed to the browser.
-async function downloadCapture(capture) {
-  const response = await send(`/api/v1/captures/${encodeURIComponent(capture.id)}/pcap`, "GET", undefined, CAPTURE_DOWNLOAD_MS);
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.json().catch(() => ({}))).error || "no se pudo descargar la captura"}`);
-  const link = element("a");
-  link.href = URL.createObjectURL(await response.blob());
-  link.download = `netwatch-${capture.interface}-${capture.id}.pcap`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-}
 
 function captureButtons(capture) {
   const path = `/api/v1/captures/${encodeURIComponent(capture.id)}`;
   const actions = {
     running: [["Parar", () => request(`${path}/stop`, "POST")]],
     completed: [
-      ["Descargar", () => downloadCapture(capture)],
+      ["Descargar", () => download(`${path}/pcap`, `netwatch-${capture.interface}-${capture.id}.pcap`)],
       ["Borrar", () => request(path, "DELETE"), "¿Borrar los paquetes de esta captura? No se pueden recuperar."]
     ]
   }[capture.state] || [];
   return actions.map(([label, action, question]) => actionButton(label, `${label} la captura «${capture.reason}»`, (button) => {
-    if (!question || confirm(question)) captureAction(button, action);
+    if (!question || confirm(question)) change(button, action);
   }));
 }
 
@@ -1194,7 +1432,7 @@ function startCapture() {
     if (!confirm("¿Guardar también el contenido de los paquetes? Puede incluir datos personales y contraseñas.")) return;
     body.payload = true;
   }
-  captureAction($("cap-start"), () => request("/api/v1/captures", "POST", body));
+  change($("cap-start"), () => request("/api/v1/captures", "POST", body));
 }
 
 // ---- Grafana / Prometheus ----------------------------------------------------
@@ -1445,6 +1683,7 @@ $("connect").addEventListener("click", () => {
   if (token !== $("token").value || tokenHeader !== header) forgetSession();
   token = $("token").value;
   tokenHeader = header;
+  folds = true;
   saveSession();
   refresh();
 });
@@ -1468,6 +1707,12 @@ $("detail-form").addEventListener("submit", (event) => {
   const address = detailAddress($("detail-entity").value.trim());
   if (location.hash === address) refresh(); else location.hash = address;
 });
+$("silence-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const silence = { entity_id: entity, reason: $("silence-reason").value.trim(), duration_minutes: Number($("silence-minutes").value) };
+  change(event.submitter, () => request("/api/v1/silences", "POST", silence), () => { $("silence-reason").value = ""; });
+});
+$("incident-leave").addEventListener("click", () => $("incident").close());
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); applyQuery(); });
 $("table-filter").addEventListener("input", applyFilter);
 $("page-prev").addEventListener("click", () => movePage(-1));

@@ -121,11 +121,14 @@ favoritos, volver con **Atrás** o compartir el enlace (el token nunca forma par
 de la URL). La categoría activa se marca con `aria-current` para lectores de
 pantalla.
 
-- **Resumen**: estado HTTP del agente, dispositivos, checks totales y
-  **fallidos** (`success=false`), incidentes totales y **abiertos**
-  (`state=open`); las tarjetas con valores problemáticos se resaltan. Incluye
-  los cinco incidentes más recientes y la latencia de los últimos resultados
-  (en rojo, los checks fallidos).
+- **Resumen** dice qué no va bien ahora (`GET /api/v1/overview`): cuántas entidades
+  están caídas, cuántas tienen problemas (la última comprobación ha fallado, se
+  están recuperando o responden con un incidente en curso), de cuántas no hay datos
+  recientes, los incidentes que nadie ha reconocido y cómo está el propio Netwatch
+  (no puede guardar, tiene trabajos que fallan o no sabe nada de otro sitio). Debajo,
+  la lista de lo que no va bien, lo peor primero, con el error y desde cuándo; los
+  incidentes en curso; y la latencia de los últimos resultados (en rojo, los que
+  fallaron).
 - **Topología**: grafo dirigido del último ciclo persistido. Selecciona un nodo
   con ratón o teclado para ver sus propiedades. Los colores representan el
   estado; las flechas y sus descripciones representan las relaciones. El grafo
@@ -139,7 +142,9 @@ pantalla.
   protocolo de los 200 últimos checks, la cronología, sus relaciones y sus
   propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
   Escribe su id o elígela de la lista. **Periodo** (24 horas, 7 o
-  30 días) cambia la disponibilidad y la cronología. Cada entidad tiene su
+  30 días) cambia la disponibilidad y la cronología. **Silenciar sus avisos** los
+  calla entre 1 y 24 horas, con el motivo; para silencios programados o por
+  etiqueta, está **Operaciones**. Cada entidad tiene su
   dirección (`/#detail/web`; los caracteres especiales van codificados,
   `/#detail/web%2Fshop`), y a ella llevan los `entity_id` y `target_id` de las
   tablas, salvo en las filas que envía un agente remoto. La disponibilidad se
@@ -148,6 +153,13 @@ pantalla.
   corta la línea; no cuenta para el máximo ni la media. Al pasar el ratón, o con
   las flechas del teclado si la gráfica tiene el foco, aparecen el valor, la
   fecha y el error de cada punto.
+- En **Incidentes** (y donde aparezca uno: Resumen, Detalle), cada fila tiene lo que
+  se puede hacer: **Reconocer**, **Resolver** o **Cerrar**, con un motivo opcional. Al
+  pulsar su título se abre una ventana con la descripción, las causas probables (que se
+  pueden confirmar o descartar), quién ha hecho qué y **Descargar el informe**, en
+  Markdown. **Silencios** tiene **Quitar**, y **Anomalías**, **Falso positivo**: no se
+  vuelve a avisar de ella en 30 días. Todo esto necesita un token de operador; con otro,
+  un aviso lo dice.
 - **Inventario** (con subredes, gateways, VLAN, los vecinos del host y las
   versiones de la topología), **Monitorización**, **Incidentes**, **SNMP y
   tráfico** (con los traps e informs recibidos y los vecinos LLDP),
@@ -156,7 +168,10 @@ pantalla.
   accesos directos a
   **Checks fallidos** e **Incidentes abiertos**. En las respuestas paginadas,
   **Anterior**/**Siguiente** ajustan `offset` según `limit`. **Filtrar filas**
-  busca texto solo en las filas ya cargadas (no consulta la API). Las fechas
+  busca texto solo en las filas ya cargadas (no consulta la API). Las columnas y las
+  palabras fijas están en español; al pasar el ratón aparece el nombre que usan la
+  API y sus filtros (`entity_id`, `open`). Lo que escribe el servidor (errores, títulos
+  de los incidentes) se muestra como llega. Las fechas
   ISO se muestran en hora local (la original aparece al pasar el ratón), y los
   booleanos y estados (`state`, `status`, `severity`, `success`…) como
   etiquetas de color. Los bytes y los bps se abrevian (`1.5 Mbps`; el valor
@@ -169,7 +184,7 @@ pantalla.
   el más rápido, la disponibilidad y las muestras; la tabla tiene los mismos
   datos. `window` admite `15m`, `1h`, `6h`, `24h` y `7d`, y `target=` limita la
   vista a un destino (los paneles muestran los 12 primeros). También lista los
-  **Agentes** (`stale` = sin noticias) y sus resultados y eventos. Necesita
+  **Agentes** y sus resultados y eventos. Necesita
   agentes que envíen a esta instancia
   ([OPERATIONS.md](OPERATIONS.md#multi-site-deployment)).
 - **Flujos** (rol operador) responde a quién usa la red, con los registros
@@ -190,6 +205,7 @@ pantalla.
 - Los históricos SNMP piden el dispositivo: `target_id=router1&if_index=2` para
   el tráfico de entrada y salida de una interfaz, `target_id=router1` para la
   CPU y la memoria. Requieren histórico SNMP habilitado y muestras guardadas.
+  Mientras a un parámetro le falte el valor, no se consulta nada.
 - Para un SLO introduce, por ejemplo, `entity_id=web&target=99.9&window=24h`.
 - En **Incidentes**, **Causas probables** agrupa lo que falla a la vez por lo que
   tiene en común: qué lo explica, con qué confianza y a quién afecta (`explains`).
@@ -198,13 +214,13 @@ pantalla.
   aquello de lo que depende. **Reglas de alerta** enseña las de la configuración, cuándo
   saltan y dónde lo están haciendo ahora (`firing`): «reconocida» si alguien ha reconocido
   su incidente, y «aplazada» si no lo tiene porque la explican un silencio u otra caída.
-- **Operaciones** permite ping y TCP ad hoc, consultar incidentes, sus causas
-  probables y su informe, reconocer/resolver/cerrar incidentes, confirmar o
-  descartar una causa, crear/cancelar silencios y generar el informe de capacidad. Selecciona una operación, indica
-  el ID cuando corresponda y edita el JSON. Las operaciones que no son GET
-  solicitan confirmación. La API sigue validando datos, políticas SSRF y
-  permisos; los errores aparecen en pantalla. Al confirmar una causa queda
-  registrado el usuario del token.
+- **Operaciones** es para lo que no tiene un botón en otra página: ping y TCP ad
+  hoc, silencios programados o por etiqueta, tipo o subred, el informe de capacidad y
+  lo mismo que hacen los botones de los incidentes, a partir de un ID. Selecciona una
+  operación, indica el ID cuando corresponda y edita el JSON. Las operaciones que no
+  son GET solicitan confirmación. La API sigue validando datos, políticas SSRF y
+  permisos; los errores aparecen en pantalla. Mientras no llega la respuesta, el botón
+  queda desactivado.
   Para silencios recurrentes y demás campos, consulta [API.md](API.md).
 
 ## Telegram
@@ -239,9 +255,13 @@ de operador o administrador, y cada envío pide confirmación.
 ## Limitaciones
 
 La interfaz no configura trabajos, reglas, destinos, Telegram ni el agente:
-estas opciones siguen estando en YAML/variables de entorno o en el CLI. Las
-páginas aparecen con cualquier token: si su rol no alcanza, un aviso muestra el
-error 403.
+estas opciones siguen estando en YAML/variables de entorno o en el CLI. Tampoco
+repite un check configurado cuando se le pide: hay que esperar a su intervalo. Las
+páginas y los botones aparecen con cualquier token: si su rol no alcanza, un aviso
+dice que no tiene permiso (403).
+
+En un móvil, el panel del token se pliega cuando funciona; al tocar **Acceso a la
+API** vuelve a abrirse.
 
 ## Grafana y Prometheus integrados
 
@@ -334,8 +354,8 @@ npm run test:web
 ```
 
 Las pruebas abren Chromium en modo headless contra un servidor local con
-respuestas de API simuladas: comprueban autenticación, gráficas, topología, detalle de una entidad,
-navegación por URL, formato/paginación/filtro de tablas, consultas,
+respuestas de API simuladas: comprueban autenticación, el resumen, gráficas, topología, detalle de una entidad,
+las acciones de incidentes, silencios y anomalías, navegación por URL, formato/paginación/filtro de tablas, consultas,
 operaciones, capturas (inicio, parada, descarga, borrado y permisos), Grafana/Prometheus (carga sin escribir URL, estados no incrustable y sin conexión, dirección por navegador, tarjetas del resumen) y la página de Telegram (escape del texto plano, vista
 previa HTML segura, confirmación, alertas en formato Alertmanager, reenvío de
 recibidas, errores y estado no configurado). Además, `axe-core` busca en todas las páginas del menú, con el ancho
