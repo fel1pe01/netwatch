@@ -51,6 +51,9 @@ docker compose --profile core up -d
 docker compose --profile full up -d
 ```
 
+Todos los servicios tienen perfil: sin ninguno, Compose no arranca nada («no service selected»). Un comando que nombra
+el servicio, como `docker compose restart netwatch`, no lo necesita.
+
 ### Variables de entorno (`.env` para compose)
 
 Crea `.env` en la raíz del proyecto (mismo que para binario nativo):
@@ -122,11 +125,11 @@ volumes:
 | **Estado contenedor** | `systemctl status netwatch` | `docker compose ps` |
 | **Parar** | `Ctrl+C` / `systemctl stop` | `docker compose --profile core stop` |
 | **Parar y borrar** | N/A | `docker compose --profile core down` |
-| **Actualizar imagen** | `cargo build --release` + restart | `docker compose pull && docker compose --profile core up -d` |
+| **Actualizar imagen** | `cargo build --release` + restart | [Antes, una copia](OPERATIONS.md#upgrading). `docker compose --profile core pull && docker compose --profile core up -d` |
 | **Ejecutar comando ad-hoc** | `netwatch monitor ping 1.2.3.4` | `docker compose run --rm netwatch monitor ping 1.2.3.4` |
 | **Comprobar la configuración** | `netwatch config validate --config config.yaml` | `docker compose run --rm netwatch config validate --config /data/netwatch.yaml` |
 | **Shell en contenedor** | N/A | `docker compose exec netwatch sh` |
-| **Ver config renderizada** | `cat netwatch.yaml` | `docker compose config` (¡muestra secretos interpolados!) |
+| **Ver config renderizada** | `cat netwatch.yaml` | `docker compose --profile full config` (¡muestra secretos interpolados!) |
 | **Validar sintaxis compose** | N/A | `docker compose config -q` |
 
 ### Detalles de comandos ad-hoc

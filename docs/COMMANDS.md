@@ -167,7 +167,7 @@ docker compose --profile full down             # parar (añade -v para borrar vo
 docker compose config -q                       # validar compose.yaml
 ```
 
-Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.example.yaml` como `/data/netwatch.yaml` con `auth.tokens: {}`: añade un token (edita el fichero) o la API responderá `401`. Detalle: [DOCKER.md](DOCKER.md).
+Perfiles: `core`, `observability`, `messaging`, `full`; sin ninguno, Compose no arranca nada. Compose monta `config.example.yaml` como `/data/netwatch.yaml` con `auth.tokens: {}`: añade un token (edita el fichero) o la API responderá `401`. Detalle: [DOCKER.md](DOCKER.md).
 
 ## 7. Operación
 
@@ -179,7 +179,7 @@ Perfiles: `core`, `observability`, `messaging`, `full`. Compose monta `config.ex
 | Simulacro automático de backup/restore | `./scripts/backup_restore_drill.sh` |
 | Simulacro con el binario (la API sirve lo restaurado; mide el RTO) | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` |
 | Backup del stack de Compose (SQLite, snapshot de Prometheus, Grafana, silencios de Alertmanager) | `./scripts/backup_stack.sh --keep 24` |
-| Restaurar el stack (tiene que existir: `docker compose up -d`) | `./scripts/restore_stack.sh backups/stack-<UTC> --force` |
+| Restaurar el stack (tiene que existir: `docker compose --profile full up -d`) | `./scripts/restore_stack.sh backups/stack-<UTC> --force` |
 | Simulacro del stack (copia aislada: backup → `down -v` → `up` → restore) | `./scripts/compose_smoke.sh` |
 | Prueba de carga (1000 checks + API; p99 < 100 ms, RSS < 500 MB; manual) | `./scripts/load_test.sh` |
 | Parar el servidor | `Ctrl+C` (apagado ordenado con SIGINT/SIGTERM) |
