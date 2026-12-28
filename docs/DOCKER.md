@@ -229,6 +229,7 @@ docker compose config -q
 | `docker compose --profile core up -d` | ✅ 2026-12-22 (`healthy`, sobre un volumen anterior: aplicó las migraciones pendientes y conservó los datos) |
 | Healthcheck `/health` en contenedor | ✅ 2026-12-25 |
 | ICMP | ✅ 2026-12-25: con las capacidades de Docker por defecto y con `NET_RAW` a secas; sin ella falla y lo dice |
+| Actualizar un stack de la 0.1.0 con datos, y volver atrás con la copia ([pasos](OPERATIONS.md#upgrading)) | ✅ 2026-12-28 (en GitHub, con la imagen publicada: al actualizar no se pierde nada; la copia no incluye Kafka) |
 | Persistencia SQLite en volumen | ✅ 2026-12-22 (14/14 migraciones; dispositivos desde 2026-10-21 conservados) |
 | Prometheus + Grafana + Alertmanager (`observability`) | ✅ 2026-12-25: Prometheus lee a Netwatch, Grafana tiene los dashboards y sus datos, y Alertmanager entrega en Netwatch y en un Telegram simulado. Integrados en la interfaz web, el 2026-12-22 |
 | Kafka (`messaging`) | Arranca con su interfaz (2026-12-25); Netwatch no lo usa |
