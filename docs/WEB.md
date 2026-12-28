@@ -338,6 +338,7 @@ recibidas, errores y estado no configurado). Los endpoints reales de Telegram
 se prueban en Rust en `tests/telegram_api_tests.rs` contra una Bot API simulada, y
 `/api/v1/observability` en `tests/observability_api_tests.rs` contra un Grafana y
 un Prometheus simulados. No sustituyen una prueba con instancias reales; la
-integración con Grafana 11.1.0 y Prometheus 2.53.0 de `compose.yaml` se comprobó
-a mano el 2026-12-22 (ver [DOCKER.md](DOCKER.md)). En Linux puede ser necesario instalar las dependencias de Chromium
+integración con los de `compose.yaml` se comprobó a mano el 2026-12-22, que eran
+Grafana 11.1.0 y Prometheus 2.53.0 (ver [DOCKER.md](DOCKER.md)). Con los de ahora,
+solo lo que prueba `./scripts/compose_smoke.sh`, que no abre la página. En Linux puede ser necesario instalar las dependencias de Chromium
 con `npx playwright install-deps chromium`.

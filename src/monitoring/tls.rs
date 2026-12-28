@@ -12,6 +12,7 @@
 use crate::monitoring::connect::{self, Failure};
 use crate::monitoring::{trust, CheckPhases, HealthCheckResult, StartTls};
 use crate::ssrf::SsrfPolicy;
+use crate::tls::crypto;
 use chrono::{DateTime, Utc};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -89,7 +90,8 @@ fn verifier(
     ca_file: Option<&str>,
     verify_hostname: bool,
 ) -> anyhow::Result<Arc<dyn ServerCertVerifier>> {
-    let webpki = WebPkiServerVerifier::builder(trust::root_store(ca_file)?).build()?;
+    let roots = trust::root_store(ca_file)?;
+    let webpki = WebPkiServerVerifier::builder_with_provider(roots, crypto()).build()?;
     Ok(if verify_hostname {
         webpki
     } else {
@@ -98,7 +100,8 @@ fn verifier(
 }
 
 fn client_config(check: &TlsCheck) -> anyhow::Result<Arc<rustls::ClientConfig>> {
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(crypto())
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier(
             check.ca_file.as_deref(),

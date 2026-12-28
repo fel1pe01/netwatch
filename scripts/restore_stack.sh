@@ -6,8 +6,8 @@
 # copia de SQLite con scripts/restore.sh). Después, por componente: para el
 # contenedor, sustituye el contenido de su volumen, conserva el propietario del
 # volumen y lo arranca. Los silencios de Alertmanager que no han vencido se vuelven
-# a crear (con ids nuevos). El stack tiene que existir (`docker compose up -d`, aunque
-# sea con volúmenes vacíos).
+# a crear (con ids nuevos). El stack tiene que existir
+# (`docker compose --profile full up -d`, aunque sea con volúmenes vacíos).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/backup_crypto.sh
@@ -102,7 +102,7 @@ scripts/restore.sh "$FROM/$nw_file" --db "$WORK/netwatch.sqlite" --force --no-ke
 chmod a+r "$WORK/netwatch.sqlite"
 
 NW=$(container netwatch)
-[ -n "$NW" ] || { echo "No hay un contenedor netwatch en el proyecto $PROJECT (docker compose up -d primero)" >&2; exit 1; }
+[ -n "$NW" ] || { echo "No hay un contenedor netwatch en el proyecto $PROJECT (docker compose --profile full up -d primero)" >&2; exit 1; }
 
 # 2. netwatch
 vol=$(volume "$NW" /data)

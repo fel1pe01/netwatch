@@ -62,9 +62,9 @@ runs on this one and cross-compiles, and only the packages of the image are inst
 
 ### Releases
 
-A tag `vX.Y.Z` publishes them ([how](../CONTRIBUTING.md#releases)); there is none yet (2026-12-24).
-Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and arm64, `SHA256SUMS` and the
-binaries:
+They are [on GitHub](https://github.com/fel1pe01/netwatch/releases); the first one is 0.1.0, of 2026-12-27. A tag `vX.Y.Z` publishes them
+([how](../CONTRIBUTING.md#releases)). Each one has the image `ghcr.io/fel1pe01/netwatch:X.Y.Z` for amd64 and
+arm64, `SHA256SUMS` and the binaries:
 
 | `netwatch-vX.Y.Z-…` | For |
 |---|---|
@@ -84,6 +84,9 @@ cosign verify "${WORKFLOW[@]}" ghcr.io/fel1pe01/netwatch:X.Y.Z
 cosign verify-blob "${WORKFLOW[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```
+
+A download does not keep that a file can be executed: on Linux and macOS, `chmod +x netwatch-vX.Y.Z-…` before
+the first run.
 
 That signature is not the one that Windows and macOS look for, which takes a paid certificate of
 theirs: SmartScreen warns before the first run ("More info", "Run anyway"), and macOS refuses what a
@@ -286,9 +289,12 @@ The compose.yaml defines four profiles:
 | Profile | Services | Use Case |
 |---------|----------|----------|
 | `core` | netwatch | Minimal monitoring |
-| `observability` | netwatch, prometheus, grafana, alertmanager | Full monitoring stack |
-| `messaging` | netwatch, kafka, kafka-ui | Event streaming |
+| `observability` | prometheus, grafana, alertmanager | Metrics, dashboards and alerts |
+| `messaging` | kafka, kafka-ui | Event streaming |
 | `full` | All services | Complete stack |
+
+Every service has a profile: without one, Compose starts nothing ("no service selected"). A command that names a
+service, like `docker compose restart netwatch`, does not need it.
 
 ### Starting the Stack
 
@@ -296,17 +302,19 @@ The compose.yaml defines four profiles:
 # Core only
 docker compose --profile core up -d
 
-# Full observability stack
-docker compose --profile observability up -d
+# With Prometheus, Grafana and Alertmanager
+docker compose --profile core --profile observability up -d
 
 # Complete stack
 docker compose --profile full up -d
 
 # Custom config
-docker compose --profile observability up -d \
-  -f compose.yaml \
-  -f docker-compose.override.yaml
+docker compose -f compose.yaml -f docker-compose.override.yaml \
+  --profile full up -d
 ```
+
+If there is no image of netwatch on the computer, Compose downloads that of the latest release, and only builds one
+if it cannot. To start what is in this copy of the code, `docker compose build netwatch` first.
 
 ### Port Mapping
 
@@ -326,7 +334,7 @@ docker compose --profile observability up -d \
 NETWATCH_PORT=9080 \
 PROMETHEUS_PORT=9091 \
 GRAFANA_PORT=3001 \
-docker compose --profile observability up -d
+docker compose --profile core --profile observability up -d
 ```
 
 ### Persistent Data
@@ -376,7 +384,7 @@ telegram:
 export TELEGRAM_BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 export TELEGRAM_CHAT_ID="-1001234567890"
 export TELEGRAM_ALLOWED_USER_IDS="123456789"   # who may ask the bot
-docker compose up -d
+docker compose --profile core up -d
 ```
 
 ### Configuration Validation
@@ -809,7 +817,7 @@ Cron example (hourly, 48 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup.
 
 Kafka is not backed up: netwatch does not use it. `config.yaml`, `.env` and the provisioning files are not copied (secrets; the rest is in the repository). The helper container that reads and writes the volumes is `alpine:latest` (`HELPER_IMAGE` to change it).
 
-`scripts/restore_stack.sh <dir> --force` checks every sha256 and the SQLite archive (`scripts/restore.sh`) before touching anything. Then, one component at a time, it stops the container, replaces the contents of its volume (keeping the owner of the volume), starts it, waits for `/health` and `/-/ready`, and recreates the silences that have not expired (with new ids). The stack must exist: after losing the volumes, `docker compose up -d` first, then restore.
+`scripts/restore_stack.sh <dir> --force` checks every sha256 and the SQLite archive (`scripts/restore.sh`) before touching anything. Then, one component at a time, it stops the container, replaces the contents of its volume (keeping the owner of the volume), starts it, waits for `/health` and `/-/ready`, and recreates the silences that have not expired (with new ids). The stack must exist: after losing the volumes, `docker compose --profile full up -d` first, then restore.
 
 ```bash
 ./scripts/backup_stack.sh --keep 24                       # prints backups/stack-<UTC>
@@ -895,16 +903,29 @@ cargo build --release
 
 ### Docker
 
+First, with the stack still running, make a backup with `./scripts/backup_stack.sh`
+([what it keeps](#stack-backup-and-restore-docker-compose)). A newer service may change its data when it starts, and
+then the older one cannot read it. After 0.1.0, for example, Grafana goes from 11.1 to 13.4 and Prometheus from 2.53 to
+3.17, whose data [only 2.55 or newer can read](https://prometheus.io/docs/prometheus/latest/migration/#tsdb-format-and-downgrade).
+
 ```bash
-# Pull latest image
-docker compose pull
-
-# Rebuild if building locally
-docker compose build --no-cache
-
-# Restart
-docker compose up -d
+git pull origin main                  # compose.yaml has the versions of the other images
+docker compose --profile full pull    # and that of netwatch is the latest release
+docker compose --profile full up -d
 ```
+
+To start what is in this copy of the code instead, `docker compose build --no-cache netwatch` before the last one.
+
+The data of the Kafka of 0.1.0 needs one more step before the last command. That image, 3.7.0, wrote its identifier
+wrong, as `Some(…)`, and the newer ones refuse it: the container restarts again and again, with `Invalid cluster.id`
+in its log. This corrects it:
+
+```bash
+docker compose stop kafka
+docker compose run --rm --entrypoint sed kafka -i 's/Some(\(.*\))/\1/' /var/lib/kafka/data/meta.properties
+```
+
+Netwatch does not use Kafka: without it, the profiles are `core` and `observability` instead of `full`.
 
 ### Database Migrations
 

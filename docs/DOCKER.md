@@ -1,6 +1,6 @@
 # Docker & Docker Compose — Direct Commands
 
-> **Estado**: comprobado con Docker el 2026-12-25 ([resumen](#resumen-de-verificaciones)), con la imagen de amd64 que construye el `Dockerfile`. La de arm64 la construye el workflow de release (ensayado en GitHub el 2026-12-27, sin publicarla): no se ha arrancado en un equipo de ese tipo. Aún no hay ninguna versión en `ghcr.io`: hasta la primera, la imagen se compila (`docker compose build`).
+> **Estado**: comprobado con Docker el 2026-12-25 ([resumen](#resumen-de-verificaciones)), con la imagen de amd64 que construye el `Dockerfile`. La primera versión publicada es `ghcr.io/fel1pe01/netwatch:0.1.0`, del 2026-12-27, para amd64 y arm64 ([cómo comprobar su firma](OPERATIONS.md#releases)); la de arm64 no se ha arrancado en un equipo de ese tipo. Si no tienes ninguna imagen, `docker compose up` descarga la de la última versión; para arrancar tu copia del código, `docker compose build netwatch` antes.
 
 ---
 
@@ -50,6 +50,9 @@
 docker compose --profile core up -d
 docker compose --profile full up -d
 ```
+
+Todos los servicios tienen perfil: sin ninguno, Compose no arranca nada («no service selected»). Un comando que nombra
+el servicio, como `docker compose restart netwatch`, no lo necesita.
 
 ### Variables de entorno (`.env` para compose)
 
@@ -114,6 +117,7 @@ volumes:
 
 | Acción | CLI nativo | Docker Compose |
 |--------|------------|----------------|
+| **Descargar la última versión** | [Releases](OPERATIONS.md#releases) | `docker compose pull netwatch` |
 | **Compilar imagen** | `cargo build --release` | `docker compose build netwatch` |
 | **Arrancar (core)** | `./target/release/netwatch` | `docker compose --profile core up -d` |
 | **Arrancar (full stack)** | N/A (múltiples procesos) | `docker compose --profile full up -d` |
@@ -121,11 +125,11 @@ volumes:
 | **Estado contenedor** | `systemctl status netwatch` | `docker compose ps` |
 | **Parar** | `Ctrl+C` / `systemctl stop` | `docker compose --profile core stop` |
 | **Parar y borrar** | N/A | `docker compose --profile core down` |
-| **Actualizar imagen** | `cargo build --release` + restart | `docker compose pull && docker compose --profile core up -d` |
+| **Actualizar imagen** | `cargo build --release` + restart | [Antes, una copia](OPERATIONS.md#upgrading). `docker compose --profile core pull && docker compose --profile core up -d` |
 | **Ejecutar comando ad-hoc** | `netwatch monitor ping 1.2.3.4` | `docker compose run --rm netwatch monitor ping 1.2.3.4` |
 | **Comprobar la configuración** | `netwatch config validate --config config.yaml` | `docker compose run --rm netwatch config validate --config /data/netwatch.yaml` |
 | **Shell en contenedor** | N/A | `docker compose exec netwatch sh` |
-| **Ver config renderizada** | `cat netwatch.yaml` | `docker compose config` (¡muestra secretos interpolados!) |
+| **Ver config renderizada** | `cat netwatch.yaml` | `docker compose --profile full config` (¡muestra secretos interpolados!) |
 | **Validar sintaxis compose** | N/A | `docker compose config -q` |
 
 ### Detalles de comandos ad-hoc
@@ -208,6 +212,7 @@ docker compose config -q
 | `netwatch.sqlite: database is locked` | Múltiples instancias mismo vol | Usar un solo replica; WAL mode ayuda pero no elimina |
 | `Connection refused` a prometheus/grafana | Servicio no levantado | `docker compose ps` ver salud; `depends_on` no garantiza readiness |
 | Grafana en blanco dentro de la interfaz (`no incrustable`) | Contenedor creado antes de `GF_SECURITY_ALLOW_EMBEDDING=true` | `docker compose --profile observability up -d grafana` |
+| `netwatch-kafka` se reinicia sin parar, con `Invalid cluster.id` | La imagen de Kafka de la versión 0.1.0 guardaba mal el identificador de sus datos, y las nuevas no lo aceptan | [Corregirlo](OPERATIONS.md#upgrading), o no arrancar Kafka: netwatch no lo usa |
 | Un cambio en la configuración no se aplica | Se lee al arrancar | `docker compose restart netwatch`. Para `auth`, `rate_limit` y el certificado TLS basta `docker compose --profile core kill -s HUP netwatch` ([límites en Compose](OPERATIONS.md#changing-the-configuration-without-a-restart)). Si cambia una variable, `docker compose --profile core up -d netwatch` |
 | Telegram no envía | Vars no inyectadas | Verificar `.env` y las variables `TELEGRAM_*` del servicio `netwatch` en `compose.yaml`; más en [TELEGRAM.md](TELEGRAM.md#si-algo-no-va) |
 
@@ -224,6 +229,7 @@ docker compose config -q
 | `docker compose --profile core up -d` | ✅ 2026-12-22 (`healthy`, sobre un volumen anterior: aplicó las migraciones pendientes y conservó los datos) |
 | Healthcheck `/health` en contenedor | ✅ 2026-12-25 |
 | ICMP | ✅ 2026-12-25: con las capacidades de Docker por defecto y con `NET_RAW` a secas; sin ella falla y lo dice |
+| Actualizar un stack de la 0.1.0 con datos, y volver atrás con la copia ([pasos](OPERATIONS.md#upgrading)) | ✅ 2026-12-28 (en GitHub, con la imagen publicada: al actualizar no se pierde nada; la copia no incluye Kafka) |
 | Persistencia SQLite en volumen | ✅ 2026-12-22 (14/14 migraciones; dispositivos desde 2026-10-21 conservados) |
 | Prometheus + Grafana + Alertmanager (`observability`) | ✅ 2026-12-25: Prometheus lee a Netwatch, Grafana tiene los dashboards y sus datos, y Alertmanager entrega en Netwatch y en un Telegram simulado. Integrados en la interfaz web, el 2026-12-22 |
 | Kafka (`messaging`) | Arranca con su interfaz (2026-12-25); Netwatch no lo usa |

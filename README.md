@@ -4,6 +4,10 @@ Agente modular de monitorización de red escrito en Rust (Tokio + Axum + SQLite)
 
 ## Inicio rápido
 
+Hay binarios para Linux, Windows y macOS en la [última versión](https://github.com/fel1pe01/netwatch/releases/latest), y una imagen de Docker,
+`ghcr.io/fel1pe01/netwatch`: [cómo comprobar su firma y arrancarlos](docs/OPERATIONS.md#releases). Para compilar el
+programa desde el código:
+
 ```bash
 cargo build --locked --release                 # compilar
 cp .env.example .env                           # variables de entorno (opcional con la config de ejemplo)
@@ -118,7 +122,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-27** (WSL2): `cargo test --locked --all-targets --all-features --no-fail-fast` → 799 tests pasan, 0 fallan, 0 ignorados (en un Windows 10, 767 el 2026-12-25: no tiene todo lo que se prueba); `npm run test:web` → 33 pasan; tests de scripts Python → 62 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 90 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh`, OK; `cargo audit` sin vulnerabilidades (1 aviso permitido: `chrono`, sin mantenimiento) y `cargo deny` ok. En GitHub, la CI en Linux, Windows y macOS, `./scripts/compose_smoke.sh` con la imagen del `Dockerfile` y un ensayo del workflow de release (binarios de Linux, Windows y macOS, imagen para amd64 y arm64, y la página de la versión como borrador). Sin verificar: macOS fuera de la CI, lo que solo se ejecuta al publicar una versión (la subida a `ghcr.io`, la firma y hacer pública su página), y las API reales de Telegram y de Claude. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
+**Verificado el 2026-12-28** (WSL2): `cargo test --locked --all-targets --all-features --no-fail-fast` → 800 tests pasan, 0 fallan, 0 ignorados (en un Windows 10, 767 el 2026-12-25: no tiene todo lo que se prueba); `npm run test:web` → 33 pasan; tests de scripts Python → 62 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 90 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh`, OK; `cargo audit` sin vulnerabilidades (1 aviso permitido: `chrono`, sin mantenimiento) y `cargo deny` ok. En GitHub, la CI en Linux, Windows y macOS, `./scripts/compose_smoke.sh` con la imagen del `Dockerfile` y el workflow de release, que publicó la [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0): binarios de Linux, Windows y macOS, e imagen para amd64 y arm64, con sus firmas comprobadas después, y la actualización de un stack de la 0.1.0 con datos. Sin verificar: macOS fuera de la CI, la imagen de arm64 en un equipo de ese tipo, y las API reales de Telegram y de Claude. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
 
 ## Documentación
 
@@ -160,7 +164,7 @@ Códigos de salida: `0` apto para push · `1` fallo · `3` validación incomplet
 | 5 | Inventario y SNMP | Implementado (sondeo, traps e informs v1/v2c/v3) |
 | 6 | Análisis de tráfico | Implementado (ranking de interfaces por SNMP; consumo por host y servicio y detección de escaneos con NetFlow/IPFIX; capturas PCAP bajo demanda; sin sFlow) |
 | 7 | Detección de anomalías | Implementado: picos, desvíos y cambios de patrón en las latencias; reglas por entidad o etiqueta y falsos positivos marcados por un operador (`/api/v1/anomalies`) |
-| 8 | Ingeniería profesional (CI/CD, SBOM) | Implementado. Aún no se ha publicado ninguna versión: el workflow de release se ha ensayado en GitHub hasta el paso anterior a publicar |
+| 8 | Ingeniería profesional (CI/CD, SBOM) | Implementado. La primera versión es la [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0), del 2026-12-27 |
 | 9 | Multi-sitio | Implementado (agentes con cola local que envían a un central, un token por agente y comparación de sitios) |
 | 10 | Análisis de causa raíz | Implementado |
 | 11 | Auditoría de cambios / drift | Implementado: inventario esperado en la configuración frente a lo descubierto (`inventory`), con informe en JSON o Markdown, aviso e incidente de lo que dura; los cambios aparecen en la cronología de cada incidente |

@@ -48,6 +48,9 @@ impl AppMetrics {
         let uptime = UPTIME.clone();
         let start_time = Instant::now();
 
+        // Always 1: it only says that this instance is there
+        info.set(1);
+
         // Set initial uptime to 0
         uptime.set(0);
 

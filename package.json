@@ -4,7 +4,7 @@
     "test:web": "node --test tests/web_ui.test.cjs"
   },
   "devDependencies": {
-    "playwright": "1.57.0"
+    "playwright": "1.66.1"
   },
   "engines": {
     "node": ">=20"

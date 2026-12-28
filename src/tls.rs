@@ -3,11 +3,18 @@
 //! `server.rs`.
 
 use anyhow::{Context, Result};
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::Arc;
+
+/// The cryptography of the API server and of the HTTPS and TLS checks: the default one of rustls,
+/// which wants to be told
+pub(crate) fn crypto() -> Arc<CryptoProvider> {
+    Arc::new(aws_lc_rs::default_provider())
+}
 
 /// TLS configuration for the HTTP server
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,7 +85,9 @@ impl TlsConfig {
             "1.3" => &[&rustls::version::TLS13],
             _ => &[&rustls::version::TLS13, &rustls::version::TLS12],
         };
-        let builder = ServerConfig::builder_with_protocol_versions(versions);
+        let builder = ServerConfig::builder_with_provider(crypto())
+            .with_protocol_versions(versions)
+            .context("Failed to set the TLS versions")?;
 
         let mut config = if self.require_client_auth {
             let ca_file = self
@@ -93,9 +102,12 @@ impl TlsConfig {
                     .add(cert)
                     .context("Failed to add CA certificate to root store")?;
             }
-            let client_auth = rustls::server::WebPkiClientVerifier::builder(root_store.into())
-                .build()
-                .context("Failed to build client verifier")?;
+            let client_auth = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                root_store.into(),
+                crypto(),
+            )
+            .build()
+            .context("Failed to build client verifier")?;
             builder
                 .with_client_cert_verifier(client_auth)
                 .with_single_cert(cert_chain, private_key)

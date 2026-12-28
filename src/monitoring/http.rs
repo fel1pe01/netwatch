@@ -22,6 +22,7 @@ use crate::incident_report::redact_str;
 use crate::monitoring::connect::{self, Failure};
 use crate::monitoring::{trust, CheckPhases, HealthCheckResult};
 use crate::ssrf::SsrfPolicy;
+use crate::tls::crypto;
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -103,7 +104,8 @@ pub fn validate_headers(headers: &[(String, String)]) -> Result<HeaderMap, Strin
 
 fn client_config(ca_file: Option<&str>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let roots = trust::root_store(ca_file)?;
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

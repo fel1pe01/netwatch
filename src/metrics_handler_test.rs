@@ -22,5 +22,6 @@ mod tests {
         // Should contain health check metrics
         assert!(body.contains("netwatch_health_checks_total"));
         assert!(body.contains("netwatch_health_check_latency_seconds"));
+        assert!(body.contains("\nnetwatch_info 1\n"));
     }
 }

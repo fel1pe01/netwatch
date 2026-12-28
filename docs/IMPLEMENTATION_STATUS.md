@@ -16,7 +16,7 @@ contradicted the code and were removed; they are in the git history.
 | 5 | Inventory and SNMP | Done | `snmp.rs`, `snmp_jobs.rs`, `snmp_store.rs`, `snmp_traps.rs` | `snmp_tests.rs`, `snmp_trap_tests.rs`, `inventory_endpoints_tests.rs` |
 | 6 | Traffic analysis | Done, without sFlow | `netflow.rs`, `flows.rs`, `flow_rules.rs`, `traffic.rs`, `capture.rs` | `flow_tests.rs`, `traffic_tests.rs`, `capture_tests.rs` |
 | 7 | Anomaly detection | Done, on latencies only | `anomaly.rs` | `anomaly_tests.rs` |
-| 8 | Engineering quality | Done; **no version has been released yet** | `auth.rs`, `tls.rs`, `server.rs`, `ssrf.rs`, `rate_limit.rs`, `reload.rs`; `.github/workflows/`, `scripts/check.sh` | `api_tls_tests.rs`, `reload_tests.rs`, `persistence_tests.rs`, `release_test.py` |
+| 8 | Engineering quality | Done. The first version is [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0), of 2026-12-27 | `auth.rs`, `tls.rs`, `server.rs`, `ssrf.rs`, `rate_limit.rs`, `reload.rs`; `.github/workflows/`, `scripts/check.sh` | `api_tls_tests.rs`, `reload_tests.rs`, `persistence_tests.rs`, `release_test.py` |
 | 9 | Multi-site | Done | `upstream.rs`, `multisite.rs`, `agent_watch.rs` | `multisite_tests.rs` |
 | 10 | Root cause analysis | Done | `root_cause.rs`, `timeline.rs`, `incident_api.rs` | `root_cause_tests.rs`, `incident_api_tests.rs` |
 | 11 | Change audit and drift | Done | `inventory.rs`, `drift.rs` | `drift_tests.rs` |
@@ -40,8 +40,7 @@ contradicted the code and were removed; they are in the git history.
 
 | What | What there is instead |
 |------|-----------------------|
-| Publishing a release: the login and the push to GHCR, the signature, and making the GitHub release public | The rest of the workflow, rehearsed on GitHub (2026-12-27): the CI, the stack, the binaries, the SBOM, the image for amd64 and arm64, and the GitHub release as a draft. `release_test.py` |
-| The image for arm64 on a computer of that kind | It is built in each rehearsal, and its binary answered `/health` under QEMU (2026-12-24) |
+| The image for arm64 on a computer of that kind | It is built in each rehearsal and release, and its binary answered `/health` under QEMU (2026-12-24) |
 | The real Telegram API | A mock of the Bot API |
 | The real Claude API, and how good the answers of the model are | The mock of its SDK: what is sent, and what is done with each kind of answer |
 | LLDP and SNMP against real equipment | An in-process SNMP agent |

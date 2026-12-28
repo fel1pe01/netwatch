@@ -21,7 +21,7 @@ temporal (o usa `NETWATCH_WEB_TOKEN` del `.env`) y lo imprime. Ver
 
 Todo desde la raíz del repositorio. Comprobado el 2026-12-22 con el binario
 release, `scripts/web_demo.sh` y Chromium (en Docker Compose se comprobó la
-configuración resultante con `docker compose config`).
+configuración resultante con `docker compose --profile core config`).
 
 ### 1. Crear el token
 
