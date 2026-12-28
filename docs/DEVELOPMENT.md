@@ -31,7 +31,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 ## Claude Code
 
 The reviewers, skills and plugins that Claude Code loads in this repository are in `.claude/`. What each one
-does, what it costs and how to set it up on another machine: [.claude/README.md](../.claude/README.md) (in Spanish).
+does, what it costs and how to set it up on another machine: [.claude/README.md](../.claude/README.md). What was
+considered, what was left out, and how to split work among subagents: [CLAUDE_CODE_TOOLING.md](CLAUDE_CODE_TOOLING.md).
+Both are in Spanish.
 
 ## Security Validation
 

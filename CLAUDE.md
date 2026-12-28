@@ -80,7 +80,8 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 
 ## Herramientas de Claude Code
 
-Están en `.claude/`; `.claude/README.md` explica cada una, lo que cuesta y de dónde sale.
+Están en `.claude/`; `.claude/README.md` explica cada una y lo que cuesta. Lo que se evaluó, lo que se descartó y cómo
+se reparte una auditoría entre subagentes, en `docs/CLAUDE_CODE_TOOLING.md`.
 
 - **Al terminar un cambio:** skill `verify-change`. Dice qué exige la tabla de arriba para los archivos
   tocados, lo ejecuta y prepara el informe de cierre. Antes de un push sigue haciendo falta
@@ -95,6 +96,7 @@ Están en `.claude/`; `.claude/README.md` explica cada una, lo que cuesta y de d
 | El comportamiento de `src/` | `rust-reviewer` |
 | API y roles, SSRF, decodificadores de red, multi-sitio, capturas, secretos o `web/` | `security-reviewer` |
 | `migrations/` o consultas SQL | `sqlite-reviewer` |
+| Lo que hace o enseña `web/` | `web-reviewer` |
 
 El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y gasta mucho: solo si se pide.
 

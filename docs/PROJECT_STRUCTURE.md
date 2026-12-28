@@ -10,8 +10,8 @@ Where each thing is. How the parts work together is in [ARCHITECTURE.md](ARCHITE
 | `tests/` | Rust integration tests (`*.rs`), browser tests (`web_ui.test.cjs`), script tests (`*_test.py`), what several tests share (`support/`) and `fixtures/` |
 | `scripts/` | Checks (`check.sh`, `e2e_smoke.sh`, `compose_smoke.sh`, `load_test.sh`…), backups, API tokens, demo and release version |
 | `docs/` | Documentation. `audits/`, `checkpoints/`, `CHANGES_MADE.md` and `ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` are historical |
-| `.github/workflows/` | `ci.yml` and `release.yml` |
-| `.claude/` | Reviewers and skills for Claude Code |
+| `.github/workflows/` | `ci.yml`, `stack.yml` (the Compose stack) and `release.yml` |
+| `.claude/` | Reviewers and skills for Claude Code ([why these](CLAUDE_CODE_TOOLING.md), in Spanish) |
 | `prometheus/`, `grafana/`, `alertmanager/` | Configuration of the Compose stack: rules and their tests, dashboards, routing |
 | `compose.yaml`, `Dockerfile` | Stack (profiles `core`, `observability`, `messaging`, `full`) and image |
 | `config.example.yaml` | Every option, commented. `config.yaml` is local and is not versioned |
