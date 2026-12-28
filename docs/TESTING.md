@@ -60,7 +60,9 @@ that netwatch is down, that the token stays in a file that nobody else reads and
 of its log, that why it does not start is in that log, and that the signals of Docker reach it.
 `tests/roadmap_test.py` fails if `docs/ROADMAP.md` cites a test
 that no longer exists, or if an objective has none. `tests/claude_config_test.py` does
-the same with what `.claude/` cites.
+the same with what `.claude/` cites. `tests/third_party_notices_test.py` fails if the
+dependencies have changed and `THIRD-PARTY-NOTICES.txt`, with their licences, has not
+([what to do](../CONTRIBUTING.md#dependencies)).
 
 ```bash
 python3 -m unittest discover -s tests -p '*_test.py' -v

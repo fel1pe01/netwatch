@@ -224,7 +224,7 @@ class Workflows(unittest.TestCase):
         files = ["LICENSE-APACHE", "LICENSE-MIT"]
         self.assertEqual(sorted(path.name for path in ROOT.glob("LICENSE*")), files)
         self.assertEqual(sorted(f"LICENSE-{name.split('-')[0].upper()}" for name in licence.split(" OR ")), files)
-        self.assertIn(f"\nCOPY {' '.join(files)} /usr/share/doc/netwatch/\n", read("Dockerfile"))
+        self.assertIn(f"\nCOPY {' '.join(files)} THIRD-PARTY-NOTICES.txt /usr/share/doc/netwatch/\n", read("Dockerfile"))
         for text in ("README.md", "CONTRIBUTING.md"):
             for name in files:
                 self.assertIn(f"]({name})", read(text))

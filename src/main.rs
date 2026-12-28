@@ -32,6 +32,7 @@ use netwatch::telegram_config::{get_telegram_config, init_telegram_config};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
 use serde_json::to_string;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +100,9 @@ enum NetwatchCommand {
     /// Needs the privileges tcpdump needs (root or CAP_NET_RAW); Ctrl+C ends it early
     #[command(name = "capture")]
     Capture(CaptureArgs),
+    /// Show the licences of netwatch and of the code that it contains
+    #[command(name = "licenses")]
+    Licenses,
 }
 #[derive(clap::Args)]
 struct CaptureArgs {
@@ -210,6 +214,17 @@ enum CapacityKind {
     },
 }
 
+/// Whoever downloads a release gets only the program, and these texts have to go with every copy.
+/// `scripts/third_party_notices.py` writes them.
+fn show_licenses() -> Result<()> {
+    let texts = include_bytes!("../THIRD-PARTY-NOTICES.txt");
+    match std::io::stdout().write_all(texts) {
+        // `head` and `less` leave when they have enough, and `print!` would panic
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        shown => Ok(shown?),
+    }
+}
+
 /// Says what the server would refuse to start with, without starting it.
 fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
     for warning in file.warnings() {
@@ -283,6 +298,9 @@ async fn main() -> Result<()> {
 
     // Parse CLI
     let cli = Cli::parse();
+    if let Some(NetwatchCommand::Licenses) = cli.command {
+        return show_licenses();
+    }
 
     // Load configuration
     let file = match &cli.config {
@@ -491,8 +509,8 @@ async fn main() -> Result<()> {
         Some(NetwatchCommand::Capture(args)) => {
             return run_capture(args, &config.capture.tcpdump_path).await;
         }
-        // The first has already returned, and without a command it is the server, below
-        Some(NetwatchCommand::Config { .. }) | None => {}
+        // Those two have already returned, and without a command it is the server, below
+        Some(NetwatchCommand::Config { .. } | NetwatchCommand::Licenses) | None => {}
     }
 
     // Initialize logging from config

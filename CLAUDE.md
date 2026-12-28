@@ -3,7 +3,7 @@
 Agente de monitorización de red en Rust (Tokio + Axum + SQLite/sqlx) para Linux/WSL, Windows y macOS (en
 este solo lo ha ejecutado la CI). Un solo binario hace dos cosas. Sin subcomando arranca el servidor: API REST, UI web y `/metrics`. Con subcomandos
 funciona como CLI: `config validate`, `discover local`, `monitor ping|tcp`, `topology export`,
-`inventory drift|export`, `capacity report`, `incident report` y `capture`.
+`inventory drift|export`, `capacity report`, `incident report`, `capture` y `licenses`.
 
 Este archivo sustituye a `AGENTS.md` para Claude Code. Si se cargan los dos y no coinciden, manda
 este: los datos de abajo se comprobaron contra el código el 2026-12-22.
@@ -67,7 +67,7 @@ que toques, añade estas comprobaciones:
 | Si tocas… | Ejecuta además |
 |---|---|
 | `web/` | `npm run test:web` (los assets van con `include_str!`, así que hay que recompilar para verlos) |
-| `scripts/*.py`, `scripts/release_version.sh`, `scripts/check_secrets.sh`, `.github/workflows/` o `docs/ROADMAP.md` | tests de scripts Python |
+| `scripts/*.py`, `scripts/release_version.sh`, `scripts/check_secrets.sh`, `.github/workflows/`, `docs/ROADMAP.md`, `Cargo.toml`, `Cargo.lock` o `THIRD-PARTY-NOTICES.txt` | tests de scripts Python |
 | CLI, rutas HTTP, métricas o topología | build release y `./scripts/e2e_smoke.sh` |
 | `storage.rs`, `migrations/`, `scripts/backup.sh`, `scripts/restore.sh` o `scripts/backup_crypto.sh` | `./scripts/backup_restore_drill.sh` |
 | `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh` o `scripts/backup_crypto.sh` | `./scripts/compose_smoke.sh` (necesita Docker; en la CI, el workflow `Stack`: en los pull requests que los tocan y cada semana) y, si es uno de los scripts o está en `alertmanager/`, los tests de scripts Python |
@@ -193,7 +193,8 @@ externo.
   `migrations/`.
 - Toda dependencia nueva se justifica y se comprueba que no sea redundante. `cargo deny` vigila
   licencias, bans y fuentes, y las excepciones de advisories van en `.cargo/audit.toml` con su
-  justificación.
+  justificación. Si cambian los crates que lleva el programa, `scripts/third_party_notices.py` vuelve a
+  escribir `THIRD-PARTY-NOTICES.txt`, con sus licencias, que es lo que enseña `netwatch licenses`.
 - Un cambio de API o de configuración lleva tests y actualiza `docs/API.md`, `docs/CONFIGURATION.md`,
   `config.example.yaml` y la tabla de estado del `README.md`.
 

@@ -94,7 +94,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 | Área | Estado |
 |------|--------|
-| CLI (`config validate`, `monitor ping/tcp`, `discover local`, `topology export`, `inventory drift/export`, `capacity report`, `incident report`, `capture`) | ✅ |
+| CLI (`config validate`, `monitor ping/tcp`, `discover local`, `topology export`, `inventory drift/export`, `capacity report`, `incident report`, `capture`, `licenses`) | ✅ |
 | API REST: `/health`, `/metrics`, `interfaces`, `routes`, `devices`, `hosts`, `checks`, `events`, `monitor/ping`, `monitor/tcp`, `topology`, `topology/snapshots`, `topology/diff`, `neighbors`, `inventory/drift`, `incidents` (listar/ver/ack/resolver/cerrar), `silences` (crear/listar/cancelar), `slo`, `snmp/devices`, `snmp/devices/history`, `snmp/interfaces`, `snmp/neighbors`, `snmp/traps`, `vlans`, `traffic/top`, `flows/top`, `flows/findings`, `flows/rules`, `captures` (iniciar/listar/detener/descargar/borrar), `capacity/interfaces`, `capacity/devices`, `capacity/report`, `agents` (registro, latido, ingesta y consulta), `sites/compare`, `incidents/hypotheses` (causas probables: listar y confirmar), `incidents/<id>/report`, `timeline`, `alerts/rules`, `alerts/webhook`, `alerts/received`, `telegram/status`, `telegram/messages`, `telegram/alertmanager` | ✅ |
 | Scheduler + checks (ICMP, TCP, DNS, HTTP, TLS, sintéticos) → SQLite → eventos; miden cada fase (DNS, conexión, TLS y TTFB) y validan con SSRF cada dirección a la que conectan, también tras una redirección. DNS: 10 tipos de registro, respuestas esperadas, servidor propio y DNSSEC; TCP: saludo del servidor; TLS: caducidad, cadena y STARTTLS (SMTP, IMAP, POP3 y FTP) | ✅ |
 | Descubrimiento de interfaces, rutas y vecinos del equipo, drift, anomalías, capacidad, alertas, incidentes, causa raíz | ✅ |
@@ -122,7 +122,7 @@ Los secretos van siempre por entorno (`.env`, ignorado por git), nunca en el YAM
 
 **Limitaciones:** ICMP usa el binario `ping` del sistema, el bind por defecto es `127.0.0.1:8080`, SSRF bloquea destinos privados/loopback por defecto.
 
-**Verificado el 2026-12-28** (WSL2): `cargo test --locked --all-targets --all-features --no-fail-fast` → 800 tests pasan, 0 fallan, 0 ignorados (en un Windows 10, 767 el 2026-12-25: no tiene todo lo que se prueba); `npm run test:web` → 33 pasan; tests de scripts Python → 62 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 90 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh`, OK; `cargo audit` sin vulnerabilidades (1 aviso permitido: `chrono`, sin mantenimiento) y `cargo deny` ok. En GitHub, la CI en Linux, Windows y macOS, `./scripts/compose_smoke.sh` con la imagen del `Dockerfile` y el workflow de release, que publicó la [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0): binarios de Linux, Windows y macOS, e imagen para amd64 y arm64, con sus firmas comprobadas después, y la actualización de un stack de la 0.1.0 con datos. Sin verificar: macOS fuera de la CI, la imagen de arm64 en un equipo de ese tipo, y las API reales de Telegram y de Claude. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
+**Verificado el 2026-12-28** (WSL2): `cargo test --locked --all-targets --all-features --no-fail-fast` → 802 tests pasan, 0 fallan, 0 ignorados (en un Windows 10, 767 el 2026-12-25: no tiene todo lo que se prueba); `npm run test:web` → 33 pasan; tests de scripts Python → 69 pasan; `clippy -D warnings` y `fmt` limpios; `./scripts/e2e_smoke.sh` → 91 passed, 0 failed, 0 not implemented; `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh`, OK; `cargo audit` sin vulnerabilidades (1 aviso permitido: `chrono`, sin mantenimiento) y `cargo deny` ok. En GitHub, la CI en Linux, Windows y macOS, `./scripts/compose_smoke.sh` con la imagen del `Dockerfile` y el workflow de release, que publicó la [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0): binarios de Linux, Windows y macOS, e imagen para amd64 y arm64, con sus firmas comprobadas después, y la actualización de un stack de la 0.1.0 con datos. Sin verificar: macOS fuera de la CI, la imagen de arm64 en un equipo de ese tipo, y las API reales de Telegram y de Claude. Las cifras caducan: cómo medirlas, en [docs/TESTING.md](docs/TESTING.md#measuring-the-totals).
 
 ## Documentación
 
@@ -187,4 +187,5 @@ Vulnerabilidades conocidas resueltas a fecha 2026-10-19 (sqlx 0.8.6, prometheus 
 
 ## Licencia
 
-[MIT](LICENSE-MIT) o [Apache 2.0](LICENSE-APACHE), la que prefieras.
+[MIT](LICENSE-MIT) o [Apache 2.0](LICENSE-APACHE), la que prefieras. Las del código que el programa lleva dentro están en
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), y `netwatch licenses` las enseña.

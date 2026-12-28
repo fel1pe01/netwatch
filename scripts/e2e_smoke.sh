@@ -392,6 +392,16 @@ test_cli_help() {
     fi
 }
 
+test_cli_licenses() {
+    local output
+    output=$(run_bin licenses 2>&1)
+    if grep -q "END OF TERMS AND CONDITIONS" <<< "${output}" && grep -q "^tokio  *MIT$" <<< "${output}"; then
+        pass "CLI licenses"
+    else
+        fail "CLI licenses: the program does not have the texts: ${output:0:300}"
+    fi
+}
+
 test_cli_config_validate() {
     local output wrong="${WORK_DIR}/wrong.yaml"
     # Sin avisos: ni una opción de la configuración de esta prueba está de más
@@ -941,6 +951,7 @@ main() {
     log "=== CLI Tests ==="
     test_cli_version
     test_cli_help
+    test_cli_licenses
     test_cli_config_validate
     test_cli_monitor_ping
     test_cli_monitor_tcp_failure

@@ -258,6 +258,18 @@ Si falla, sale con código distinto de 0, explica el motivo en stderr y no deja 
 
 ---
 
+### `netwatch licenses`
+
+Enseña la licencia de Netwatch y las del código que el programa lleva dentro: la lista de los crates, con la
+licencia de cada uno, y después los textos y los avisos que traen. Es el fichero
+[THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt), que va dentro del binario. No lee la configuración.
+
+```bash
+netwatch licenses | less
+```
+
+---
+
 ## Modo Servidor (sin subcomando)
 
 ```bash

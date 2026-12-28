@@ -9,7 +9,7 @@ This document describes the **current architecture** (as implemented) and the **
 Checked against the code on 2026-12-22. One binary: without a subcommand it runs the
 server (REST API, web UI, `/metrics`); with one it is a CLI (`config validate`,
 `discover local`, `monitor ping|tcp`, `topology export`, `inventory drift|export`, `capacity report`,
-`incident report`, `capture`).
+`incident report`, `capture`, `licenses`).
 
 ### Module Map
 

@@ -4,3 +4,5 @@
 * text=auto eol=lf
 # An old document with both kinds
 AUDIT_REPORT.md -text
+# scripts/third_party_notices.py writes it: GitHub shows its changes folded
+THIRD-PARTY-NOTICES.txt linguist-generated

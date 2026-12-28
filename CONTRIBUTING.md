@@ -46,6 +46,18 @@ Each test uses its own `tempfile::tempdir()` database. SNMP behaviour is tested 
 `async-snmp` agent (no external simulator). A test waits for what it checks, with room to spare: one that
 fails now and then is a bug to fix. `docs/TESTING.md` says how to reproduce the slow disk of the CI.
 
+## Dependencies
+
+The licences of the crates go inside the program, and `netwatch licenses` shows them. When one arrives, leaves or
+changes its licence, `tests/third_party_notices_test.py` fails until this is committed with the change:
+
+```bash
+python3 scripts/third_party_notices.py        # it writes THIRD-PARTY-NOTICES.txt from what each crate brings
+```
+
+It can happen in the monthly pull request of Dependabot. Then do that in its branch: `git fetch`, `git switch` to
+it, the script, commit and push.
+
 ## Releases
 
 `.github/workflows/release.yml` makes them from a tag. Whoever can push a tag `v*` can sign as this
@@ -93,7 +105,8 @@ One logical change per commit, imperative subject, explain the why in the body.
 
 ## Licence
 
-Netwatch has two, and whoever uses it chooses: [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+Netwatch has two, and whoever uses it chooses: [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE). Those of the
+crates that it contains are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you,
 as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
