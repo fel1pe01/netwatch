@@ -379,7 +379,7 @@ scheduler:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `concurrency` | usize | `10` | Maximum concurrent scheduled jobs |
+| `concurrency` | usize | `10` | Maximum concurrent scheduled jobs. Each check is one: when nothing answers, a round takes about `checks × timeout / concurrency`. If that is more than their interval, some rounds are skipped and an outage takes longer to be confirmed; the server says so when it starts, and `config validate` too |
 | `consecutive_failures_threshold` | u32 | `3` | Number of consecutive failures before emitting a down event/opening incident. It also applies to the jobs of Netwatch itself |
 | `consecutive_successes_threshold` | u32 | `1` | Number of consecutive successes before emitting an up event/resolving incident (from confirmed down) |
 | `check_results_retention_days` | u32 | `30` | Retention period for check_results in days, 1 to 1000000. The check that confirmed an outage that still lasts is kept until it ends |

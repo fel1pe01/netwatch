@@ -227,6 +227,9 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     NETWATCH_SCHEDULER_ERRORS_TOTAL
         .with_label_values(&["job"])
         .inc();
+    NETWATCH_SCHEDULER_SKIPPED_TOTAL
+        .with_label_values(&["job"])
+        .inc();
 
     let gathered = prometheus::gather();
     let exported: BTreeSet<String> = gathered.iter().map(|f| f.name().to_string()).collect();

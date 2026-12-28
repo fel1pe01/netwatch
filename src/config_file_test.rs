@@ -288,6 +288,33 @@ fn an_option_that_does_not_exist_is_told() {
     );
 }
 
+#[test]
+fn a_round_that_does_not_fit_in_its_interval_is_told() {
+    let checks = |n: usize, more: &str| {
+        let check = |i| {
+            format!(
+                "    - {{id: c{i}, name: c, check_type: tcp, target: a.example, enabled: true{more}}}\n"
+            )
+        };
+        let all: String = (0..n).map(check).collect();
+        let here = "    # Example synthetic checks:\n";
+        let file = read(&example(&[(here, &all)])).unwrap();
+        let mut warnings = file.warnings();
+        warnings.retain(|warning| warning.starts_with("synthetic_checks"));
+        warnings
+    };
+    // Ten at a time, 5 s each: 120 of them take 60 s
+    assert!(checks(0, "").is_empty());
+    assert!(checks(120, "").is_empty());
+    let told = checks(121, "");
+    let expected =
+        "synthetic_checks: when nothing answers, a round takes about 61 s, more than its \
+                    interval (60 s), and some are skipped";
+    assert!(told[0].starts_with(expected), "{told:?}");
+    assert!(checks(121, ", timeout_ms: 1000").is_empty());
+    assert_eq!(checks(1, ", timeout_ms: 61000").len(), 1);
+}
+
 /// The tokens of the API are names too, and the name of what is ignored goes to the log.
 #[test]
 fn a_secret_that_is_out_of_place_is_not_told() {

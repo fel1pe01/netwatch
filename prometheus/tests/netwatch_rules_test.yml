@@ -220,3 +220,22 @@ tests:
             exp_annotations:
               summary: "Flow records lost"
               description: "Datagrams beyond flows.max_datagrams_per_second, or minutes the database could not store, in the last 15 minutes"
+
+  - interval: 30s
+    input_series:
+      # Half of the rounds of one job, and one of another in the whole hour
+      - series: 'netwatch_scheduler_skipped_total{exported_job="synthetic_check_web", job="netwatch", instance="i"}'
+        values: '0+0.5x120'
+      - series: 'netwatch_scheduler_skipped_total{exported_job="gateway_checks", job="netwatch", instance="i"}'
+        values: '0x60 1x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: NetwatchRoundsSkipped
+        exp_alerts: []
+      - eval_time: 1h
+        alertname: NetwatchRoundsSkipped
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_job: synthetic_check_web, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "synthetic_check_web does not keep up with its interval"
+              description: "It has skipped 30 rounds in 30 minutes: raise scheduler.concurrency or its interval, or lower its timeouts"

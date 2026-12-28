@@ -511,6 +511,27 @@ pub struct SyntheticChecksConfig {
 }
 
 impl SyntheticChecksConfig {
+    /// What to tell the operator if a round of checks takes longer than the interval when nothing
+    /// answers: the scheduler skips the next ones, so an outage takes longer to be confirmed.
+    fn too_slow(&self, concurrency: usize) -> Option<String> {
+        if !self.enabled.unwrap_or(true) {
+            return None;
+        }
+        let checks = self.checks.iter().filter(|check| check.enabled);
+        let each: Vec<u64> = checks.map(SyntheticCheck::longest_ms).collect();
+        let total = each.iter().fold(0u64, |sum, ms| sum.saturating_add(*ms));
+        let round = (total / concurrency.max(1) as u64).max(*each.iter().max()?);
+        let interval = self.interval.unwrap_or(60);
+        (round > interval.saturating_mul(1000)).then(|| {
+            format!(
+                "synthetic_checks: when nothing answers, a round takes about {} s, more than its \
+                 interval ({interval} s), and some are skipped: raise scheduler.concurrency \
+                 ({concurrency}) or the interval, or lower timeout_ms",
+                round.div_ceil(1000)
+            )
+        })
+    }
+
     /// Every check has an id of its own. Tags follow the SNMP target rule: at most 16, each
     /// 1-64 printable characters. HTTP headers must be valid (and not connection headers), at
     /// most 32; `ca_file` must hold at least one certificate; the options of a DNS or TLS check
@@ -610,6 +631,25 @@ impl SyntheticCheck {
         Ok(())
     }
 
+    /// How long it waits for an answer.
+    pub fn timeout_ms(&self) -> u64 {
+        let usual = match self.check_type {
+            SyntheticCheckType::Icmp => 2000,
+            _ => 5000,
+        };
+        self.timeout_ms.unwrap_or(usual)
+    }
+
+    /// What it takes, about, when nothing answers. The echoes of a burst go one after another.
+    fn longest_ms(&self) -> u64 {
+        let echoes = match self.check_type {
+            SyntheticCheckType::Icmp => self.count.unwrap_or(DEFAULT_ICMP_COUNT),
+            _ => 1,
+        };
+        let gaps = u64::from(echoes.saturating_sub(1)) * 200;
+        self.timeout_ms().saturating_add(gaps)
+    }
+
     /// The protocol that its results have.
     pub fn protocol(&self) -> &'static str {
         match self.check_type {
@@ -632,7 +672,7 @@ impl SyntheticCheck {
             &self.expected_answers,
             self.dns_server.as_deref(),
             self.dnssec,
-            self.timeout_ms.unwrap_or(5000),
+            self.timeout_ms(),
         )
     }
 }
@@ -1529,6 +1569,7 @@ impl Config {
             warnings.extend(self.slo.unreachable());
         }
         warnings.extend(self.capacity.too_short());
+        warnings.extend(self.synthetic_checks.too_slow(self.scheduler.concurrency));
         if !self.api.enabled {
             warnings.push(
                 "api.enabled: false, so there is no API, web page or webhook of Alertmanager"

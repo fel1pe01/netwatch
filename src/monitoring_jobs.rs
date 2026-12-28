@@ -626,7 +626,7 @@ enum Probe {
 impl Probe {
     fn new(check: &SyntheticCheck) -> std::result::Result<Self, String> {
         let host = check.target.clone();
-        let timeout_ms = check.timeout_ms.unwrap_or(5000);
+        let timeout_ms = check.timeout_ms();
         let http = |scheme: &str| {
             Self::Http(HttpCheck {
                 url: web_url(scheme, &host),
@@ -661,7 +661,7 @@ impl Probe {
             SyntheticCheckType::Icmp => Self::Icmp {
                 target: host,
                 count: check.count.unwrap_or(crate::config::DEFAULT_ICMP_COUNT),
-                timeout_ms: check.timeout_ms.unwrap_or(2000),
+                timeout_ms,
             },
         })
     }

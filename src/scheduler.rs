@@ -36,6 +36,8 @@ struct JobState {
     busy: AtomicBool,
     /// Failed runs since the last one that ended well.
     failures: AtomicU32,
+    /// The log says that it does not keep up with its interval.
+    told: AtomicBool,
 }
 
 /// Clears a job's "busy" flag when its run ends.
@@ -225,6 +227,14 @@ impl Scheduler {
                                 NETWATCH_SCHEDULER_SKIPPED_TOTAL
                                     .with_label_values(&[&job.name])
                                     .inc();
+                                if !state.told.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(
+                                        "Job '{}' was still running, or waiting for its turn, {:?} \
+                                         after it began: it skips rounds",
+                                        job.name,
+                                        job.interval
+                                    );
+                                }
                                 continue;
                             }
                             if tx.send((job.clone(), state.clone())).is_err() {
