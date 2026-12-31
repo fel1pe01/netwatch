@@ -638,7 +638,7 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
    days, or for as long as `capacity.lookback_window_seconds` if it is more: the trends of objective 14 see a whole
    month though the samples are deleted after 14 days
    (`tests/capacity_tests.rs::a_month_of_history_is_seen_though_the_samples_are_gone`). A switch of 256 ports takes
-   some 6 MB in them, and its trends are read in 0.2 s instead of 4.
+   some 6 MB in them, and the API answers with its trends in 0.4 s; with those of 50 switches of 48 ports, in 3.5 s.
 5. [x] **Check now** (2026-12-31). Whoever has just repaired something does not wait for the next round of its check:
    the page of an entity has a button, and the API `POST /api/v1/checks/run`, that run at once what checks it. It is
    one more run of the same jobs, so its result is stored, counts and ends the incident like any other

@@ -9,7 +9,7 @@ contradicted the code and were removed; they are in the git history.
 
 | # | Objective | Status | Code (`src/`) | Integration tests (`tests/`) |
 |---|-----------|--------|---------------|------------------------------|
-| 1 | Continuous monitoring and SLA/SLO | Done | `monitoring/`, `check_recorder.rs`, `state_tracker.rs`, `slo.rs` | `slo_tests.rs`, `core_wiring_tests.rs`, `monitoring_tests.rs` |
+| 1 | Continuous monitoring and SLA/SLO | Done | `monitoring/`, `check_recorder.rs`, `state_tracker.rs`, `check_now.rs`, `slo.rs` | `slo_tests.rs`, `core_wiring_tests.rs`, `check_now_tests.rs`, `monitoring_tests.rs` |
 | 2 | Topology map | Done | `discovery/`, `topology.rs`, `topology_builder.rs`, `topology_neighbors.rs`, `topology_store.rs`, `topology_api.rs`, `neighbor_store.rs` | `topology_reconcile_tests.rs`, `topology_api_tests.rs`, `topology_export_tests.rs` |
 | 3 | Events and incidents | Done | `events.rs`, `event_recorder.rs`, `alerts.rs`, `incidents.rs`, `notifications.rs`, `overview.rs`, `telegram_bot/`, `assistant.rs` | `alert_rule_tests.rs`, `event_pipeline_tests.rs`, `incident_tests.rs`, `notification_delivery_tests.rs`, `telegram_bot_tests.rs`, `telegram_assistant_tests.rs`, `telegram_digest_tests.rs` |
 | 4 | Observability stack | Done; per-device views are in the web UI, not in Grafana (see below) | `metrics.rs`, `state_metrics.rs`, `observability.rs`, `alertmanager.rs`; `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/` | `observability_assets_tests.rs`, `observability_api_tests.rs`, `metrics_cardinality_test.rs`; `scripts/compose_smoke.sh` |

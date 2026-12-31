@@ -27,7 +27,7 @@ que no se pudo comprobar lo dice.
 
 | Recurso | Procedencia | Utilidad | Compatibilidad | Decisión |
 |---|---|---|---|---|
-| Subagente [`web-reviewer`](#web-reviewer) | `.claude/agents/`, reescrito a partir de `click-path-audit`, `a11y-architect` y `make-interfaces-feel-better`, de ECC | Revisa `web/`, de lo que nadie miraba el comportamiento | Comprobada: se carga con su nombre, y ha revisado la página en siete rondas | Se incorpora |
+| Subagente [`web-reviewer`](#web-reviewer) | `.claude/agents/`, reescrito a partir de `click-path-audit`, `a11y-architect` y `make-interfaces-feel-better`, de ECC | Revisa `web/`, de lo que nadie miraba el comportamiento | Comprobada: se carga con su nombre, y ha revisado la página en nueve rondas | Se incorpora |
 | [`axe-core`](#accesibilidad-con-axe-core) 4.14.1 | npm, de Deque (MPL-2.0) | Mide la accesibilidad de cada página | Comprobada | Se incorpora, solo para los tests |
 | [Lista de migraciones](#lista-de-migraciones) | Propia | Impide editar una migración que ya está aplicada en alguna base | Comprobada | Se incorpora |
 | [`cargo-llvm-cov`](#cobertura-con-cargo-llvm-cov) 0.9.4 | crates.io (Apache-2.0 o MIT) | Qué código no ejecuta ningún test | Comprobada | En la máquina de quien lo necesite. Ni en el proyecto ni en la CI |
@@ -203,6 +203,17 @@ propias correcciones, y casi todas alguno que la anterior había metido. Por eso
 grande, y por eso conviene que cada una mire poco: la de un commit cuesta casi veinte veces menos que la de la rama.
 Se para cuando una ronda solo trae detalles, como la octava.
 
+Lo que vino después, los cinco puntos de la [hoja de ruta](ROADMAP.md#after-the-audit-2026-12-31), se revisó ese mismo
+día con esa medida: una ronda sobre la rama entera y otra solo sobre lo que había corregido la primera.
+
+| Ronda | Subagentes, a la vez | Tokens | Tiempo | Hallazgos |
+|---|---|---|---|---|
+| 1, la rama | `rust-reviewer` (dos, con media rama cada uno), `security-reviewer`, `sqlite-reviewer`, `web-reviewer` | 735.422 | 5 min | 13, ninguno grave |
+| 2, solo las correcciones | `rust-reviewer`, `web-reviewer` | 174.131 | 2 min | 1, que había metido una de ellas |
+
+Uno de los más útiles no era un fallo, sino una nota sobre cuánta memoria podían ocupar las tendencias. Medirlo dio
+415 MB, de los 512 que tiene el contenedor. Una sospecha así se mide antes de aceptarla y antes de descartarla.
+
 Que un test pase no dice que sirva. Los de cada corrección se probaron además deshaciéndola: si ninguno falla, falta
 un test o sobra código. Así aparecieron varios tests que faltaban y alguna condición que ya no hacía nada.
 
@@ -227,4 +238,4 @@ un test o sobra código. Así aparecieron varios tests que faltaban y alguna con
 |---|---|
 | 2026-12-24 | Primera evaluación de ECC 2.2.3. Tres subagentes, dos skills y tres plugins |
 | 2026-12-28 | Segunda evaluación. `web-reviewer`, `axe-core`, la lista de migraciones, la cobertura y el reparto del trabajo |
-| 2026-12-31 | `web-reviewer`, comprobado con su nombre. Cómo se revisa lo corregido y lo que cuesta. El código de Windows y de macOS se comprueba desde Linux [sin instalar otro compilador](TESTING.md#checking-windows-and-macos-from-linux) |
+| 2026-12-31 | `verify.py` puede dejar fuera un paso, diciendo por qué. `web-reviewer`, comprobado con su nombre. Cómo se revisa lo corregido y lo que cuesta. El código de Windows y de macOS se comprueba desde Linux [sin instalar otro compilador](TESTING.md#checking-windows-and-macos-from-linux) |

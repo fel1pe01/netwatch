@@ -650,7 +650,7 @@ Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno n
 Rama `fix/audit-findings`, que sale de `main` (`503e58d`, la versión 0.1.1) y contiene `chore/claude-tooling`. Es el
 resultado de auditar el repositorio entero con siete subagentes a la vez y de revisar después lo corregido, hasta que
 solo quedaron detalles ([cómo se hizo](docs/CLAUDE_CODE_TOOLING.md#cómo-se-reparte-el-trabajo)). No se ha empujado a
-GitHub, así que la CI no la ha ejecutado. Sustituye a O.1 y O.3.
+GitHub, así que la CI no la ha ejecutado. Sustituye a O.1 y O.3. Lo que se ha hecho encima está en P.4.
 
 ### P.1 Comprobaciones
 
@@ -724,6 +724,35 @@ deshacía.
     siete de ellas con uno o dos núcleos, ni después.
   - Lo que necesita un Mac, una cuenta o un equipo real: sigue como en O.3.
 - **Para más adelante, y lo que se ha dejado así a propósito:** [docs/ROADMAP.md](docs/ROADMAP.md#after-the-audit-2026-12-31).
+
+### P.4 La hoja de ruta, en `feat/after-the-audit`
+
+Esa rama sale de `fix/audit-findings` y hace los cinco puntos que quedaban en la
+[hoja de ruta](docs/ROADMAP.md#after-the-audit-2026-12-31). Tampoco se ha empujado. La han revisado cinco subagentes, y
+otros dos lo que corrigieron los primeros.
+
+| Qué | Commits |
+|---|---|
+| Un incidente se borra 90 días después de terminar, con sus causas, y un silencio 90 después de su fin. El primer arranque borra los que ya los han cumplido | `856ef61` |
+| Alertmanager se identifica ante netwatch con un token en el stack de Compose | `a31cc6a` y `ba05765` |
+| El central guarda un máximo de cada agente, y el token de un agente dice de qué sitio es | `dbd498a` y `4042a83` |
+| Las tendencias de capacidad miran un mes entero de SNMP, aunque las muestras se borren a los 14 días. Las de 50 equipos de 48 puertos tardan 3,5 segundos, con 51 MB de memoria como mucho | `28a4f6e`, `bc10a33` y `6bebb1a` |
+| Algo se puede comprobar sin esperar a su turno, desde la página o la API. Un aviso de enlace de un equipo SNMP pide lo mismo | `33e1520`, `20324eb` y `f92ca97` |
+| La página de un equipo SNMP hace 17 peticiones por minuto, y no 44. Lo que dice una acción no tapa lo que ha dicho otra | `b6c19b9`, `0d2b02a` y `e5c89de` |
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 898 pasan, 0 fallan, 0 ignorados |
+| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings` (también del código de Windows y del de macOS) y `cargo build --locked --release` | correctos |
+| `npm run test:web` | 70 pasan |
+| Tests de scripts Python | 72 pasan |
+| `./scripts/e2e_smoke.sh` | 97 pasan, 0 fallan, 0 sin implementar |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | como en P.1 |
+| `./scripts/check_observability.sh`, `./scripts/check_workflows.sh` y `./scripts/check_secrets.sh` | correctos |
+| `./scripts/compose_smoke.sh --no-build`, con el binario de esta rama dentro de la imagen | correcto. El webhook de Alertmanager pasa con su token, y sin él contesta 401 |
+
+Lo que sigue sin verificar es lo de P.3.
 
 ---
 
