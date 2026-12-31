@@ -90,6 +90,38 @@ impl Storage {
         Ok(storage)
     }
 
+    /// The database of a server, for a report: nothing in it changes. It is not brought up to date
+    /// either, because its server may be running and be of the version before this one.
+    pub async fn open_to_read(path: &str) -> Result<Self> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .pragma("query_only", "ON")
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(10)
+            .connect_with(opts)
+            .await
+            .with_context(|| format!("cannot open the database {path}"))?;
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
+                .fetch_all(&pool)
+                .await
+                .with_context(|| format!("{path} is not a database of netwatch"))?;
+        let version = env!("CARGO_PKG_VERSION");
+        if applied.iter().any(|one| !MIGRATOR.version_exists(*one)) {
+            anyhow::bail!("the database {path} is of a netwatch newer than this one ({version})");
+        }
+        if MIGRATOR.iter().any(|one| !applied.contains(&one.version)) {
+            anyhow::bail!(
+                "the database {path} is of a netwatch older than this one ({version}): start the \
+                 server with this one, which brings it up to date, and try again"
+            );
+        }
+        let trouble = RwLock::default();
+        Ok(Storage { pool, trouble })
+    }
+
     /// Ensure the "local" device exists for legacy health check jobs
     async fn ensure_local_device(&self) -> Result<()> {
         use sqlx::query;

@@ -311,7 +311,8 @@ Inicia el servidor HTTP API + scheduler + background jobs.
 
 ## Notas y limitaciones conocidas
 
-1. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
-2. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
-3. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
-4. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).
+1. **Los informes y las exportaciones no cambian nada en la base de datos** (`capacity report`, `incident report`, `topology export`, `inventory drift` e `inventory export`), así que se pueden pedir con el servidor en marcha. Si la base es de una versión anterior a la del comando, lo dicen y terminan con 1: la pone al día el servidor al arrancar.
+2. **No hay subcomando para gestionar tokens de auth** — se hace con `scripts/api_token.py` y `SIGHUP` (ver [AUTH.md](AUTH.md)).
+3. **`--format` solo existe en los informes y exportaciones** (`capacity report`, `incident report`, `topology export`, `inventory drift`); los demás subcomandos tienen una única salida.
+4. **ICMP requiere binario `ping`** — en contenedor: `iputils-ping` (Dockerfile lo instala).
+5. **Lo que cambia en Windows y macOS** — en Windows no hay `netwatch capture`, VLAN del equipo ni `SIGHUP` ([SETUP.md](SETUP.md#windows-y-macos)).

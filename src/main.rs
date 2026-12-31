@@ -246,13 +246,14 @@ fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
     Ok(())
 }
 
-/// The database of the server with this configuration. A report never creates an empty one.
+/// The database of the server with this configuration. A report never creates an empty one, nor
+/// changes the one there is.
 async fn existing_database(config: &Config) -> Result<Storage> {
     let path = &config.storage.path;
     if !std::path::Path::new(path).exists() {
         anyhow::bail!("database not found at {path} (use --config or NETWATCH_STORAGE_PATH)");
     }
-    Storage::connect(path).await
+    Storage::open_to_read(path).await
 }
 
 /// `netwatch capture`: prints the outcome as JSON and leaves no file when it fails.

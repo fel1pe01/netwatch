@@ -734,6 +734,71 @@ fn cli_capacity_report_reads_the_database_of_the_config() {
     assert_eq!(report["trends"].as_array().unwrap().len(), 1, "{report}");
 }
 
+/// The server they belong to may be running, and be of another version: nothing in them changes.
+#[test]
+fn cli_reports_do_not_touch_the_database() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let prepare = |sql: &'static str| {
+        rt.block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
+            let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = netwatch_bin();
+        cmd.current_dir(work.path())
+            .env("NETWATCH_STORAGE_PATH", &db)
+            .args(args)
+            .timeout(PATIENCE);
+        cmd.assert()
+    };
+    rt.block_on(async {
+        let storage = netwatch::storage::Storage::connect(db.to_str().unwrap()).await;
+        storage.unwrap().pool.close().await;
+    });
+    prepare(
+        "INSERT INTO incidents (id, dedup_key, entity_id, entity_type, severity, state, title, \
+         evidence, created_at, updated_at) VALUES ('i-1', 'k', 'web', 'Service', 'critical', 'open', \
+         'Check failed: web', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    );
+    let before = std::fs::read(&db).unwrap();
+    for report in [
+        &["capacity", "report"][..],
+        &["incident", "report", "i-1"],
+        &["topology", "export"],
+        &["inventory", "drift"],
+        &["inventory", "export"],
+    ] {
+        run(report).success();
+        assert!(std::fs::read(&db).unwrap() == before, "{report:?}");
+    }
+
+    let export = ["topology", "export"];
+    prepare(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    );
+    let before = std::fs::read(&db).unwrap();
+    run(&export)
+        .failure()
+        .stderr(predicates::str::contains("older than this one"));
+    assert!(std::fs::read(&db).unwrap() == before);
+    prepare(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (99991231000000, 'later', 1, x'00', 0)",
+    );
+    run(&export)
+        .failure()
+        .stderr(predicates::str::contains("newer than this one"));
+    std::fs::write(&db, "").unwrap();
+    run(&export)
+        .failure()
+        .stderr(predicates::str::contains("is not a database of netwatch"));
+}
+
 #[test]
 fn cli_serve_exits_cleanly_when_it_is_stopped() {
     use std::io::{Read, Write};
