@@ -221,9 +221,9 @@ function showNotice(message) {
 }
 
 // What is on the screen could not be read again. The automatic query does not repeat it each time
-function sayStale(id, error, automatic) {
+function sayStale(id, error, automatic, what = "No se pudo actualizar; los datos visibles pueden estar desactualizados") {
   if (!automatic) say(id, "");
-  say(id, `No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+  say(id, `${what}: ${error.message}`);
 }
 
 function display(value) {
@@ -247,9 +247,17 @@ function send(path, method = "GET", body, timeoutMs = 15000, given = null) {
   return fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: "no-store" });
 }
 
+// Without an answer, the browser says why in its own words
+async function answered(work) {
+  try { return await work; } catch (error) {
+    if (error.name === "AbortError") throw error; // nobody waits for it any more
+    throw new Error(error.name === "TimeoutError" ? "el servidor no ha contestado a tiempo" : "no hay conexión con el servidor");
+  }
+}
+
 async function request(path, method, body, signal) {
-  const response = await send(path, method, body, undefined, signal);
-  const text = await response.text();
+  const response = await answered(send(path, method, body, undefined, signal));
+  const text = await answered(response.text());
   let result;
   try { result = JSON.parse(text); } catch { throw new Error(`Respuesta no válida (${response.status}): ${text.slice(0, 200)}`); }
   if (!response.ok || (result && typeof result === "object" && result.error)) {
@@ -263,10 +271,10 @@ const DOWNLOAD_MS = 300000;
 
 // A link cannot carry the token: the file is read here and handed to the browser
 async function download(path, name) {
-  const response = await send(path, "GET", undefined, DOWNLOAD_MS);
+  const response = await answered(send(path, "GET", undefined, DOWNLOAD_MS));
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${named(REFUSALS, (await response.json().catch(() => ({}))).error || "no se ha podido descargar")}`);
   const link = element("a");
-  link.href = URL.createObjectURL(await response.blob());
+  link.href = URL.createObjectURL(await answered(response.blob()));
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
@@ -277,6 +285,7 @@ const nameOf = (node) => node.getAttribute("aria-label") || node.getAttribute("h
 const rowOf = (node) => node.closest("[data-id]")?.dataset.id;
 // Two incidents can have the same title, and their buttons say the same
 const keyOf = (node) => JSON.stringify([rowOf(node), nameOf(node)]);
+const listOf = (node) => node.closest(".table-wrap");
 const working = new Set();      // the buttons (keyOf) whose request has no answer yet
 
 function tellFailure(error, name) {
@@ -285,7 +294,7 @@ function tellFailure(error, name) {
 
 // What a button asks for, once at a time. If the token changes meanwhile, nobody sees the answer
 async function act(button, work, done, failed = tellFailure) {
-  const mine = session, name = nameOf(button), key = keyOf(button), focused = document.activeElement === button;
+  const mine = session, name = nameOf(button), key = keyOf(button), list = listOf(button), focused = document.activeElement === button;
   let result, problem;
   showNotice("");
   working.add(key);
@@ -294,13 +303,13 @@ async function act(button, work, done, failed = tellFailure) {
   working.delete(key);
   // It may have been painted again
   document.querySelectorAll("main button").forEach((one) => { if (keyOf(one) === key) one.disabled = false; });
-  if (focused && document.activeElement === document.body) focusOn(key);
+  if (focused && document.activeElement === document.body) focusOn(key, list);
   if (mine !== session) return;
   await (problem ? failed(problem, name) : done(result));
 }
 
 // For what changes something: its button waits until that has been read. Also if it could not be done, as
-// somebody else may have done it
+// somebody else may have done it. What could not be read says so by itself
 function change(button, work, done) {
   const mine = session, name = nameOf(button);
   let made = false, old = false;
@@ -309,10 +318,13 @@ function change(button, work, done) {
       const result = await work();
       made = true;
       if (mine === session) done?.(result);
-    } catch (error) { if (mine === session) tellFailure(error, name); }
-    if (mine === session) old = await refresh();
+    } catch (error) {
+      if (mine === session && error.status) tellFailure(error, name);
+      else if (mine === session) showNotice(`No se sabe si «${name}» se ha hecho: ${error.message}`);
+    }
+    if (mine === session) old = await reread();
   }, () => {
-    if (made && old) showNotice(`«${name}» se ha hecho, pero no se ha podido volver a leer: lo que se ve es de antes.`);
+    if (made && old) showNotice(`«${name}» se ha hecho.`);
   });
 }
 
@@ -493,7 +505,10 @@ function fillCell(cell, key, value) {
 // What does not fit is reached with the keyboard too, and says what it is
 function reachable(container) {
   const scrolls = container.scrollHeight > container.clientHeight || container.scrollWidth > container.clientWidth;
-  if (!scrolls) { ["tabindex", "role", "aria-label"].forEach((name) => container.removeAttribute(name)); return; }
+  if (!scrolls) {
+    if (container !== document.activeElement) ["tabindex", "role", "aria-label"].forEach((name) => container.removeAttribute(name));
+    return;
+  }
   container.tabIndex = 0;
   container.setAttribute("role", "region");
   const before = container.previousElementSibling;
@@ -517,12 +532,14 @@ function repaint(container, data, paint) {
   if (held !== null) focusOn(held, container);
 }
 
-// Where the focus was, that may have been painted again. If it is not there, its row or the title of the
-// window: in the place of a button, whoever was about to press it would press the one that does the opposite
-function focusOn(key, container = $("incident").open ? $("incident") : document.querySelector("main")) {
-  const [row] = JSON.parse(key), seen = (nodes) => [...container.querySelectorAll(nodes)].filter((one) => !one.closest("[hidden]"));
+// Where the focus was, in a list or out of any, that may have been painted again. If it is not there, its
+// row, and without it the title of the window or the list: in the place of a button, whoever was about to
+// press it would press the one that does the opposite
+function focusOn(key, list) {
+  const place = $("incident").open ? $("incident") : list || document.querySelector("main"), [row] = JSON.parse(key);
+  const seen = (nodes) => [...place.querySelectorAll(nodes)].filter((one) => !one.closest("[hidden]"));
   const node = seen("a, button:enabled, [tabindex]").find((one) => keyOf(one) === key)
-    || seen("tr[data-id]").find((one) => row && one.dataset.id === row) || ($("incident").open && $("incident-title"));
+    || seen("tr[data-id]").find((one) => row && one.dataset.id === row) || ($("incident").open ? $("incident-title") : list);
   if (!node) return;
   if (node.tabIndex < 0) node.tabIndex = -1; // or it does not take it
   node.focus({ preventScroll: true });
@@ -1032,19 +1049,19 @@ async function loadIncident(id, ask = request) {
 let wanted = null; // the incident that has been asked for last, unless another page has been opened since
 
 function openIncident({ id }, button) {
-  const key = keyOf(button);
+  const key = keyOf(button), list = listOf(button);
   wanted = id;
   act(button, () => loadIncident(id), (loaded) => {
     if (wanted !== id) return;
     $("incident").showModal(); // before painting it, which needs its size
     say("incident-stale", "");
     showIncident(loaded);
-    $("incident").addEventListener("close", () => focusOn(key), { once: true });
+    $("incident").addEventListener("close", () => focusOn(key, list), { once: true });
   });
 }
 
 // Its window covers the page, and is read again with it: also when somebody has changed something in it.
-// Says whether what it shows is old
+// Says whether something of what it shows is old
 async function refreshIncident(version, automatic) {
   const { open, dataset: { id } } = $("incident");
   const shown = () => version === generation && $("incident").open && $("incident").dataset.id === id;
@@ -1053,9 +1070,9 @@ async function refreshIncident(version, automatic) {
     const now = await loadIncident(id, read);
     if (!shown()) return false;
     showIncident(now, true);
-    if (now.problem) throw now.problem;
-    say("incident-stale", "");
-    return false;
+    if (now.problem) sayStale("incident-stale", now.problem, automatic, "No se han podido leer las causas, que pueden ser las de antes");
+    else say("incident-stale", "");
+    return Boolean(now.problem);
   } catch (error) {
     if (!shown()) return false;
     sayStale("incident-stale", error, automatic);
@@ -1294,8 +1311,22 @@ async function refreshTopology(version) {
   if (version === generation) graph(data);
 }
 
-// Says whether what is seen, the page or the window that covers it, could not be read
-async function refresh(automatic = false) {
+let latest = null; // the last query of what is seen
+
+function refresh(automatic = false) {
+  latest = readAll(automatic);
+}
+
+// For whoever has to wait until it has been read: another query may take the place of this one. Says
+// whether something, of the page or of the window that covers it, could not be read
+async function reread() {
+  let asked, old;
+  refresh();
+  do old = await (asked = latest); while (asked !== latest);
+  return old;
+}
+
+async function readAll(automatic) {
   if (current.id === "actions") return false;
   if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return false; }
   const version = supersede();
@@ -1331,10 +1362,10 @@ async function refresh(automatic = false) {
     if (error.status === 401) $("access").open = true;
     sayStale("stale", error, automatic);
   } finally {
-    await incident;
+    old = await incident || old;
     refreshing--;
   }
-  return $("incident").open ? incident : old;
+  return old;
 }
 
 function showConnection(text, tone = "") {

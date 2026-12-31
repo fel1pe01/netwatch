@@ -4,7 +4,7 @@
 .badge.ok{background:#12352f;color:#6ae6cd;border-color:#1f5c50}.badge.warn{background:#3a2f17;color:#f1c46f;border-color:#6a5222}.badge.bad{background:#3c1f24;color:#ff9b9b;border-color:#6c3038}
 .status.ok,.pill.ok{color:#6ae6cd;border-color:#1f5c50;background:#12352f}.status.bad,.pill.bad{color:#ff9b9b;border-color:#6c3038;background:#3c1f24}
 .muted{color:#5f7488}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#b9d1df}
-nav button:focus-visible,button:focus-visible{outline:2px solid #36bba9;outline-offset:1px}.table-wrap:focus-visible,pre:focus-visible{outline:2px solid #36bba9;outline-offset:-2px}
+nav button:focus-visible,button:focus-visible{outline:2px solid #36bba9;outline-offset:1px}.table-wrap:focus-visible,tr:focus-visible,pre:focus-visible{outline:2px solid #36bba9;outline-offset:-2px}
 button:disabled{opacity:.45;cursor:not-allowed}button.small{padding:5px 9px;font-size:12px}
 .metrics-grid{grid-template-columns:repeat(6,minmax(0,1fr))}.metric.good strong{color:#6ae6cd}.metric.alert{border-color:#6c3038}.metric.alert strong{color:#ff9b9b}
 .legend{display:flex;gap:8px;margin-bottom:12px}.graph .node.selected circle{stroke-width:4}

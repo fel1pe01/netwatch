@@ -435,8 +435,23 @@ test("an incident is attended to from its row", async (t) => {
   t.after(() => { mock.broken = null; });
   page.once("dialog", (dialog) => dialog.accept(""));
   await page.getByRole("button", { name: "Resolver el incidente «Check failed: db»" }).click();
-  await page.getByText("«Resolver el incidente «Check failed: db»» se ha hecho, pero no se ha podido volver a leer: lo que se ve es de antes.").waitFor();
+  await page.getByText("«Resolver el incidente «Check failed: db»» se ha hecho.", { exact: true }).waitFor();
+  assert.match(await page.locator("#stale").textContent(), /^No se pudo actualizar.*HTTP 503/);
   assert.equal(mock.done.at(-1).path, "/api/v1/incidents/db/resolve");
+});
+
+test("what has no answer may have been done", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), rows = page.locator("#data-result");
+  await page.route("**/db/resolve", async (route) => { await route.fetch(); await route.abort(); });
+  page.once("dialog", (question) => question.accept(""));
+  await rows.getByRole("button", { name: /^Resolver/ }).click();
+  await page.getByText("No se sabe si «Resolver el incidente «Check failed: db»» se ha hecho: no hay conexión con el servidor", { exact: true }).waitFor();
+  await rows.locator(".badge", { hasText: "resuelto" }).waitFor();
+  await page.evaluate(() => { AbortSignal.timeout = () => AbortSignal.abort(new DOMException("signal timed out", "TimeoutError")); });
+  page.once("dialog", (question) => question.accept(""));
+  await rows.getByRole("button", { name: /^Cerrar/ }).click();
+  await page.getByText(/^No se sabe si «Cerrar .+ se ha hecho: el servidor no ha contestado a tiempo$/).waitFor();
+  assert.match(await page.locator("#stale").textContent(), /^No se pudo actualizar.*: el servidor no ha contestado a tiempo$/);
 });
 
 test("an incident opens with its causes and what was done", async (t) => {
@@ -660,7 +675,7 @@ test("the window of an incident is read again with the page, or says that it is 
   page.once("dialog", (question) => question.accept(""));
   await dialog.getByRole("button", { name: /^Resolver/ }).click();
   await stale.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
-  await dialog.getByText(/^«Resolver el incidente .+ se ha hecho, pero no se ha podido volver a leer: lo que se ve es de antes\.$/).waitFor();
+  await dialog.getByText(/^«Resolver el incidente .+ se ha hecho\.$/).waitFor();
   await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
   assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/db/resolve"]);
   const waiting = page.waitForEvent("download");
@@ -676,7 +691,7 @@ test("the window of an incident is read again with the page, or says that it is 
   mock.broken = "/api/v1/incidents/db/hypotheses";
   mock.incidents[0].state = "closed";
   await next();
-  await stale.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  await stale.getByText(/^No se han podido leer las causas, que pueden ser las de antes: HTTP 503/).waitFor();
   assert.match(await dialog.locator("#incident-facts").textContent(), /^críticacerrado db/);
   assert.equal(await dialog.getByRole("button", { name: "Confirmar la causa «gw is down»" }).isVisible(), true);
   const said = await saidIn(page, "#incident-stale"), again = page.waitForResponse((response) => response.url().endsWith("/hypotheses"));
@@ -684,6 +699,8 @@ test("the window of an incident is read again with the page, or says that it is 
   await (await again).finished();
   await page.getByText("Conectado", { exact: true }).waitFor();
   assert.deepEqual(await said(), []);
+  await dialog.getByRole("button", { name: /^Confirmar la causa/ }).click();
+  await dialog.getByText("«Confirmar la causa «gw is down»» se ha hecho.", { exact: true }).waitFor();
   // Closed while it could not be, the page does not say it of its own
   mock.broken = "/api/v1/incidents/db";
   await next();
@@ -729,6 +746,55 @@ test("a button waits for what it has changed to be read", async (t) => {
   answer();
   await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
   assert.equal(await resolve.count(), 0);
+});
+
+test("it waits too when another query takes the place of its own", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), resolve = page.getByRole("button", { name: /^Resolver/ });
+  const { answer, abandoned } = slow(t, "/api/v1/incidents"), made = page.waitForResponse((response) => response.url().endsWith("/db/resolve"));
+  page.once("dialog", (question) => question.accept(""));
+  await resolve.click();
+  await (await made).finished();
+  await page.locator("#refresh").click();
+  await abandoned;
+  assert.equal(await resolve.isDisabled(), true);
+  answer();
+  await page.getByRole("button", { name: /^Cerrar el incidente/ }).waitFor();
+  assert.equal(await resolve.count(), 0);
+});
+
+test("the focus stays in the row that has changed, or in the list that no longer has it", async (t) => {
+  const db = incident("db", "open"), view = (items) => overviewView([entity("db", "down")], { incidents: { total: items.length, open: items.length, items } });
+  mock.overview = view([db, incident("web", "open")]);
+  t.after(() => { mock.overview = null; });
+  const page = await openIncidents(t, [db], "#overview"), dialog = page.getByRole("dialog"), ongoing = page.locator("#ongoing");
+  const open = ongoing.getByRole("button", { name: "Ver el incidente «Check failed: db»", exact: true });
+  const focused = () => page.evaluate(() => [document.activeElement.tagName, document.activeElement.id || document.activeElement.dataset.id]);
+  const press = (place, name) => {
+    page.once("dialog", (question) => question.accept(""));
+    return place.getByRole("button", { name }).click();
+  };
+  // Its window has the same button as the row, also once closed
+  await open.click();
+  await dialog.waitFor();
+  await page.keyboard.press("Escape");
+  await press(ongoing, "Reconocer el incidente «Check failed: db»");
+  await page.waitForFunction(() => document.activeElement !== document.body);
+  assert.deepEqual(await focused(), ["TR", "db"]);
+  // From the window, what is over leaves the list
+  await open.click();
+  await dialog.waitFor();
+  mock.overview = view([incident("web", "open")]);
+  await press(dialog, /^Resolver/);
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.activeElement.closest("dialog"));
+  assert.deepEqual(await focused(), ["DIV", "ongoing"]);
+  // And there it is after another query
+  mock.overview = view([]);
+  await page.evaluate(() => document.querySelector("#refresh").click());
+  await ongoing.getByText("No hay ningún incidente en curso.").waitFor();
+  await page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(resolve)); }));
+  assert.deepEqual(await focused(), ["DIV", "ongoing"]);
 });
 
 test("the focus goes back to the page that is seen, not to another that has the same", async (t) => {
