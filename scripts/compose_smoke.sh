@@ -9,7 +9,7 @@
 # Checks: every service of --profile full running and netwatch healthy;
 # Prometheus scrapes netwatch and loads the rules; Grafana provisions the
 # dashboards and queries Prometheus; an alert posted to Alertmanager reaches
-# /api/v1/alerts/webhook and netwatch forwards it to Telegram, here a mock of
+# /api/v1/alerts/webhook, which asks it for its token, and netwatch forwards it to Telegram, here a mock of
 # the Bot API (scripts/compose_smoke/telegram_mock.sh on alpine's busybox nc,
 # reached through telegram.api_base_url; the token is fake and nothing goes to
 # the real Telegram); with netwatch stopped, Alertmanager tells the same mock on its
@@ -65,16 +65,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Test config: the example plus a random admin token and the webhook as a public
-# path (one of the two documented ways to let Alertmanager in).
+# Test config: the example plus two random tokens, that of this script and that of Alertmanager, as
+# scripts/api_token.py leaves it: the value in the environment, and its name in the configuration
 TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+NETWATCH_ALERTMANAGER_TOKEN=nw_$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+export NETWATCH_ALERTMANAGER_TOKEN
 python3 - "$TOKEN" "$NETWATCH_CONFIG_FILE" <<'PY'
 import pathlib, sys
 token, out = sys.argv[1], sys.argv[2]
 s = pathlib.Path("config.example.yaml").read_text()
 s = s.replace("  tokens: {}\n", f'  tokens:\n    "{token}":\n      username: "smoke"\n'
-              '      role: "administrator"\n      permissions: ["Read", "Write", "Configure", "Admin"]\n', 1)
-s = s.replace('    - "/metrics"\n', '    - "/metrics"\n    - "/api/v1/alerts/webhook"\n', 1)
+              '      role: "administrator"\n      permissions: ["Read", "Write", "Configure", "Admin"]\n'
+              '    "${NETWATCH_ALERTMANAGER_TOKEN}":\n      username: "alertmanager"\n'
+              '      role: "operator"\n      permissions: ["Read", "Write"]\n', 1)
 # Forward Alertmanager notifications to Telegram (the mock)
 old = "telegram:\n  enabled: false\n"
 assert old in s, "telegram section not found"
@@ -158,6 +161,9 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 [ "$got" -ge 1 ] && pass "Alertmanager delivered to /api/v1/alerts/webhook" || fail "alert not received by netwatch"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"alerts":[]}' \
+  "http://127.0.0.1:$NETWATCH_PORT/api/v1/alerts/webhook")
+[ "$code" = 401 ] && pass "nobody else can: without a token, HTTP 401" || fail "the webhook without a token: HTTP $code"
 # netwatch must be talking to the mock: then the fake token never leaves the stack
 if docker logs "${PROJECT}-netwatch-1" 2>&1 | grep "Telegram Bot API base URL: http://telegram-mock:8081" >/dev/null; then
   sent=0

@@ -278,7 +278,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 |---------|------|
 | `curl` / scripts | `-H "Authorization: Bearer $TOKEN"` |
 | Interfaz web | Campo **Token de API**, botón **Conectar** (ver [WEB.md](WEB.md)) |
-| Alertmanager → webhook | `http_config.authorization.credentials_file` con el token de un `operator` (tipo `Bearer` por defecto) en cada `webhook_configs` |
+| Alertmanager → webhook | El token de un `operator`. En Docker Compose, [así](#el-token-de-alertmanager); en otro sitio, `http_config.authorization.credentials_file` (tipo `Bearer` por defecto) en cada `webhook_configs` |
 | Prometheus | No lo necesita: `/metrics` es pública por defecto. Si la quitas de `auth.public_paths`, `authorization.credentials_file` en su `scrape_configs`, con el token de un `viewer` (hasta el 2026-12-25 seguía abierta aunque se quitara) |
 
 Con `token_header` personalizado (por ejemplo `X-Netwatch-Token`) el valor
@@ -298,6 +298,22 @@ services:
       - NETWATCH_WEB_TOKEN=${NETWATCH_WEB_TOKEN:?falta NETWATCH_WEB_TOKEN en .env}
       - NETWATCH_ADMIN_TOKEN=${NETWATCH_ADMIN_TOKEN:?falta NETWATCH_ADMIN_TOKEN en .env}
 ```
+
+#### El token de Alertmanager
+
+Netwatch pide un token para recibir las alertas de Prometheus. El de Alertmanager no necesita
+`compose.override.yaml`, porque `compose.yaml` ya se lo pasa a los dos (desde el 2026-12-31). Con tu
+configuración montada (`NETWATCH_CONFIG_FILE=./config.yaml` en `.env`):
+
+```bash
+./scripts/api_token.py create alertmanager --role operator
+docker compose --profile full up -d
+docker compose logs alertmanager | grep NETWATCH_ALERTMANAGER_TOKEN   # dice algo si no lo tiene
+```
+
+`alertmanager/start.sh` lo deja en un archivo en memoria que solo lee Alertmanager, y se lo pone a cada
+`webhook_configs`. No está en `alertmanager.yml` ni en las copias de seguridad. Después de `rotate alertmanager`,
+repite la segunda orden.
 
 La forma `${VAR:?mensaje}` hace que Compose falle si la variable no existe, en
 lugar de pasar un valor vacío (Netwatch tampoco arrancaría: un token vacío se

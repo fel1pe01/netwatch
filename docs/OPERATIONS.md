@@ -608,10 +608,10 @@ that runs all of this stops, nobody tells: for that, let another Netwatch in ano
 central of a [multi-site deployment](#multi-site-deployment) does with its agents.
 
 Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`. Like every
-`/api/v1/*` path it needs a token when `auth.enabled: true`: put the token of an `operator`
-in a file and uncomment `http_config.authorization.credentials_file` in
-`alertmanager/alertmanager.yml`, or (trusted network only) add the path to
-`auth.public_paths`. Otherwise Alertmanager gets `401` and nothing arrives.
+`/api/v1/*` path it needs a token when `auth.enabled: true`, that of an `operator`. One command
+creates it and both containers take it from `.env` ([how](AUTH.md#el-token-de-alertmanager)). Otherwise
+Alertmanager gets `401` and nothing arrives; on a trusted network, the path can also go to
+`auth.public_paths`.
 
 Kafka is not scraped: neither the broker nor kafka-ui exposes Prometheus
 metrics; that needs a JMX exporter, which is not part of the stack.
@@ -1023,7 +1023,9 @@ Before the upgrade:
 
 - **Alertmanager needs the token of an `operator`** to send its notifications to
   `/api/v1/alerts/webhook`: that of a `viewer` gets a `403`, and nothing arrives. It is not needed if
-  the path is one of `auth.public_paths`.
+  the path is one of `auth.public_paths`. In Compose,
+  `./scripts/api_token.py create alertmanager --role operator` and `docker compose --profile full up -d`
+  are enough ([AUTH.md](AUTH.md#el-token-de-alertmanager)).
 - If `rate_limit.trusted_proxies` has a whole network, such as the one of Docker, leave only the
   addresses of the proxies: whoever connects from one of them says who it is
   ([why](CONFIGURATION.md#rate-limiting-configuration)).

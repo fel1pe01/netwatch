@@ -624,10 +624,10 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
    decided about their causes, and the silences for 90 after their end (`scheduler.incidents_retention_days`). They
    were the only tables that grew without anybody deleting from them; now a new one makes a test fail until somebody
    says which it is (`src/retention.rs::no_table_grows_without_anybody_knowing`).
-2. **A token between Alertmanager and netwatch in the Compose stack.** The webhook now asks for the token of an
-   `operator`. In `alertmanager/alertmanager.yml` it is only a comment, the stack does not mount the file with it,
-   and `scripts/compose_smoke.sh` makes the webhook a public path. Done when the smoke test passes with the
-   authentication on. It needs Docker.
+2. [x] **A token between Alertmanager and netwatch in the Compose stack** (2026-12-31). The webhook asks for the token
+   of an `operator`: `./scripts/api_token.py create alertmanager --role operator` creates it, and both containers take
+   it from `.env`. `alertmanager/start.sh` keeps it in a file in memory. The smoke test passes with the authentication
+   on, and the webhook is no longer a public path in it.
 3. **Limits for each agent.** An agent stores in its central as many rows as it sends, until
    `collector.retention_days` deletes them, and it is the agent that says which site it is of. Done when there is
    a maximum for each one and the site goes with its token.

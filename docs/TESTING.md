@@ -116,7 +116,8 @@ touched. It adds a seventh service, `telegram-mock` (busybox `nc` running
 fake token. It checks that the seven services run and netwatch is healthy, that
 Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
 dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
-to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to
+to Alertmanager reaches `/api/v1/alerts/webhook` with the token of an `operator`
+(without one the answer is a `401`) and netwatch forwards it to
 the mock Bot API (`telegram.forward_alertmanager`), that Alertmanager tells the mock
 on its own that netwatch is down when it is, that SQLite, Prometheus and
 Grafana data survive `stop`/`start`, that Prometheus keeps its samples after a

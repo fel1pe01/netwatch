@@ -31,6 +31,8 @@ services:
       - NETWATCH_STORAGE_PATH=/data/netwatch.sqlite
       - NETWATCH_LOG_LEVEL=${NETWATCH_LOG_LEVEL:-info}
       - NETWATCH_LISTEN=0.0.0.0:8080
+      # The token of Alertmanager, for auth.tokens (docs/AUTH.md says how to create it)
+      - NETWATCH_ALERTMANAGER_TOKEN=${NETWATCH_ALERTMANAGER_TOKEN:-}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
       # Who may ask the bot (telegram_bot.commands_enabled): user ids separated by commas
@@ -147,10 +149,12 @@ services:
       - alertmanager-data:/alertmanager
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - ./alertmanager/start.sh:/etc/alertmanager/start.sh:ro
-    # start.sh writes the token of the bot here, which must not reach the disk
+    # start.sh writes the tokens here, which must not reach the disk
     tmpfs:
       - /tmp
     environment:
+      # What netwatch asks for with auth.enabled. Without it, only if the webhook is a public path
+      - NETWATCH_ALERTMANAGER_TOKEN=${NETWATCH_ALERTMANAGER_TOKEN:-}
       # With these, Alertmanager tells by Telegram that netwatch itself is down
       # (NETWATCH_DOWN_TELEGRAM=false: it does not)
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
