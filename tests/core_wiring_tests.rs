@@ -706,6 +706,10 @@ async fn test_scheduler_executes_checks_persists_results() {
         .expect("the checks run");
     scheduler_handle.abort();
 
+    // They are the ones that the rules of Prometheus watch
+    let failed = netwatch::monitoring::HEALTH_CHECK_FAILURES_TOTAL.with_label_values(&["tcp"]);
+    assert!(failed.get() >= 3.0, "{}", failed.get());
+
     // Verify check results were persisted
     let results = get_check_results(
         &storage.pool,

@@ -1,12 +1,15 @@
 use netwatch::api::{router, AppState};
 use netwatch::auth::AuthState;
+use netwatch::check_recorder::CheckRecorder;
 use netwatch::config::Config;
+use netwatch::events::{EntityType, EventBus};
 use netwatch::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
 };
 use netwatch::monitoring::{run_icmp_check, run_tcp_check, TcpCheck};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
+use netwatch::state_tracker::StateTrackerConfig;
 use netwatch::storage::Storage;
 use prometheus::core::Collector;
 use reqwest::Client;
@@ -82,8 +85,13 @@ fn parse_metric_labels(metrics_text: &str, metric_name: &str) -> Vec<Vec<String>
 
 /// The metrics after a ping that is answered and a connection that is not.
 async fn metrics_after_some_checks() -> String {
+    let (tx, _results) = tokio::sync::mpsc::channel(10);
+    let bus = Arc::new(EventBus::new());
+    let recorder = CheckRecorder::new(StateTrackerConfig::default(), tx, bus);
     let (ping, _) = run_icmp_check(None, "127.0.0.1", 1, 2000).await;
-    ping.count();
+    recorder
+        .record("router", &EntityType::Gateway, ping.into())
+        .await;
     let closed = TcpCheck {
         host: "127.0.0.1".to_string(),
         port: 1,
@@ -91,7 +99,9 @@ async fn metrics_after_some_checks() -> String {
         expected_banner: None,
     };
     let (connection, _) = run_tcp_check(None, &closed).await;
-    connection.count();
+    recorder
+        .record("web", &EntityType::Service, connection.into())
+        .await;
 
     let (base_url, _handle) = spawn_test_server().await;
     let resp = reqwest::get(format!("{base_url}/metrics")).await.unwrap();
@@ -175,8 +185,12 @@ async fn test_health_check_protocol_values() {
                 }
             }
         }
+        // All that a check can be made with
         let allowed: std::collections::HashSet<String> =
-            ["icmp", "tcp"].iter().map(|s| s.to_string()).collect();
+            ["icmp", "tcp", "dns", "http", "https", "tls", "snmp"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
         assert!(
             protocols.is_subset(&allowed),
             "Metric '{}' has unexpected protocol values: {:?}",

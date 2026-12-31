@@ -4,9 +4,6 @@
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::Config;
 use crate::events::{CheckEvidence, EntityType, EventBus};
-use crate::monitoring::metrics::{
-    HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
-};
 use crate::scheduler::{Job, Scheduler};
 use crate::snmp::{Counter, RateCalculator, SnmpCollector, SnmpTarget};
 use crate::snmp_store::{self, InterfaceSample};
@@ -202,17 +199,6 @@ impl SnmpPoller {
         observed_at: chrono::DateTime<Utc>,
     ) {
         let success = error.is_none();
-        HEALTH_CHECK_TOTAL.with_label_values(&[PROTOCOL]).inc();
-        if !success {
-            HEALTH_CHECK_FAILURES_TOTAL
-                .with_label_values(&[PROTOCOL])
-                .inc();
-        } else {
-            HEALTH_CHECK_LATENCY_SECONDS
-                .with_label_values(&[PROTOCOL])
-                .observe(latency_ms as f64 / 1000.0);
-        }
-
         let evidence = CheckEvidence {
             target: address.to_string(),
             protocol: PROTOCOL.to_string(),

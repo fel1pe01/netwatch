@@ -1,5 +1,6 @@
 //! What every check result goes through, whoever ran the check (synthetic checks, gateways, the
-//! self-check and SNMP polls): hysteresis, the `check_results` table and the state change event.
+//! self-check and SNMP polls): the metrics, hysteresis, the `check_results` table and the state
+//! change event.
 //!
 //! [`StateTracker`] alone decides whether a result changes the state of an entity. The event bus
 //! used to filter its decision again by comparing the result with the previous one, and the
@@ -8,7 +9,10 @@
 
 use crate::events::{CheckEvidence, EntityType, EventBus};
 use crate::monitoring::icmp::PingQuality;
-use crate::monitoring::{CheckPhases, HealthCheckResult};
+use crate::monitoring::{
+    CheckPhases, HealthCheckResult, HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS,
+    HEALTH_CHECK_TOTAL,
+};
 use crate::state_tracker::{EntityState, StateTracker, StateTrackerConfig, StateTransition};
 use crate::storage::{
     alert_announced, load_last_check_state, outage_announced, CheckResult, CheckResultMessage,
@@ -57,6 +61,22 @@ impl From<HealthCheckResult> for CheckOutcome {
             },
             result.observed_at,
         )
+    }
+}
+
+/// Counts a check in the `netwatch_health_check*` metrics.
+fn count(check: &CheckEvidence) {
+    let protocol = &[check.protocol.as_str()];
+    HEALTH_CHECK_TOTAL.with_label_values(protocol).inc();
+    if !check.success {
+        HEALTH_CHECK_FAILURES_TOTAL
+            .with_label_values(protocol)
+            .inc();
+    }
+    if let Some(latency) = check.latency_ms {
+        HEALTH_CHECK_LATENCY_SECONDS
+            .with_label_values(protocol)
+            .observe(latency as f64 / 1000.0);
     }
 }
 
@@ -112,7 +132,8 @@ impl CheckRecorder {
         Ok(())
     }
 
-    /// Stores the result of a check and, if it changes the state of the entity, announces it.
+    /// Counts the result of a check, stores it and, if it changes the state of the entity,
+    /// announces it.
     pub async fn record(
         &self,
         entity_id: &str,
@@ -130,6 +151,7 @@ impl CheckRecorder {
         evidence.error = evidence
             .error
             .map(|error| error.chars().take(MAX_ERROR_CHARS).collect());
+        count(&evidence);
         let transition =
             self.tracker
                 .lock()

@@ -170,7 +170,6 @@ pub async fn register_monitoring_jobs(
                 let entity_id = entity_id.clone();
                 Box::pin(async move {
                     let (res, _) = run_icmp_check(Some(&policy), "127.0.0.1", 1, 2000).await;
-                    res.count();
                     recorder
                         .record(&entity_id, &EntityType::Device, res.into())
                         .await;
@@ -251,7 +250,6 @@ impl GatewayChecks {
                 );
                 continue;
             }
-            res.count();
             let mut outcome = CheckOutcome::from(res);
             outcome.quality = quality;
             self.recorder
