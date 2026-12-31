@@ -315,19 +315,20 @@ async function act(button, work, done, failed = tellFailure) {
 }
 
 // For what changes something: its button waits until that has been read. Also if it could not be done, as
-// somebody else may have done it. What could not be read says so by itself, and what `done` has said stays
+// somebody else may have done it. What could not be read says so by itself. `done` returns whether it has
+// told how it went
 function change(button, work, done) {
   const mine = session, name = nameOf(button);
-  let made = false, old = false;
+  let made = false, told = false, old = false;
   return act(button, async () => {
     try {
       const result = await work();
       made = true;
-      if (mine === session) done?.(result);
+      if (mine === session) told = done?.(result);
     } catch (error) { if (mine === session) tellFailure(error, name); }
     if (mine === session) old = await reread();
   }, () => {
-    if (made && old && !$("notice").textContent) showNotice(`«${name}» se ha hecho.`);
+    if (made && old && !told) showNotice(`«${name}» se ha hecho.`);
   });
 }
 
@@ -1206,11 +1207,11 @@ async function refreshDetail(version, automatic) {
       `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`, "/api/v1/silences?active=true&limit=500");
   }
   if (!automatic || Date.now() - lately?.at > 55000) lately = null;
-  const asked = lately ? null : requestAll(urls);
   const { answers: [overview, own], errors } = await requestAll(states);
   if (version !== generation) return [];
   const state = own && JSON.stringify({ ...own, now: null }), same = lately?.state === state ? lately : null;
-  const rest = same || await (asked || requestAll(urls));
+  // After it, and not at once: what is older than the state that is kept with it would not be read again
+  const rest = same || await requestAll(urls);
   if (version !== generation) return [];
   const [topology, checks, slo, incidents, anomalies, timeline, silences] = rest.answers;
   errors.push(...rest.errors);
@@ -1236,7 +1237,11 @@ async function refreshDetail(version, automatic) {
   if ($("detail-body").dataset.entity !== entity) { // these two are asked for later
     $("detail-resources").replaceChildren();
     $("detail-interfaces").replaceChildren();
-    $("detail-check").hidden = true;
+    // Each one has its button, and that of another may still be waiting
+    const button = $("detail-check");
+    button.hidden = true;
+    button.setAttribute("aria-label", `Comprobar ahora «${entity}»`);
+    button.disabled = working.has(keyOf(button));
     $("detail-body").dataset.entity = entity;
   }
   if (own) $("detail-check").hidden = !itself; // only what is checked here
@@ -1290,13 +1295,13 @@ async function refreshDetail(version, automatic) {
   return errors;
 }
 
-// What the checks that somebody has asked for have found
+// What the checks that somebody has asked for have found. It stays there, so it says of when it is
 function foundText({ entity_id: id, finished, results }) {
   if (!finished) return `«${id}» se está comprobando todavía. Lo que salga estará en sus últimos checks.`;
-  // Only a gateway says nothing
-  if (!results.length) return `«${id}» no contesta al ping. Como nunca lo ha hecho, no se da por caída.`;
-  return results.map(({ protocol, success, latency_ms: latency, error }) => `El check ${protocol} de «${id}» ${success
-    ? `va bien${latency === null ? "" : `: ${milliseconds(latency)}`}` : `falla: ${error || "no dice por qué"}`}.`).join(" ");
+  if (!results.length) return `No ha salido ningún resultado de «${id}».`;
+  const each = results.map(({ protocol, success, latency_ms: latency, error }) => `el check ${protocol} ${success
+    ? `va bien${latency === null ? "" : ` (${milliseconds(latency)})`}` : `falla (${error || "no dice por qué"})`}`);
+  return `«${id}», a las ${new Date().toLocaleTimeString()}: ${each.join("; ")}.`;
 }
 
 // Returns whether there was something to ask for
@@ -1920,7 +1925,7 @@ $("silence-form").addEventListener("submit", (event) => {
 $("detail-check").addEventListener("click", () => change($("detail-check"), () => {
   showNotice(`Comprobando «${entity}»…`); // it can take some seconds
   return request("/api/v1/checks/run", "POST", { entity_id: entity });
-}, (result) => showNotice(foundText(result))));
+}, (result) => { showNotice(foundText(result)); return true; }));
 $("incident-leave").addEventListener("click", () => $("incident").close());
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); applyQuery(); });
 $("table-filter").addEventListener("input", applyFilter);

@@ -1010,7 +1010,9 @@ test("what is checked here is checked at once for whoever asks, and the page say
   const page = await openDetail(t, "#detail/core-sw-1");
   mock.done = [];
   t.after(() => Object.assign(mock, { refuse: null, found: null }));
-  const button = page.locator("#detail-check"), says = (text) => page.locator("#notice").getByText(text, { exact: true }).waitFor();
+  const button = page.getByRole("button", { name: "Comprobar ahora «core-sw-1»", exact: true });
+  // Whatever the time that it says
+  const says = (text) => page.waitForFunction((expected) => document.getElementById("notice").textContent.replace(/\d+:\d\d:\d\d( [AP]M)?/, "12:00:00") === expected, text);
   const rested = () => page.waitForFunction(() => !document.getElementById("detail-check").disabled);
   mock.found = { results: [switchCheck(7, "icmp", 12.34), switchCheck(7, "snmp", null, "timeout <i>after</i> 2 tries")] };
   const { answer } = slow(t, "/api/v1/checks/run");
@@ -1021,14 +1023,14 @@ test("what is checked here is checked at once for whoever asks, and the page say
   mock.asked = [];
   answer();
   await rested();
-  await says("El check icmp de «core-sw-1» va bien: 12.3 ms. El check snmp de «core-sw-1» falla: timeout <i>after</i> 2 tries.");
+  await says("«core-sw-1», a las 12:00:00: el check icmp va bien (12.3 ms); el check snmp falla (timeout <i>after</i> 2 tries).");
   assert.ok(mock.asked.some((url) => url.pathname === "/api/v1/checks"));
   assert.deepEqual(mock.done, [{ method: "POST", path: "/api/v1/checks/run", body: { entity_id: "core-sw-1" } }]);
   mock.slow = null;
   for (const [found, text] of [
     [{ finished: false }, "«core-sw-1» se está comprobando todavía. Lo que salga estará en sus últimos checks."],
-    [{}, "«core-sw-1» no contesta al ping. Como nunca lo ha hecho, no se da por caída."],
-    [{ results: [switchCheck(8, "snmp", null)] }, "El check snmp de «core-sw-1» va bien."],
+    [{}, "No ha salido ningún resultado de «core-sw-1»."],
+    [{ results: [switchCheck(8, "snmp", null)] }, "«core-sw-1», a las 12:00:00: el check snmp va bien."],
   ]) {
     mock.found = found;
     await button.click();
@@ -1040,11 +1042,54 @@ test("what is checked here is checked at once for whoever asks, and the page say
   await button.click();
   await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
   await rested();
-  await says("El check snmp de «core-sw-1» va bien.");
+  await says("«core-sw-1», a las 12:00:00: el check snmp va bien.");
   mock.broken = null;
   mock.refuse = [403, { error: "Forbidden" }];
   await button.click();
-  await says("«Comprobar ahora» no se ha podido hacer: HTTP 403: tu token no tiene permiso para esto");
+  await says("«Comprobar ahora «core-sw-1»» no se ha podido hacer: HTTP 403: tu token no tiene permiso para esto");
+});
+
+test("whoever moves to another entity while one is checked finds its own button", async (t) => {
+  const { nodes } = detailFixtures["/api/v1/topology"];
+  nodes.push({ id: "core-sw-2", label: "second", node_type: "device", state: "online", properties: {} });
+  mock.second = { "/api/v1/overview": overviewView([entity("core-sw-2", "up")]) };
+  t.after(() => { nodes.pop(); Object.assign(mock, { second: null, refuse: null }); });
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const go = async (id) => {
+    await page.evaluate((to) => { location.hash = `#detail/${to}`; }, id);
+    await page.getByText(`dispositivo · ${id}`).waitFor();
+    return page.getByRole("button", { name: `Comprobar ahora «${id}»`, exact: true });
+  };
+  const first = page.getByRole("button", { name: "Comprobar ahora «core-sw-1»", exact: true });
+  const { answer } = slow(t, "/api/v1/checks/run");
+  mock.refuse = [503, { error: "the log says why" }];
+  await first.focus();
+  await page.keyboard.press("Enter");
+  await page.getByText("Comprobando «core-sw-1»…", { exact: true }).waitFor();
+  const second = await go("core-sw-2");
+  assert.equal(await second.isEnabled(), true);
+  assert.equal(await (await go("core-sw-1")).isDisabled(), true);
+  await go("core-sw-2");
+  // What it answers is said with its name, and the focus does not go to the button of the other one
+  answer();
+  await page.getByText("«Comprobar ahora «core-sw-1»» no se ha podido hacer: HTTP 503: the log says why", { exact: true }).waitFor();
+  assert.equal(await second.isEnabled(), true);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  assert.equal(await (await go("core-sw-1")).isEnabled(), true);
+});
+
+test("the page of an entity asks how it is before what goes with it", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const { answer } = slow(t, "/api/v1/overview");
+  mock.asked = [];
+  await page.locator("#refresh").click();
+  const asked = () => [...new Set(mock.asked.map((url) => url.pathname))];
+  while (mock.asked.length < 2) await page.waitForTimeout(5);
+  await page.waitForTimeout(200);
+  assert.deepEqual(asked(), ["/api/v1/overview"], "what was read before could be older, and stay for a minute");
+  const incidents = page.waitForResponse((response) => response.url().includes("/api/v1/incidents"));
+  answer();
+  await incidents;
 });
 
 test("only what is checked here can be checked now", async (t) => {
