@@ -16,7 +16,7 @@ use rustls::ServerConfig;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
@@ -58,6 +58,13 @@ async fn somebody_answers(addr: SocketAddr) -> bool {
         Ok(Ok(stream)) => stream.peer_addr().ok() != stream.local_addr().ok(),
         _ => false,
     }
+}
+
+/// Fails if nobody can listen on this UDP address: another program does, or its port is one of those that
+/// need a privilege. It is let go at once, for whoever is going to listen there.
+pub async fn check_udp(addr: &str) -> Result<()> {
+    let socket = UdpSocket::bind(addr).await;
+    socket.map(drop).context("cannot listen there")
 }
 
 /// The TLS configuration in use, replaceable while the server runs.

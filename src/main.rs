@@ -536,6 +536,19 @@ async fn main() -> Result<()> {
     let tls = credentials(&config)?;
     let addr = config.agent.address()?;
     let listener = netwatch::server::bind(addr).await?;
+    let (traps, flows) = (&config.snmp.traps, &config.flows);
+    for (enabled, option, listen) in [
+        (traps.enabled, "snmp.traps.listen", &traps.listen),
+        (flows.enabled, "flows.listen", &flows.listen),
+    ] {
+        if enabled {
+            let free = netwatch::server::check_udp(listen).await;
+            free.with_context(|| format!("{option} {listen}"))?;
+        }
+    }
+    if config.capture.enabled {
+        netwatch::capture::private_directory(&config.capture.directory)?;
+    }
     if config.telegram.api_base() != netwatch::telegram_api::TELEGRAM_API_BASE {
         tracing::info!(
             "Telegram Bot API base URL: {} (telegram.api_base_url)",

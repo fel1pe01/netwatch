@@ -615,7 +615,7 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// The folder of the captures, which only its owner can open.
-fn private_directory(directory: &Path) -> Result<()> {
+pub fn private_directory(directory: &Path) -> Result<()> {
     if !directory.exists() {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);

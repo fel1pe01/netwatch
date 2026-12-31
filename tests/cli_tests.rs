@@ -258,44 +258,83 @@ fn cli_serve_leaves_the_database_alone_when_its_port_is_taken() {
     }
 }
 
-/// A trap listener that cannot bind stops the startup instead of running without it.
+/// What it cannot listen on or write to stops the start, instead of running without it, and before the
+/// database: the version of before may have to open it again.
 #[test]
-fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
+fn cli_serve_looks_at_its_ports_and_folders_before_the_database() {
     let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = taken.local_addr().unwrap().port();
+    let listen = taken.local_addr().unwrap();
     let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("file"), "").unwrap();
     let db = work.path().join("db.sqlite");
     let config = config_with_storage(work.path(), &db);
-    let yaml = std::fs::read_to_string(&config).unwrap();
-    let enabled = yaml.replacen(
-        "  traps:\n    enabled: false\n    listen: \"127.0.0.1:1162\"",
-        &format!("  traps:\n    enabled: true\n    listen: \"127.0.0.1:{port}\""),
-        1,
-    );
-    assert_ne!(
-        enabled, yaml,
-        "snmp.traps anchor not found in config.example.yaml"
-    );
-    let enabled = enabled.replacen(
-        "    communities: []",
-        "    communities: [\"${TEST_TRAP_COMMUNITY}\"]",
-        1,
-    );
-    std::fs::write(&config, enabled).unwrap();
-    let mut cmd = netwatch_bin();
-    cmd.arg("--config")
-        .arg(&config)
-        .current_dir(work.path())
-        .env("NETWATCH_LISTEN", "127.0.0.1:0")
-        .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
-        .timeout(PATIENCE)
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains(
-            "Failed to start the SNMP trap receiver",
-        ))
-        .stderr(predicates::str::contains("cli-trap-community").not());
-    drop(taken);
+    let example = std::fs::read_to_string(&config).unwrap();
+    let mut refusals = vec![
+        (
+            format!("snmp.traps.listen {listen}\n\nCaused by:\n    0: cannot listen there"),
+            [
+                (
+                    "  traps:\n    enabled: false\n    listen: \"127.0.0.1:1162\"",
+                    format!("  traps:\n    enabled: true\n    listen: \"{listen}\""),
+                ),
+                (
+                    "    communities: []",
+                    "    communities: [\"${TEST_TRAP_COMMUNITY}\"]".to_string(),
+                ),
+            ],
+        ),
+        (
+            format!("flows.listen {listen}\n\nCaused by:\n    0: cannot listen there"),
+            [
+                (
+                    "flows:\n  enabled: false\n  listen: \"127.0.0.1:2055\"",
+                    format!("flows:\n  enabled: true\n  listen: \"{listen}\""),
+                ),
+                (
+                    "  allowed_exporters: []",
+                    "  allowed_exporters: [127.0.0.1]".to_string(),
+                ),
+            ],
+        ),
+    ];
+    if cfg!(not(windows)) {
+        refusals.push((
+            "cannot create capture.directory".to_string(),
+            [
+                (
+                    "capture:\n  enabled: false\n  interfaces: []",
+                    "capture:\n  enabled: true\n  interfaces: [any]".to_string(),
+                ),
+                (
+                    "  directory: \"captures\"",
+                    "  directory: \"file/captures\"".to_string(),
+                ),
+            ],
+        ));
+    }
+    for (refusal, changes) in refusals {
+        let yaml = changes.iter().fold(example.clone(), |yaml, (old, new)| {
+            assert_eq!(
+                yaml.matches(old).count(),
+                1,
+                "in config.example.yaml: {old}"
+            );
+            yaml.replace(old, new)
+        });
+        std::fs::write(&config, yaml).unwrap();
+        netwatch_bin()
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", "127.0.0.1:0")
+            .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
+            .timeout(PATIENCE)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(&refusal))
+            .stderr(predicates::str::contains("cli-trap-community").not());
+        assert!(!db.exists(), "{refusal}");
+    }
 }
 
 /// `config.example.yaml` in a directory, with `tls` on and that certificate of the test PKI
