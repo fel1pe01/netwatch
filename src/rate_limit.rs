@@ -8,7 +8,7 @@ use axum::{
 };
 use dashmap::DashMap;
 use ipnet::IpNet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -123,12 +123,36 @@ struct Settings {
     trusted: Vec<IpNet>,
 }
 
+/// The most clients that are told apart at once. Beyond them the new ones share a count: whoever
+/// changes of address with each request does not fill the memory.
+const MAX_CLIENTS: usize = 100_000;
+
+/// An address as the proxies write it: some add the port of the client.
+fn forwarded_address(text: &str) -> Option<IpAddr> {
+    let bracketed = || text.strip_prefix('[')?.strip_suffix(']')?.parse().ok();
+    let with_port = || text.parse::<SocketAddr>().ok().map(|address| address.ip());
+    let ip: Option<IpAddr> = text.parse().ok().or_else(with_port).or_else(bracketed);
+    ip.map(|ip| ip.to_canonical())
+}
+
+/// Whoever has an IPv6 address usually has the whole /64, and a new one for each request.
+fn network_of(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => {
+            let network = Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64));
+            format!("{network}/64")
+        }
+    }
+}
+
 /// Rate limiter state
 #[derive(Clone)]
 pub struct RateLimiter {
     settings: Arc<RwLock<Settings>>,
     // Store request counts per key
     buckets: Arc<DashMap<String, (u32, Instant)>>,
+    max_clients: usize,
 }
 
 impl RateLimiter {
@@ -157,7 +181,11 @@ impl RateLimiter {
             }
         });
 
-        Self { settings, buckets }
+        Self {
+            settings,
+            buckets,
+            max_clients: MAX_CLIENTS,
+        }
     }
 
     /// Replaces the limits (configuration reload); the current windows are kept.
@@ -176,20 +204,21 @@ impl RateLimiter {
         if !trusted(&peer) {
             return Some(peer);
         }
-        let forwarded = headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect::<Vec<_>>();
-        Some(
-            forwarded
-                .into_iter()
-                .rev()
-                .find(|ip| !trusted(ip))
-                .unwrap_or(peer),
-        )
+        let headers = headers.get_all("x-forwarded-for").iter();
+        let forwarded: Vec<&str> = headers
+            .flat_map(|value| value.to_str().unwrap_or("?").split(','))
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        for entry in forwarded.into_iter().rev() {
+            match forwarded_address(entry) {
+                Some(ip) if trusted(&ip) => {}
+                Some(ip) => return Some(ip),
+                // What comes before it may be what the client wrote
+                None => break,
+            }
+        }
+        Some(peer)
     }
 
     /// Extract rate limit key from request
@@ -198,16 +227,19 @@ impl RateLimiter {
         headers: &HeaderMap,
         extensions: &axum::http::Extensions,
         peer: Option<IpAddr>,
+        refused: bool,
     ) -> String {
+        let kind = if refused { "refused:" } else { "" };
         if matches!(settings.config.key_type.as_str(), "user" | "token") {
             if let Some(user) = extensions.get::<crate::auth::AuthUser>() {
-                return format!("user:{}", user.username);
+                return format!("{kind}user:{}", user.username);
             }
             // Fall back to the client address
         }
         match Self::client_ip(settings, headers, peer) {
-            Some(ip) => format!("ip:{}", ip),
-            None => "ip:unknown".to_string(),
+            Some(ip) if refused => format!("{kind}ip:{}", network_of(ip)),
+            Some(ip) => format!("ip:{ip}"),
+            None => format!("{kind}ip:unknown"),
         }
     }
 
@@ -221,32 +253,36 @@ impl RateLimiter {
         if excluded {
             return Ok(());
         }
-        self.count(request, "")
+        self.count(request, false)
     }
 
     /// The same for a request without a valid token, whatever its path. They have their own
     /// count: who insists does not fill the log, nor leaves without requests those who share its
     /// address.
     pub fn refused(&self, request: &Request) -> Result<(), Limited> {
-        self.count(request, "refused:")
+        self.count(request, true)
     }
 
-    fn count(&self, request: &Request, kind: &str) -> Result<(), Limited> {
+    fn count(&self, request: &Request, refused: bool) -> Result<(), Limited> {
         // Without it the server does not say who asks
         let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
-        let peer = peer.map(|ConnectInfo(address)| address.ip());
-        let (client, max_requests, window) = {
+        // On a socket for both, an IPv4 client comes as ::ffff:192.0.2.1
+        let peer = peer.map(|ConnectInfo(address)| address.ip().to_canonical());
+        let (mut key, max_requests, window) = {
             let settings = self.settings.read().unwrap_or_else(|e| e.into_inner());
             if !settings.config.enabled {
                 return Ok(());
             }
+            let (headers, extensions) = (request.headers(), request.extensions());
             (
-                Self::extract_key(&settings, request.headers(), request.extensions(), peer),
+                Self::extract_key(&settings, headers, extensions, peer, refused),
                 settings.config.max_requests,
                 Duration::from_secs(settings.config.window_seconds),
             )
         };
-        let key = format!("{kind}{client}");
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= self.max_clients {
+            key = "the clients that do not fit".to_string();
+        }
         let now = Instant::now();
 
         let mut entry = self.buckets.entry(key).or_insert((0, now));
@@ -381,6 +417,51 @@ mod tests {
         assert!(through("203.0.113.8, 10.9.9.9").is_ok());
         assert_eq!(limiter.get_status("ip:203.0.113.7"), Some((2, 1)));
         assert_eq!(limiter.get_status("ip:203.0.113.8"), Some((1, 1)));
+        // Some proxies write the port of the client too
+        assert!(through("198.51.100.1, 203.0.113.9:5000").is_ok());
+        assert!(through("[2001:db8::9]:5000").is_ok());
+        assert!(through("[2001:db8::9]").is_err());
+        assert_eq!(limiter.get_status("ip:203.0.113.9"), Some((1, 1)));
+        assert_eq!(limiter.get_status("ip:2001:db8::9"), Some((2, 1)));
+        // What the proxy wrote is not an address: the one of before can be made up
+        assert!(through("198.51.100.2, unknown").is_ok());
+        assert!(through("198.51.100.3, _hidden, 10.9.9.9").is_err());
+        assert_eq!(limiter.get_status("ip:198.51.100.2"), None);
+        assert_eq!(limiter.get_status("ip:10.1.2.3"), Some((2, 1)));
+        // The same proxy, on a socket for IPv4 and IPv6
+        let request = request("/x", "::ffff:10.1.2.3", "203.0.113.7");
+        assert!(limiter.check(&request).is_err());
+        assert_eq!(limiter.get_status("ip:203.0.113.7"), Some((3, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_new_ipv6_address_for_each_try_is_the_same_client() {
+        let limiter = RateLimiter::new(config(1));
+        let refused = |peer| limiter.refused(&request("/x", peer, ""));
+        assert!(refused("2001:db8:0:1::1").is_ok());
+        assert!(refused("2001:db8:0:1:ffff::2").is_err());
+        assert!(refused("2001:db8:0:2::1").is_ok());
+        assert!(refused("::ffff:192.0.2.1").is_ok());
+        assert!(refused("192.0.2.1").is_err());
+        assert!(refused("192.0.2.2").is_ok());
+        // With a token they can be several, in the same network
+        for peer in ["2001:db8:0:1::1", "2001:db8:0:1::2"] {
+            assert!(limiter.check(&request("/x", peer, "")).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_clients_that_do_not_fit_share_a_count() {
+        let mut limiter = RateLimiter::new(config(2));
+        limiter.max_clients = 2;
+        let ask = |peer| limiter.check(&request("/x", peer, ""));
+        assert!(ask("192.0.2.1").is_ok());
+        assert!(ask("192.0.2.2").is_ok());
+        assert!(ask("192.0.2.3").is_ok());
+        assert!(ask("192.0.2.4").is_ok());
+        assert!(ask("192.0.2.5").is_err());
+        assert!(ask("192.0.2.1").is_ok(), "this one was already known");
+        assert_eq!(limiter.buckets.len(), 3);
     }
 
     #[test]

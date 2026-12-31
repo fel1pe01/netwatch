@@ -369,7 +369,8 @@ demás.
   haciendo falta y es el que da el rol.
 - El límite de peticiones (`rate_limit`) cuenta por dirección del cliente (el
   extremo TCP). `X-Forwarded-For` solo se cree si llega de un proxy de
-  `trusted_proxies`.
+  `trusted_proxies`. Las peticiones sin un token válido llevan su propia cuenta,
+  con el mismo límite; en IPv6, una por cada red /64.
 - Los tokens se guardan en memoria tal cual (sin hash). Protege el entorno del
   proceso y los archivos `.env`/`config.yaml` (`chmod 600`). Los backups de
   `scripts/backup.sh` no los incluyen.

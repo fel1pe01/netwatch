@@ -1164,13 +1164,16 @@ rate_limit:
 The client address is the TCP peer of the connection. `X-Forwarded-For` is used only
 when the peer is in `trusted_proxies`: the client is then the right-most address of the
 header that is not itself a trusted proxy (entries a client adds on its own are on the
-left and are skipped). Until 2026-12-23 the limiter keyed on `X-Forwarded-For` /
+left and are skipped). An address can come with its port (`203.0.113.7:50000`). An entry that is not an
+address (`unknown`) ends the search, because the client may have written what is on its left: the client
+is then the proxy itself. Until 2026-12-23 the limiter keyed on `X-Forwarded-For` /
 `X-Real-IP` from anyone, so a client could choose a new bucket on every request, and
 every client without those headers shared one bucket. `max_requests: 0`,
 `window_seconds: 0`, an unknown `key_type` or an invalid CIDR stop the startup.
 
-Requests without a valid token are counted apart, by client address and with the same limit, also on
-the excluded paths: whoever insists gets a `429`, and does not fill the log.
+Requests without a valid token are counted apart, by client address (in IPv6, by its /64 network) and
+with the same limit, also on the excluded paths: whoever insists gets a `429`, and does not fill the log.
+Up to 100,000 clients are told apart at once; the next ones share a count until there is room.
 
 Behind a reverse proxy on the same host:
 

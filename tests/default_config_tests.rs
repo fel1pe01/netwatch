@@ -1,5 +1,5 @@
 use netwatch::api::{router, AppState};
-use netwatch::auth::AuthState;
+use netwatch::auth::{AuthState, AuthUser, Role};
 use netwatch::config::Config;
 use netwatch::rate_limit::RateLimiter;
 use netwatch::ssrf::SsrfState;
@@ -32,7 +32,7 @@ async fn spawn_server(
     let test_token = "test-token-12345";
     config.auth.tokens.insert(
         test_token.to_string(),
-        netwatch::auth::AuthUser::new("testuser".to_string(), netwatch::auth::Role::Operator),
+        AuthUser::new("testuser".to_string(), Role::Operator),
     );
     change(&mut config);
 
@@ -87,6 +87,23 @@ async fn the_metrics_are_protected_unless_they_are_public() {
         assert_eq!(status(&url, "/metrics", Some(&token)).await, expected);
     }
     assert_eq!(status(&url, "/health", None).await, 200);
+}
+
+/// The token of an agent opens what agents use and nothing else.
+#[tokio::test]
+async fn an_agent_that_insists_where_it_may_not_has_a_limit() {
+    let (url, _server, token) = spawn_server(|config| {
+        let agent = AuthUser::new("agent-1".to_string(), Role::Agent);
+        config.auth.tokens.insert("of-an-agent".to_string(), agent);
+        config.rate_limit.max_requests = 2;
+    })
+    .await;
+    for expected in [403, 403, 429] {
+        let answer = status(&url, "/api/v1/devices", Some("of-an-agent")).await;
+        assert_eq!(answer, expected);
+    }
+    // The others at its address keep theirs
+    assert_eq!(status(&url, "/api/v1/devices", Some(&token)).await, 200);
 }
 
 /// `api.enabled` and `metrics.enabled`

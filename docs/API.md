@@ -1565,8 +1565,9 @@ header:
 ```
 
 Requests without a valid token have a count of their own, with the same limit: over it they get a
-`429` instead of a `401`, whatever their path. The log has one line for each request that is refused
-within the limit, and one for each client that goes over it in a window.
+`429` instead of a `401`, whatever their path. In IPv6 it is one for each /64 network, because whoever has
+an address usually has the rest. The log has one line for each request that is refused within the limit,
+and one for each client that goes over it in a window.
 
 ---
 
