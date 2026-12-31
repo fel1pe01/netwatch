@@ -1148,5 +1148,7 @@ fn a_binary_that_cannot_do_its_part_does_not_start() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "started without: {why}");
         assert!(stderr.contains(why), "{why}: {stderr}");
+        // The version of before may have to open it again
+        assert!(!dir.path().join(&config.storage.path).exists(), "{why}");
     }
 }

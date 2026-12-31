@@ -410,6 +410,8 @@ fn cli_serve_refuses_tls_without_a_readable_certificate() {
         .stderr(predicates::str::contains(
             "Failed to load TLS configuration",
         ));
+    // The version of before may have to open it again
+    assert!(!work.path().join("db.sqlite").exists());
 }
 
 /// Regression: migrations are embedded in the binary. Before, they were read

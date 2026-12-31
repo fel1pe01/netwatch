@@ -226,14 +226,11 @@ fn show_licenses() -> Result<()> {
     }
 }
 
-/// Says what the server would refuse to start with, without starting it.
-fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
-    for warning in file.warnings() {
-        eprintln!("warning: {warning}");
-    }
-    let config = &file.config;
-    config.validate()?;
-    config
+/// What the server reads besides its configuration: the certificate of its API, if it has one, and what
+/// it shows to its central, if it is an agent. Without them it does not start: there is no fallback to
+/// plain HTTP, and an agent that cannot report must not look healthy.
+fn credentials(config: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    let tls = config
         .tls
         .load_server_config()
         .context("Failed to load TLS configuration")?;
@@ -242,6 +239,16 @@ fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
         netwatch::upstream::credentials(&config.upstream, &token)
             .context("Failed to set up the multi-site agent (upstream)")?;
     }
+    Ok(tls)
+}
+
+/// Says what the server would refuse to start with, without starting it.
+fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
+    for warning in file.warnings() {
+        eprintln!("warning: {warning}");
+    }
+    file.config.validate()?;
+    credentials(&file.config)?;
     println!("{}: valid", path.display());
     Ok(())
 }
@@ -524,7 +531,9 @@ async fn main() -> Result<()> {
     }
     config.validate()?;
     let hangups = Hangups::listen().context("failed to listen for SIGHUP")?;
-    // Before the database, which may be that of a netwatch already running: this version could change it
+    // What can stop it goes before the database: opening it brings it up to date, and the version that
+    // was running until now could not open it again. And that one may still be running
+    let tls = credentials(&config)?;
     let addr = config.agent.address()?;
     let listener = netwatch::server::bind(addr).await?;
     if config.telegram.api_base() != netwatch::telegram_api::TELEGRAM_API_BASE {
@@ -534,13 +543,20 @@ async fn main() -> Result<()> {
         );
     }
 
+    // The model that answers in the chat, if there is somebody to answer to
+    let assistant = match (config.assistant.enabled, config.telegram_bot.answers()) {
+        (false, _) => None,
+        (true, true) => Assistant::from_env(&config.assistant).await?.map(Arc::new),
+        // The warnings of the configuration have told it
+        (true, false) => None,
+    };
+
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
     let storage = Storage::connect_with_options(&config.storage.path, busy_timeout_ms).await?;
     let storage = Arc::new(storage);
 
-    // Multi-site agent (upstream.enabled). A missing token or a certificate that does not
-    // load stops the startup: an agent that cannot report must not look healthy.
+    // Multi-site agent (upstream.enabled)
     let (config_hash, hash_in_force) =
         tokio::sync::watch::channel(netwatch::upstream::config_hash(&config));
     let forwarder = if config.upstream.enabled {
@@ -574,14 +590,6 @@ async fn main() -> Result<()> {
 
     // Initialize event bus
     let event_bus = Arc::new(EventBus::new());
-
-    // The model that answers in the chat, if there is somebody to answer to
-    let assistant = match (config.assistant.enabled, config.telegram_bot.answers()) {
-        (false, _) => None,
-        (true, true) => Assistant::from_env(&config.assistant).await?.map(Arc::new),
-        // The warnings of the configuration have told it
-        (true, false) => None,
-    };
 
     // Initialize Telegram notifier
     let mut notification_manager = NotificationManager::new();
@@ -1067,15 +1075,8 @@ async fn main() -> Result<()> {
     .with_metrics(app_metrics);
     let app = api_router(app_state);
 
-    // TLS (tls.enabled): any problem loading the certificate or key stops the
-    // startup; there is no fallback to plain HTTP.
-    let tls = config
-        .tls
-        .load_server_config()
-        .context("Failed to load TLS configuration")?
-        .map(netwatch::server::TlsReloader::new);
-
     // SIGHUP reads the configuration again and changes these
+    let tls = tls.map(netwatch::server::TlsReloader::new);
     let running = Running {
         log,
         auth: auth_state.clone(),
