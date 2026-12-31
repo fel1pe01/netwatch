@@ -579,6 +579,14 @@ It may also be a limit that a busy computer exceeds now and then. What the tests
 - A timeout of zero does not mean "at once": tokio looks first at whether the work is done, and its clock counts
   whole milliseconds.
 
+The tests of the page fail now and then if they look before it has ended. After each action it is all read again: what
+the action says is on the screen, and its button still waits. `settled(page)` waits for that, and `later(page, ms)`
+moves the clock when nothing is on its way. To find the ones that do not wait, make the answers late, several times:
+
+```bash
+for ms in 10 60 200; do LATE=$ms npm run test:web; done
+```
+
 ### Local CI Replica
 
 ```bash
