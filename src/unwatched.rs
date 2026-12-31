@@ -125,11 +125,13 @@ pub async fn end_orphans(
 fn gateway_of(alert: &Announced) -> Option<&str> {
     let address = alert.entity_id.strip_prefix(&gateway_node_id(""))?;
     let ip = address.split('%').next()?; // `fe80::1%eth0`
-    let key = &alert.dedup_key;
-    // An objective that does not say its type is of a `device`
-    let of_its_checks = key.starts_with(OBJECTIVE)
-        || alert.entity_type.eq_ignore_ascii_case("gateway")
-            && [CHECK, RULE].iter().any(|kind| key.starts_with(kind));
+    let about = |kind: &str| alert.dedup_key.starts_with(kind);
+    let of_its_checks = match alert.entity_type.to_lowercase().as_str() {
+        "gateway" => [CHECK, RULE, OBJECTIVE].into_iter().any(about),
+        // That of an objective that does not say it
+        "device" => about(OBJECTIVE),
+        _ => false,
+    };
     (of_its_checks && ip.parse::<IpAddr>().is_ok()).then_some(address)
 }
 
@@ -300,6 +302,7 @@ slo:
     - {entity_id: web, protocol: tcp, target: 99}
     - {entity_id: past, target: 99}
     - {entity_id: gateway-fe80::1%eth0, target: 99}
+    - {entity_id: gateway-10.0.0.1, entity_type: service, target: 99}
 flows: {enabled: true}
 "#;
     const JOBS: [&str; 5] = [
@@ -368,6 +371,11 @@ flows: {enabled: true}
                 "gateway-10.0.0.1",
                 "Service",
             ),
+            (
+                "slo_burn:gateway-10.0.0.1:any",
+                "gateway-10.0.0.1",
+                "Service",
+            ),
             ("alert:gone:web:https", "web", "Service"),
             ("alert:unused:web:https", "web", "Service"),
             ("alert:only_tcp:web:https", "web", "Service"),
@@ -383,6 +391,7 @@ flows: {enabled: true}
                 "off is no longer checked",
                 "local is no longer checked",
                 "gateway-home is no longer checked",
+                "gateway-10.0.0.1 is no longer checked",
                 "gateway-10.0.0.1 is no longer checked",
                 "its alert rule is no longer in use",
                 "its alert rule is no longer in use",
