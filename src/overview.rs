@@ -305,10 +305,17 @@ impl Overview {
     }
 
     /// Leaves only what is about an entity, besides what is about netwatch itself.
-    pub fn only(mut self, id: &str) -> Self {
+    pub fn only(mut self, id: &str, config: &Config) -> Self {
         self.entities.retain(|entity| entity.id == id);
         self.incidents.retain(|incident| incident.entity_id == id);
         self.anomalies.retain(|anomaly| anomaly.entity_id == id);
+        // An incident can be about something that is not checked, such as an agent
+        let types = self.entities.iter().map(|entity| &entity.entity_type);
+        let types = types.chain(self.incidents.iter().map(|incident| &incident.entity_type));
+        let labels = EntityLabels::from_config(config);
+        let targets: Vec<_> = types.map(|kind| labels.target(id, kind)).collect();
+        self.silences
+            .retain(|silence| targets.iter().any(|target| silence.matches_target(target)));
         self
     }
 
@@ -637,6 +644,20 @@ mod tests {
             .create(silence(None, Some("core"), -1, 2))
             .await
             .unwrap();
-        assert_eq!(silenced(&net.read().await), ["db", "web"]);
+        let overview = net.read().await;
+        assert_eq!(silenced(&overview), ["db", "web"]);
+        // Of one of them, only what is about it
+        for (id, silences) in [("web", 2), ("db", 1), ("other", 0)] {
+            let of_it = overview.clone().only(id, &net.config);
+            assert_eq!(of_it.silences.len(), silences, "{id}");
+        }
+        // An agent has no check, and it can have an incident
+        net.incident("other", "agent_silent").await;
+        store
+            .create(silence(Some("other"), None, -1, 2))
+            .await
+            .unwrap();
+        let other = net.read().await.only("other", &net.config);
+        assert_eq!((other.incidents.len(), other.silences.len()), (1, 1));
     }
 }

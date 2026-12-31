@@ -1114,7 +1114,7 @@ pub async fn overview_handler(
         api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
     })?;
     if let Some(entity) = entity {
-        overview = overview.only(&entity);
+        overview = overview.only(&entity, &state.config);
     }
     let mut view = overview.view(limit as usize);
     view["storage"] = json!(state.storage.trouble().map(|trouble| json!({
