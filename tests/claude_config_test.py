@@ -5,12 +5,16 @@ Evitan que los subagentes y las skills citen archivos que ya no existen y que ve
 lo que pide la tabla «Cuándo está terminado» de CLAUDE.md.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE = ROOT / ".claude"
@@ -168,6 +172,18 @@ class Results(unittest.TestCase):
         self.assertEqual(verify.exit_code(["fmt", "e2e"], {"fmt": ok}), 3)
         self.assertEqual(verify.exit_code(["fmt", "e2e"], {"fmt": ok, "e2e": skipped}), 3)
         self.assertEqual(verify.exit_code(["fmt", "e2e"], {"fmt": bad, "e2e": skipped}), 1)
+
+    def test_what_is_skipped_is_not_run_and_says_why(self):
+        checks = [("fmt", "true", ""), ("compose", "touch it-ran; false", "")]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            mine = {"ROOT": out, "OUT": out, "STATE": out / "results.json", "CHECKS": checks, "tree_id": lambda: "tree"}
+            with mock.patch.multiple(verify, **mine), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(verify.run(["fmt", "compose"], {"compose": "no cabe"}), 3)
+                results = verify.load("tree")
+            self.assertFalse((out / "it-ran").exists())
+        self.assertEqual(results["fmt"]["status"], "OK")
+        self.assertEqual((results["compose"]["status"], results["compose"]["detail"]), ("NO VERIFICADO", "no cabe"))
 
 
 if __name__ == "__main__":

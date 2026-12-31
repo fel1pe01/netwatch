@@ -6,6 +6,8 @@
   verify.py --report   Informe de cierre con la salida literal de git, ls y los totales medidos.
 
 Mira los cambios sin commitear o, si no hay, el último commit; --since REV cambia el punto de partida.
+--skip PASO MOTIVO no ejecuta un paso, que queda como NO VERIFICADO: compose compila netwatch dentro de su
+imagen, y eso no cabe en cualquier disco.
 Las reglas son la tabla «Cuándo está terminado» de CLAUDE.md. No sustituye a scripts/check.sh, que es la
 validación completa antes de un push. Solo usa la biblioteca estándar.
 
@@ -138,7 +140,7 @@ def load(tree: str) -> dict[str, dict]:
     return state["results"] if state.get("tree") == tree else {}
 
 
-def run(steps: list[str]) -> int:
+def run(steps: list[str], skip: dict[str, str]) -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     env = {"CARGO_BUILD_JOBS": "2", **os.environ}  # el mismo límite que check.sh, por la RAM
     tree = tree_id()
@@ -146,7 +148,7 @@ def run(steps: list[str]) -> int:
     for name, command, _ in CHECKS:
         if name not in steps:
             continue
-        reason = blocked(name)
+        reason = skip.get(name) or blocked(name)
         if name == "e2e" and results.get("release", {}).get("status") != "OK":
             reason = "el build release no ha pasado"
         if reason:
@@ -200,7 +202,11 @@ def main() -> int:
     mode.add_argument("--run", action="store_true", help="ejecuta lo que exige el cambio")
     mode.add_argument("--report", action="store_true", help="prepara el informe de cierre")
     parser.add_argument("--since", metavar="REV", help="punto de partida del cambio")
+    parser.add_argument("--skip", nargs=2, action="append", default=[], metavar=("PASO", "MOTIVO"),
+                        help="con --run, no ejecuta ese paso y dice por qué")
     args = parser.parse_args()
+    if unknown := {name for name, _ in args.skip} - {name for name, *_ in CHECKS}:
+        parser.error(f"no hay ningún paso {', '.join(sorted(unknown))}")
 
     since, files = changed_files(args.since)
     required = plan(files)
@@ -214,7 +220,7 @@ def main() -> int:
         print("Ninguna comprobación automática: solo hay documentación o archivos sin paso asignado.")
     if rest := uncovered(files):
         print(f"Sin comprobación automática, pruébalos a mano: {', '.join(rest)}")
-    return run(list(required)) if args.run else 0
+    return run(list(required), dict(args.skip)) if args.run else 0
 
 
 if __name__ == "__main__":

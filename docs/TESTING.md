@@ -132,6 +132,16 @@ tests, every week and before a release, and not for each change: it pulls about 
 images. Run it after touching `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`,
 `scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
 
+Compiling netwatch inside its image takes some gigabytes of disk. To test the stack and not that, put the binary
+that there is in the place of the stage that compiles it. It runs if your glibc is not newer than that of the image:
+
+```bash
+cargo build --locked --release
+mkdir -p /tmp/netwatch-image/usr/local/bin && cp target/release/netwatch /tmp/netwatch-image/usr/local/bin/
+docker build --build-context builder=/tmp/netwatch-image -t netwatch-smoke:local .
+./scripts/compose_smoke.sh --no-build
+```
+
 ### Telegram and Alertmanager tests
 
 `tests/telegram_api_tests.rs` starts a local mock of the Telegram Bot API and
@@ -167,6 +177,9 @@ cargo test -- --nocapture
 # Run with threads
 cargo test -- --test-threads=4
 ```
+
+Do not start them with `nohup`: what it ignores is inherited by all that they start, and the test of what closing the
+terminal does (`tests/reload_tests.rs`) fails.
 
 ### Test Categories
 
