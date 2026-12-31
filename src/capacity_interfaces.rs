@@ -7,6 +7,7 @@
 use crate::snmp_store::hour_of;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
+use futures::TryStreamExt;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
@@ -381,7 +382,7 @@ struct Bucket {
     hour: i64,
     busier_bps: f64,
     if_name: Option<String>,
-    speed_bps: Option<i64>,
+    speed_bps: i64,
     sys_name: Option<String>,
 }
 
@@ -393,7 +394,7 @@ pub async fn interface_capacity(
     target_id: Option<&str>,
 ) -> Result<Vec<InterfaceCapacity>> {
     // Hourly average of the busier direction; interfaces with an unknown speed cannot be judged
-    let rows = sqlx::query_as::<_, Bucket>(
+    let mut rows = sqlx::query_as::<_, Bucket>(
         "SELECT h.target_id, h.if_index, h.hour, h.busier_bps / h.samples AS busier_bps, \
                 i.if_name, i.speed_bps, d.sys_name \
          FROM snmp_interface_hours h \
@@ -404,37 +405,31 @@ pub async fn interface_capacity(
     )
     .bind(hour_of(now - window))
     .bind(target_id)
-    .fetch_all(pool)
-    .await?;
+    .fetch(pool);
 
-    type Group = (Vec<(f64, f64)>, Option<String>, i64, Option<String>);
-    let mut groups: BTreeMap<(String, i64), Group> = BTreeMap::new();
     let origin = now.timestamp() as f64;
-    for b in rows {
-        let speed = b.speed_bps.unwrap_or(0);
-        if speed <= 0 {
+    let mut out: Vec<(f64, InterfaceCapacity)> = Vec::new();
+    // There can be millions, and only those of one interface are in memory: they come in order
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    let mut next = rows.try_next().await?;
+    while let Some(b) = next {
+        let day = (b.hour as f64 * 3600.0 - origin) / SECS_PER_DAY; // <= 0: days before now
+        points.push((day, b.busier_bps / b.speed_bps as f64 * 100.0));
+        next = rows.try_next().await?;
+        let same = |n: &Bucket| n.if_index == b.if_index && n.target_id == b.target_id;
+        if next.as_ref().is_some_and(same) {
             continue;
         }
-        let day = (b.hour as f64 * 3600.0 - origin) / SECS_PER_DAY; // <= 0: days before now
-        let pct = b.busier_bps / speed as f64 * 100.0;
-        groups
-            .entry((b.target_id, b.if_index))
-            .or_insert_with(|| (Vec::new(), b.if_name.clone(), speed, b.sys_name.clone()))
-            .0
-            .push((day, pct));
-    }
-
-    let mut out: Vec<(f64, InterfaceCapacity)> = Vec::new();
-    for ((target_id, if_index), (points, if_name, speed, device_name)) in groups {
         let a = assess(&points, threshold_pct);
+        points.clear();
         out.push((
             a.urgency(),
             InterfaceCapacity {
-                target_id,
-                device_name,
-                if_index,
-                if_name,
-                speed_bps: speed,
+                target_id: b.target_id,
+                device_name: b.sys_name,
+                if_index: b.if_index,
+                if_name: b.if_name,
+                speed_bps: b.speed_bps,
                 status: a.status,
                 buckets: a.buckets,
                 current_utilization_pct: a.current_pct,

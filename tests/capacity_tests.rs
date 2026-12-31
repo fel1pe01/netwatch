@@ -801,6 +801,56 @@ async fn a_month_of_history_is_seen_though_the_samples_are_gone() {
     assert_eq!(samples, (14 * 24 + 1, 14 * 24 + 1));
 }
 
+/// They are read one after another, and the next one can have the same number in another device.
+#[tokio::test]
+async fn each_port_is_judged_by_its_own_hours() {
+    let Lab { _dir, storage, now } = Lab::new().await;
+    let expected = [
+        ("sw-1", 1, 50, 10.0),
+        ("sw-1", 2, 60, 20.0),
+        ("sw-2", 2, 70, 30.0),
+        ("sw-2", 3, 80, 40.0),
+    ];
+    for (device, port, hours, pct) in expected {
+        sqlx::query(
+            "INSERT INTO snmp_interfaces SELECT ?1, ?2, 'port', 'port', 6, 1500, 1000000000, 1, \
+             1, 0, 0, 64, 0, 0, 0, 0, NULL, NULL, '2026-12-24T00:00:00Z', NULL",
+        )
+        .bind(device)
+        .bind(port)
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+        for hour in 0..hours {
+            sqlx::query(
+                "INSERT INTO snmp_interface_hours (target_id, if_index, hour, busier_bps, samples) \
+                 VALUES (?, ?, ?, ?, 2)",
+            )
+            .bind(device)
+            .bind(port)
+            .bind(now.timestamp() / 3600 - hour)
+            .bind(pct * 1e7 * 2.0)
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        }
+    }
+    let ports = interface_capacity(&storage.pool, now, Duration::days(30), 80.0, None);
+    let ports = ports.await.unwrap();
+    let mut found: Vec<_> = ports
+        .iter()
+        .map(|port| {
+            let now = port.current_utilization_pct.unwrap().round();
+            (port.target_id.as_str(), port.if_index, port.buckets, now)
+        })
+        .collect();
+    found.sort_by_key(|&(device, port, ..)| (device, port));
+    assert_eq!(
+        found,
+        expected.map(|(d, p, hours, pct)| (d, p, hours as usize, pct))
+    );
+}
+
 #[tokio::test]
 async fn a_mac_address_in_the_name_of_a_port_is_not_told() {
     let mut watch = Watch::new().await;
