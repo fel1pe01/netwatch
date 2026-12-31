@@ -1457,7 +1457,7 @@ pub async fn slo_handler(
             pool,
             SloQuery {
                 entity_id: &params.entity_id,
-                entity_type: objective.map(|o| o.entity_type.as_str()),
+                entity_type: objective.and_then(|o| o.entity_type.as_deref()),
                 protocol: params.protocol.as_deref(),
                 target,
                 window,

@@ -263,11 +263,11 @@ async fn invalid_target_is_rejected() {
     }
 }
 
-/// A router that answers SNMP, whose ping fails.
-async fn two_things_with_one_id(st: &Storage) {
+/// A device that answers SNMP, whose ping fails.
+async fn two_things_with_one_id(st: &Storage, id: &str) {
     for i in 0..10 {
-        insert_check(st, "router", "icmp", false, i).await;
-        insert_check(st, "router", "snmp", true, i).await;
+        insert_check(st, id, "icmp", false, i).await;
+        insert_check(st, id, "snmp", true, i).await;
     }
     sqlx::query("UPDATE check_results SET entity_type = 'Service' WHERE protocol = 'icmp'")
         .execute(&st.pool)
@@ -279,7 +279,7 @@ async fn two_things_with_one_id(st: &Storage) {
 async fn an_objective_is_of_one_of_the_two_things_with_the_same_id() {
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
-    two_things_with_one_id(&st).await;
+    two_things_with_one_id(&st, "router").await;
     let of = |entity_type, protocol| SloQuery {
         entity_type,
         protocol,
@@ -289,7 +289,7 @@ async fn an_objective_is_of_one_of_the_two_things_with_the_same_id() {
         (of(Some("device"), None), (10, 10)),
         (of(Some("service"), None), (10, 0)),
         (of(None, None), (20, 10)),
-        // It has none of a device. An objective that does not say its type is of one
+        // It has none of a device: the type may be only that of the incident
         (of(Some("device"), Some("icmp")), (10, 0)),
         (of(Some("gateway"), None), (20, 10)),
     ] {
@@ -305,11 +305,13 @@ async fn slo_endpoint_reports_budget_and_burn() {
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
     seed(&st).await;
-    two_things_with_one_id(&st).await;
+    two_things_with_one_id(&st, "router").await;
+    two_things_with_one_id(&st, "switch").await;
 
     let slo = "{fast_burn_rate: 12, slow_burn_rate: 11, objectives: [
         {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1},
-        {entity_id: router, entity_type: service, target: 90}]}";
+        {entity_id: router, entity_type: service, target: 90},
+        {entity_id: switch, target: 90}]}";
     let config = Config {
         slo: yaml_serde::from_str(slo).unwrap(),
         ..Config::default()
@@ -359,11 +361,15 @@ async fn slo_endpoint_reports_budget_and_burn() {
     let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
     assert_eq!(body["burn"]["fast_burn_rate"], 1.5);
     assert_eq!(body["burn"]["status"], "fast_burn");
-    // And only with the results of its own type
-    for (target, checks) in [(90, 10), (99, 20)] {
-        let url = format!("{base}/api/v1/slo?entity_id=router&target={target}");
+    // And only with the results of its own type, if it says it
+    for (asked, checks) in [
+        ("router&target=90", 10),
+        ("router&target=99", 20),
+        ("switch&target=90", 20),
+    ] {
+        let url = format!("{base}/api/v1/slo?entity_id={asked}");
         let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
-        assert_eq!(body["report"]["total_checks"], checks, "{target}");
+        assert_eq!(body["report"]["total_checks"], checks, "{asked}");
     }
 
     for bad in [
@@ -391,7 +397,7 @@ mod burn_alerts {
     fn objective() -> SloObjective {
         SloObjective {
             entity_id: "device-1".to_string(),
-            entity_type: "device".to_string(),
+            entity_type: None,
             protocol: Some("icmp".to_string()),
             target: 99.0,
             fast_burn_rate: None,
@@ -514,13 +520,18 @@ mod burn_alerts {
     async fn what_the_other_one_with_its_id_does_not_answer_is_not_its_failure() {
         let dir = tempdir().unwrap();
         let st = storage(&dir).await;
-        two_things_with_one_id(&st).await;
-        for (entity_type, burns) in [("device", false), ("service", true)] {
+        two_things_with_one_id(&st, "router").await;
+        // If nobody says which one it is about, the failures of both count
+        for (entity_type, burns) in [
+            (Some("device"), false),
+            (Some("service"), true),
+            (None, true),
+        ] {
             let bus = Arc::new(EventBus::new());
             let mut rx = bus.subscribe();
             let of_the_router = SloObjective {
                 entity_id: "router".to_string(),
-                entity_type: entity_type.to_string(),
+                entity_type: entity_type.map(str::to_string),
                 protocol: None,
                 ..objective()
             };
@@ -529,7 +540,7 @@ mod burn_alerts {
                 .evaluate(&[of_the_router], Utc::now())
                 .await
                 .unwrap();
-            assert_eq!(rx.try_recv().is_ok(), burns, "{entity_type}");
+            assert_eq!(rx.try_recv().is_ok(), burns, "{entity_type:?}");
         }
     }
 
@@ -675,7 +686,7 @@ mod burn_alerts {
         o.entity_id = " ".to_string();
         assert!(o.validate().is_err());
         let mut o = objective();
-        o.entity_type = "rack".to_string();
+        o.entity_type = Some("rack".to_string());
         assert!(o.validate().is_err());
         cfg.interval = 0;
         assert!(cfg.validate().is_err());
@@ -714,7 +725,7 @@ mod burn_alerts {
         let cfg = netwatch::config::Config::from_path(&path).unwrap();
         assert_eq!(cfg.slo.interval, 30);
         assert_eq!(cfg.slo.objectives.len(), 1);
-        assert_eq!(cfg.slo.objectives[0].entity_type, "device");
+        assert_eq!(cfg.slo.objectives[0].entity_type, None);
         assert!(cfg.slo.validate().is_ok());
     }
 }

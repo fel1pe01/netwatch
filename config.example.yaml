@@ -342,7 +342,7 @@ slo:
   objectives: []
   # objectives:
   #   - entity_id: "device-1"
-  #     entity_type: "device"       # device (default) | service | interface | gateway
+  #     entity_type: "device"       # optional, if two things share the id: device | service | interface | gateway
   #     protocol: "icmp"            # optional; omit to use all protocols
   #     target: 99.9                # availability target, percent
   #     # fast_burn_rate: 14.4      # of this objective only; default, the ones above

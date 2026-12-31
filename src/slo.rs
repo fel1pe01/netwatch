@@ -217,7 +217,8 @@ fn mean(values: &[f64]) -> Option<f64> {
 pub struct SloQuery<'a> {
     pub entity_id: &'a str,
     /// Of two things with the same id, such as a check and an SNMP target, which one. If it has
-    /// no results everything counts: an objective that does not say its type is of a `device`.
+    /// no results, both count: until 2026-12-31 the type of an objective was only that of its
+    /// incident, and it may not be the one of its results.
     pub entity_type: Option<&'a str>,
     pub protocol: Option<&'a str>,
     pub target: f64,
@@ -338,9 +339,10 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SloObjective {
     pub entity_id: String,
-    /// `device` (default), `service`, `interface` or `gateway`
-    #[serde(default = "default_entity_type")]
-    pub entity_type: String,
+    /// `device`, `service`, `interface` or `gateway`. Without it, everything with its id counts,
+    /// and its incident is of a `device`.
+    #[serde(default)]
+    pub entity_type: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
     /// Target availability as a percentage, e.g. 99.9
@@ -352,18 +354,15 @@ pub struct SloObjective {
     pub slow_burn_rate: Option<f64>,
 }
 
-fn default_entity_type() -> String {
-    "device".to_string()
-}
-
 impl SloObjective {
     pub fn validate(&self) -> Result<(), SloError> {
         if self.entity_id.trim().is_empty() {
             return Err(SloError::Invalid("slo objective needs an entity_id".into()));
         }
+        let entity_type = self.entity_type.as_deref();
         if !matches!(
-            self.entity_type.as_str(),
-            "device" | "service" | "interface" | "gateway"
+            entity_type,
+            None | Some("device" | "service" | "interface" | "gateway")
         ) {
             return Err(SloError::Invalid(format!(
                 "slo objective {}: entity_type must be device, service, interface or gateway",
@@ -397,7 +396,7 @@ impl SloObjective {
     ) -> SloQuery<'a> {
         SloQuery {
             entity_id: &self.entity_id,
-            entity_type: Some(&self.entity_type),
+            entity_type: self.entity_type.as_deref(),
             protocol: self.protocol.as_deref(),
             target: self.target / 100.0,
             window,
@@ -421,10 +420,10 @@ impl SloObjective {
     }
 
     fn entity(&self) -> EntityType {
-        match self.entity_type.as_str() {
-            "service" => EntityType::Service,
-            "interface" => EntityType::Interface,
-            "gateway" => EntityType::Gateway,
+        match self.entity_type.as_deref() {
+            Some("service") => EntityType::Service,
+            Some("interface") => EntityType::Interface,
+            Some("gateway") => EntityType::Gateway,
             _ => EntityType::Device,
         }
     }
