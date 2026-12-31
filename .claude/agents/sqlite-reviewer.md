@@ -56,8 +56,8 @@ consejos de PostgreSQL (RLS, `timestamptz`, `CONCURRENTLY`, `SKIP LOCKED`, `FOR 
 **Crecimiento**
 
 - Una tabla a la que se añaden filas con el tiempo necesita un borrado periódico y un índice por la columna de
-  fecha que lo filtra. Lo normal es el job `retention_prune` de `main.rs`; el histórico SNMP se poda en
-  `snmp_jobs.rs` y las instantáneas de topología, en `topology_builder.rs`.
+  fecha que lo filtra. Lo hace el job `retention_prune` (`retention.rs`, que dice qué tablas crecen); las
+  instantáneas de topología se podan en `topology_builder.rs`.
 
 ## Comprobar un plan de consulta
 

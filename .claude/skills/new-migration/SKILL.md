@@ -64,9 +64,10 @@ PRAGMA foreign_keys = ON;
 
 ## Tablas que crecen
 
-Si se añaden filas con el tiempo, la tabla necesita un borrado periódico, normalmente en el job
-`retention_prune` de `main.rs`, y un índice por la columna de fecha que lo filtra. Las fechas se guardan como
-texto RFC 3339 en UTC y se comparan como texto: escríbelas y fíltralas con el mismo formato.
+Si se añaden filas con el tiempo, la tabla necesita un borrado periódico en `src/retention.rs` y un índice por
+la columna de fecha que lo filtra. Un test de ese archivo falla con cada tabla nueva hasta que se dice si crece o
+no. Las fechas se guardan como texto RFC 3339 en UTC y se comparan como texto: escríbelas y fíltralas con el mismo
+formato.
 
 ## Antes de darla por terminada
 

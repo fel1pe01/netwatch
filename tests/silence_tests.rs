@@ -925,3 +925,37 @@ async fn silence_api_accepts_subnet_tag_and_monthly_recurrence() {
         assert_eq!(resp.status(), 400, "{bad}");
     }
 }
+
+#[tokio::test]
+async fn a_silence_goes_long_after_it_ends() {
+    let dir = tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let store = SilenceStore::new(storage.pool.clone());
+    let ago = |days| Utc::now() - Duration::days(days);
+    let date = |at: chrono::DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    // When it ends, and when it was cancelled
+    for (reason, expires_at, cancelled_at) in [
+        ("cancelled", ago(-90), Some(ago(91))),
+        ("ended", ago(91), None),
+        ("in force", ago(-1), None),
+        ("last", ago(89), None),
+        ("cancelled later", ago(-90), Some(ago(89))),
+    ] {
+        let mut silence = new_silence(Some("web"), None, 60);
+        silence.reason = reason.to_string();
+        let id = store.create(silence).await.unwrap().id;
+        sqlx::query("UPDATE silences SET expires_at = ?, cancelled_at = ? WHERE id = ?")
+            .bind(date(expires_at))
+            .bind(cancelled_at.map(date))
+            .bind(id)
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+    }
+    let deleted = netwatch::silences::prune(&storage.pool, Utc::now(), 90).await;
+    assert_eq!(deleted.unwrap(), 2);
+    let (left, _) = store.list(false, Utc::now(), 10, 0).await.unwrap();
+    let mut left: Vec<String> = left.into_iter().map(|silence| silence.reason).collect();
+    left.sort();
+    assert_eq!(left, ["cancelled later", "in force", "last"]);
+}

@@ -1,8 +1,8 @@
 //! Maintenance silences (Objective 12).
 //!
 //! A silence suppresses incident creation/notifications for matching entities during a
-//! time window. Checks keep running and their results keep being persisted. Silences are
-//! never deleted: cancelling records who and when, so the history stays auditable.
+//! time window. Checks keep running and their results keep being persisted. Cancelling a
+//! silence records who and when; it stays for as long as the incidents of its time.
 
 use crate::config::{web_url, SyntheticCheckType};
 use chrono::{
@@ -403,6 +403,17 @@ pub struct NewSilence {
 
 fn ts(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Deletes the silences that ended, or were cancelled, `days` ago.
+pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>, days: u32) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(
+        "DELETE FROM silences WHERE MIN(expires_at, COALESCE(cancelled_at, expires_at)) < ?",
+    )
+    .bind(ts(now - Duration::days(i64::from(days))))
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
 }
 
 #[derive(sqlx::FromRow)]

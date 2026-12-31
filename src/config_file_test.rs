@@ -464,7 +464,7 @@ fn an_option_that_is_left_out_has_its_default() {
 fn values_that_leave_the_server_without_work_are_refused() {
     Config::default().validate().unwrap();
     type Change = fn(&mut Config);
-    let cases: [(&str, Change); 8] = [
+    let cases: [(&str, Change); 9] = [
         ("agent.listen", |c| c.agent.listen = "localhost".into()),
         ("Invalid blocked CIDR", |c| {
             c.ssrf.blocked_cidrs = vec!["10.0.0.0/99".into()]
@@ -474,6 +474,9 @@ fn values_that_leave_the_server_without_work_are_refused() {
         }),
         ("scheduler.check_results_retention_days", |c| {
             c.scheduler.check_results_retention_days = Some(u32::MAX)
+        }),
+        ("scheduler.incidents_retention_days", |c| {
+            c.scheduler.incidents_retention_days = Some(6)
         }),
         ("scheduler.inventory_retention_days", |c| {
             c.scheduler.inventory_retention_days = Some(1_000_001)

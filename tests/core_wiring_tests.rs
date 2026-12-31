@@ -144,6 +144,7 @@ fn create_test_config_with_checks() -> Config {
         consecutive_successes_threshold: Some(1),
         check_results_retention_days: Some(1),
         events_retention_days: Some(1),
+        incidents_retention_days: Some(7),
         inventory_retention_days: Some(1),
         retention_prune_interval: Some(1),
     };

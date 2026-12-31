@@ -4,7 +4,8 @@ use netwatch::events::{EntityType, Event, EventBus, EventEvidence, EventType, Se
 use netwatch::incidents::{
     Incident, IncidentEngine, IncidentError, IncidentSeverity, IncidentState, IncidentStore,
 };
-use netwatch::storage::Storage;
+use netwatch::storage::{outage_announced, Storage};
+use sqlx::SqlitePool;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -519,4 +520,103 @@ async fn test_threshold_breached_creates_incident() -> Result<()> {
     assert!(incidents[0].title.contains("Threshold breached"));
 
     Ok(())
+}
+
+/// An incident of an entity with its same id, which nothing has happened to since that day.
+async fn old_incident(pool: &SqlitePool, id: &str, state: &str, resolved_by: &str, days: i64) {
+    sqlx::query(
+        "INSERT INTO incidents (id, dedup_key, entity_id, entity_type, severity, state, title, \
+                                created_at, updated_at, resolved_by) \
+         VALUES (?1, 'check_failed:' || ?1, ?1, 'Service', 'critical', ?2, 'x', ?3, ?3, ?4)",
+    )
+    .bind(id)
+    .bind(state)
+    .bind((Utc::now() - Duration::days(days)).to_rfc3339())
+    .bind(resolved_by)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn incidents_left(pool: &SqlitePool) -> Vec<String> {
+    let ids = sqlx::query_scalar("SELECT id FROM incidents ORDER BY id");
+    ids.fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_incident_goes_when_it_has_been_over_for_long() {
+    let dir = tempdir().unwrap();
+    let pool = setup_test_storage(&dir).await.pool.clone();
+    for (id, state, days) in [
+        ("closed", "closed", 91),
+        ("decided", "closed", 400),
+        ("last", "closed", 89),
+        ("open", "open", 400),
+        ("resolved", "resolved", 91),
+        ("taken", "acknowledged", 400),
+    ] {
+        old_incident(&pool, id, state, "auto", days).await;
+    }
+    // What somebody decides about its causes is also something that happens to it
+    for (incident, cause, days) in [
+        ("closed", "router", Some(91)),
+        ("closed", "switch", None),
+        ("decided", "router", Some(400)),
+        ("decided", "switch", Some(1)),
+    ] {
+        let decided = "INSERT INTO incident_causes \
+                       (incident_id, hypothesis_id, confirmed, decided_at) VALUES (?, ?, 1, ?)";
+        sqlx::query(decided)
+            .bind(incident)
+            .bind(cause)
+            .bind(days.map(|days| (Utc::now() - Duration::days(days)).to_rfc3339()))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let deleted = netwatch::incidents::prune(&pool, Utc::now(), 90).await;
+    assert_eq!(deleted.unwrap(), 2);
+    let left = incidents_left(&pool).await;
+    assert_eq!(left, ["decided", "last", "open", "taken"]);
+    let causes: Vec<String> = sqlx::query_scalar("SELECT incident_id FROM incident_causes")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(causes, ["decided", "decided"]);
+}
+
+/// Somebody closed the incident of an outage that goes on: after a restart, it is what says that
+/// it has been told.
+#[tokio::test]
+async fn the_incident_of_an_outage_that_goes_on_stays() {
+    let dir = tempdir().unwrap();
+    let pool = setup_test_storage(&dir).await.pool.clone();
+    // Its checks: how many days ago, and whether they passed
+    for (id, resolved_by, checks) in [
+        ("down", "ana", vec![(200, true), (99, false), (0, false)]),
+        ("engine", "auto", vec![(99, false), (0, false)]),
+        ("worked", "ana", vec![(99, false), (5, true), (0, false)]),
+        ("gone", "ana", vec![]),
+    ] {
+        old_incident(&pool, id, "resolved", resolved_by, 100).await;
+        for (days, success) in checks {
+            sqlx::query(
+                "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, \
+                                            success, observed_at) \
+                 VALUES (?1 || ?2, ?1, 'Service', 'x', 'tcp', ?3, ?4)",
+            )
+            .bind(id)
+            .bind(days)
+            .bind(success)
+            .bind((Utc::now() - Duration::days(days)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    assert!(outage_announced(&pool, "down", "Service").await.unwrap());
+    let deleted = netwatch::incidents::prune(&pool, Utc::now(), 90).await;
+    assert_eq!(deleted.unwrap(), 3);
+    assert_eq!(incidents_left(&pool).await, ["down"]);
+    assert!(outage_announced(&pool, "down", "Service").await.unwrap());
 }

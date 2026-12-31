@@ -65,6 +65,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90
   inventory_retention_days: 30
   retention_prune_interval: 3600
 
@@ -376,6 +377,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90
   inventory_retention_days: 30
   retention_prune_interval: 3600
 ```
@@ -387,6 +389,7 @@ scheduler:
 | `consecutive_successes_threshold` | u32 | `1` | Number of consecutive successes before emitting an up event/resolving incident (from confirmed down) |
 | `check_results_retention_days` | u32 | `30` | Retention period for check_results in days, 1 to 1000000. The check that confirmed an outage that still lasts is kept until it ends |
 | `events_retention_days` | u32 | `90` | Retention period for events in days, 1 to 1000000 |
+| `incidents_retention_days` | u32 | `90` | For how many days an incident is kept after it is over (resolved or closed), with what was decided about its causes, and a silence after it ends. 7 to 1000000. If somebody closed the incident of a check that still fails, or of an agent that is not back, it stays until then: it says that this has been told. A silence stays for `check_results_retention_days` if that is longer, because an SLO leaves out the planned work of its whole window. Until 2026-12-31 nothing deleted them |
 | `inventory_retention_days` | u32 | `30` | Retention period for absent inventory (interfaces/routes) in days, 1 to 1000000 |
 | `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds, more than 0. It deletes 10 000 rows at a time, so that what is being measured can be stored meanwhile |
 
@@ -1330,6 +1333,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90
   inventory_retention_days: 30
   retention_prune_interval: 3600
 

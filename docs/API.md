@@ -606,6 +606,8 @@ An incident that opened up to 15 minutes before the outage of what it depends on
 
 **An incident ends when what opened it does.** Netwatch resolves it (`resolved_by` is `auto`) as soon as the check passes or the rule clears, and the reason in `transitions` is `Condition recovered`. If a check, an SNMP target, a rule or an objective is taken out of the configuration (or turned off), nothing would ever end its alerts: since 2026-12-28 the next start of the server ends them, and the reason says so (`web is no longer checked`). The same goes for a default gateway once another one takes its place. That is not a recovery: if the check is put back and still fails, a new incident opens.
 
+**And it is deleted later.** An incident that is over is kept for `scheduler.incidents_retention_days` (90) after the last thing that happened to it, with what was decided about its causes. Until 2026-12-31 all of them were kept.
+
 #### GET /api/v1/incidents/:incident_id
 
 One incident, or `404 {"error":"incident not found"}`.
@@ -627,7 +629,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ### Silences (maintenance windows)
 
-A silence suppresses incident creation and notifications for matching entities. A silenced entity that is down still explains the alerts of what depends on it, so silencing a router during its maintenance also covers what is behind it. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. Silences are never deleted: the history records who created and who cancelled them.
+A silence suppresses incident creation and notifications for matching entities. A silenced entity that is down still explains the alerts of what depends on it, so silencing a router during its maintenance also covers what is behind it. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. The history records who created and who cancelled them, and keeps a silence for `scheduler.incidents_retention_days` after its end.
 
 #### POST /api/v1/silences
 
@@ -1056,7 +1058,7 @@ still down: `ended_at` is then its last failure.
 #### GET /api/v1/incidents/hypotheses/{hypothesis_id}
 
 One hypothesis of that list (it accepts `window` too), or one that an operator confirmed or
-rejected, whenever that was. Viewer role. `404` for any other, `400` for an id longer than 128
+rejected, while the incident where they did is kept. Viewer role. `404` for any other, `400` for an id longer than 128
 characters.
 
 #### GET /api/v1/incidents/{incident_id}/hypotheses

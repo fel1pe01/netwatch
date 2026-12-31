@@ -527,7 +527,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 
 | Metric | Labels | Description | Used by |
 |--------|--------|-------------|---------|
-| `netwatch_incidents` | `state` | Incidents by lifecycle state | Operations dashboard |
+| `netwatch_incidents` | `state` | Incidents that are kept, by lifecycle state | Operations dashboard |
 | `netwatch_incidents_open` | `severity` | Open + acknowledged incidents | `NetwatchOpenIncidents`, `NetwatchCriticalIncident` |
 | `netwatch_silences_active` | - | Maintenance silences active now (recurring windows evaluated at refresh time) | Operations dashboard |
 | `netwatch_silences_stale` | - | One-off silences active for more than 3 days | `NetwatchStaleSilence` |
@@ -1029,6 +1029,9 @@ Before the upgrade:
   ([why](CONFIGURATION.md#rate-limiting-configuration)).
 - Run `./scripts/backup.sh`: the previous version does not start with a database that the new one has
   opened.
+- **The first start deletes the incidents that ended more than 90 days ago**, with what was decided about
+  their causes, and the silences of that time. To keep them for longer, write how many days in
+  `scheduler.incidents_retention_days` before you start it (99999 is for ever).
 
 At the first start:
 

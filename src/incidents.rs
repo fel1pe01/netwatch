@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -12,7 +12,7 @@ use crate::events::{CheckEvidence, Event, EventType, Severity};
 use crate::notifications::{News, NotificationManager};
 use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
-use crate::storage::{is_transient_storage_error, not_ahead};
+use crate::storage::{is_transient_storage_error, not_ahead, prune_in_batches};
 use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
 use crate::unwatched::Checked;
@@ -726,6 +726,44 @@ fn readable(causes: &[String]) -> Vec<Hypothesis> {
             .ok()
     };
     causes.iter().filter_map(read).collect()
+}
+
+/// Deletes the incidents that have been over for `days`, with what was decided about their causes.
+///
+/// One stays while a decision about it is not that old, and while it is what says that something
+/// has been told that goes on: somebody closed the incident of a check that still fails
+/// ([`crate::storage::outage_announced`]) or of an agent that is not back (`agent_watch.rs`), and
+/// without it there would be another.
+pub async fn prune(
+    pool: &sqlx::SqlitePool,
+    now: DateTime<Utc>,
+    days: u32,
+) -> Result<u64, sqlx::Error> {
+    let before = (now - Duration::days(i64::from(days))).to_rfc3339();
+    let deleted = prune_in_batches(
+        pool,
+        "DELETE FROM incidents WHERE rowid IN \
+         (SELECT i.rowid FROM incidents i \
+          WHERE i.updated_at < ?1 AND +i.state IN ('resolved', 'closed') \
+            AND NOT EXISTS (SELECT 1 FROM incident_causes c \
+                            WHERE c.incident_id = i.id AND c.decided_at >= ?1) \
+            AND NOT (i.dedup_key = 'check_failed:' || i.entity_id \
+                     AND i.resolved_by IS NOT 'auto' \
+                     AND EXISTS (SELECT 1 FROM check_results c WHERE c.entity_id = i.entity_id) \
+                     AND NOT EXISTS (SELECT 1 FROM check_results c \
+                                     WHERE c.entity_id = i.entity_id AND c.success = 1 \
+                                       AND c.observed_at > i.created_at)) \
+            AND NOT (i.dedup_key = 'agent_silent:' || i.entity_id \
+                     AND EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = i.entity_id \
+                                   AND a.last_seen_at <= i.created_at)) \
+          ORDER BY i.updated_at LIMIT ?2)",
+        before,
+    )
+    .await?;
+    sqlx::query("DELETE FROM incident_causes WHERE incident_id NOT IN (SELECT id FROM incidents)")
+        .execute(pool)
+        .await?;
+    Ok(deleted)
 }
 
 /// The failure of an entity that others depend on.

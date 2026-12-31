@@ -95,6 +95,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90      # after they are over; the silences, after they end
   inventory_retention_days: 30      # of interfaces, routes and neighbours that are gone
   retention_prune_interval: 3600
 

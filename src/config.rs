@@ -743,6 +743,8 @@ pub struct SchedulerConfig {
     pub check_results_retention_days: Option<u32>,
     /// Retention period for events in days (default: 90)
     pub events_retention_days: Option<u32>,
+    /// Retention period for incidents that are over, and for silences, in days (default: 90)
+    pub incidents_retention_days: Option<u32>,
     /// Retention period for absent inventory (interfaces/routes) in days (default: 30)
     pub inventory_retention_days: Option<u32>,
     /// Interval for retention pruning job in seconds (default: 3600)
@@ -753,14 +755,16 @@ impl SchedulerConfig {
     /// With 0 days everything is deleted each time, which is hardly what somebody means. The other
     /// limit is there for the dates: whoever wants to keep everything can write 99999.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        for (name, days) in [
-            ("check_results", self.check_results_retention_days),
-            ("events", self.events_retention_days),
-            ("inventory", self.inventory_retention_days),
+        for (name, days, least) in [
+            ("check_results", self.check_results_retention_days, 1),
+            ("events", self.events_retention_days, 1),
+            // For a week, what somebody has closed is not told again (`capacity_watch.rs`)
+            ("incidents", self.incidents_retention_days, 7),
+            ("inventory", self.inventory_retention_days, 1),
         ] {
-            if days.is_some_and(|days| !(1..=1_000_000).contains(&days)) {
+            if days.is_some_and(|days| !(least..=1_000_000).contains(&days)) {
                 return Err(format!(
-                    "scheduler.{name}_retention_days must be between 1 and 1000000"
+                    "scheduler.{name}_retention_days must be between {least} and 1000000"
                 ));
             }
         }
@@ -779,6 +783,7 @@ impl Default for SchedulerConfig {
             consecutive_successes_threshold: Some(1),
             check_results_retention_days: Some(30),
             events_retention_days: Some(90),
+            incidents_retention_days: Some(90),
             inventory_retention_days: Some(30),
             retention_prune_interval: Some(3600),
         }

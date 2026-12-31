@@ -620,9 +620,10 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
 
 ### Next, in this order
 
-1. **Delete old closed incidents.** Every table that grows with time has its retention except `incidents`, its
-   causes and `silences`. Somebody has to decide first for how long they are wanted, because what is deleted does
-   not come back. Done when there is an option for it, the `retention_prune` job applies it and a test covers it.
+1. [x] **Delete old closed incidents** (2026-12-31). They are kept for 90 days after they are over, with what was
+   decided about their causes, and the silences for 90 after their end (`scheduler.incidents_retention_days`). They
+   were the only tables that grew without anybody deleting from them; now a new one makes a test fail until somebody
+   says which it is (`src/retention.rs::no_table_grows_without_anybody_knowing`).
 2. **A token between Alertmanager and netwatch in the Compose stack.** The webhook now asks for the token of an
    `operator`. In `alertmanager/alertmanager.yml` it is only a comment, the stack does not mount the file with it,
    and `scripts/compose_smoke.sh` makes the webhook a public path. Done when the smoke test passes with the

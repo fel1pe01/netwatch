@@ -22,11 +22,10 @@ use netwatch::monitoring_jobs::register_monitoring_jobs;
 use netwatch::notifications::{Buttons, NotificationManager, TelegramNotifier};
 use netwatch::rate_limit::RateLimiter;
 use netwatch::reload::{Hangups, Reloader, Running};
+use netwatch::retention::Retention;
 use netwatch::scheduler::{all_of, Scheduler};
 use netwatch::ssrf::SsrfState;
-use netwatch::storage::{
-    prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
-};
+use netwatch::storage::{CheckResultMessage, CheckResultWriter, Storage};
 use netwatch::telegram_bot::digest::Digest;
 use netwatch::telegram_config::{get_telegram_config, init_telegram_config};
 use netwatch::topology_builder::TopologyBuilder;
@@ -687,56 +686,21 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    // Register retention pruning job
-    let check_results_retention_days = config.scheduler.check_results_retention_days.unwrap_or(30);
-    let events_retention_days = config.scheduler.events_retention_days.unwrap_or(90);
-    let prune_interval =
-        Duration::from_secs(config.scheduler.retention_prune_interval.unwrap_or(3600));
-    let prune_storage = storage.clone();
-    let collector = config.collector.clone();
-    let flows_retention_days = config.flows.retention_days;
-    let snmp_retention_days = config.snmp.history_retention_days;
-    let traps_retention_days = config.snmp.traps.retention_days;
-    let job = netwatch::scheduler::Job {
+    // What is old enough is deleted
+    let retention = Arc::new(Retention::new(&config));
+    let prune_interval = config.scheduler.retention_prune_interval.unwrap_or(3600);
+    let pool = storage.pool.clone();
+    scheduler.add_job(netwatch::scheduler::Job {
         name: "retention_prune".to_string(),
-        interval: prune_interval,
+        interval: Duration::from_secs(prune_interval),
         task: Arc::new(move || {
-            let storage = prune_storage.clone();
-            let check_results_retention_days = check_results_retention_days;
-            let events_retention_days = events_retention_days;
-            let inventory_retention_days = config.scheduler.inventory_retention_days.unwrap_or(30);
-            let keep_remote_since = collector.keep_since(Utc::now());
+            let (retention, pool) = (retention.clone(), pool.clone());
             Box::pin(async move {
                 tracing::info!("Running retention pruning...");
-                let (pool, now) = (&storage.pool, Utc::now());
-                let results =
-                    prune_old_data(pool, check_results_retention_days, events_retention_days);
-                let inventory = prune_absent_inventory(pool, inventory_retention_days);
-                let neighbors =
-                    netwatch::neighbor_store::prune(pool, now, inventory_retention_days);
-                // Results and events of remote agents (collector.retention_days)
-                let remote = netwatch::multisite::prune(pool, keep_remote_since);
-                let flows =
-                    netwatch::flows::prune(pool, now, flows_retention_days, events_retention_days);
-                let snmp = netwatch::snmp_store::prune_history(pool, now, snmp_retention_days);
-                let traps = netwatch::snmp_traps::prune(pool, now, traps_retention_days);
-                let anomalies = netwatch::anomaly::prune(pool, now, events_retention_days);
-                let captures = netwatch::capture::prune(pool, now, events_retention_days);
-                all_of([
-                    results.await.map(drop).context("results and events"),
-                    inventory.await.map(drop).context("absent inventory"),
-                    neighbors.await.map(drop).context("neighbours"),
-                    remote.await.map(drop).context("remote results"),
-                    flows.await.map(drop).context("flow records"),
-                    snmp.await.map(drop).context("SNMP history"),
-                    traps.await.map(drop).context("SNMP notifications"),
-                    anomalies.await.map(drop).context("anomalies"),
-                    captures.await.map(drop).context("captures"),
-                ])
+                retention.prune(&pool, Utc::now()).await
             })
         }),
-    };
-    scheduler.add_job(job);
+    });
 
     // Capture files go when their time comes, also if captures have been turned off since
     if config.capture.enabled || config.capture.directory.exists() {

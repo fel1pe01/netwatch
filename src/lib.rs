@@ -78,6 +78,7 @@ pub mod overview;
 pub mod rate_limit;
 #[path = "reload.rs"]
 pub mod reload;
+pub mod retention;
 #[path = "root_cause.rs"]
 pub mod root_cause;
 #[path = "scheduler.rs"]
