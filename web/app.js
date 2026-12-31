@@ -204,17 +204,22 @@ function element(tag, className, text) {
   return node;
 }
 
+// A screen reader says again what is written again, although it is the same
 function say(id, text) {
-  $(id).textContent = text;
+  if ($(id).textContent !== text) $(id).textContent = text;
   $(id).hidden = !text;
 }
 
-// What an action answers stays until the next one: the automatic query does not take it away, and
-// what it has to say itself goes in #stale
-function showNotice(message) {
-  say("notice", message);
-  say("incident-notice", $("incident").open ? message : ""); // its window covers the other one
+// The window of an incident covers what the page says: there it is said twice
+function sayTwice(id, message) {
+  say(id, message);
+  say(`incident-${id}`, $("incident").open ? message : "");
 }
+
+// What an action answers stays until the next one: the automatic query does not take it away, and
+// what it has to say itself goes in the other one
+const showNotice = (message) => sayTwice("notice", message);
+const showStale = (message) => sayTwice("stale", message);
 
 function display(value) {
   if (value === null || value === undefined) return "—";
@@ -497,7 +502,7 @@ function repaint(container, data, paint) {
 
 // Where the focus was, that may have been painted again. If it is not there, something of its row
 function focusOn(key, container = $("incident").open ? $("incident") : document.querySelector("main")) {
-  const nodes = [...container.querySelectorAll("a, button:enabled, [tabindex]")], [row] = JSON.parse(key);
+  const nodes = [...container.querySelectorAll("a, button:enabled, [tabindex]")].filter((one) => !one.closest("[hidden]")), [row] = JSON.parse(key);
   const node = nodes.find((one) => keyOf(one) === key) || nodes.find((one) => row && rowOf(one) === row);
   node?.focus({ preventScroll: true });
 }
@@ -790,14 +795,21 @@ function paintGraph(container, nodes, edges) {
 
 // ---- Navigation -------------------------------------------------------------
 
-// Shows a page. `name` and `query` are those of one of its resources; without them, the first one
-function setCategory(category, name, query) {
-  current = category;
+// What has been asked for and what has been said were of the page, or of the token, of before
+function leavePage() {
   supersede();
   wanted = null;
   $("incident").close();
   showNotice("");
-  say("stale", "");
+  showStale("");
+  readAt = "";
+  $("updated").textContent = "";
+}
+
+// Shows a page. `name` and `query` are those of one of its resources; without them, the first one
+function setCategory(category, name, query) {
+  current = category;
+  leavePage();
   document.querySelectorAll("nav button").forEach((button) => {
     const active = button.dataset.id === category.id;
     button.classList.toggle("active", active);
@@ -982,17 +994,24 @@ function incidentButtons(incident) {
 // If its window is open, it shows how it has been left, also when somebody else was faster
 function changeIncident(button, id, action, body) {
   const shown = () => $("incident").open && $("incident").dataset.id === id;
-  let loaded = null;
+  let loaded = null, problem = null;
   const show = () => { if (loaded && shown()) showIncident(loaded); };
   return change(button, async () => {
-    try { await request(`${incidentPath(id)}/${action}`, "POST", body); } finally { if (shown()) loaded = await loadIncident(id).catch(() => null); }
-  }, show, show);
+    try { await request(`${incidentPath(id)}/${action}`, "POST", body); } finally {
+      if (shown()) await loadIncident(id).then((now) => { loaded = now; }, (error) => { problem = error; });
+    }
+  }, () => {
+    show();
+    // Its buttons still offer what has just been done
+    if (problem && shown()) showNotice(`Hecho, pero no se ha podido volver a leer el incidente, y lo que se ve es de antes: ${problem.message}`);
+  }, show);
 }
 
 async function loadIncident(id) {
   const [incident, causes] = await Promise.allSettled([request(incidentPath(id)), request(`${incidentPath(id)}/hypotheses`)]);
   if (incident.status === "rejected") throw incident.reason;
-  return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map(hypothesisRow) };
+  // Two incidents can have the same causes, and what is the same is not painted again: its buttons would be of the other one
+  return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map((cause) => ({ ...hypothesisRow(cause), incident: id })) };
 }
 
 let wanted = null; // the incident that has been asked for last, unless another page has been opened since
@@ -1011,6 +1030,7 @@ function openIncident({ id }, button) {
 function showIncident({ incident, causes }) {
   const { id, title, severity, state, entity_id: about, description, transitions } = incident, actions = $("incident-actions");
   $("incident").dataset.id = id;
+  say("incident-stale", ""); // it has just been read
   $("incident-title").textContent = title;
   const facts = element("span"), link = element("a", "", about);
   link.href = detailAddress(about);
@@ -1026,7 +1046,7 @@ function showIncident({ incident, causes }) {
     actions: (cause) => [["Confirmar", true], ["Descartar", false]]
       .filter(([, confirmed]) => !cause.confirmed_by || cause.confirmed !== confirmed)
       .map(([label, confirmed]) => actionButton(label, `${label} la causa «${cause.summary}»`,
-        (button) => changeIncident(button, id, "hypothesis/confirm", { hypothesis_id: cause.id, confirmed })))
+        (button) => changeIncident(button, cause.incident, "hypothesis/confirm", { hypothesis_id: cause.id, confirmed })))
   });
   const history = transitions.map(({ timestamp, to, actor, reason }) => ({ timestamp, state: to, actor, reason }));
   table($("incident-history"), history, null, { empty: "Nadie ha hecho nada todavía." });
@@ -1080,10 +1100,7 @@ function restore(id) {
 // Another token may be of someone who cannot see what the previous one could
 function forgetSession() {
   session++;
-  supersede();
-  $("incident").close();
-  showNotice("");
-  say("stale", "");
+  leavePage();
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
   initial.forEach((_, id) => restore(id));
   ["cap-form", "silence-form"].forEach((id) => $(id).reset());
@@ -1160,11 +1177,11 @@ async function refreshDetail(version) {
   const underway = own?.incidents.total, unusual = own?.anomalies; // the lists only have the last ones
   drawCards($("detail-summary"), [
     own ? stateCard(itself, node, own.storage) : ["Estado", null, UNREAD],
-    ["Disponibilidad", percentage(report?.availability == null ? null : 100 * report.availability), report ? `${report.successful_checks} de ${report.total_checks} checks` : ""],
-    ["Latencia p95", latency ? milliseconds(latency.p95) : null, latency ? `p50 ${milliseconds(latency.p50)} · p99 ${milliseconds(latency.p99)}` : "Sin medidas"],
-    ["Pérdida de paquetes", percentage(report?.packet_loss_pct), report?.jitter_ms == null ? "De los checks ICMP" : `Jitter ${milliseconds(report.jitter_ms)}`, report?.packet_loss_pct > 0 ? "alert" : ""],
-    ["Incidentes en curso", underway, incidents ? `${incidents.total} en total` : "", underway > 0 ? "alert" : ""],
-    ["Anomalías en curso", unusual, anomalies ? `${anomalies.total} en total` : "", unusual > 0 ? "alert" : ""]
+    ["Disponibilidad", percentage(report?.availability == null ? null : 100 * report.availability), report ? `${report.successful_checks} de ${report.total_checks} checks` : UNREAD],
+    ["Latencia p95", latency ? milliseconds(latency.p95) : null, latency ? `p50 ${milliseconds(latency.p50)} · p99 ${milliseconds(latency.p99)}` : report ? "Sin medidas" : UNREAD],
+    ["Pérdida de paquetes", percentage(report?.packet_loss_pct), !report ? UNREAD : report.jitter_ms == null ? "De los checks ICMP" : `Jitter ${milliseconds(report.jitter_ms)}`, report?.packet_loss_pct > 0 ? "alert" : ""],
+    ["Incidentes en curso", underway, !own ? UNREAD : incidents ? `${incidents.total} en total` : "", underway > 0 ? "alert" : ""],
+    ["Anomalías en curso", unusual, !own ? UNREAD : anomalies ? `${anomalies.total} en total` : "", unusual > 0 ? "alert" : ""]
   ]);
   const protocols = new Map();
   results.slice().reverse().forEach((check) => protocols.set(check.protocol, [...(protocols.get(check.protocol) || []), check]));
@@ -1260,7 +1277,7 @@ async function refresh() {
       asked = await refreshData(version);
     }
     if (version !== generation) return;
-    say("stale", "");
+    showStale("");
     if (!asked) { showConnection("Sin consultar"); return; }
     showConnection("Conectado", "ok");
     readAt = new Date().toLocaleTimeString();
@@ -1271,7 +1288,7 @@ async function refresh() {
     if (version !== generation) return;
     showConnection("Error de consulta", "bad");
     if (error.status === 401) $("access").open = true;
-    say("stale", `No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+    showStale(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
   } finally {
     refreshing--;
   }

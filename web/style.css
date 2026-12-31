@@ -73,4 +73,4 @@ dialog h3{margin:18px 0 8px}dialog .badge{margin-right:6px}#incident-title{overf
 #incident-actions{display:flex;flex-wrap:wrap;gap:6px}#incident-actions button{margin:0}
 #silence-form{margin-bottom:12px}
 /* What went wrong is seen from the bottom of the page too */
-.notices,#incident-notice{position:sticky;top:0;z-index:3}
+.notices{position:sticky;top:0;z-index:3}

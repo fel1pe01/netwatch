@@ -96,6 +96,11 @@ const overviewView = (entities, more = {}) => ({
   health: ["down", "failing", "recovering", "degraded", "unknown", "up"].map((health) => ({ health, count: entities.filter((one) => one.health === health).length })),
   incidents: { total: 0, open: 0, items: [] }, anomalies: 0, silences: 0, failing_jobs: [], silent_agents: [], storage: null, ...more,
 });
+// What the server says of something that has no results
+const nothingKnown = {
+  "/api/v1/overview": overviewView([]),
+  "/api/v1/slo": { window: "24h", report: { total_checks: 0, successful_checks: 0, status: "no_data", availability: null, latency_ms: null, packet_loss_pct: null, jitter_ms: null }, burn: {} },
+};
 // What is known of a switch: checks of two protocols, the last ones first, and one of each failed.
 const switchCheck = (minute, protocol, latency_ms, error = null) => ({
   id: `${protocol}-${minute}`, entity_id: "core-sw-1", entity_type: "Device", target: "192.0.2.10", protocol, success: error === null, latency_ms, error,
@@ -227,7 +232,7 @@ before(async () => {
     const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
     if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
     if (about === "core-sw-2" && mock.second?.[url.pathname]) return reply(res, 200, mock.second[url.pathname]);
-    if (mock.detail && about) return reply(res, 200, url.pathname === "/api/v1/overview" ? overviewView([]) : { items: [], total: 0, limit: 50, offset: 0 });
+    if (mock.detail && about) return reply(res, 200, nothingKnown[url.pathname] || { items: [], total: 0, limit: 50, offset: 0 });
     if (url.pathname === "/api/v1/agents/results") return reply(res, 200, { total: 1, limit: 50, offset: 0, items: [{ agent_id: "agent-madrid", site_id: "madrid", entity_id: "web", success: true }] });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
     if (url.pathname === "/api/v1/agents") return reply(res, 200, mock.agents);
@@ -614,6 +619,51 @@ test("the window of an incident is that of the one that was asked for", async (t
   await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
   assert.equal(await dialog.getByText("HTTP 409: invalid transition").isVisible(), true);
   assert.match(await dialog.locator("#incident-facts").textContent(), /^críticaresuelto web/);
+  // Both have the same causes: the buttons are those of this one
+  mock.refuse = null;
+  read = page.waitForResponse((response) => response.url().endsWith("/hypothesis/confirm"));
+  await dialog.getByRole("button", { name: "Descartar la causa «gw is down»" }).click();
+  assert.equal(new URL((await read).url()).pathname, "/api/v1/incidents/web/hypothesis/confirm");
+  await dialog.getByText("descartada por ops").waitFor();
+});
+
+test("the window of an incident says that what it shows is old", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), dialog = page.getByRole("dialog");
+  const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
+  t.after(() => { mock.broken = null; });
+  await open.click();
+  await dialog.waitFor();
+  // It covers the page, which is the one that could not be read
+  mock.broken = "/api/v1/incidents";
+  await page.locator("#refresh").evaluate((one) => one.click());
+  await dialog.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  // Opened again, it has just been read
+  await page.keyboard.press("Escape");
+  await open.click();
+  await dialog.waitFor();
+  assert.equal(await dialog.locator("#incident-stale").isVisible(), false);
+  // What was asked for has been done, and its buttons do not know
+  mock.broken = "/api/v1/incidents/db";
+  page.once("dialog", (question) => question.accept(""));
+  await dialog.getByRole("button", { name: /^Reconocer/ }).click();
+  await dialog.getByText(/^Hecho, pero no se ha podido volver a leer el incidente, .* HTTP 503/).waitFor();
+  await page.locator("#data-result .badge", { hasText: "atendido" }).waitFor();
+  assert.equal(await dialog.locator("#incident-notice").isVisible(), true);
+  assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/db/acknowledge"]);
+});
+
+test("the focus goes back to the page that is seen, not to another that has the same", async (t) => {
+  mock.overview = overviewView([entity("db", "down")], { incidents: { total: 1, open: 1, items: [incident("db", "open")] } });
+  t.after(() => { mock.overview = null; });
+  const page = await openIncidents(t, [incident("db", "open")], "#overview");
+  await page.locator("#ongoing").getByRole("button", { name: /^Ver el incidente/ }).waitFor();
+  await page.evaluate(() => { location.hash = "#incidents"; });
+  const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
+  await open.click();
+  await page.getByRole("dialog").waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.activeElement.closest("#data-result"));
+  assert.equal(await open.evaluate((button) => button === document.activeElement), true);
 });
 
 test("in a phone, the panel of the token folds once it works", async (t) => {
@@ -692,8 +742,7 @@ test("the detail of an entity joins what is known of it", async (t) => {
   assert.equal(await page.locator("#detail-name").textContent(), "core");
   assert.equal(await page.locator("#detail-kind").textContent(), "dispositivo · core-sw-1");
   assert.equal(await page.title(), "Netwatch | core-sw-1");
-  const cards = await page.locator("#detail-summary .metric").evaluateAll((all) => all.map((card) => [...card.children].map((part) => part.textContent).join(" | ")));
-  assert.deepEqual(cards, [
+  assert.deepEqual(await cards(page, "detail-summary"), [
     `Estado | caído | Desde ${await page.evaluate(() => new Date("2026-01-01T00:03:00Z").toLocaleString())} · 3 of 5 lost · silenciado`,
     "Disponibilidad | 99.99 % | 99999 de 100000 checks", // one failed: it is not 100 %
     "Latencia p95 | 12 ms | p50 9 ms · p99 48.3 ms",
@@ -731,7 +780,7 @@ test("the detail of an entity joins what is known of it", async (t) => {
   await page.getByText("servicio · web/shop").waitFor();
   assert.equal(new URL(page.url()).hash, "#detail/web%2Fshop");
   assert.equal(await page.locator("#detail-snmp").isVisible(), false);
-  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  assert.deepEqual((await cards(page, "detail-summary")).slice(1, 4), ["Disponibilidad | — | 0 de 0 checks", "Latencia p95 | — | Sin medidas", "Pérdida de paquetes | — | De los checks ICMP"]);
   await page.goBack();
   await page.getByText("dispositivo · core-sw-1").waitFor();
   assert.equal(await page.locator("#detail-entity").inputValue(), "core-sw-1");
@@ -800,7 +849,7 @@ test("the detail shows what it could read, and says what it could not", async (t
   mock.broken = "/api/v1/slo";
   await page.locator("#refresh").click();
   await page.getByText(/No se pudo actualizar.*HTTP 503/).waitFor();
-  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  assert.deepEqual((await cards(page, "detail-summary")).slice(1, 4), ["Disponibilidad | — | No se ha podido leer.", "Latencia p95 | — | No se ha podido leer.", "Pérdida de paquetes | — | No se ha podido leer."]);
   assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
   assert.equal((await rowTexts(page, "#detail-interfaces")).length, 1);
 });
@@ -961,8 +1010,19 @@ test("the automatic query takes nothing away from who is looking", async (t) => 
   assert.equal(asked, 0);
   assert.equal(await page.locator("#connection").textContent(), `En pausa desde ${last}`);
   assert.equal(await page.locator("#updated").textContent(), `Última consulta: ${last}. En pausa mientras haya texto seleccionado.`);
+  // In another page, that is not when it was read
+  mock.broken = "/api/v1/devices";
+  t.after(() => { mock.broken = null; });
+  await page.evaluate(() => { location.hash = "#inventory"; });
+  await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.equal(await page.locator("#updated").textContent(), "");
+  await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-title")));
+  await page.clock.runFor(16000);
+  assert.equal(await page.locator("#connection").textContent(), "En pausa");
+  assert.equal(await page.locator("#updated").textContent(), "Última consulta: ninguna. En pausa mientras haya texto seleccionado.");
+  mock.broken = null;
   await page.evaluate(() => getSelection().removeAllRanges());
-  await nextQuery(page, path);
+  await nextQuery(page, "/api/v1/devices");
 });
 
 test("the point of a chart that is being looked at stays with new data", async (t) => {
@@ -995,6 +1055,16 @@ test("the automatic query does not hide why an action failed", async (t) => {
   await page.clock.runFor(15000);
   await page.getByText(/^No se pudo actualizar.*HTTP 403/).waitFor();
   assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
+  // The same, once more, is not said again
+  await page.evaluate(() => {
+    window.said = 0;
+    new MutationObserver(() => { window.said++; }).observe(document.querySelector(".notices"), { childList: true, characterData: true, subtree: true });
+  });
+  const again = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/captures");
+  await page.clock.runFor(15000);
+  await (await again).finished();
+  await page.getByText("Error de consulta").waitFor();
+  assert.equal(await page.evaluate(() => window.said), 0);
   mock.captures = capturesView([]);
   await page.locator("#refresh").click();
   await page.locator("#notice").waitFor({ state: "hidden" });
@@ -1073,10 +1143,11 @@ test("what could not be read is not shown as having nothing", async (t) => {
   for (const [path, ids] of [["/api/v1/incidents", ["detail-incidents"]], ["/api/v1/topology", ["detail-relations", "detail-properties"]], ["/api/v1/checks", ["detail-checks", "detail-latency"]], ["/api/v1/overview", []]]) {
     mock.broken = path;
     await page.locator("#refresh").click();
-    await page.getByText(/HTTP 503/).waitFor();
+    await page.getByText("Error de consulta", { exact: true }).waitFor();
     for (const id of ids) assert.equal(await page.locator(`#${id}`).textContent(), unread, id);
   }
-  assert.equal(await page.locator("#detail-summary .metric").first().textContent(), `Estado—${unread}`);
+  const told = await cards(page, "detail-summary");
+  assert.deepEqual([told[0], ...told.slice(4)], [`Estado | — | ${unread}`, `Incidentes en curso | — | ${unread}`, `Anomalías en curso | — | ${unread}`]);
   mock.broken = null;
   await page.locator("#refresh").click();
   await page.locator("#detail-incidents").getByText("Old one").waitFor();
