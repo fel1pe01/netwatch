@@ -4,7 +4,7 @@ use netwatch::config::Config;
 use netwatch::incidents::{Incident, IncidentSeverity, IncidentStore};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
-use netwatch::storage::Storage;
+use netwatch::storage::{Storage, Trouble};
 use netwatch::topology::{NodeState, TopologyNode, TopologyNodeType};
 use netwatch::topology_store::TopologyStore;
 use reqwest::Client;
@@ -148,6 +148,14 @@ async fn the_overview_tells_the_worst_first() {
         (&json!(2), &json!(2))
     );
     assert_eq!(all["storage"], Value::Null);
+    let trouble = Trouble {
+        since: "2026-01-01T00:00:00Z".parse().unwrap(),
+        error: "disk is full".to_string(),
+    };
+    srv.storage.set_trouble(Some(trouble));
+    let storage = json!({"failing_since": "2026-01-01T00:00:00Z", "error": "disk is full"});
+    assert_eq!(get("").await.1["storage"], storage);
+    srv.storage.set_trouble(None);
 
     let (_, one) = get("?entity_id=web&limit=1").await;
     assert_eq!(one["entities"]["total"], 1);

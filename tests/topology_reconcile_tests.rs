@@ -2,7 +2,7 @@
 //! removes what vanished, keeps nodes of other sources, derives visual states from
 //! checks and builds the gateway/service edges the incident correlation uses.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use netwatch::config::SyntheticCheck;
 use netwatch::discovery::interfaces::LocalInterface;
 use netwatch::discovery::neighbors::Neighbor;
@@ -318,6 +318,16 @@ async fn nodes_of_other_sources_survive_and_legacy_duplicates_go() {
 }
 
 async fn insert_check(storage: &Storage, entity: &str, entity_type: &str, success: bool) {
+    insert_check_at(storage, entity, entity_type, success, Utc::now()).await;
+}
+
+async fn insert_check_at(
+    storage: &Storage,
+    entity: &str,
+    entity_type: &str,
+    success: bool,
+    at: DateTime<Utc>,
+) {
     sqlx::query(
         "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, observed_at) \
          VALUES (?, ?, ?, 'x', 'icmp', ?, ?)",
@@ -326,7 +336,7 @@ async fn insert_check(storage: &Storage, entity: &str, entity_type: &str, succes
     .bind(entity)
     .bind(entity_type)
     .bind(success)
-    .bind(Utc::now().to_rfc3339())
+    .bind(at.to_rfc3339())
     .execute(&storage.pool)
     .await
     .unwrap();
@@ -339,6 +349,10 @@ async fn dependents_of_an_offline_gateway_are_degraded() {
     insert_check(&storage, "gateway-192.168.1.1", "Gateway", false).await;
     insert_check(&storage, "web", "Service", false).await;
     insert_check(&storage, "db", "Service", true).await;
+    // From when the clock was ahead: they do not say how things are now
+    let ahead = Utc::now() + chrono::Duration::hours(3);
+    insert_check_at(&storage, "gateway-192.168.1.1", "Gateway", true, ahead).await;
+    insert_check_at(&storage, "db", "Service", false, ahead).await;
 
     let outcome = builder
         .reconcile(
@@ -582,6 +596,9 @@ async fn subnets_and_gateways_endpoints_serve_the_discovered_topology() {
         .await
         .unwrap();
     insert_check(&storage, "gateway-192.168.1.1", "Gateway", true).await;
+    // The clock was ahead for a while
+    let ahead = Utc::now() + chrono::Duration::hours(3);
+    insert_check_at(&storage, "gateway-192.168.1.1", "Gateway", false, ahead).await;
 
     let state = AppState::new(
         storage,
@@ -1004,7 +1021,7 @@ async fn a_neighbour_without_a_date_has_not_been_seen_now() {
         neighbor_store::record(pool, &[known], now).await.unwrap();
         let filter = neighbor_store::NeighborFilter::default();
         let (rows, _) = neighbor_store::list(pool, &filter, 1, 0).await.unwrap();
-        let seen: chrono::DateTime<Utc> = rows[0].last_seen.parse().unwrap();
+        let seen: DateTime<Utc> = rows[0].last_seen.parse().unwrap();
         (seen - start).num_hours()
     };
     let undated = |mac: &str| Neighbor {

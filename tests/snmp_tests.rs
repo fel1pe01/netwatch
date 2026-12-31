@@ -152,7 +152,12 @@ fn device_mib(extra_interfaces: u32) -> OidTable<Value> {
         t.insert(ent(14), Value::Counter32(3));
         t.insert(ent(20), Value::Counter32(1));
         let ifx = |c: u32| column_oid(&IFX_ENTRY, c, idx);
-        t.insert(ifx(1), text(&format!("Gi0/{idx}")));
+        match idx {
+            0..100 => t.insert(ifx(1), text(&format!("Gi0/{idx}"))),
+            // Some devices leave the name empty, and others do not have it
+            _ if idx.is_multiple_of(2) => t.insert(ifx(1), text("")),
+            _ => {}
+        }
         if let Some(hc) = hc {
             t.insert(ifx(6), Value::Counter64(hc));
             t.insert(ifx(10), Value::Counter64(hc / 2));
@@ -849,7 +854,8 @@ async fn interface_count_is_bounded() {
         .await
         .unwrap();
     stop.cancel();
-    assert_eq!(poll.interfaces.len(), 5);
+    let names: Vec<_> = poll.interfaces.iter().map(|i| i.if_name.as_str()).collect();
+    assert_eq!(names, ["Gi0/2", "Gi0/7", "Vlan100", "Vlan101", "Vlan102"]);
     assert!(poll.interfaces_truncated);
 }
 
@@ -973,6 +979,22 @@ mod pipeline {
         assert!(ifs.iter().all(|i| i.in_bps == Some(0.0)));
         assert!(ifs.iter().all(|i| i.in_utilization_pct == Some(0.0)));
         stop.cancel();
+
+        // Its counters start again, and it does not say so: they have not gone all the way round
+        // in a second, which is more than its port can take
+        let mut mib = device_mib(0);
+        mib.insert(
+            column_oid(&IF_ENTRY, 10, 2),
+            async_snmp::Value::Counter32(5),
+        );
+        let (port, stop) = spawn_agent("public", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        let (ifs, _) = snmp_store::list_interfaces(&h.storage.pool, None, 50, 0)
+            .await
+            .unwrap();
+        assert_eq!((ifs[0].in_bps, ifs[1].in_bps), (None, Some(0.0)));
     }
 
     #[tokio::test]

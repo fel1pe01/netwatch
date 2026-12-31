@@ -787,6 +787,9 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
     writer_handle.await.unwrap();
     insert_past_silence(&st, now, "web", 660, 600).await;
+    for i in 0..10 {
+        insert_check(&st, "few", "icmp", i > 1, i).await;
+    }
 
     // Expected values, by hand.
     let counted: Vec<i64> = (0..1440).filter(|i| !maintenance.contains(i)).collect();
@@ -860,4 +863,10 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
         "{body}"
     );
     assert_eq!(body["burn"]["status"], "fast_burn");
+
+    // The same rate with two failures says nothing yet
+    let url = format!("{base}/api/v1/slo?entity_id=few&target=99.9");
+    let body: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+    assert!(close(&body["burn"]["rate_1h"], 0.2 / 0.001), "{body}");
+    assert_eq!(body["burn"]["status"], "ok");
 }
