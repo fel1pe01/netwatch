@@ -61,8 +61,9 @@ while a run is queued or executing its next ticks are skipped
 (`netwatch_scheduler_skipped_total{job}`).
 
 `POST /api/v1/checks/run` asks for a run of the jobs that check an entity (`check_now.rs`,
-`scheduler::OnRequest`). It begins at once, because the workers are all busy precisely when many checks
-fail; it takes the place of the run that was queued, and waits for the one that is executing.
+`scheduler::OnRequest`), and so does a link trap of an SNMP device. It begins at once, because the
+workers are all busy precisely when many checks fail; it takes the place of the run that was queued,
+and waits for the one that is executing, which may have looked before the change.
 
 A run that returns an error or panics is logged and counted
 (`netwatch_scheduler_errors_total{job}`). After `scheduler.consecutive_failures_threshold`

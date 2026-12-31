@@ -807,7 +807,7 @@ async fn main() -> Result<()> {
     }
 
     // Register SNMP polling jobs (one per configured target)
-    let snmp_poller = netwatch::snmp_jobs::register_snmp_jobs(
+    let polls_devices = netwatch::snmp_jobs::register_snmp_jobs(
         &mut scheduler,
         storage.clone(),
         event_bus.clone(),
@@ -827,7 +827,7 @@ async fn main() -> Result<()> {
             &config.snmp,
             storage.pool.clone(),
             event_bus.clone(),
-            snmp_poller.is_some().then_some(link_tx),
+            polls_devices.then_some(link_tx),
         )
         .await
         .context("Failed to start the SNMP trap receiver (snmp.traps)")?;
@@ -836,10 +836,9 @@ async fn main() -> Result<()> {
             receiver.local_addr()
         );
         receiver_handles.push(tokio::spawn(receiver.run(receivers_shutdown.clone())));
-        if let Some(poller) = snmp_poller {
+        if polls_devices {
             receiver_handles.push(netwatch::snmp_jobs::spawn_trap_directed_polls(
-                poller,
-                config.snmp.targets.clone(),
+                scheduler.on_request(),
                 link_rx,
                 receivers_shutdown.clone(),
             ));

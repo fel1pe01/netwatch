@@ -4,7 +4,7 @@
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::Config;
 use crate::events::{CheckEvidence, EntityType, EventBus};
-use crate::scheduler::{Job, Scheduler};
+use crate::scheduler::{Job, OnRequest, Scheduler};
 use crate::snmp::{Counter, RateCalculator, SnmpCollector, SnmpTarget};
 use crate::snmp_store::{self, InterfaceSample};
 use crate::ssrf::SsrfPolicy;
@@ -219,20 +219,22 @@ impl SnmpPoller {
 /// How long after a trap-directed poll of a target another link trap is ignored.
 pub const TRAP_POLL_DEBOUNCE: Duration = Duration::from_secs(10);
 
+/// The name of the job that polls a target.
+fn poll_job(target_id: &str) -> String {
+    format!("snmp_poll_{target_id}")
+}
+
 /// Polls a target as soon as it reports a link change (linkDown/linkUp trap) instead of waiting
-/// for its next interval: `link_changes` carries target ids. A target is polled this way at
-/// most once per [`TRAP_POLL_DEBOUNCE`], so a flapping port cannot turn traps into a poll storm.
+/// for its next interval: `link_changes` carries target ids. It asks for one more run of its job,
+/// which waits for the one that there is, because that one may have read the port before the
+/// change. A target is polled this way at most once per [`TRAP_POLL_DEBOUNCE`], so a flapping
+/// port cannot turn traps into a poll storm.
 pub fn spawn_trap_directed_polls(
-    poller: Arc<SnmpPoller>,
-    targets: Vec<SnmpTarget>,
+    jobs: OnRequest,
     mut link_changes: mpsc::Receiver<String>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let targets: HashMap<String, Arc<SnmpTarget>> = targets
-            .into_iter()
-            .map(|t| (t.id.clone(), Arc::new(t)))
-            .collect();
         let mut last_poll: HashMap<String, Instant> = HashMap::new();
         loop {
             let id = tokio::select! {
@@ -242,28 +244,20 @@ pub fn spawn_trap_directed_polls(
                     None => break,
                 },
             };
-            let Some(target) = targets.get(&id).cloned() else {
-                continue;
-            };
             if last_poll
                 .get(&id)
                 .is_some_and(|t| t.elapsed() < TRAP_POLL_DEBOUNCE)
             {
                 continue;
             }
-            last_poll.insert(id, Instant::now());
-            let poller = poller.clone();
-            tokio::spawn(async move {
-                if let Err(e) = poller.poll_target(&target).await {
-                    tracing::warn!("Trap-directed SNMP poll of {} failed: {}", target.id, e);
-                }
-            });
+            if jobs.ask(&poll_job(&id)) {
+                last_poll.insert(id, Instant::now());
+            }
         }
     })
 }
 
-/// Registers one scheduler job per configured target and returns the poller they share
-/// (`None` when SNMP polling is off).
+/// Registers one scheduler job per configured target. `false` if SNMP polling is off.
 pub async fn register_snmp_jobs(
     scheduler: &mut Scheduler,
     storage: Arc<Storage>,
@@ -271,17 +265,15 @@ pub async fn register_snmp_jobs(
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     config: &Config,
     policy: Arc<SsrfPolicy>,
-) -> Result<Option<Arc<SnmpPoller>>> {
+) -> Result<bool> {
     let ids: Vec<String> = config.snmp.targets.iter().map(|t| t.id.clone()).collect();
     snmp_store::prune_unknown_targets(&storage.pool, &ids).await?;
     if !config.snmp.enabled || config.snmp.targets.is_empty() || config.snmp.interval == 0 {
-        return Ok(None);
+        return Ok(false);
     }
 
-    let collector = Arc::new(
-        SnmpCollector::new(config.scheduler.concurrency, 100)
-            .with_max_interfaces(config.snmp.max_interfaces),
-    );
+    let collector =
+        Arc::new(SnmpCollector::default().with_max_interfaces(config.snmp.max_interfaces));
     let poller = Arc::new(SnmpPoller::new(
         collector,
         storage.pool.clone(),
@@ -305,7 +297,7 @@ pub async fn register_snmp_jobs(
         let poller = poller.clone();
         let target = Arc::new(target.clone());
         scheduler.add_job(Job {
-            name: format!("snmp_poll_{}", target.id),
+            name: poll_job(&target.id),
             interval: Duration::from_secs(config.snmp.interval),
             task: Arc::new({
                 let target = target.clone();
@@ -317,5 +309,5 @@ pub async fn register_snmp_jobs(
             }),
         });
     }
-    Ok(Some(poller))
+    Ok(true)
 }

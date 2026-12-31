@@ -8,7 +8,7 @@ use netwatch::snmp::{
     Hardware, Lldp, LldpNeighbor, SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget,
     SnmpVersion, VlanInfo,
 };
-use netwatch::snmp_jobs::SnmpPoller;
+use netwatch::snmp_jobs::{register_snmp_jobs, spawn_trap_directed_polls, SnmpPoller};
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -230,7 +230,7 @@ async fn vlans_and_port_vlan_ids_come_from_q_bridge_mib() {
         vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -324,7 +324,7 @@ async fn lldp_says_who_is_at_the_other_end_of_each_port() {
     )
     .await;
     let target = target(port, "public");
-    let poll = SnmpCollector::new(1, 100).poll(&target).await.unwrap();
+    let poll = SnmpCollector::default().poll(&target).await.unwrap();
     stop.cancel();
     let lldp = poll.lldp.clone().unwrap();
     let expected = Lldp {
@@ -398,7 +398,7 @@ async fn what_cannot_be_read_stays_as_it_was_stored() {
         let pool = &storage.pool;
         async move {
             let target = target(port, "public");
-            let poll = SnmpCollector::new(1, 100).poll(&target).await.unwrap();
+            let poll = SnmpCollector::default().poll(&target).await.unwrap();
             let interfaces: Vec<_> = poll
                 .interfaces
                 .iter()
@@ -571,7 +571,7 @@ fn with_entity_mib(mut t: OidTable<Value>) -> OidTable<Value> {
 async fn the_model_comes_from_the_first_chassis_of_entity_mib() {
     let mib = with_entity_mib(device_mib(0));
     let (port, stop) = spawn_agent("public", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
-    let collector = SnmpCollector::new(1, 100);
+    let collector = SnmpCollector::default();
     let poll = collector.poll(&target(port, "public")).await.unwrap();
     let again = collector.poll(&target(port, "public")).await.unwrap();
     stop.cancel();
@@ -598,7 +598,7 @@ async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
         ],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -617,7 +617,7 @@ async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
         ],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -634,7 +634,7 @@ async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
         )],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -698,7 +698,7 @@ fn v3_target(port: u16, priv_password: &str) -> SnmpTarget {
 #[tokio::test]
 async fn snmpv3_auth_priv_works_and_wrong_secret_fails() {
     let (port, stop) = spawn_v3_device().await;
-    let collector = SnmpCollector::new(1, 100);
+    let collector = SnmpCollector::default();
     let poll = collector
         .poll(&v3_target(port, "monitorpriv123"))
         .await
@@ -714,7 +714,7 @@ async fn snmpv3_auth_priv_works_and_wrong_secret_fails() {
 
 #[tokio::test]
 async fn v1_and_weaker_v3_security_levels_are_supported() {
-    let collector = SnmpCollector::new(1, 100);
+    let collector = SnmpCollector::default();
 
     // SNMPv1 against an agent that answers v1 and v2c on the same community
     let (port, stop) = spawn_device("v1community", 0).await;
@@ -749,7 +749,7 @@ async fn pacing_slows_a_poll_down() {
     let mut t = target(port, "public");
     t.max_requests_per_second = Some(200); // ~5 ms between operations
     let start = std::time::Instant::now();
-    SnmpCollector::new(1, 100).poll(&t).await.unwrap();
+    SnmpCollector::default().poll(&t).await.unwrap();
     // A poll performs dozens of operations; unpaced it takes only a few milliseconds
     assert!(start.elapsed() >= std::time::Duration::from_millis(150));
     stop.cancel();
@@ -782,7 +782,7 @@ fn target(port: u16, community: &str) -> SnmpTarget {
 #[tokio::test]
 async fn polls_system_and_interfaces_from_a_device() {
     let (port, stop) = spawn_device("s3cret", 0).await;
-    let poll = SnmpCollector::new(2, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "s3cret"))
         .await
         .unwrap();
@@ -831,9 +831,7 @@ async fn polls_system_and_interfaces_from_a_device() {
 #[tokio::test]
 async fn wrong_community_fails_instead_of_returning_data() {
     let (port, stop) = spawn_device("right", 0).await;
-    let result = SnmpCollector::new(1, 100)
-        .poll(&target(port, "wrong"))
-        .await;
+    let result = SnmpCollector::default().poll(&target(port, "wrong")).await;
     stop.cancel();
     assert!(result.is_err());
 }
@@ -841,14 +839,14 @@ async fn wrong_community_fails_instead_of_returning_data() {
 #[tokio::test]
 async fn unreachable_device_times_out() {
     // Nothing listens on this port
-    let result = SnmpCollector::new(1, 100).poll(&target(9, "public")).await;
+    let result = SnmpCollector::default().poll(&target(9, "public")).await;
     assert!(result.is_err());
 }
 
 #[tokio::test]
 async fn interface_count_is_bounded() {
     let (port, stop) = spawn_device("public", 20).await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .with_max_interfaces(5)
         .poll(&target(port, "public"))
         .await
@@ -863,10 +861,10 @@ async fn interface_count_is_bounded() {
 async fn missing_credentials_are_rejected_before_any_traffic() {
     let mut t = target(161, "x");
     t.credentials.community = None;
-    assert!(SnmpCollector::new(1, 100).poll(&t).await.is_err());
+    assert!(SnmpCollector::default().poll(&t).await.is_err());
     t.credentials.version = SnmpVersion::V3;
     t.credentials.username = Some("u".to_string());
-    assert!(SnmpCollector::new(1, 100).poll(&t).await.is_err());
+    assert!(SnmpCollector::default().poll(&t).await.is_err());
 }
 
 mod pipeline {
@@ -876,6 +874,7 @@ mod pipeline {
     use netwatch::config::Config;
     use netwatch::events::EventBus;
     use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
+    use netwatch::scheduler::{OnRequest, Scheduler};
     use netwatch::ssrf::{SsrfConfig, SsrfPolicy, SsrfState};
     use netwatch::state_tracker::StateTrackerConfig;
     use netwatch::storage::{CheckResultMessage, Storage};
@@ -913,7 +912,7 @@ mod pipeline {
             .unwrap(),
         );
         let poller = SnmpPoller::new(
-            Arc::new(SnmpCollector::new(2, 100)),
+            Arc::new(SnmpCollector::default()),
             storage.pool.clone(),
             bus,
             tx,
@@ -1211,7 +1210,7 @@ mod pipeline {
         let h = harness(true).await;
         let pool = &h.storage.pool;
         let mut t = target(port, "public");
-        let collector = SnmpCollector::new(1, 100);
+        let collector = SnmpCollector::default();
         let poll = collector.poll(&t).await.unwrap();
         stop.cancel();
         let inventory = || async {
@@ -1271,40 +1270,92 @@ mod pipeline {
             .is_empty());
     }
 
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The jobs of some devices, with a single worker for all: at the start, and not again in an hour.
+    struct Jobs {
+        on_request: OnRequest,
+        rx: mpsc::Receiver<CheckResultMessage>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Jobs {
+        async fn of(targets: Vec<SnmpTarget>) -> Self {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("t.sqlite");
+            let storage = Arc::new(Storage::connect(db.to_str().unwrap()).await.unwrap());
+            let mut config = Config::default();
+            config.snmp.enabled = true;
+            config.snmp.interval = 3600;
+            config.snmp.targets = targets;
+            config.scheduler.concurrency = 1;
+            let policy = SsrfPolicy::new(SsrfConfig {
+                allow_loopback: true,
+                ..SsrfConfig::default()
+            });
+            let (tx, rx) = mpsc::channel(32);
+            let mut scheduler = Scheduler::new(config.scheduler.concurrency);
+            let polls = register_snmp_jobs(
+                &mut scheduler,
+                storage,
+                Arc::new(EventBus::new()),
+                tx,
+                &config,
+                Arc::new(policy.unwrap()),
+            );
+            assert!(polls.await.unwrap());
+            let on_request = scheduler.on_request();
+            tokio::spawn(async move { scheduler.run().await });
+            Self {
+                on_request,
+                rx,
+                _dir: dir,
+            }
+        }
+
+        async fn next(&mut self) -> netwatch::storage::CheckResult {
+            let next = tokio::time::timeout(PATIENCE, self.rx.recv());
+            written(next.await.unwrap().unwrap())
+        }
+    }
+
     #[tokio::test]
     async fn link_traps_trigger_an_immediate_debounced_poll() {
         let (port, stop) = spawn_device("public", 0).await;
-        let Harness {
-            poller,
-            mut rx,
-            _dir,
-            ..
-        } = harness(true).await;
+        let mut jobs = Jobs::of(vec![target(port, "public")]).await;
+        assert!(jobs.next().await.success);
         let (tx, links) = mpsc::channel(8);
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let task = netwatch::snmp_jobs::spawn_trap_directed_polls(
-            Arc::new(poller),
-            vec![target(port, "public")],
-            links,
-            shutdown.clone(),
-        );
+        let task = spawn_trap_directed_polls(jobs.on_request.clone(), links, shutdown.clone());
         // Unknown targets are ignored; a known one is polled right away
         tx.send("unknown".to_string()).await.unwrap();
         tx.send("mock".to_string()).await.unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(written(first).success);
+        assert!(jobs.next().await.success);
         // Another link trap right away is absorbed by the debounce
         tx.send("mock".to_string()).await.unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
-                .await
-                .is_err()
-        );
+        let another = tokio::time::timeout(std::time::Duration::from_millis(500), jobs.rx.recv());
+        assert!(another.await.is_err());
         shutdown.cancel();
         task.await.unwrap();
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_device_that_somebody_asks_for_does_not_wait_for_those_that_do_not_answer() {
+        // It takes what it is sent, and says nothing for longer than the test waits
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut hung = target(silent.local_addr().unwrap().port(), "public");
+        hung.id = "hung".to_string();
+        hung.timeout_ms = 2 * PATIENCE.as_millis() as u64;
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut jobs = Jobs::of(vec![hung, target(port, "public")]).await;
+        silent.recv(&mut [0; 2000]).await.unwrap();
+
+        let asked = jobs.on_request.run("snmp_poll_mock");
+        let ended = tokio::time::timeout(PATIENCE, asked).await.unwrap();
+        assert!(!ended.unwrap().failed);
+        let result = jobs.next().await;
+        assert_eq!((result.entity_id.as_str(), result.success), ("mock", true));
         stop.cancel();
     }
 

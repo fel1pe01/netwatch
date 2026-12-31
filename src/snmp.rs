@@ -11,9 +11,7 @@ use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 
 /// Upper bound for one complete poll of one device.
 pub const POLL_DEADLINE: Duration = Duration::from_secs(60);
@@ -440,9 +438,8 @@ impl<T: Clone> Remembered<T> {
     }
 }
 
-/// SNMP collector with a concurrency limit shared by all targets.
+/// Reads SNMP devices, as many at once as it is asked for.
 pub struct SnmpCollector {
-    semaphore: Arc<Semaphore>,
     max_interfaces: usize,
     hardware: Remembered<Hardware>,
     lldp: Remembered<Lldp>,
@@ -505,16 +502,17 @@ fn is_missing(v: &Value) -> bool {
     )
 }
 
-impl SnmpCollector {
-    pub fn new(max_concurrent: usize, _rate_limit_per_second: u32) -> Self {
+impl Default for SnmpCollector {
+    fn default() -> Self {
         Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             max_interfaces: DEFAULT_MAX_INTERFACES,
             hardware: Remembered::new(),
             lldp: Remembered::new(),
         }
     }
+}
 
+impl SnmpCollector {
     pub fn with_max_interfaces(mut self, max_interfaces: usize) -> Self {
         self.max_interfaces = max_interfaces.max(1);
         self
@@ -589,7 +587,6 @@ impl SnmpCollector {
 
     /// System info plus interfaces in one session, bounded by [`POLL_DEADLINE`].
     pub async fn poll(&self, target: &SnmpTarget) -> Result<SnmpPoll> {
-        let _permit = self.semaphore.acquire().await.map_err(|e| anyhow!(e))?;
         tokio::time::timeout(POLL_DEADLINE, async {
             let client = self.build_client(target).await?;
             let system = self.read_system(&client).await?;
