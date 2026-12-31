@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -295,6 +295,61 @@ async fn all_that_checks_an_entity_is_run() {
     assert_eq!(ask("sw-1").await.unwrap(), of(3, 3));
     assert_eq!(ask("gateway-192.0.2.9").await.unwrap(), []);
     assert_eq!(ask("other").await.unwrap_err(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_check_that_could_not_look_says_so_and_not_what_the_one_before_found() {
+    let mut lab = Lab::new().await;
+    lab.config.synthetic_checks.checks = vec![SyntheticCheck {
+        id: "web".to_string(),
+        enabled: true,
+        ..Default::default()
+    }];
+    // Its first run ends when it is told to, and the second one gets to nothing
+    let work = lab.job("synthetic_check_web", "web", "http", u64::MAX);
+    let (gate, runs) = (Arc::new(Notify::new()), Arc::new(AtomicU64::new(0)));
+    let (open, begun) = (gate.clone(), runs.clone());
+    let mut scheduler = Scheduler::new(4);
+    scheduler.add_job(Job {
+        task: Arc::new(move || {
+            let run = begun.fetch_add(1, Ordering::SeqCst);
+            let (open, look) = (open.clone(), work.task.clone());
+            Box::pin(async move {
+                match run {
+                    0 => open.notified().await,
+                    1 => anyhow::bail!("the database is locked"),
+                    _ => (),
+                }
+                look().await
+            })
+        }),
+        name: "synthetic_check_web".to_string(),
+        interval: HOUR,
+    });
+    let checked = Checked::new(&lab.config, &scheduler.job_names(), None);
+    let state = lab.state(&scheduler, checked, nobody_is_asked());
+    tokio::spawn(async move { scheduler.run().await });
+    while runs.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // What the first one finds is later than the request, and may be of before the repair
+    let ask = || check_now_handler(State(state.clone()), None, request("web"));
+    let opens = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        gate.notify_one();
+    };
+    let (Err((status, Json(error))), ()) = tokio::join!(ask(), opens) else {
+        panic!("it has not looked");
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.error, "It could not be checked: the log says why");
+    assert_eq!(lab.stored(1).await.len(), 1);
+    let Ok((status, Json(body))) = ask().await else {
+        panic!("this one has");
+    };
+    assert_eq!((status, &body["finished"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(body["results"][0]["latency_ms"], 2);
 }
 
 #[tokio::test]

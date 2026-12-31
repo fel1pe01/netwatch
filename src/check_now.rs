@@ -5,11 +5,9 @@
 use crate::scheduler::OnRequest;
 use crate::storage::{get_check_results, CheckResult, CheckResultMessage, CheckResultsFilter};
 use crate::unwatched::Checked;
-use anyhow::{Context, Result};
-use chrono::Utc;
+use anyhow::{ensure, Context, Result};
 use futures::future::join_all;
 use sqlx::SqlitePool;
-use std::collections::HashSet;
 use tokio::sync::{mpsc, oneshot};
 
 pub struct CheckNow {
@@ -41,12 +39,12 @@ impl CheckNow {
     }
 
     /// Runs all that checks an entity and, when it is stored, returns what each check has found.
-    /// Nothing of a gateway that has never answered a ping. It has no limit of time, and what has
-    /// begun ends although nobody waits for it.
+    /// Nothing of a gateway that has never answered a ping; it is an error that a check has not
+    /// got to find anything. It has no limit of time, and what has begun ends although nobody
+    /// waits for it.
     pub async fn run(&self, entity_id: &str) -> Result<Vec<CheckResult>> {
-        let asked_at = Utc::now();
         let jobs = self.checked.jobs(entity_id);
-        join_all(jobs.iter().map(|(job, _)| self.jobs.run(job))).await;
+        let runs = join_all(jobs.iter().map(|(job, _)| self.jobs.run(job))).await;
 
         let (tell, written) = oneshot::channel();
         let tell = CheckResultMessage::Written(tell);
@@ -54,16 +52,21 @@ impl CheckNow {
         self.writer.send(tell).await.ok().context(stopped)?;
         written.await.context(stopped)?;
 
-        let filter = CheckResultsFilter {
-            entity_id: Some(entity_id.to_string()),
-            since: Some(asked_at),
-            limit: 100,
-            ..Default::default()
-        };
-        // The newest first. The run that was not over when it was asked for may be there too
-        let mut results = get_check_results(&self.pool, filter).await?.items;
-        let mut seen = HashSet::new();
-        results.retain(|one| seen.insert((one.entity_type.clone(), one.protocol.clone())));
+        let mut results = Vec::new();
+        for ((job, protocol), run) in jobs.iter().zip(runs) {
+            let run = run.with_context(|| format!("nobody runs {job}"))?;
+            let filter = CheckResultsFilter {
+                entity_id: Some(entity_id.to_string()),
+                protocol: Some(protocol.to_string()),
+                // Not what the run before has found, which may have looked before the repair
+                since: Some(run.began_at),
+                limit: 1,
+                ..Default::default()
+            };
+            let found = get_check_results(&self.pool, filter).await?.items;
+            ensure!(!(run.failed && found.is_empty()), "{job} has failed");
+            results.extend(found);
+        }
         Ok(results)
     }
 }

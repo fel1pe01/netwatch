@@ -549,7 +549,7 @@ that of a default gateway (`gateway-192.168.1.1`).
 - It waits for 10 seconds. After them it answers `202` with `"finished": false` and no results, and the
   check goes on: what it finds will be in `GET /api/v1/checks`.
 - `403` for a Viewer. `404` if nothing here checks that entity: what a remote agent checks is asked to
-  the agent.
+  the agent. `503` if a check could not even look, or what it found cannot be read: the log says why.
 
 ---
 

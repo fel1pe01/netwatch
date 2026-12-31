@@ -6,6 +6,7 @@ use crate::monitoring::metrics::{
     NETWATCH_SCHEDULER_SKIPPED_TOTAL,
 };
 use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
@@ -51,6 +52,17 @@ struct Runs {
     wanted: u64,
     /// The last one that began did it because somebody asked.
     on_request: bool,
+    /// And did it then.
+    began_at: DateTime<Utc>,
+    last: Option<Ended>,
+}
+
+/// A run of a job that has ended.
+#[derive(Debug, Clone, Copy)]
+pub struct Ended {
+    /// What it has found is not older.
+    pub began_at: DateTime<Utc>,
+    pub failed: bool,
 }
 
 impl Runs {
@@ -72,6 +84,7 @@ impl Runs {
         self.queued = false;
         self.begun += 1;
         self.on_request = on_request;
+        self.began_at = Utc::now();
     }
 }
 
@@ -103,16 +116,28 @@ impl JobState {
             }
             can
         });
-        begun.then(|| Running(self.clone()))
+        begun.then(|| Running {
+            job: self.clone(),
+            failed: true, // unless it gets to its end
+        })
     }
 }
 
 /// A run of a job, which ends when this is dropped.
-struct Running(Arc<JobState>);
+struct Running {
+    job: Arc<JobState>,
+    failed: bool,
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.runs.send_modify(|runs| runs.ended = runs.begun);
+        self.job.runs.send_modify(|runs| {
+            runs.ended = runs.begun;
+            runs.last = Some(Ended {
+                began_at: runs.began_at,
+                failed: self.failed,
+            });
+        });
     }
 }
 
@@ -121,22 +146,30 @@ impl Drop for Running {
 pub struct OnRequest(HashMap<String, Arc<JobState>>);
 
 impl OnRequest {
-    /// Waits for the end of a run of the job that begins from now on: at once or, if there is one
-    /// already, when it ends, because it may have looked before. Those who ask meanwhile share it.
-    /// `false` if there is no such job. It has no limit of time: a scheduler that has stopped
-    /// runs nothing.
-    pub async fn run(&self, job: &str) -> bool {
-        let Some(state) = self.0.get(job) else {
-            return false;
-        };
-        let mut runs = state.runs.subscribe();
+    /// Asks for a run of the job that begins from now on: at once or, if there is one already,
+    /// when it ends, because it may have looked before. Those who ask meanwhile share it. `false`
+    /// if there is no such job.
+    pub fn ask(&self, job: &str) -> bool {
+        self.next(job).is_some()
+    }
+
+    /// The same, and waits for its end. `None` if there is no such job. It has no limit of time: a
+    /// scheduler that has stopped runs nothing.
+    pub async fn run(&self, job: &str) -> Option<Ended> {
+        let (mut runs, next) = self.next(job)?;
+        let runs = runs.wait_for(|runs| runs.ended >= next).await.ok()?;
+        runs.last
+    }
+
+    /// Asks for a run, and says which one it is.
+    fn next(&self, job: &str) -> Option<(watch::Receiver<Runs>, u64)> {
+        let runs = &self.0.get(job)?.runs;
         let mut next = 0;
-        state.runs.send_modify(|runs| {
+        runs.send_modify(|runs| {
             next = runs.begun + 1;
             runs.wanted = next;
         });
-        let ended = runs.wait_for(|runs| runs.ended >= next).await;
-        ended.is_ok()
+        Some((runs.subscribe(), next))
     }
 }
 
@@ -256,7 +289,7 @@ async fn run_once(job: &Job) -> Result<()> {
 /// One run of a job. The ones that somebody has asked for have no worker to give back.
 async fn execute(
     job: Job,
-    run: Running,
+    mut run: Running,
     failures: Option<Arc<FailureEvents>>,
     worker: Option<OwnedSemaphorePermit>,
 ) {
@@ -275,8 +308,9 @@ async fn execute(
         tracing::error!("Scheduler job '{}' failed: {:#}", job.name, e);
     }
     if let Some(failures) = failures {
-        failures.record(&job.name, &run.0, &result).await;
+        failures.record(&job.name, &run.job, &result).await;
     }
+    run.failed = result.is_err();
 }
 
 impl Scheduler {
@@ -532,7 +566,8 @@ mod tests {
 
         // The run of the start began before it was asked for: it may have looked before the repair
         time::sleep(seconds(1)).await;
-        assert!(on_request.run("web").await);
+        let ended = on_request.run("web").await.unwrap();
+        assert!(!ended.failed);
         assert_eq!(
             (web.begun(), web.since.elapsed().as_secs()),
             (vec![0, 3], 6)
@@ -554,7 +589,12 @@ mod tests {
         // Its turn comes as if nobody had asked
         time::sleep(HOUR).await;
         assert_eq!(web.begun(), [0, 3, 100, 103, 3600]);
-        assert!(!on_request.run("other").await);
+        assert!(on_request.run("other").await.is_none());
+
+        // And without waiting for its end
+        assert!(on_request.ask("web") && !on_request.ask("other"));
+        time::sleep(seconds(1)).await;
+        assert_eq!(web.begun().len(), 6);
         handle.abort();
     }
 
@@ -569,7 +609,7 @@ mod tests {
         let handle = tokio::spawn(async move { scheduler.run().await });
         time::sleep(seconds(10)).await;
         assert_eq!((slow.begun(), web.begun()), (vec![0], vec![]));
-        assert!(on_request.run("web").await);
+        assert!(on_request.run("web").await.is_some());
         assert_eq!(web.begun(), [10]);
         time::sleep(seconds(1000)).await;
         assert_eq!(
@@ -589,11 +629,46 @@ mod tests {
         let on_request = scheduler.on_request();
         let handle = tokio::spawn(async move { scheduler.run().await });
         time::sleep(seconds(50)).await;
-        assert!(on_request.run("on-request").await);
+        assert!(on_request.run("on-request").await.is_some());
         time::sleep(seconds(60)).await;
         assert_eq!(web.begun(), [0, 50, 120]);
         let skipped = NETWATCH_SCHEDULER_SKIPPED_TOTAL.with_label_values(&["on-request"]);
         assert_eq!(skipped.get(), 0.0);
+        handle.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_asks_is_told_when_its_run_began_and_whether_it_failed() {
+        let (runs, began) = (Arc::new(AtomicUsize::new(0)), watch::channel(Utc::now()).0);
+        let (n, tell) = (runs.clone(), began.clone());
+        let mut scheduler = Scheduler::new(1);
+        scheduler.add_job(Job {
+            name: "fails".to_string(),
+            interval: HOUR,
+            task: Arc::new(move || {
+                let run = n.fetch_add(1, Ordering::SeqCst);
+                tell.send_replace(Utc::now());
+                Box::pin(async move {
+                    time::sleep(seconds(1)).await;
+                    match run {
+                        1 => Err(anyhow!("no answer")),
+                        2 => panic!("job bug"),
+                        _ => Ok(()),
+                    }
+                })
+            }),
+        });
+        let on_request = scheduler.on_request();
+        let handle = tokio::spawn(async move { scheduler.run().await });
+        time::sleep(Duration::from_millis(500)).await;
+        for failed in [true, true, false] {
+            // Later than what the run before has found, which was not over when it was asked for
+            let before = *began.borrow();
+            let ended = on_request.run("fails").await.unwrap();
+            assert_eq!(ended.failed, failed);
+            assert!((before..=*began.borrow()).contains(&ended.began_at));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
         handle.abort();
     }
 

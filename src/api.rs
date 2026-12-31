@@ -1037,7 +1037,11 @@ pub async fn check_now_handler(
     let (status, results) =
         match tokio::time::timeout(CHECK_NOW_PATIENCE, checks.run(&entity_id)).await {
             Ok(results) => {
-                let failure = |e| storage_failure("Failed to read what was checked", e);
+                let failure = |e| {
+                    tracing::error!("Failed to check {entity_id} now: {e:#}");
+                    let error = "It could not be checked: the log says why";
+                    api_error(StatusCode::SERVICE_UNAVAILABLE, error)
+                };
                 (StatusCode::OK, Some(results.map_err(failure)?))
             }
             // They go on
