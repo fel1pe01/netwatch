@@ -801,6 +801,126 @@ fn cli_reports_do_not_touch_the_database() {
         .stderr(predicates::str::contains("is not a database of netwatch"));
 }
 
+/// A server that ends with the test.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The last results of a check that has been removed are still in the windows of the rules and of the
+/// objectives. The alerts of one end when the server starts, and nobody opens them again; nor does the
+/// other one, which nobody had told yet, get any.
+#[test]
+fn cli_serve_does_not_judge_what_it_no_longer_checks() {
+    use netwatch::incidents::{Incident, IncidentSeverity, IncidentStore};
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let free = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let port = free.unwrap().port();
+    let mut config = netwatch::config::Config::default();
+    config.agent.listen = format!("127.0.0.1:{port}");
+    config.storage.path = db.display().to_string();
+    config.discovery.enabled = false;
+    config.discovery.monitor_gateways = false;
+    config.alert.interval = Some(1);
+    config.alert.rules = serde_json::from_value(serde_json::json!([{
+        "id": "down", "name": "Down", "enabled": true, "entity_type": "service",
+        "condition": { "type": "down" }, "severity": "critical", "cooldown_seconds": 1,
+    }]))
+    .unwrap();
+    config.slo.interval = 1;
+    config.slo.objectives = serde_json::from_value(serde_json::json!([
+        { "entity_id": "web", "entity_type": "service", "target": 99.0 },
+        { "entity_id": "mail", "entity_type": "service", "target": 99.0 },
+    ]))
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let path = db.to_str().unwrap();
+    let storage = rt.block_on(netwatch::storage::Storage::connect(path));
+    let pool = storage.unwrap().pool;
+    rt.block_on(async {
+        for (n, entity) in (0..60i64).zip(["web", "mail"].into_iter().cycle()) {
+            let at = (chrono::Utc::now() - chrono::Duration::minutes(n / 2)).to_rfc3339();
+            sqlx::query(
+                "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, \
+                 success, consecutive_failures, consecutive_successes, last_state_change, \
+                 observed_at, created_at) VALUES (?, ?, 'Service', 'x:1', 'tcp', 0, ?, 0, 0, ?, ?)",
+            )
+            .bind(format!("r-{n}"))
+            .bind(entity)
+            .bind(30 - n / 2)
+            .bind(&at)
+            .bind(&at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let store = IncidentStore::new(pool.clone());
+        for key in ["alert:down:web:tcp", "slo_burn:web:any"] {
+            let incident = Incident::new(
+                key.to_string(),
+                "web".to_string(),
+                "Service".to_string(),
+                IncidentSeverity::Critical,
+                key.to_string(),
+                None,
+                Vec::new(),
+                Default::default(),
+                None,
+            );
+            store.create(&incident).await.unwrap();
+        }
+    });
+
+    let config_path = work.path().join("config.yaml");
+    std::fs::write(&config_path, yaml_serde::to_string(&config).unwrap()).unwrap();
+    let log = std::fs::File::create(work.path().join("log.txt")).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"));
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .current_dir(work.path())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    for name in ["NETWATCH_LISTEN", "NETWATCH_STORAGE_PATH"] {
+        command.env_remove(name);
+    }
+    let mut server = Server(command.spawn().unwrap());
+    let said = || std::fs::read_to_string(work.path().join("log.txt")).unwrap();
+
+    // Both have judged it several times, or have had it before them
+    let judged = |metrics: &str, job: &str| {
+        let series = format!("netwatch_scheduler_jobs_total{{job=\"{job}\"}} ");
+        let times = metrics.lines().find_map(|line| line.strip_prefix(&series));
+        times.is_some_and(|times| times.parse::<f64>().unwrap() >= 3.0)
+    };
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let url = format!("http://127.0.0.1:{port}/metrics");
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5));
+    let client = client.build().unwrap();
+    loop {
+        let metrics = rt.block_on(async { client.get(&url).send().await?.text().await });
+        let metrics = metrics.unwrap_or_default();
+        if judged(&metrics, "alert_evaluation") && judged(&metrics, "slo_burn_rate") {
+            break;
+        }
+        assert!(server.0.try_wait().unwrap().is_none(), "{}", said());
+        assert!(std::time::Instant::now() < deadline, "{}", said());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let query = "SELECT dedup_key, state FROM incidents ORDER BY dedup_key, created_at";
+    let incidents: Vec<(String, String)> =
+        rt.block_on(sqlx::query_as(query).fetch_all(&pool)).unwrap();
+    let ended = |key: &str| (key.to_string(), "resolved".to_string());
+    let expected = [ended("alert:down:web:tcp"), ended("slo_burn:web:any")];
+    assert_eq!(incidents, expected, "{}", said());
+}
+
 #[test]
 fn cli_serve_exits_cleanly_when_it_is_stopped() {
     use std::io::{Read, Write};
