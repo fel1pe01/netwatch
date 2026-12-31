@@ -293,6 +293,8 @@ jobs:
           # The notes need it when there is no tag. When there is one, it does not count
           target_commitish: ${{ github.event.repository.default_branch }}
           draft: ${{ !(github.event_name == 'push' && github.ref_type == 'tag') }}
+          # It goes before the automatic notes, which are only the titles of the pull requests
+          body: "Before you upgrade, make a backup and read [what changes in each version](https://github.com/${{ github.repository }}/blob/${{ env.TAG }}/docs/OPERATIONS.md#upgrading). The older one may not be able to open the database afterwards."
           generate_release_notes: true
           make_latest: ${{ steps.version.outputs.latest }}
           fail_on_unmatched_files: true
