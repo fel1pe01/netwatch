@@ -49,7 +49,7 @@
       <form id="detail-form" class="card query-form"><label class="grow">Entidad <input id="detail-entity" list="detail-entities" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Vacío, para ver las que hay"></label><datalist id="detail-entities"></datalist><label>Periodo <select id="detail-window"><option value="24h">24 horas</option><option value="7d">7 días</option><option value="30d">30 días</option></select></label><button>Ver</button></form>
       <article id="detail-list" class="card" hidden><h2>Elige una entidad</h2><p>Las de la topología y las que tienen checks recientes. El estado de lo que nadie comprueba es el del último descubrimiento.</p><div id="detail-known" class="table-wrap"></div></article>
       <div id="detail-body" hidden>
-        <div class="section-heading"><div><h2 id="detail-name"></h2><p id="detail-kind"></p></div></div>
+        <div class="section-heading"><div><h2 id="detail-name"></h2><p id="detail-kind"></p></div><button id="detail-check" type="button" hidden>Comprobar ahora</button></div>
         <div class="metrics-grid" id="detail-summary"></div>
         <article class="card"><h3>Últimos checks</h3><p class="hint">Los 200 últimos, sea cual sea el periodo. En rojo, los que fallaron.</p><div id="detail-latency" class="charts"></div><div id="detail-checks" class="table-wrap compact"></div></article>
         <article id="detail-snmp" class="card" hidden><h3>SNMP</h3><div id="detail-resources" class="charts"></div><div id="detail-interfaces" class="table-wrap compact"></div></article>

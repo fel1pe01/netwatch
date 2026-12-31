@@ -72,6 +72,7 @@ const categories = [
 const operations = [
   ["Ping", "POST", "/api/v1/monitor/ping", { target: "", timeout_ms: 2000 }],
   ["Prueba TCP", "POST", "/api/v1/monitor/tcp", { host: "", port: 443, timeout_ms: 2000 }],
+  ["Comprobar una entidad ahora", "POST", "/api/v1/checks/run", { entity_id: "" }],
   ["Detalle de incidente", "GET", "/api/v1/incidents/{id}", null],
   ["Reconocer incidente", "POST", "/api/v1/incidents/{id}/acknowledge", { reason: "" }],
   ["Resolver incidente", "POST", "/api/v1/incidents/{id}/resolve", { reason: "" }],
@@ -313,7 +314,7 @@ async function act(button, work, done, failed = tellFailure) {
 }
 
 // For what changes something: its button waits until that has been read. Also if it could not be done, as
-// somebody else may have done it. What could not be read says so by itself
+// somebody else may have done it. What could not be read says so by itself, and what `done` has said stays
 function change(button, work, done) {
   const mine = session, name = nameOf(button);
   let made = false, old = false;
@@ -325,7 +326,7 @@ function change(button, work, done) {
     } catch (error) { if (mine === session) tellFailure(error, name); }
     if (mine === session) old = await reread();
   }, () => {
-    if (made && old) showNotice(`«${name}» se ha hecho.`);
+    if (made && old && !$("notice").textContent) showNotice(`«${name}» se ha hecho.`);
   });
 }
 
@@ -1160,7 +1161,7 @@ function forgetSession() {
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
   initial.forEach((_, id) => restore(id));
   ["cap-form", "silence-form"].forEach((id) => $(id).reset());
-  ["topology-open", "topology-source-label", "cap-form"].forEach((id) => { $(id).hidden = true; });
+  ["topology-open", "topology-source-label", "cap-form", "detail-check"].forEach((id) => { $(id).hidden = true; });
   observability = null;
   observabilityAt = 0;
   telegramConfigured = false;
@@ -1223,8 +1224,10 @@ async function refreshDetail(version) {
   if ($("detail-body").dataset.entity !== entity) { // these two are asked for later
     $("detail-resources").replaceChildren();
     $("detail-interfaces").replaceChildren();
+    $("detail-check").hidden = true;
     $("detail-body").dataset.entity = entity;
   }
+  if (own) $("detail-check").hidden = !itself; // only what is checked here
   const node = nodes.get(entity);
   $("detail-name").textContent = node?.label || entity;
   $("detail-kind").textContent = node ? `${word(node.node_type)} · ${entity}` : !topology || !checks ? ""
@@ -1269,6 +1272,15 @@ async function refreshDetail(version) {
   drawCharts($("detail-resources"), past && historyCharts(history, past));
   table($("detail-interfaces"), ports, PORT_COLUMNS);
   return errors.concat(snmp.errors);
+}
+
+// What the checks that somebody has asked for have found
+function foundText({ entity_id: id, finished, results }) {
+  if (!finished) return `«${id}» se está comprobando todavía. Lo que salga estará en sus últimos checks.`;
+  // Only a gateway says nothing
+  if (!results.length) return `«${id}» no contesta al ping. Como nunca lo ha hecho, no se da por caída.`;
+  return results.map(({ protocol, success, latency_ms: latency, error }) => `El check ${protocol} de «${id}» ${success
+    ? `va bien${latency === null ? "" : `: ${milliseconds(latency)}`}` : `falla: ${error || "no dice por qué"}`}.`).join(" ");
 }
 
 // Returns whether there was something to ask for
@@ -1888,6 +1900,11 @@ $("silence-form").addEventListener("submit", (event) => {
     if (entity === silence.entity_id) $("silence-reason").value = "";
   });
 });
+// For whoever has just repaired it, and does not want to wait for its turn
+$("detail-check").addEventListener("click", () => change($("detail-check"), () => {
+  showNotice(`Comprobando «${entity}»…`); // it can take some seconds
+  return request("/api/v1/checks/run", "POST", { entity_id: entity });
+}, (result) => showNotice(foundText(result))));
 $("incident-leave").addEventListener("click", () => $("incident").close());
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); applyQuery(); });
 $("table-filter").addEventListener("input", applyFilter);

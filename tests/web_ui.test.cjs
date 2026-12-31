@@ -150,7 +150,7 @@ const captureRow = (id, state, more = {}) => ({
 const capturesView = (items, more = {}) => ({
   enabled: true, interfaces: ["eth0", "any"], max_duration_seconds: 300, max_bytes: 10485760, allow_payload: false, retention_hours: 24, items, total: items.length, limit: 50, offset: 0, ...more,
 });
-const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [], overview: null, checks: null, incidents: null, causes: [], done: [], refuse: null };
+const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [], overview: null, checks: null, incidents: null, causes: [], done: [], refuse: null, found: null };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -166,7 +166,7 @@ let server;
 let browser;
 let base;
 
-// What an operator can do with incidents, silences and anomalies: `mock.done` has what was asked for
+// What an operator can do, with incidents, silences and anomalies above all: `mock.done` has what was asked for
 function operate(req, res, path) {
   let raw = "";
   req.on("data", (chunk) => { raw += chunk; });
@@ -174,6 +174,7 @@ function operate(req, res, path) {
     const body = raw ? JSON.parse(raw) : null;
     mock.done.push({ method: req.method, path, body });
     if (mock.refuse) return reply(res, ...mock.refuse);
+    if (path === "/api/v1/checks/run") return reply(res, 200, { entity_id: body.entity_id, finished: true, results: [], ...mock.found });
     const [, id, action] = /^\/api\/v1\/incidents\/([^/]+)\/(.+)$/.exec(path) || [];
     if (!id) return reply(res, 200, { status: "ok" });
     if (action === "hypothesis/confirm") {
@@ -229,6 +230,7 @@ before(async () => {
       if (id) return reply(res, 200, mock.incidents.find((one) => one.id === id));
       if (url.pathname === "/api/v1/incidents") return reply(res, 200, { items: mock.incidents, total: mock.incidents.length, limit: 50, offset: 0 });
     }
+    if (url.pathname === "/api/v1/checks/run") return operate(req, res, url.pathname);
     const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
     if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
     if (about === "core-sw-2" && mock.second?.[url.pathname]) return reply(res, 200, mock.second[url.pathname]);
@@ -1004,6 +1006,62 @@ test("the detail shows what it could read, and says what it could not", async (t
   assert.equal((await rowTexts(page, "#detail-interfaces")).length, 1);
 });
 
+test("what is checked here is checked at once for whoever asks, and the page says what has come out", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  mock.done = [];
+  t.after(() => Object.assign(mock, { refuse: null, found: null }));
+  const button = page.locator("#detail-check"), says = (text) => page.locator("#notice").getByText(text, { exact: true }).waitFor();
+  const rested = () => page.waitForFunction(() => !document.getElementById("detail-check").disabled);
+  mock.found = { results: [switchCheck(7, "icmp", 12.34), switchCheck(7, "snmp", null, "timeout <i>after</i> 2 tries")] };
+  const { answer } = slow(t, "/api/v1/checks/run");
+  await button.click();
+  await says("Comprobando «core-sw-1»…");
+  assert.equal(await button.isDisabled(), true);
+  // What it finds stays there, and what the page shows is read again
+  mock.asked = [];
+  answer();
+  await rested();
+  await says("El check icmp de «core-sw-1» va bien: 12.3 ms. El check snmp de «core-sw-1» falla: timeout <i>after</i> 2 tries.");
+  assert.ok(mock.asked.some((url) => url.pathname === "/api/v1/checks"));
+  assert.deepEqual(mock.done, [{ method: "POST", path: "/api/v1/checks/run", body: { entity_id: "core-sw-1" } }]);
+  mock.slow = null;
+  for (const [found, text] of [
+    [{ finished: false }, "«core-sw-1» se está comprobando todavía. Lo que salga estará en sus últimos checks."],
+    [{}, "«core-sw-1» no contesta al ping. Como nunca lo ha hecho, no se da por caída."],
+    [{ results: [switchCheck(8, "snmp", null)] }, "El check snmp de «core-sw-1» va bien."],
+  ]) {
+    mock.found = found;
+    await button.click();
+    await says(text);
+    await rested();
+  }
+  // It is known what it has found, although the page could not be read again
+  mock.broken = "/api/v1/overview";
+  await button.click();
+  await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  await rested();
+  await says("El check snmp de «core-sw-1» va bien.");
+  mock.broken = null;
+  mock.refuse = [403, { error: "Forbidden" }];
+  await button.click();
+  await says("«Comprobar ahora» no se ha podido hacer: HTTP 403: tu token no tiene permiso para esto");
+});
+
+test("only what is checked here can be checked now", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1"), button = page.locator("#detail-check");
+  assert.equal(await button.isVisible(), true);
+  await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
+  await page.getByText("gateway · gateway-192.0.2.1").waitFor();
+  assert.equal(await button.isVisible(), false);
+  await page.goBack();
+  await button.waitFor();
+  // It is not known whether this one is
+  mock.broken = "/api/v1/overview";
+  await page.evaluate(() => { location.hash = "#detail/web%2Fshop"; });
+  await page.getByText("servicio · web/shop").waitFor();
+  assert.equal(await button.isVisible(), false);
+});
+
 test("the ports of one device are never shown under the name of another", async (t) => {
   const page = await openDetail(t, "#detail/core-sw-1");
   await page.locator("#detail-interfaces").getByText("Gi1/0/7").waitFor();
@@ -1445,7 +1503,7 @@ test("another token does not see what the previous one left on the screen", asyn
   for (const id of ["topology-detail", "topology-graph", "detail-body", "summary"]) {
     assert.doesNotMatch(await page.locator(`#${id}`).textContent(), /rack4|Example|Gi1/, id);
   }
-  assert.equal(await page.locator("#topology-open").getAttribute("hidden"), "");
+  for (const id of ["topology-open", "detail-check"]) assert.equal(await page.locator(`#${id}`).getAttribute("hidden"), "", id);
 });
 
 test("another token finds neither the last question nor what was being written", async (t) => {

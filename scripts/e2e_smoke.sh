@@ -947,6 +947,33 @@ EOF
     stop_listener
 }
 
+# Quien acaba de arreglar algo no espera a la vuelta siguiente, que aquí es dentro de una hora.
+test_checking_something_now() {
+    start_listener || return
+    local port="${LISTENER_PORT}" config="${WORK_DIR}/checks_now.yaml"
+    stop_listener
+    sed "s/^  interval: 1$/  interval: 3600/; s/^      port: .*/      port: ${port}/" \
+        "${WORK_DIR}/checks.yaml" >"${config}"
+    stop_server
+    start_server "${config}"
+
+    check_now e2e-port 200 '.finished and .results[0].success == false' "it says that it is down"
+    start_listener "${port}" || return
+    check_now e2e-port 200 '.finished and .results[0].success' "it sees at once that it works again"
+    stop_listener
+    check_now nobody-checks-it 404 '.error == "Nothing here checks that entity"' "only what is checked here"
+}
+
+# check_now <entidad> <código> <filtro de jq> <descripción>
+check_now() {
+    http_post "${BASE_URL}/api/v1/checks/run" "{\"entity_id\": \"$1\"}"
+    if [[ "${HTTP_STATUS}" == "$2" ]] && jq -e "$3" >/dev/null 2>&1 <<< "${HTTP_BODY}"; then
+        pass "Check now: $4"
+    else
+        fail "Check now: $4: HTTP ${HTTP_STATUS}: ${HTTP_BODY:0:400}"
+    fi
+}
+
 main() {
     echo "========================================"
     echo "Netwatch E2E Smoke Test"
@@ -987,6 +1014,7 @@ main() {
 
     log "=== Incident Tests ==="
     test_failing_check_opens_and_resolves_an_incident
+    test_checking_something_now
 
     echo ""
     echo "========================================"

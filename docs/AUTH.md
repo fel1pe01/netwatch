@@ -45,7 +45,7 @@ configuración resultante con `docker compose --profile core config`).
   | Rol | En la web puede |
   |-----|-----------------|
   | `viewer` (por defecto) | Ver todo: resumen, topología, inventario, checks, incidentes, Grafana/Prometheus, ping y TCP |
-  | `operator` | Además reconocer, resolver y cerrar incidentes, confirmar hipótesis de causa raíz, crear y cancelar silencios y enviar mensajes a Telegram |
+  | `operator` | Además reconocer, resolver y cerrar incidentes, confirmar hipótesis de causa raíz, crear y cancelar silencios, comprobar algo sin esperar a su turno y enviar mensajes a Telegram |
   | `administrator` | Lo mismo que `operator`, y las capturas de paquetes |
 
 - Si ya existe, `create` se niega: usa `rotate web` para cambiar el valor o
@@ -331,6 +331,7 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Lecturas (`GET /api/v1/*`): inventario, checks, eventos, incidentes, topología, SNMP, SLO, Telegram status, alertas recibidas | ✅ (sin MAC) | ✅ | ✅ |
 | Reconocer, resolver y cerrar incidentes; confirmar o rechazar la hipótesis de causa raíz (desde el 2026-12-23; el actor es el usuario del token) | ❌ 403 | ✅ | ✅ |
 | Crear y cancelar silencios | ❌ 403 | ✅ | ✅ |
+| Comprobar una entidad sin esperar a su turno (`POST /api/v1/checks/run`, desde el 2026-12-31) | ❌ 403 | ✅ | ✅ |
 | Tráfico por host y servicio (`GET /api/v1/flows/*`, desde el 2026-12-23): quién habla con quién es un dato personal | ❌ 403 | ✅ | ✅ |
 | Capturas de paquetes (`/api/v1/captures`, desde el 2026-12-23): iniciar, ver, detener, descargar y borrar | ❌ 403 | ❌ 403 | ✅ |
 | Enviar mensajes o alertas a Telegram; webhook de Alertmanager, que puede reenviarlas (desde el 2026-12-28) | ❌ 403 | ✅ | ✅ |

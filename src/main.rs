@@ -8,6 +8,7 @@ use netwatch::assistant::Assistant;
 use netwatch::auth::AuthState;
 use netwatch::capacity_planning::CapacityPlanner;
 use netwatch::capacity_watch::CapacityWatch;
+use netwatch::check_now::CheckNow;
 use netwatch::config::{Config, ConfigFile};
 use netwatch::discovery::interfaces::discover_interfaces;
 use netwatch::discovery::neighbors::discover_neighbors;
@@ -986,7 +987,8 @@ async fn main() -> Result<()> {
     // Register alert evaluation job
     if config.alert.enabled.unwrap_or(true) {
         let (pool, rules) = (storage.pool.clone(), config.alert.rules.clone());
-        let alert_engine = AlertEngine::new(pool, event_bus.clone(), rules).with_checked(checked);
+        let alert_engine = AlertEngine::new(pool, event_bus.clone(), rules);
+        let alert_engine = alert_engine.with_checked(checked.clone());
         let alert_engine = Arc::new(tokio::sync::Mutex::new(alert_engine));
         let interval = Duration::from_secs(config.alert.interval.unwrap_or(60));
         let job = netwatch::scheduler::Job {
@@ -1007,6 +1009,13 @@ async fn main() -> Result<()> {
     // What is no longer in the configuration would leave its alerts for ever
     netwatch::unwatched::end_orphans(&storage.pool, &event_bus, &config, &scheduler.job_names())
         .await?;
+
+    let check_now = CheckNow::new(
+        scheduler.on_request(),
+        checked,
+        check_result_tx.clone(),
+        storage.pool.clone(),
+    );
 
     // Start scheduler in background
     let scheduler_handle = tokio::spawn(async move {
@@ -1049,6 +1058,7 @@ async fn main() -> Result<()> {
     .with_telegram(notification_manager.telegram_notifier())
     .with_notifications(Some(notification_manager.clone()))
     .with_captures(captures)
+    .with_check_now(check_now)
     .with_metrics(app_metrics);
     let app = api_router(app_state);
 

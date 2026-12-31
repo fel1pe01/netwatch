@@ -1,6 +1,7 @@
 use crate::auth::{extract_bearer_token, AuthState};
 use crate::auth::{AuthUser, Role};
 use crate::capacity_planning::CapacityPlanner;
+use crate::check_now::CheckNow;
 use crate::config::Config;
 use crate::incident_api;
 use crate::incidents::IncidentStore;
@@ -145,6 +146,8 @@ pub struct AppState {
     pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
     /// Packet captures (`None` unless `capture.enabled`).
     pub captures: Option<crate::capture::Captures>,
+    /// To check something without waiting for its turn.
+    pub check_now: Option<Arc<CheckNow>>,
     /// What `/metrics` says of this process: since when it runs.
     pub metrics: Arc<AppMetrics>,
 }
@@ -170,6 +173,7 @@ impl AppState {
                 .ok(),
             notifications: None,
             captures: None,
+            check_now: None,
             metrics: Arc::new(AppMetrics::new()),
         }
     }
@@ -183,6 +187,12 @@ impl AppState {
     /// Attaches the packet captures.
     pub fn with_captures(mut self, captures: Option<crate::capture::Captures>) -> Self {
         self.captures = captures;
+        self
+    }
+
+    /// Attaches the checks of the scheduler.
+    pub fn with_check_now(mut self, check_now: CheckNow) -> Self {
+        self.check_now = Some(Arc::new(check_now));
         self
     }
 
@@ -1000,6 +1010,44 @@ pub async fn checks_handler(
     let found = get_check_results(&state.storage.pool, filter).await;
     Ok(Json(
         found.map_err(|e| storage_failure("Failed to get checks", e))?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CheckNowRequest {
+    entity_id: String,
+}
+
+/// How long a request waits for the end of the checks that it asks for: less than the web page does.
+const CHECK_NOW_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// POST /api/v1/checks/run - checks an entity without waiting for its turn (Operator)
+pub async fn check_now_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(CheckNowRequest { entity_id }): Json<CheckNowRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let checks = state.check_now.as_ref().filter(|c| c.can(&entity_id));
+    let Some(checks) = checks else {
+        let error = "Nothing here checks that entity";
+        return Err(api_error(StatusCode::NOT_FOUND, error));
+    };
+    tracing::info!("{actor} has asked to check {entity_id} now");
+    let (status, results) =
+        match tokio::time::timeout(CHECK_NOW_PATIENCE, checks.run(&entity_id)).await {
+            Ok(results) => {
+                let failure = |e| storage_failure("Failed to read what was checked", e);
+                (StatusCode::OK, Some(results.map_err(failure)?))
+            }
+            // They go on
+            Err(_) => (StatusCode::ACCEPTED, None),
+        };
+    let finished = results.is_some();
+    let results = results.unwrap_or_default();
+    Ok((
+        status,
+        Json(json!({ "entity_id": entity_id, "finished": finished, "results": results })),
     ))
 }
 
@@ -2709,6 +2757,7 @@ fn api_routes() -> Router<AppState> {
         .route("/api/v1/gateways", get(gateways_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/checks", get(checks_handler))
+        .route("/api/v1/checks/run", post(check_now_handler))
         .route("/api/v1/interfaces", get(interfaces_handler))
         .route("/api/v1/routes", get(routes_handler))
         .route("/api/v1/monitor/ping", post(ping_handler))

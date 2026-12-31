@@ -30,7 +30,8 @@ pub type Gateways = watch::Receiver<BTreeSet<String>>;
 /// last hours asks here first: the alert of something that nobody checks would never end.
 #[derive(Debug, Clone)]
 pub struct Checked {
-    entities: HashMap<String, HashSet<&'static str>>,
+    /// The jobs of each one, with the protocol of their checks
+    entities: HashMap<String, Vec<(String, &'static str)>>,
     /// `None` if nobody pings them
     gateways: Option<Gateways>,
 }
@@ -38,38 +39,39 @@ pub struct Checked {
 impl Checked {
     /// `jobs` are the ones that the scheduler is going to run.
     pub fn new(config: &Config, jobs: &[&str], gateways: Option<Gateways>) -> Self {
-        let runs = |job: &str| jobs.contains(&job);
-        let mut entities: HashMap<String, HashSet<&str>> = HashMap::new();
-        for check in &config.synthetic_checks.checks {
-            if runs(&format!("synthetic_check_{}", check.id)) {
-                let protocols = entities.entry(check.id.clone()).or_default();
-                protocols.insert(check.protocol());
+        let mut entities: HashMap<String, Vec<(String, &str)>> = HashMap::new();
+        let mut checks = |id: &str, job: String, protocol| {
+            if jobs.contains(&job.as_str()) {
+                let its_jobs = entities.entry(id.to_string()).or_default();
+                its_jobs.push((job, protocol));
             }
+        };
+        for check in &config.synthetic_checks.checks {
+            let job = format!("synthetic_check_{}", check.id);
+            checks(&check.id, job, check.protocol());
         }
         for target in &config.snmp.targets {
-            if runs(&format!("snmp_poll_{}", target.id)) {
-                let protocols = entities.entry(target.id.clone()).or_default();
-                protocols.insert("snmp");
+            checks(&target.id, format!("snmp_poll_{}", target.id), "snmp");
+        }
+        checks("local", "health_check_icmp".to_string(), "icmp");
+        Self { entities, gateways }
+    }
+
+    /// The jobs that check an entity, with the protocol of each one: none if nobody does.
+    pub fn jobs(&self, id: &str) -> Vec<(String, &'static str)> {
+        let mut jobs = self.entities.get(id).cloned().unwrap_or_default();
+        if let Some(gateways) = &self.gateways {
+            if gateways.borrow().contains(id) {
+                jobs.push(("gateway_checks".to_string(), "icmp"));
             }
         }
-        if runs("health_check_icmp") {
-            entities
-                .entry("local".to_string())
-                .or_default()
-                .insert("icmp");
-        }
-        Self { entities, gateways }
+        jobs
     }
 
     /// The protocols that an entity is checked with: none if it is not.
     pub fn protocols(&self, id: &str) -> HashSet<&'static str> {
-        let mut protocols = self.entities.get(id).cloned().unwrap_or_default();
-        if let Some(gateways) = &self.gateways {
-            if gateways.borrow().contains(id) {
-                protocols.insert("icmp");
-            }
-        }
-        protocols
+        let jobs = self.jobs(id).into_iter();
+        jobs.map(|(_, protocol)| protocol).collect()
     }
 
     /// Whether an entity is checked: with this protocol, if there is one.

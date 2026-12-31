@@ -522,6 +522,35 @@ an IP literal, `tls_ms` for `http`), as is a phase the check did not reach. `lat
 body included) is only set when the check succeeded. Rows written before 2026-12-23
 have `phases: null`.
 
+#### POST /api/v1/checks/run
+
+Checks an entity now, without waiting for its turn: for whoever has just repaired it. Operator or
+Administrator (since 2026-12-31). It runs what already checks it, so the result is stored, counts for the
+SLO and opens or ends its incident like any other.
+
+**Request:** `{ "entity_id": "web_frontend" }`: the `id` of a synthetic check or of an SNMP target, or
+that of a default gateway (`gateway-192.168.1.1`).
+
+**Response:** `200` when it has ended and the result is stored.
+
+```json
+{
+  "entity_id": "web_frontend",
+  "finished": true,
+  "results": [ { "protocol": "https", "success": true, "latency_ms": 182, "error": null } ]
+}
+```
+
+- `results` has the last one of each check, with all the fields of `GET /api/v1/checks`: two if an SNMP
+  target has the id of a synthetic check, and none of a gateway that has never answered a ping, whose
+  silence is not taken for an outage.
+- If it is being checked at that moment, another run begins when that one ends, which may have looked
+  before the repair. Those who ask meanwhile share it.
+- It waits for 10 seconds. After them it answers `202` with `"finished": false` and no results, and the
+  check goes on: what it finds will be in `GET /api/v1/checks`.
+- `403` for a Viewer. `404` if nothing here checks that entity: what a remote agent checks is asked to
+  the agent.
+
 ---
 
 #### GET /api/v1/events

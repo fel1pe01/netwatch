@@ -639,8 +639,11 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
    month though the samples are deleted after 14 days
    (`tests/capacity_tests.rs::a_month_of_history_is_seen_though_the_samples_are_gone`). A switch of 256 ports takes
    some 6 MB in them, and its trends are read in 0.2 s instead of 4.
-5. **Check now.** Whoever has just repaired something waits for the next round of its check. Done when the page
-   of an entity has a button that runs it at once and records the result like any other.
+5. [x] **Check now** (2026-12-31). Whoever has just repaired something does not wait for the next round of its check:
+   the page of an entity has a button, and the API `POST /api/v1/checks/run`, that run at once what checks it. It is
+   one more run of the same jobs, so its result is stored, counts and ends the incident like any other
+   (`tests/check_now_tests.rs::whoever_has_repaired_something_sees_at_once_that_it_works`), and never overlaps
+   with the one of its turn.
 
 Smaller, whenever that code is touched:
 

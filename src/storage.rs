@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// SQL migrations from `migrations/`, embedded at compile time.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -378,6 +378,8 @@ pub enum CheckResultMessage {
     WriteEvent(EventV2),
     UpsertInterface(UpsertInterfaceMessage),
     UpsertRoute(UpsertRouteMessage),
+    /// Tells whoever waits for it that everything sent before is written.
+    Written(oneshot::Sender<()>),
     Shutdown,
 }
 
@@ -389,6 +391,7 @@ impl CheckResultMessage {
             CheckResultMessage::WriteEvent(_) => "event",
             CheckResultMessage::UpsertInterface(_) => "interface",
             CheckResultMessage::UpsertRoute(_) => "route",
+            CheckResultMessage::Written(_) => "written",
             CheckResultMessage::Shutdown => "shutdown",
         }
     }
@@ -473,11 +476,15 @@ impl CheckResultWriter {
 
     pub async fn run(mut self) {
         while let Some(msg) = self.rx.recv().await {
-            if matches!(msg, CheckResultMessage::Shutdown) {
-                tracing::info!("CheckResultWriter shutting down");
-                break;
+            match msg {
+                CheckResultMessage::Shutdown => {
+                    tracing::info!("CheckResultWriter shutting down");
+                    break;
+                }
+                // Whoever asked may not be waiting any more
+                CheckResultMessage::Written(tell) => drop(tell.send(())),
+                msg => self.write_with_retry(&msg).await,
             }
-            self.write_with_retry(&msg).await;
         }
     }
 
@@ -487,7 +494,7 @@ impl CheckResultWriter {
             CheckResultMessage::WriteEvent(ev) => self.write_event(ev).await,
             CheckResultMessage::UpsertInterface(m) => self.upsert_interface(m).await,
             CheckResultMessage::UpsertRoute(m) => self.upsert_route(m).await,
-            CheckResultMessage::Shutdown => Ok(()),
+            CheckResultMessage::Written(_) | CheckResultMessage::Shutdown => Ok(()),
         }
     }
 

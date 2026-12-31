@@ -148,7 +148,10 @@ pantalla.
   estado que dicen sus checks o, si nadie la comprueba, el último descubrimiento) y sus
   propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
   Escribe su id o elígela de la lista. **Periodo** (24 horas, 7 o
-  30 días) cambia la disponibilidad y la cronología. **Silenciar sus avisos** los
+  30 días) cambia la disponibilidad y la cronología. **Comprobar ahora** (desde el
+  2026-12-31, con un token de operador) es para quien acaba de arreglarla: la comprueba
+  sin esperar a su turno y dice qué ha salido. Cuenta como cualquier otro check, así que
+  si ya funciona termina su incidente. **Silenciar sus avisos** los
   calla entre 1 y 24 horas, con el motivo, tras confirmar de qué entidad y hasta
   cuándo; para silencios programados o por
   etiqueta, está **Operaciones**. Cada entidad tiene su
