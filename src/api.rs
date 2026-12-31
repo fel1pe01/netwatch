@@ -1445,11 +1445,19 @@ pub async fn slo_handler(
     let now = Utc::now();
     let pool = &state.storage.pool;
     let labels = crate::silences::EntityLabels::from_config(&state.config);
+    // It may be one of the objectives of the configuration
+    let slo = &state.config.slo;
+    let objective = slo.objectives.iter().find(|o| {
+        o.entity_id == params.entity_id
+            && o.protocol == params.protocol
+            && o.target == params.target
+    });
     let run = |window: chrono::Duration| {
         compute_slo(
             pool,
             SloQuery {
                 entity_id: &params.entity_id,
+                entity_type: objective.map(|o| o.entity_type.as_str()),
                 protocol: params.protocol.as_deref(),
                 target,
                 window,
@@ -1462,13 +1470,6 @@ pub async fn slo_handler(
     let report = run(window).await.map_err(slo_error)?;
     let short = run(chrono::Duration::hours(1)).await.map_err(slo_error)?;
     let long = run(chrono::Duration::hours(6)).await.map_err(slo_error)?;
-    // Those of its objective, if this is one
-    let slo = &state.config.slo;
-    let objective = slo.objectives.iter().find(|o| {
-        o.entity_id == params.entity_id
-            && o.protocol == params.protocol
-            && o.target == params.target
-    });
     let thresholds = objective.map_or(slo.thresholds(), |o| o.thresholds(slo.thresholds()));
     let rate = |r: &crate::slo::SloReport| r.error_budget.map(|b| b.consumed_ratio);
     let status = burn(&short, &long, &thresholds).map(|burn| burn.status);

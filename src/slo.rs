@@ -216,6 +216,9 @@ fn mean(values: &[f64]) -> Option<f64> {
 /// Parameters for [`compute_slo`].
 pub struct SloQuery<'a> {
     pub entity_id: &'a str,
+    /// Of two things with the same id, such as a check and an SNMP target, which one. If it has
+    /// no results everything counts: an objective that does not say its type is of a `device`.
+    pub entity_type: Option<&'a str>,
     pub protocol: Option<&'a str>,
     pub target: f64,
     pub window: Duration,
@@ -223,6 +226,17 @@ pub struct SloQuery<'a> {
     pub exclude_maintenance: bool,
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences
     pub labels: Option<&'a crate::silences::EntityLabels>,
+}
+
+/// What the results counted so far say.
+#[derive(Default)]
+struct Tally {
+    total: u64,
+    ok: u64,
+    excluded: u64,
+    latencies: Vec<f64>,
+    losses: Vec<f64>,
+    jitters: Vec<f64>,
 }
 
 pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport, SloError> {
@@ -258,8 +272,7 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
     .bind(&first)
     .fetch(pool);
 
-    let (mut total, mut ok, mut excluded) = (0u64, 0u64, 0u64);
-    let (mut latencies, mut losses, mut jitters) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut asked, mut others) = (Tally::default(), Tally::default());
     while let Some(row) = rows.try_next().await? {
         let (entity_type, observed_at, success, protocol, latency_ms, loss, jitter) = row;
         if q.protocol.is_some_and(|p| p != protocol) {
@@ -271,6 +284,10 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         if at < start || at > q.now {
             continue;
         }
+        let is_asked = q
+            .entity_type
+            .is_none_or(|asked| asked.eq_ignore_ascii_case(&entity_type));
+        let tally = if is_asked { &mut asked } else { &mut others };
         if q.exclude_maintenance && !windows.is_empty() && {
             let target = q.labels.map_or_else(
                 || crate::silences::SilenceTarget::new(q.entity_id, &entity_type),
@@ -281,35 +298,39 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
                 .filter(|s| s.matches_target(&target))
                 .any(|s| s.covers(at))
         } {
-            excluded += 1;
+            tally.excluded += 1;
             continue;
         }
-        total += 1;
+        tally.total += 1;
         if success {
-            ok += 1;
+            tally.ok += 1;
             if let Some(ms) = latency_ms {
-                latencies.push(ms as f64);
+                tally.latencies.push(ms as f64);
             }
         }
-        losses.extend(loss);
-        jitters.extend(jitter);
+        tally.losses.extend(loss);
+        tally.jitters.extend(jitter);
     }
+    let tally = match asked.total + asked.excluded {
+        0 => others,
+        _ => asked,
+    };
 
-    let avail = availability(ok, total);
+    let avail = availability(tally.ok, tally.total);
     let budget = avail.map(|a| error_budget(q.target, a)).transpose()?;
     Ok(SloReport {
         entity_id: q.entity_id.to_string(),
         window_start: start,
         window_end: q.now,
-        total_checks: total,
-        successful_checks: ok,
-        excluded_maintenance_checks: excluded,
-        status: if total == 0 { "no_data" } else { "ok" },
+        total_checks: tally.total,
+        successful_checks: tally.ok,
+        excluded_maintenance_checks: tally.excluded,
+        status: if tally.total == 0 { "no_data" } else { "ok" },
         availability: avail,
         error_budget: budget,
-        latency_ms: latency_percentiles(latencies),
-        packet_loss_pct: mean(&losses),
-        jitter_ms: mean(&jitters),
+        latency_ms: latency_percentiles(tally.latencies),
+        packet_loss_pct: mean(&tally.losses),
+        jitter_ms: mean(&tally.jitters),
     })
 }
 
@@ -364,6 +385,25 @@ impl SloObjective {
         BurnThresholds {
             fast: self.fast_burn_rate.unwrap_or(section.fast),
             slow: self.slow_burn_rate.unwrap_or(section.slow),
+        }
+    }
+
+    /// What to ask the results of a window, to judge it. Planned work is not a failure.
+    pub fn query<'a>(
+        &'a self,
+        window: Duration,
+        now: DateTime<Utc>,
+        labels: &'a crate::silences::EntityLabels,
+    ) -> SloQuery<'a> {
+        SloQuery {
+            entity_id: &self.entity_id,
+            entity_type: Some(&self.entity_type),
+            protocol: self.protocol.as_deref(),
+            target: self.target / 100.0,
+            window,
+            now,
+            exclude_maintenance: true,
+            labels: Some(labels),
         }
     }
 
@@ -448,20 +488,7 @@ impl SloMonitor {
                 self.last.remove(&key);
                 continue;
             }
-            let run = |window| {
-                compute_slo(
-                    &self.pool,
-                    SloQuery {
-                        entity_id: &obj.entity_id,
-                        protocol: obj.protocol.as_deref(),
-                        target: obj.target / 100.0,
-                        window,
-                        now,
-                        exclude_maintenance: true,
-                        labels: Some(&self.labels),
-                    },
-                )
-            };
+            let run = |window| compute_slo(&self.pool, obj.query(window, now, &self.labels));
             let short = run(Duration::hours(1)).await?;
             let long = run(Duration::hours(6)).await?;
             let Some(burn) = burn(&short, &long, &obj.thresholds(self.thresholds)) else {

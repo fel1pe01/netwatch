@@ -12,7 +12,7 @@ use crate::drift::{self, Finding};
 use crate::mac::reveals_mac;
 use crate::multisite;
 use crate::silences::{Silence, SilenceStore};
-use crate::slo::{burn, Burn, BurnStatus, SloObjective};
+use crate::slo::{burn, compute_slo, Burn, BurnStatus, SloObjective};
 use crate::snmp_store;
 use crate::storage::{
     failing_jobs, get_check_results, get_devices, get_events, get_interfaces, get_routes,
@@ -80,8 +80,7 @@ impl Screens {
         slo: &SloObjective,
         now: DateTime<Utc>,
     ) -> Result<Judged> {
-        let (protocol, target) = (slo.protocol.as_deref(), slo.target / 100.0);
-        let of = |window| self.judged(&slo.entity_id, protocol, target, window, now);
+        let of = |window| compute_slo(self.pool(), slo.query(window, now, &self.labels));
         let (hour, hours, month) = tokio::try_join!(
             of(Duration::hours(1)),
             of(Duration::hours(6)),

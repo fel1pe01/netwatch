@@ -77,6 +77,7 @@ async fn insert_past_silence(
 fn query<'a>(entity: &'a str, exclude: bool) -> SloQuery<'a> {
     SloQuery {
         entity_id: entity,
+        entity_type: None,
         protocol: Some("icmp"),
         target: 0.99,
         window: Duration::hours(24),
@@ -262,14 +263,53 @@ async fn invalid_target_is_rejected() {
     }
 }
 
+/// A router that answers SNMP, whose ping fails.
+async fn two_things_with_one_id(st: &Storage) {
+    for i in 0..10 {
+        insert_check(st, "router", "icmp", false, i).await;
+        insert_check(st, "router", "snmp", true, i).await;
+    }
+    sqlx::query("UPDATE check_results SET entity_type = 'Service' WHERE protocol = 'icmp'")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_objective_is_of_one_of_the_two_things_with_the_same_id() {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    two_things_with_one_id(&st).await;
+    let of = |entity_type, protocol| SloQuery {
+        entity_type,
+        protocol,
+        ..query("router", true)
+    };
+    for (asked, counted) in [
+        (of(Some("device"), None), (10, 10)),
+        (of(Some("service"), None), (10, 0)),
+        (of(None, None), (20, 10)),
+        // It has none of a device. An objective that does not say its type is of one
+        (of(Some("device"), Some("icmp")), (10, 0)),
+        (of(Some("gateway"), None), (20, 10)),
+    ] {
+        let which = (asked.entity_type, asked.protocol);
+        let report = compute_slo(&st.pool, asked).await.unwrap();
+        let got = (report.total_checks, report.successful_checks);
+        assert_eq!(got, counted, "{which:?}");
+    }
+}
+
 #[tokio::test]
 async fn slo_endpoint_reports_budget_and_burn() {
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
     seed(&st).await;
+    two_things_with_one_id(&st).await;
 
     let slo = "{fast_burn_rate: 12, slow_burn_rate: 11, objectives: [
-        {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1}]}";
+        {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1},
+        {entity_id: router, entity_type: service, target: 90}]}";
     let config = Config {
         slo: yaml_serde::from_str(slo).unwrap(),
         ..Config::default()
@@ -319,6 +359,12 @@ async fn slo_endpoint_reports_budget_and_burn() {
     let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
     assert_eq!(body["burn"]["fast_burn_rate"], 1.5);
     assert_eq!(body["burn"]["status"], "fast_burn");
+    // And only with the results of its own type
+    for (target, checks) in [(90, 10), (99, 20)] {
+        let url = format!("{base}/api/v1/slo?entity_id=router&target={target}");
+        let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(body["report"]["total_checks"], checks, "{target}");
+    }
 
     for bad in [
         "entity_id=device-1&target=100",
@@ -462,6 +508,29 @@ mod burn_alerts {
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.event_type, EventType::ThresholdRecovered);
         assert_eq!(ev.dedup_key, "slo_burn:device-1:icmp");
+    }
+
+    #[tokio::test]
+    async fn what_the_other_one_with_its_id_does_not_answer_is_not_its_failure() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        two_things_with_one_id(&st).await;
+        for (entity_type, burns) in [("device", false), ("service", true)] {
+            let bus = Arc::new(EventBus::new());
+            let mut rx = bus.subscribe();
+            let of_the_router = SloObjective {
+                entity_id: "router".to_string(),
+                entity_type: entity_type.to_string(),
+                protocol: None,
+                ..objective()
+            };
+            let mut monitor = SloMonitor::new(st.pool.clone(), bus);
+            monitor
+                .evaluate(&[of_the_router], Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv().is_ok(), burns, "{entity_type}");
+        }
     }
 
     #[tokio::test]

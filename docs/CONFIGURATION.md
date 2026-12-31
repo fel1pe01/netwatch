@@ -816,7 +816,7 @@ slo:
 | `fast_burn_rate` | `14.4` | Burn rate of a critical alert: how many times too fast the error budget is consumed |
 | `slow_burn_rate` | `6` | Burn rate of a warning; not above `fast_burn_rate` |
 | `objectives[].entity_id` | required | Entity whose `check_results` are evaluated |
-| `objectives[].entity_type` | `device` | Type used for the incident and for silence matching |
+| `objectives[].entity_type` | `device` | Type used for the incident and for silence matching. When a check and an SNMP target (or a gateway) share the `entity_id`, only the results of this type count; if it has none, all of them do |
 | `objectives[].protocol` | all | Restrict to one protocol. Two objectives with the same entity and protocol are refused (since 2026-12-24): their alert is the same one |
 | `objectives[].target` | required | Availability target in percent |
 | `objectives[].fast_burn_rate`, `objectives[].slow_burn_rate` | those of the section | For this objective only (since 2026-12-24) |

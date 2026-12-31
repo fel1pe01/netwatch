@@ -1056,27 +1056,15 @@ impl Screens {
         entity: &EntityStatus,
         window: Duration,
     ) -> Result<SloReport> {
-        let protocol = overview.protocol_apart(entity);
-        // The availability does not depend on the target
-        self.judged(&entity.id, protocol, 0.999, window, overview.now)
-            .await
-    }
-
-    /// Without what was checked during a silence: planned work is not a failure.
-    pub(super) async fn judged(
-        &self,
-        entity_id: &str,
-        protocol: Option<&str>,
-        target: f64,
-        window: Duration,
-        now: DateTime<Utc>,
-    ) -> Result<SloReport> {
         let query = SloQuery {
-            entity_id,
-            protocol,
-            target,
+            entity_id: &entity.id,
+            entity_type: Some(&entity.entity_type),
+            protocol: overview.protocol_apart(entity),
+            // The availability does not depend on it
+            target: 0.999,
             window,
-            now,
+            now: overview.now,
+            // Planned work is not a failure
             exclude_maintenance: true,
             labels: Some(&self.labels),
         };
