@@ -1177,7 +1177,7 @@ mod pipeline {
         stop.cancel();
         let inventory = || async {
             sqlx::query_as::<_, (String, String)>(
-                "SELECT ip, id FROM devices WHERE hostname = 'core-sw-1' ORDER BY ip",
+                "SELECT COALESCE(ip, ''), id FROM devices WHERE hostname = 'core-sw-1' ORDER BY ip",
             )
             .fetch_all(pool)
             .await
@@ -1195,10 +1195,14 @@ mod pipeline {
         for (address, expected) in [
             ("10.0.0.1", vec![row("10.0.0.1", "snmp:mock")]),
             ("10.0.0.2", vec![row("10.0.0.2", "snmp:mock")]),
-            // Another device had it: it is that one
+            // Another device had it: it is that one, and nobody has the one of before
             (
                 "10.0.0.3",
-                vec![row("10.0.0.2", "snmp:mock"), row("10.0.0.3", "other")],
+                vec![row("", "snmp:mock"), row("10.0.0.3", "other")],
+            ),
+            (
+                "10.0.0.1",
+                vec![row("10.0.0.1", "snmp:mock"), row("10.0.0.3", "other")],
             ),
         ] {
             t.address = address.parse().unwrap();
@@ -1209,7 +1213,7 @@ mod pipeline {
             assert_eq!(inventory().await, expected);
         }
         let stored = &snmp_store::list_devices(pool, None, None).await.unwrap()[0];
-        assert_eq!(stored.address, "10.0.0.3");
+        assert_eq!(stored.address, "10.0.0.1");
     }
 
     #[tokio::test]

@@ -165,10 +165,12 @@ pub async fn record_success(
     // the same IP is updated instead of duplicated (the IP is the unique key there).
     let ip = target.address.to_string();
     let id = format!("snmp:{target_id}");
-    // The address of a target can be changed in the configuration, and its id is still the same
+    // The address of a target can be changed in the configuration, and its id is still the same.
+    // If a device was already known with the new one, it is that one, and nobody has the old one
     sqlx::query(
-        "UPDATE devices SET ip = ?2 WHERE id = ?1 AND ip IS NOT ?2 \
-         AND NOT EXISTS (SELECT 1 FROM devices WHERE ip = ?2)",
+        "UPDATE devices \
+         SET ip = CASE WHEN EXISTS (SELECT 1 FROM devices WHERE ip = ?2) THEN NULL ELSE ?2 END \
+         WHERE id = ?1 AND ip IS NOT ?2",
     )
     .bind(&id)
     .bind(&ip)
