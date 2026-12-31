@@ -1171,9 +1171,15 @@ is then the proxy itself. Until 2026-12-23 the limiter keyed on `X-Forwarded-For
 every client without those headers shared one bucket. `max_requests: 0`,
 `window_seconds: 0`, an unknown `key_type` or an invalid CIDR stop the startup.
 
+List the addresses of the proxies and nothing else: whoever connects from one of them says who it is, so
+no client may have one of those addresses, and each proxy has to add to the header the address of its
+own client (in nginx, `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+
 Requests without a valid token are counted apart, by client address (in IPv6, by its /64 network) and
 with the same limit, also on the excluded paths: whoever insists gets a `429`, and does not fill the log.
-Up to 100,000 clients are told apart at once; the next ones share a count until there is room.
+Up to 100,000 clients with a token, and as many without one, are told apart at once; the next ones share a
+count until there is room. With `key_type: ip`, whoever has a token and a whole IPv6 network has a count for
+each of its addresses: with `user`, each token has one.
 
 Behind a reverse proxy on the same host:
 

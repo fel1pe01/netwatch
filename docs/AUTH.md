@@ -362,9 +362,9 @@ demás.
 
 - Fuera de localhost usa HTTPS, o el token viaja en claro. Desde el 2026-12-23
   Netwatch sirve HTTPS por sí mismo (`tls.enabled`, con mTLS opcional; ver
-  `docs/CONFIGURATION.md`, sección TLS). Tras un proxy HTTPS, declara el proxy en
-  `rate_limit.trusted_proxies` para que el límite de peticiones se aplique por
-  cliente y no al proxy entero.
+  `docs/CONFIGURATION.md`, sección TLS). Tras un proxy HTTPS, declara la dirección
+  del proxy (y ninguna que pueda tener un cliente) en `rate_limit.trusted_proxies`,
+  para que el límite de peticiones se aplique por cliente y no al proxy entero.
 - mTLS (`tls.require_client_auth`) solo autentica la conexión: el token sigue
   haciendo falta y es el que da el rol.
 - El límite de peticiones (`rate_limit`) cuenta por dirección del cliente (el

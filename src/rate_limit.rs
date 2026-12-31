@@ -1,4 +1,5 @@
 use crate::api::api_error;
+use crate::auth::AuthUser;
 use anyhow::Result;
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -146,12 +147,17 @@ fn network_of(ip: IpAddr) -> String {
     }
 }
 
+/// The requests of each client in its window, and when this one began.
+type Counts = Arc<DashMap<String, (u32, Instant)>>;
+
 /// Rate limiter state
 #[derive(Clone)]
 pub struct RateLimiter {
     settings: Arc<RwLock<Settings>>,
-    // Store request counts per key
-    buckets: Arc<DashMap<String, (u32, Instant)>>,
+    /// Those of whoever has shown a valid token.
+    known: Counts,
+    /// Those of the rest, who can be as many as they like: they take no room from the others.
+    strangers: Counts,
     max_clients: usize,
 }
 
@@ -159,12 +165,12 @@ impl RateLimiter {
     /// Invalid `trusted_proxies` entries are ignored here (`RateLimitConfig::validate`
     /// rejects them at startup).
     pub fn new(config: RateLimitConfig) -> Self {
-        let buckets = Arc::new(DashMap::new());
+        let (known, strangers) = (Counts::default(), Counts::default());
         let trusted = parse_proxies(&config.trusted_proxies).unwrap_or_default();
         let settings = Arc::new(RwLock::new(Settings { config, trusted }));
 
         // Background cleanup of expired windows (reads the current window each time)
-        let cleanup_buckets = buckets.clone();
+        let cleanup = [known.clone(), strangers.clone()];
         let cleanup_settings = settings.clone();
         tokio::spawn(async move {
             loop {
@@ -177,13 +183,16 @@ impl RateLimiter {
                 );
                 tokio::time::sleep(window * 2).await;
                 let now = Instant::now();
-                cleanup_buckets.retain(|_, (_, timestamp)| now.duration_since(*timestamp) < window);
+                for counts in &cleanup {
+                    counts.retain(|_, (_, timestamp)| now.duration_since(*timestamp) < window);
+                }
             }
         });
 
         Self {
             settings,
-            buckets,
+            known,
+            strangers,
             max_clients: MAX_CLIENTS,
         }
     }
@@ -206,8 +215,9 @@ impl RateLimiter {
         }
         let headers = headers.get_all("x-forwarded-for").iter();
         let forwarded: Vec<&str> = headers
-            .flat_map(|value| value.to_str().unwrap_or("?").split(','))
-            .map(str::trim)
+            .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+            // One that is no text is no address, and the others still are
+            .map(|entry| std::str::from_utf8(entry).map_or("?", str::trim))
             .filter(|entry| !entry.is_empty())
             .collect();
         for entry in forwarded.into_iter().rev() {
@@ -231,7 +241,7 @@ impl RateLimiter {
     ) -> String {
         let kind = if refused { "refused:" } else { "" };
         if matches!(settings.config.key_type.as_str(), "user" | "token") {
-            if let Some(user) = extensions.get::<crate::auth::AuthUser>() {
+            if let Some(user) = extensions.get::<AuthUser>() {
                 return format!("{kind}user:{}", user.username);
             }
             // Fall back to the client address
@@ -280,12 +290,17 @@ impl RateLimiter {
                 Duration::from_secs(settings.config.window_seconds),
             )
         };
-        if !self.buckets.contains_key(&key) && self.buckets.len() >= self.max_clients {
-            key = "the clients that do not fit".to_string();
+        let counts = match request.extensions().get::<AuthUser>() {
+            Some(_) => &self.known,
+            None => &self.strangers,
+        };
+        if !counts.contains_key(&key) && counts.len() >= self.max_clients {
+            let kind = if refused { "refused:" } else { "" };
+            key = format!("{kind}the clients that do not fit");
         }
         let now = Instant::now();
 
-        let mut entry = self.buckets.entry(key).or_insert((0, now));
+        let mut entry = counts.entry(key).or_insert((0, now));
         // Reset count if window expired
         if now.duration_since(entry.1) >= window {
             *entry = (0, now);
@@ -313,10 +328,9 @@ impl RateLimiter {
             .read()
             .map(|s| s.config.max_requests)
             .unwrap_or(0);
-        self.buckets.get(key).map(|entry| {
-            let (count, _) = entry.value();
-            (*count, max)
-        })
+        let counts = [&self.known, &self.strangers];
+        let count = counts.iter().find_map(|counts| counts.get(key))?.0;
+        Some((count, max))
     }
 }
 
@@ -357,8 +371,9 @@ mod tests {
         let peer = SocketAddr::new(peer.parse().unwrap(), 50000);
         request.extensions_mut().insert(ConnectInfo(peer));
         if !forwarded_for.is_empty() {
+            let value = axum::http::HeaderValue::from_bytes(forwarded_for.as_bytes());
             let headers = request.headers_mut();
-            headers.insert("x-forwarded-for", forwarded_for.parse().unwrap());
+            headers.insert("x-forwarded-for", value.unwrap());
         }
         request
     }
@@ -428,6 +443,9 @@ mod tests {
         assert!(through("198.51.100.3, _hidden, 10.9.9.9").is_err());
         assert_eq!(limiter.get_status("ip:198.51.100.2"), None);
         assert_eq!(limiter.get_status("ip:10.1.2.3"), Some((2, 1)));
+        // What the client wrote is no text: what the proxy adds still counts
+        assert!(through("é, 203.0.113.10").is_ok());
+        assert!(through("203.0.113.10").is_err());
         // The same proxy, on a socket for IPv4 and IPv6
         let request = request("/x", "::ffff:10.1.2.3", "203.0.113.7");
         assert!(limiter.check(&request).is_err());
@@ -461,7 +479,27 @@ mod tests {
         assert!(ask("192.0.2.4").is_ok());
         assert!(ask("192.0.2.5").is_err());
         assert!(ask("192.0.2.1").is_ok(), "this one was already known");
-        assert_eq!(limiter.buckets.len(), 3);
+        assert_eq!(limiter.strangers.len(), 3);
+    }
+
+    /// Without a token, whoever has a network can come from as many addresses as it likes.
+    #[tokio::test]
+    async fn the_refused_ones_take_no_room_from_the_others() {
+        let mut limiter = RateLimiter::new(config(1));
+        limiter.max_clients = 2;
+        let refused = |peer| limiter.refused(&request("/x", peer, "")).is_ok();
+        let peers = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"];
+        assert_eq!(peers.map(refused), [true, true, true, false]);
+        // What needs no token is not refused for what they do
+        let open = request("/metrics", "198.51.100.1", "");
+        assert!(limiter.check(&open).is_ok());
+        for peer in ["198.51.100.2", "198.51.100.3"] {
+            let mut request = request("/x", peer, "");
+            let user = AuthUser::new("ana".to_string(), crate::auth::Role::Viewer);
+            request.extensions_mut().insert(user);
+            assert!(limiter.check(&request).is_ok());
+            assert_eq!(limiter.get_status(&format!("ip:{peer}")), Some((1, 1)));
+        }
     }
 
     #[test]

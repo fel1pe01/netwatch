@@ -165,8 +165,10 @@ funciona igual. Las capturas de paquetes (`capture`) necesitan además una image
 El `compose.yaml` usa `0.0.0.0:8080` interno + mapeo `${NETWATCH_PORT:-8085}:8080`.
 - En producción: activa `tls.enabled` (monta el certificado y la clave, p. ej. en
   `/data/certs`, ver `docs/CONFIGURATION.md`, sección TLS) o usa un reverse proxy
-  (Traefik, nginx) que termine TLS. Tras un proxy, declara su red en
-  `rate_limit.trusted_proxies`.
+  (Traefik, nginx) que termine TLS. Tras un proxy, declara **su dirección** en
+  `rate_limit.trusted_proxies` (dale una fija con `ipv4_address`), no la red de Docker entera, y no
+  publiques el puerto de netwatch: lo que entra por un puerto publicado puede llegar con la dirección de la
+  puerta de enlace de esa red, y si está declarada, quien pregunta elige quién dice que es.
 - Con `tls.enabled` el `healthcheck` de `compose.yaml` y el `HEALTHCHECK` del
   `Dockerfile`, que piden `http://localhost:8080/health`, fallan: cámbialos a
   `wget --no-verbose --tries=1 --spider --no-check-certificate https://localhost:8080/health`
