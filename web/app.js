@@ -299,9 +299,21 @@ async function act(button, work, done, failed = tellFailure) {
   await (problem ? failed(problem, name) : done(result));
 }
 
-// For what changes something. The page is read again also if it fails: somebody else may have done it
+// For what changes something: its button waits until that has been read. Also if it could not be done, as
+// somebody else may have done it
 function change(button, work, done) {
-  return act(button, work, (result) => { done?.(result); refresh(); }, (error, name) => { tellFailure(error, name); refresh(); });
+  const mine = session, name = nameOf(button);
+  let made = false, old = false;
+  return act(button, async () => {
+    try {
+      const result = await work();
+      made = true;
+      if (mine === session) done?.(result);
+    } catch (error) { if (mine === session) tellFailure(error, name); }
+    if (mine === session) old = await refresh();
+  }, () => {
+    if (made && old) showNotice(`«${name}» se ha hecho, pero no se ha podido volver a leer: lo que se ve es de antes.`);
+  });
 }
 
 function actionButton(label, name, onClick, style = "small") {
@@ -505,11 +517,15 @@ function repaint(container, data, paint) {
   if (held !== null) focusOn(held, container);
 }
 
-// Where the focus was, that may have been painted again. If it is not there, something of its row
+// Where the focus was, that may have been painted again. If it is not there, its row or the title of the
+// window: in the place of a button, whoever was about to press it would press the one that does the opposite
 function focusOn(key, container = $("incident").open ? $("incident") : document.querySelector("main")) {
-  const nodes = [...container.querySelectorAll("a, button:enabled, [tabindex]")].filter((one) => !one.closest("[hidden]")), [row] = JSON.parse(key);
-  const node = nodes.find((one) => keyOf(one) === key) || nodes.find((one) => row && rowOf(one) === row);
-  node?.focus({ preventScroll: true });
+  const [row] = JSON.parse(key), seen = (nodes) => [...container.querySelectorAll(nodes)].filter((one) => !one.closest("[hidden]"));
+  const node = seen("a, button:enabled, [tabindex]").find((one) => keyOf(one) === key)
+    || seen("tr[data-id]").find((one) => row && one.dataset.id === row) || ($("incident").open && $("incident-title"));
+  if (!node) return;
+  if (node.tabIndex < 0) node.tabIndex = -1; // or it does not take it
+  node.focus({ preventScroll: true });
 }
 
 const UNREAD = "No se ha podido leer.";
@@ -1010,7 +1026,7 @@ async function loadIncident(id, ask = request) {
   const [incident, causes] = await Promise.allSettled([ask(incidentPath(id)), ask(`${incidentPath(id)}/hypotheses`)]);
   if (incident.status === "rejected") throw incident.reason;
   // Two incidents can have the same causes, and what is the same is not painted again: its buttons would be of the other one
-  return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map((cause) => ({ ...hypothesisRow(cause), incident: id })) };
+  return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map((cause) => ({ ...hypothesisRow(cause), incident: id })), problem: causes.reason };
 }
 
 let wanted = null; // the incident that has been asked for last, unless another page has been opened since
@@ -1021,28 +1037,35 @@ function openIncident({ id }, button) {
   act(button, () => loadIncident(id), (loaded) => {
     if (wanted !== id) return;
     $("incident").showModal(); // before painting it, which needs its size
+    say("incident-stale", "");
     showIncident(loaded);
     $("incident").addEventListener("close", () => focusOn(key), { once: true });
   });
 }
 
-// Its window covers the page, and is read again with it: also when somebody has changed something in it
+// Its window covers the page, and is read again with it: also when somebody has changed something in it.
+// Says whether what it shows is old
 async function refreshIncident(version, automatic) {
   const { open, dataset: { id } } = $("incident");
   const shown = () => version === generation && $("incident").open && $("incident").dataset.id === id;
-  if (!open) return;
+  if (!open) return false;
   try {
     const now = await loadIncident(id, read);
-    if (shown()) showIncident(now);
+    if (!shown()) return false;
+    showIncident(now, true);
+    if (now.problem) throw now.problem;
+    say("incident-stale", "");
+    return false;
   } catch (error) {
-    if (shown()) sayStale("incident-stale", error, automatic);
+    if (!shown()) return false;
+    sayStale("incident-stale", error, automatic);
+    return true;
   }
 }
 
-function showIncident({ incident, causes }) {
+function showIncident({ incident, causes }, again = false) {
   const { id, title, severity, state, entity_id: about, description, transitions, created_at: since } = incident, actions = $("incident-actions");
   $("incident").dataset.id = id;
-  say("incident-stale", "");
   say("incident-title", title);
   repaint($("incident-facts"), [severity, state, about, since], () => {
     const facts = element("span"), link = element("a", "", about);
@@ -1055,7 +1078,7 @@ function showIncident({ incident, causes }) {
   say("incident-description", description || "");
   repaint(actions, incident, () => actions.append(...incidentButtons(incident), actionButton("Descargar el informe", `Descargar el informe del incidente «${title}»`,
     (button) => act(button, () => download(`${incidentPath(id)}/report?format=markdown`, `incidente-${id}.md`), () => {}))));
-  table($("incident-causes"), causes, ["summary", "confidence_pct", "basis", "explains", "decision"], {
+  if (causes || !again) table($("incident-causes"), causes, ["summary", "confidence_pct", "basis", "explains", "decision"], {
     empty: "No se ha encontrado ninguna.",
     actions: (cause) => [["Confirmar", true], ["Descartar", false]]
       .filter(([, confirmed]) => !cause.confirmed_by || cause.confirmed !== confirmed)
@@ -1271,11 +1294,12 @@ async function refreshTopology(version) {
   if (version === generation) graph(data);
 }
 
+// Says whether what is seen, the page or the window that covers it, could not be read
 async function refresh(automatic = false) {
-  if (current.id === "actions") return;
-  if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return; }
+  if (current.id === "actions") return false;
+  if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return false; }
   const version = supersede();
-  let asked = true;
+  let asked = true, old = false;
   refreshing++;
   showConnection("Consultando…");
   const incident = refreshIncident(version, automatic);
@@ -1292,16 +1316,17 @@ async function refresh(automatic = false) {
     } else {
       asked = await refreshData(version);
     }
-    if (version !== generation) return;
+    if (version !== generation) return false;
     say("stale", "");
-    if (!asked) { showConnection("Sin consultar"); return; }
+    if (!asked) { showConnection("Sin consultar"); return false; }
     showConnection("Conectado", "ok");
     readAt = new Date().toLocaleTimeString();
     $("updated").textContent = `Última consulta: ${readAt}`;
     if (folds && token && matchMedia("(max-width: 650px)").matches) $("access").open = false;
     folds = false;
   } catch (error) {
-    if (version !== generation) return;
+    if (version !== generation) return false;
+    old = true;
     showConnection("Error de consulta", "bad");
     if (error.status === 401) $("access").open = true;
     sayStale("stale", error, automatic);
@@ -1309,6 +1334,7 @@ async function refresh(automatic = false) {
     await incident;
     refreshing--;
   }
+  return $("incident").open ? incident : old;
 }
 
 function showConnection(text, tone = "") {

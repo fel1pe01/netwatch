@@ -430,6 +430,13 @@ test("an incident is attended to from its row", async (t) => {
   await page.getByRole("button", { name: "Resolver el incidente «Check failed: db»" }).click();
   await page.getByText("«Resolver el incidente «Check failed: db»» no se ha podido hacer: HTTP 403: tu token no tiene permiso para esto").waitFor();
   assert.deepEqual(await labels(), ["Resolver", "", ""]);
+  // Done, although what is on the screen does not show it
+  Object.assign(mock, { refuse: null, broken: "/api/v1/incidents" });
+  t.after(() => { mock.broken = null; });
+  page.once("dialog", (dialog) => dialog.accept(""));
+  await page.getByRole("button", { name: "Resolver el incidente «Check failed: db»" }).click();
+  await page.getByText("«Resolver el incidente «Check failed: db»» se ha hecho, pero no se ha podido volver a leer: lo que se ve es de antes.").waitFor();
+  assert.equal(mock.done.at(-1).path, "/api/v1/incidents/db/resolve");
 });
 
 test("an incident opens with its causes and what was done", async (t) => {
@@ -653,6 +660,7 @@ test("the window of an incident is read again with the page, or says that it is 
   page.once("dialog", (question) => question.accept(""));
   await dialog.getByRole("button", { name: /^Resolver/ }).click();
   await stale.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  await dialog.getByText(/^«Resolver el incidente .+ se ha hecho, pero no se ha podido volver a leer: lo que se ve es de antes\.$/).waitFor();
   await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
   assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/db/resolve"]);
   const waiting = page.waitForEvent("download");
@@ -664,12 +672,63 @@ test("the window of an incident is read again with the page, or says that it is 
   await next();
   await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
   assert.equal(await stale.isVisible(), false);
+  // Without its causes, the rest is as it is now and they are those of before
+  mock.broken = "/api/v1/incidents/db/hypotheses";
+  mock.incidents[0].state = "closed";
+  await next();
+  await stale.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.match(await dialog.locator("#incident-facts").textContent(), /^críticacerrado db/);
+  assert.equal(await dialog.getByRole("button", { name: "Confirmar la causa «gw is down»" }).isVisible(), true);
+  const said = await saidIn(page, "#incident-stale"), again = page.waitForResponse((response) => response.url().endsWith("/hypotheses"));
+  await next();
+  await (await again).finished();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.deepEqual(await said(), []);
   // Closed while it could not be, the page does not say it of its own
   mock.broken = "/api/v1/incidents/db";
   await next();
   await stale.waitFor();
   await page.getByRole("button", { name: "Volver" }).click();
   assert.equal(await page.locator("#stale").isVisible(), false);
+});
+
+test("what somebody else does puts no other action under the focus", async (t) => {
+  Object.assign(mock, { incidents: [incident("db", "open")], causes: [cause("gw")], done: [] });
+  t.after(() => Object.assign(mock, { incidents: null, causes: [] }));
+  const page = await openWithClock(t, "#incidents"), dialog = page.getByRole("dialog");
+  await page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ }).click();
+  await dialog.waitFor();
+  // Of the cause, only "Descartar" is left
+  await dialog.getByRole("button", { name: /^Confirmar la causa/ }).focus();
+  Object.assign(mock.causes[0], { confirmed: true, confirmed_by: "ana" });
+  await page.clock.runFor(15000);
+  await dialog.getByText("confirmada por ana").waitFor();
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.tagName, document.activeElement.dataset.id]), ["TR", "gw"]);
+  await page.keyboard.press("Enter");
+  // And of the incident, "Resolver"
+  await dialog.getByRole("button", { name: /^Reconocer/ }).focus();
+  mock.incidents[0].state = "acknowledged";
+  await page.clock.runFor(15000);
+  await dialog.locator("#incident-facts .badge", { hasText: "atendido" }).waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "incident-title");
+  await page.keyboard.press("Enter");
+  assert.deepEqual([mock.done, await dialog.isVisible()], [[], true]);
+});
+
+test("a button waits for what it has changed to be read", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), dialog = page.getByRole("dialog");
+  await page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ }).click();
+  await dialog.waitFor();
+  const { answer } = slow(t, "/api/v1/incidents/db"), resolve = dialog.getByRole("button", { name: /^Resolver/ });
+  const made = page.waitForResponse((response) => response.url().endsWith("/db/resolve"));
+  page.once("dialog", (question) => question.accept(""));
+  await resolve.click();
+  await (await made).finished();
+  await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
+  assert.equal(await resolve.isDisabled(), true);
+  answer();
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  assert.equal(await resolve.count(), 0);
 });
 
 test("the focus goes back to the page that is seen, not to another that has the same", async (t) => {
