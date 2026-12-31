@@ -658,7 +658,9 @@ fn the_examples_of_the_documents_are_valid() {
                 Ok(file) if !file.unknown.is_empty() => {
                     wrong.push(format!("{}: unknown {:?}", place(), file.unknown))
                 }
-                Ok(file) => {
+                Ok(mut file) => {
+                    // Windows has no captures, and refuses the examples that turn them on
+                    file.config.capture.enabled &= !cfg!(windows);
                     if let Err(e) = file.config.validate() {
                         wrong.push(format!("{}: {e:#}", place()));
                     }
