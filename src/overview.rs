@@ -313,9 +313,16 @@ impl Overview {
         let types = self.entities.iter().map(|entity| &entity.entity_type);
         let types = types.chain(self.incidents.iter().map(|incident| &incident.entity_type));
         let labels = EntityLabels::from_config(config);
-        let targets: Vec<_> = types.map(|kind| labels.target(id, kind)).collect();
-        self.silences
-            .retain(|silence| targets.iter().any(|target| silence.matches_target(target)));
+        let mut targets: Vec<_> = types.map(|kind| labels.target(id, kind)).collect();
+        let unknown = targets.is_empty();
+        if unknown {
+            targets.push(labels.target(id, ""));
+        }
+        self.silences.retain(|silence| {
+            // Of what type it is, only its silences may say
+            unknown && silence.entity_id.as_deref() == Some(id)
+                || targets.iter().any(|target| silence.matches_target(target))
+        });
         self
     }
 
@@ -464,10 +471,11 @@ mod tests {
         }
 
         async fn incident(&self, entity: &str, key: &str) {
+            let of_an_agent = key == "agent_silent";
             let incident = Incident::new(
                 format!("{key}:{entity}"),
                 entity.to_string(),
-                "Service".to_string(),
+                if of_an_agent { "System" } else { "Service" }.to_string(),
                 IncidentSeverity::Warning,
                 key.to_string(),
                 None,
@@ -652,12 +660,16 @@ mod tests {
             assert_eq!(of_it.silences.len(), silences, "{id}");
         }
         // An agent has no check, and it can have an incident
-        net.incident("other", "agent_silent").await;
-        store
-            .create(silence(Some("other"), None, -1, 2))
-            .await
-            .unwrap();
-        let other = net.read().await.only("other", &net.config);
-        assert_eq!((other.incidents.len(), other.silences.len()), (1, 1));
+        let of_an_agent = NewSilence {
+            entity_type: Some("system".to_string()),
+            ..silence(Some("other"), None, -1, 2)
+        };
+        store.create(of_an_agent).await.unwrap();
+        for incidents in [0, 1] {
+            let other = net.read().await.only("other", &net.config);
+            let counted = (other.incidents.len(), other.silences.len());
+            assert_eq!(counted, (incidents, 1));
+            net.incident("other", "agent_silent").await;
+        }
     }
 }
