@@ -208,6 +208,8 @@ impl Scheduler {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Job, Arc<JobState>)>();
         for job in &self.jobs {
+            // From zero, or the first round that it skips would not be an increase
+            NETWATCH_SCHEDULER_SKIPPED_TOTAL.with_label_values(&[&job.name]);
             let tx = tx.clone();
             let job = job.clone();
             let shutdown = self.shutdown.clone();
@@ -316,9 +318,24 @@ mod tests {
                 })
             }),
         });
+        scheduler.add_job(Job {
+            name: "keeps-up".to_string(),
+            interval: Duration::from_millis(100),
+            task: Arc::new(|| Box::pin(async { Ok(()) })),
+        });
         let handle = tokio::spawn(async move { scheduler.run().await });
         time::sleep(Duration::from_millis(450)).await;
         handle.abort();
+        let families = prometheus::gather();
+        let skipped = |job: &str| {
+            let name = "netwatch_scheduler_skipped_total";
+            let family = families.iter().find(|f| f.name() == name).unwrap();
+            let of_job = family.metric.iter().find(|m| m.label[0].value() == job);
+            of_job.map(|m| m.get_counter().value())
+        };
+        assert!(skipped("slow").is_some_and(|rounds| rounds > 20.0));
+        // There from the start: the first one that it skips will be an increase
+        assert_eq!(skipped("keeps-up"), Some(0.0));
         assert_eq!(max_seen.load(Ordering::SeqCst), 1, "runs overlapped");
         // ~45 ticks in 450 ms but each run takes 100 ms: about 4-5 runs, not 45.
         let total = runs.load(Ordering::SeqCst);

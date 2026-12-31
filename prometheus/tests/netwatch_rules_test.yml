@@ -223,7 +223,7 @@ tests:
 
   - interval: 30s
     input_series:
-      # Half of the rounds of one job, and one of another in the whole hour
+      # Half of the rounds of a job of every 15 s, and one of another in the whole hour
       - series: 'netwatch_scheduler_skipped_total{exported_job="synthetic_check_web", job="netwatch", instance="i"}'
         values: '0+0.5x120'
       - series: 'netwatch_scheduler_skipped_total{exported_job="gateway_checks", job="netwatch", instance="i"}'
@@ -238,4 +238,27 @@ tests:
           - exp_labels: {severity: warning, exported_job: synthetic_check_web, job: netwatch, instance: i}
             exp_annotations:
               summary: "synthetic_check_web does not keep up with its interval"
-              description: "It has skipped 30 rounds in 30 minutes: raise scheduler.concurrency or its interval, or lower its timeouts"
+              description: "Its rounds begin when the one before has not ended, or wait for their turn, and are skipped: raise scheduler.concurrency or its interval, or lower its timeouts"
+
+  - interval: 30m
+    input_series:
+      # A job of every hour that takes longer than that, and another one that did it once
+      - series: 'netwatch_scheduler_skipped_total{exported_job="retention_prune", job="netwatch", instance="i"}'
+        values: '0+0.25x20'
+      - series: 'netwatch_scheduler_jobs_total{exported_job="retention_prune", job="netwatch", instance="i"}'
+        values: '0+0.25x20'
+      - series: 'netwatch_scheduler_skipped_total{exported_job="capacity_planning", job="netwatch", instance="i"}'
+        values: '0x8 1x12'
+      - series: 'netwatch_scheduler_jobs_total{exported_job="capacity_planning", job="netwatch", instance="i"}'
+        values: '0+0.5x20'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: NetwatchRoundsSkipped
+        exp_alerts: []
+      - eval_time: 9h
+        alertname: NetwatchRoundsSkipped
+        exp_alerts:
+          - exp_labels: {severity: warning, exported_job: retention_prune, job: netwatch, instance: i}
+            exp_annotations:
+              summary: "retention_prune does not keep up with its interval"
+              description: "Its rounds begin when the one before has not ended, or wait for their turn, and are skipped: raise scheduler.concurrency or its interval, or lower its timeouts"
