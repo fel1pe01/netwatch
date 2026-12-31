@@ -911,7 +911,7 @@ upstream:                     # on each agent
 | `collector.stale_after_seconds` | `120` | An agent that sends nothing for longer is `stale` (30-86400; at least a few of its heartbeats), and an incident says so until it is back |
 | `collector.retention_days` | `30` | Remote results and events older than this are deleted by the `retention_prune` job (1-365) |
 | `collector.max_batch` | `1000` | Results plus events per request (1-1000). Agents learn it when they register and send smaller batches |
-| `collector.max_results_per_agent` | `10000000` | The newest results of each agent that are kept (1000-1000000000), since 2026-12-31. If it sends more in `retention_days`, its oldest ones go before, and the log says so every hour. The default is 30 days of 115 checks every 30 seconds, some 4 GB: 420 bytes for each result |
+| `collector.max_results_per_agent` | `10000000` | The newest results of each agent that are kept (1000-1000000000), since 2026-12-31. If it sends more in `retention_days`, its oldest ones go before, and the log says so every hour. The default is 30 days of 115 checks every 30 seconds, some 4 GB: 420 bytes for each result. Whoever has the token can make them as long as they can be, 4.6 KB: 46 GB. If the disk does not have them, lower it |
 | `collector.max_events_per_agent` | `100000` | The same of its events (1000-1000000000). One usually takes 500 bytes, and at most 70 KB |
 | `upstream.enabled` | `false` | Queue every check result and event, and send them and the topology to the central |
 | `upstream.url` | `""` | Base URL of the central: `https`, no credentials, query or fragment. Operator configuration, so it does not go through `ssrf` (a central is often at a private address); redirects are not followed |

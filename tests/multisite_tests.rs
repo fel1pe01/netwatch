@@ -808,14 +808,11 @@ async fn untrusted_input_is_refused_or_rejected_item_by_item() {
     // Only the bad items, saying why
     let mut future = result("future", now + Duration::hours(1));
     future["error"] = json!("clock");
+    let mut good = result("good", now);
+    good["error"] = json!("€".repeat(5000));
     let body = batch(
         "roma",
-        vec![
-            result("good", now),
-            future,
-            json!({"id": "no-target"}),
-            json!([1, 2]),
-        ],
+        vec![good, future, json!({"id": "no-target"}), json!([1, 2])],
     );
     let (status, answer) = central.post(ingest, "token-roma", body).await;
     assert_eq!(status, 200);
@@ -829,6 +826,9 @@ async fn untrusted_input_is_refused_or_rejected_item_by_item() {
         .unwrap()
         .starts_with("results[1]: observed_at"));
     assert_eq!(central.stored().await, 1);
+    // An agent can send millions of them
+    let stored = central.get("/api/v1/agents/results").await;
+    assert_eq!(stored["items"][0]["error"], "€".repeat(341));
 
     for path in [
         "/api/v1/agents/results?limit=0",

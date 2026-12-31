@@ -648,6 +648,9 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
 Smaller, whenever that code is touched:
 
 - `GET /api/v1/checks?protocol=` reads the whole table when few rows match.
+- What an agent has over its maximum is deleted by its dates, and that reads what the others have sent between them
+  with the database locked: some 0.2 s for each 1.5 million. An index by agent and date would avoid it, and each
+  result would cost more.
 - The start and the end of each flow are decoded, and nothing reads them. The tables `observations` and `vlans`
   are left from the first version, and nothing writes in them.
 - The titles of the incidents and the errors of the server are in English, and the page is in Spanish.

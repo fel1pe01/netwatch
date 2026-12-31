@@ -641,10 +641,9 @@ pub async fn ingest(
     let mut new_results = Tally::default();
     let mut newest: Option<DateTime<Utc>> = None;
     for r in results {
-        let error = r
-            .error
-            .as_deref()
-            .map(|e| e.chars().take(MAX_ERROR_CHARS).collect::<String>());
+        // In bytes: there are as many of these as the agent wants, up to its maximum
+        let error = r.error.as_deref();
+        let error = error.map(|e| &e[..e.floor_char_boundary(MAX_ERROR_CHARS)]);
         let done = sqlx::query(
             "INSERT OR IGNORE INTO remote_check_results (agent_id, result_id, site_id, \
              entity_id, target, protocol, success, latency_ms, error, packet_loss_pct, \

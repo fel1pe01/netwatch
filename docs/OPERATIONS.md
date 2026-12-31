@@ -1171,10 +1171,11 @@ echo 'NETWATCH_UPSTREAM_TOKEN=nw_...' >> .env && chmod 600 .env   # the token of
   it sends (`403`) and the log of the agent says which one it expects. Nothing is lost while somebody
   corrects it: it waits in the queue.
 - **Disk of the central**: a result takes about 420 bytes with its indexes. Of each agent the central keeps
-  the newest 10 million (`collector.max_results_per_agent`) and 100 000 events
+  the newest 10 million (`collector.max_results_per_agent`), some 4 GB, and 100 000 events
   (`collector.max_events_per_agent`): one that sends more, by mistake or because somebody has its
   token, loses its own history and not that of the others. Every hour the log says which ones are there
-  (`has sent more than`).
+  (`has sent more than`). Somebody with its token can also send results as long as they can be, of 4.6 KB:
+  if the disk does not have 46 GB for each agent, lower the maximum.
 
 ### Watching the agents
 

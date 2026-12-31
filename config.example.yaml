@@ -362,6 +362,7 @@ collector:
   retention_days: 30                # of remote results and events
   max_batch: 1000                   # results plus events per request (at most 1000)
   max_results_per_agent: 10000000   # an agent that sends more loses its oldest ones; about 4 GB
+                                    # (46 if somebody with its token makes them as long as possible)
   max_events_per_agent: 100000
 
 # Agent: everything it stores is also queued in SQLite and sent to the central, so neither a
