@@ -627,29 +627,49 @@ test("the window of an incident is that of the one that was asked for", async (t
   await dialog.getByText("descartada por ops").waitFor();
 });
 
-test("the window of an incident says that what it shows is old", async (t) => {
-  const page = await openIncidents(t, [incident("db", "open")]), dialog = page.getByRole("dialog");
+test("the window of an incident is read again with the page, or says that it is old", async (t) => {
+  Object.assign(mock, { incidents: [incident("db", "open")], causes: [cause("gw")], done: [] });
+  t.after(() => Object.assign(mock, { incidents: null, causes: [], broken: null }));
+  const page = await openWithClock(t, "#incidents"), dialog = page.getByRole("dialog"), stale = dialog.locator("#incident-stale");
   const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
-  t.after(() => { mock.broken = null; });
+  const next = () => page.clock.runFor(15000);
   await open.click();
   await dialog.waitFor();
-  // It covers the page, which is the one that could not be read
+  // Somebody else has it now, and what had the focus still has it
+  const link = dialog.getByRole("link", { name: "db" });
+  await link.focus();
+  mock.incidents[0].state = "acknowledged";
+  await next();
+  await dialog.locator("#incident-facts .badge", { hasText: "atendido" }).waitFor();
+  assert.deepEqual(await dialog.locator("#incident-actions button").allTextContents(), ["Resolver", "Descargar el informe"]);
+  assert.equal(await link.evaluate((one) => one === document.activeElement), true);
+  // The page could not be read, and its window could
   mock.broken = "/api/v1/incidents";
-  await page.locator("#refresh").evaluate((one) => one.click());
-  await dialog.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
-  // Opened again, it has just been read
-  await page.keyboard.press("Escape");
-  await open.click();
-  await dialog.waitFor();
-  assert.equal(await dialog.locator("#incident-stale").isVisible(), false);
-  // What was asked for has been done, and its buttons do not know
+  await next();
+  await page.locator("#stale").getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.equal(await stale.isVisible(), false);
+  // The other way round: what is asked for is done, but its buttons do not know. Nothing hides that they are old
   mock.broken = "/api/v1/incidents/db";
   page.once("dialog", (question) => question.accept(""));
-  await dialog.getByRole("button", { name: /^Reconocer/ }).click();
-  await dialog.getByText(/^Hecho, pero no se ha podido volver a leer el incidente, .* HTTP 503/).waitFor();
-  await page.locator("#data-result .badge", { hasText: "atendido" }).waitFor();
-  assert.equal(await dialog.locator("#incident-notice").isVisible(), true);
-  assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/db/acknowledge"]);
+  await dialog.getByRole("button", { name: /^Resolver/ }).click();
+  await stale.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
+  assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/db/resolve"]);
+  const waiting = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: /^Descargar el informe/ }).click();
+  await waiting;
+  assert.equal(await stale.isVisible(), true);
+  // Until it can be read
+  mock.broken = null;
+  await next();
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  assert.equal(await stale.isVisible(), false);
+  // Closed while it could not be, the page does not say it of its own
+  mock.broken = "/api/v1/incidents/db";
+  await next();
+  await stale.waitFor();
+  await page.getByRole("button", { name: "Volver" }).click();
+  assert.equal(await page.locator("#stale").isVisible(), false);
 });
 
 test("the focus goes back to the page that is seen, not to another that has the same", async (t) => {
@@ -1025,6 +1045,60 @@ test("the automatic query takes nothing away from who is looking", async (t) => 
   await nextQuery(page, "/api/v1/devices");
 });
 
+test("the time is that of what is on the screen", async (t) => {
+  Object.assign(mock, { captures: capturesView([captureRow("one", "completed")]), agents: agentsFixture });
+  t.after(() => Object.assign(mock, { captures: null, agents: { total: 0, items: [] }, broken: null }));
+  const page = await openPage(t), menu = (name) => page.getByRole("button", { name, exact: true }).click();
+  await connect(page);
+  const time = page.locator("#updated"), failed = page.getByText(/^No se pudo actualizar.*HTTP (503|401)/);
+  await menu("Capturas");
+  await page.locator("#cap-list").getByText("motivo one").waitFor();
+  const read = await time.textContent();
+  assert.match(read, /^Última consulta: /);
+  // Asked for again, it is still what was read then
+  mock.broken = "/api/v1/captures";
+  await menu("Capturas");
+  await failed.waitFor();
+  assert.equal(await time.textContent(), read);
+  // Of another resource nothing has been read
+  await menu("Inventario");
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.match(await time.textContent(), /^Última consulta: /);
+  mock.broken = "/api/v1/routes";
+  await page.locator("#resource").selectOption({ label: "Rutas" });
+  await failed.waitFor();
+  assert.equal(await time.textContent(), "");
+  // Nor of another entity, of another network or for another token
+  for (const [name, broken, change] of [
+    ["Detalle", "/api/v1/timeline", () => page.evaluate(() => { location.hash = "#detail/web"; })],
+    ["Topología", "/api/v1/agents/topology", () => page.locator("#topology-source").selectOption("agent-madrid")],
+    ["Capturas", null, async () => { await page.locator("#token").fill("other"); await page.locator("#connect").click(); }],
+  ]) {
+    mock.broken = null;
+    await menu(name);
+    await page.getByText("Conectado", { exact: true }).waitFor();
+    assert.match(await time.textContent(), /^Última consulta: /, name);
+    mock.broken = broken;
+    await change();
+    await failed.waitFor();
+    assert.equal(await time.textContent(), "", name);
+  }
+});
+
+test("a page that asks for nothing says neither that it is connected nor that it waits", async (t) => {
+  const page = await openWithClock(t);
+  for (const name of ["Operaciones", "Grafana"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    const says = () => page.evaluate(() => ["connection", "updated"].map((id) => [document.getElementById(id).textContent, document.getElementById(id).className]));
+    assert.deepEqual(await says(), [["Sin consultar", "status"], ["", ""]], name);
+    // Somebody copies something of it
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#page-title")));
+    await page.clock.runFor(16000);
+    assert.deepEqual(await says(), [["Sin consultar", "status"], ["", ""]], name);
+    await page.evaluate(() => getSelection().removeAllRanges());
+  }
+});
+
 test("the point of a chart that is being looked at stays with new data", async (t) => {
   const page = await openWithClock(t);
   const check = (minute, latency_ms) => ({ entity_id: "router", latency_ms, observed_at: `2026-01-01T00:0${minute}:00Z` });
@@ -1042,6 +1116,16 @@ test("the point of a chart that is being looked at stays with new data", async (
   assert.match(await page.locator("#latency-chart .tip").textContent(), /^30\.00 ms/);
 });
 
+// What is written in these places from now on, which is what a screen reader says
+async function saidIn(page, places) {
+  await page.evaluate((selector) => {
+    window.said = [];
+    const observer = new MutationObserver((changes) => { window.said.push(...new Set(changes.map(({ target }) => target.id))); });
+    document.querySelectorAll(selector).forEach((place) => observer.observe(place, { childList: true }));
+  }, places);
+  return () => page.evaluate(() => window.said);
+}
+
 test("the automatic query does not hide why an action failed", async (t) => {
   mock.captures = capturesView([captureRow("gone", "completed", { packets: 1 })]);
   t.after(() => { mock.captures = null; });
@@ -1056,19 +1140,36 @@ test("the automatic query does not hide why an action failed", async (t) => {
   await page.getByText(/^No se pudo actualizar.*HTTP 403/).waitFor();
   assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
   // The same, once more, is not said again
-  await page.evaluate(() => {
-    window.said = 0;
-    new MutationObserver(() => { window.said++; }).observe(document.querySelector(".notices"), { childList: true, characterData: true, subtree: true });
-  });
+  const said = await saidIn(page, "#stale, #notice");
   const again = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/captures");
   await page.clock.runFor(15000);
   await (await again).finished();
   await page.getByText("Error de consulta").waitFor();
-  assert.equal(await page.evaluate(() => window.said), 0);
+  assert.deepEqual(await said(), []);
+  // Unless somebody asks for it
+  await page.locator("#refresh").click();
+  await page.waitForFunction(() => window.said.includes("stale"));
+  assert.equal(await page.getByText(/^No se pudo actualizar.*HTTP 403/).isVisible(), true);
   mock.captures = capturesView([]);
   await page.locator("#refresh").click();
   await page.locator("#notice").waitFor({ state: "hidden" });
   await page.locator("#stale").waitFor({ state: "hidden" });
+});
+
+test("the end of a capture does not say again what could not be read", async (t) => {
+  mock.captures = capturesView([captureRow("now", "running", { started_at: new Date().toISOString(), duration_seconds: 20 })]);
+  t.after(() => Object.assign(mock, { captures: null, broken: null }));
+  const page = await openWithClock(t, "#captures"), path = "/api/v1/captures";
+  mock.broken = path;
+  await page.clock.runFor(15000);
+  await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  const said = await saidIn(page, "#stale");
+  // It ends before the next automatic query
+  const again = page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  await page.clock.runFor(9000);
+  await (await again).finished();
+  await page.getByText("Error de consulta").waitFor();
+  assert.deepEqual(await said(), []);
 });
 
 test("back returns to what was on the screen, with its query", async (t) => {
@@ -1106,8 +1207,14 @@ test("an operation is sent once, and until its answer nothing else seems to be i
   page.on("request", (request) => { if (request.url().endsWith(path)) sent++; });
   await page.getByRole("button", { name: "Operaciones", exact: true }).click();
   await page.locator("#action").selectOption({ label: "Detalle de incidente" });
-  await page.locator("#action-id").fill("i-1");
   const run = page.getByRole("button", { name: "Ejecutar operación" });
+  // Whoever does the same again is answered again
+  const said = await saidIn(page, "#notice");
+  await run.click();
+  await run.click();
+  assert.deepEqual(await said(), ["notice", "notice"]);
+  assert.equal(await page.locator("#notice").textContent(), "Introduce el identificador requerido.");
+  await page.locator("#action-id").fill("i-1");
   await run.click();
   assert.equal(await page.locator("#action-result").textContent(), "Ejecutando «Detalle de incidente»…");
   assert.equal(await run.isDisabled(), true);

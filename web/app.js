@@ -210,16 +210,21 @@ function say(id, text) {
   $(id).hidden = !text;
 }
 
-// The window of an incident covers what the page says: there it is said twice
-function sayTwice(id, message) {
-  say(id, message);
-  say(`incident-${id}`, $("incident").open ? message : "");
+// What an action answers stays until the next one: the automatic query does not take it away, and says
+// what it has to say somewhere else. The window of an incident covers the page, so there it is said too.
+// Whoever does the same again is answered again
+function showNotice(message) {
+  [["notice", message], ["incident-notice", $("incident").open ? message : ""]].forEach(([id, text]) => {
+    $(id).textContent = "";
+    say(id, text);
+  });
 }
 
-// What an action answers stays until the next one: the automatic query does not take it away, and
-// what it has to say itself goes in the other one
-const showNotice = (message) => sayTwice("notice", message);
-const showStale = (message) => sayTwice("stale", message);
+// What is on the screen could not be read again. The automatic query does not repeat it each time
+function sayStale(id, error, automatic) {
+  if (!automatic) say(id, "");
+  say(id, `No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+}
 
 function display(value) {
   if (value === null || value === undefined) return "—";
@@ -295,8 +300,8 @@ async function act(button, work, done, failed = tellFailure) {
 }
 
 // For what changes something. The page is read again also if it fails: somebody else may have done it
-function change(button, work, done, failed) {
-  return act(button, work, (result) => { done?.(result); refresh(); }, (error, name) => { tellFailure(error, name); failed?.(); refresh(); });
+function change(button, work, done) {
+  return act(button, work, (result) => { done?.(result); refresh(); }, (error, name) => { tellFailure(error, name); refresh(); });
 }
 
 function actionButton(label, name, onClick, style = "small") {
@@ -801,13 +806,19 @@ function leavePage() {
   wanted = null;
   $("incident").close();
   showNotice("");
-  showStale("");
+  ["stale", "incident-stale"].forEach((id) => say(id, ""));
+  showConnection("Sin consultar"); // some pages ask for nothing
+}
+
+// What is on the screen from now on has not been read yet
+function forgetTime() {
   readAt = "";
   $("updated").textContent = "";
 }
 
 // Shows a page. `name` and `query` are those of one of its resources; without them, the first one
 function setCategory(category, name, query) {
+  if (category !== current) forgetTime();
   current = category;
   leavePage();
   document.querySelectorAll("nav button").forEach((button) => {
@@ -842,6 +853,7 @@ function setCategory(category, name, query) {
 function leaveEntity() {
   ["detail-body", "detail-list"].forEach((id) => { $(id).hidden = true; });
   $("silence-form").reset();
+  forgetTime();
 }
 
 // "#incidents", "#detail/web" or, for a resource of a page, "#monitoring/Checks%20fallidos?limit=20"
@@ -885,6 +897,7 @@ function resourceChanged(query) {
 function clearData() {
   ["data-result", "data-meta", "history-chart", "compare-chart"].forEach((id) => $(id).replaceChildren());
   updatePager(null);
+  forgetTime();
 }
 
 // What is written in the field of the query is asked for from now on
@@ -991,24 +1004,10 @@ function incidentButtons(incident) {
   }));
 }
 
-// If its window is open, it shows how it has been left, also when somebody else was faster
-function changeIncident(button, id, action, body) {
-  const shown = () => $("incident").open && $("incident").dataset.id === id;
-  let loaded = null, problem = null;
-  const show = () => { if (loaded && shown()) showIncident(loaded); };
-  return change(button, async () => {
-    try { await request(`${incidentPath(id)}/${action}`, "POST", body); } finally {
-      if (shown()) await loadIncident(id).then((now) => { loaded = now; }, (error) => { problem = error; });
-    }
-  }, () => {
-    show();
-    // Its buttons still offer what has just been done
-    if (problem && shown()) showNotice(`Hecho, pero no se ha podido volver a leer el incidente, y lo que se ve es de antes: ${problem.message}`);
-  }, show);
-}
+const changeIncident = (button, id, action, body) => change(button, () => request(`${incidentPath(id)}/${action}`, "POST", body));
 
-async function loadIncident(id) {
-  const [incident, causes] = await Promise.allSettled([request(incidentPath(id)), request(`${incidentPath(id)}/hypotheses`)]);
+async function loadIncident(id, ask = request) {
+  const [incident, causes] = await Promise.allSettled([ask(incidentPath(id)), ask(`${incidentPath(id)}/hypotheses`)]);
   if (incident.status === "rejected") throw incident.reason;
   // Two incidents can have the same causes, and what is the same is not painted again: its buttons would be of the other one
   return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map((cause) => ({ ...hypothesisRow(cause), incident: id })) };
@@ -1027,18 +1026,33 @@ function openIncident({ id }, button) {
   });
 }
 
+// Its window covers the page, and is read again with it: also when somebody has changed something in it
+async function refreshIncident(version, automatic) {
+  const { open, dataset: { id } } = $("incident");
+  const shown = () => version === generation && $("incident").open && $("incident").dataset.id === id;
+  if (!open) return;
+  try {
+    const now = await loadIncident(id, read);
+    if (shown()) showIncident(now);
+  } catch (error) {
+    if (shown()) sayStale("incident-stale", error, automatic);
+  }
+}
+
 function showIncident({ incident, causes }) {
-  const { id, title, severity, state, entity_id: about, description, transitions } = incident, actions = $("incident-actions");
+  const { id, title, severity, state, entity_id: about, description, transitions, created_at: since } = incident, actions = $("incident-actions");
   $("incident").dataset.id = id;
-  say("incident-stale", ""); // it has just been read
-  $("incident-title").textContent = title;
-  const facts = element("span"), link = element("a", "", about);
-  link.href = detailAddress(about);
-  link.addEventListener("click", () => $("incident").close());
-  fillCell(facts, "severity", severity);
-  fillCell(facts, "state", state);
-  $("incident-facts").replaceChildren(facts, " ", link, ` · desde ${formatDate(incident.created_at)}`);
-  $("incident-description").textContent = description || "";
+  say("incident-stale", "");
+  say("incident-title", title);
+  repaint($("incident-facts"), [severity, state, about, since], () => {
+    const facts = element("span"), link = element("a", "", about);
+    link.href = detailAddress(about);
+    link.addEventListener("click", () => $("incident").close());
+    fillCell(facts, "severity", severity);
+    fillCell(facts, "state", state);
+    $("incident-facts").append(facts, " ", link, ` · desde ${formatDate(since)}`);
+  });
+  say("incident-description", description || "");
   repaint(actions, incident, () => actions.append(...incidentButtons(incident), actionButton("Descargar el informe", `Descargar el informe del incidente «${title}»`,
     (button) => act(button, () => download(`${incidentPath(id)}/report?format=markdown`, `incidente-${id}.md`), () => {}))));
   table($("incident-causes"), causes, ["summary", "confidence_pct", "basis", "explains", "decision"], {
@@ -1101,6 +1115,7 @@ function restore(id) {
 function forgetSession() {
   session++;
   leavePage();
+  forgetTime();
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
   initial.forEach((_, id) => restore(id));
   ["cap-form", "silence-form"].forEach((id) => $(id).reset());
@@ -1256,13 +1271,14 @@ async function refreshTopology(version) {
   if (version === generation) graph(data);
 }
 
-async function refresh() {
+async function refresh(automatic = false) {
   if (current.id === "actions") return;
   if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return; }
   const version = supersede();
   let asked = true;
   refreshing++;
   showConnection("Consultando…");
+  const incident = refreshIncident(version, automatic);
   try {
     if (current.id === "overview" || current.id === "detail") {
       const errors = await (current.id === "detail" ? refreshDetail : refreshOverview)(version);
@@ -1277,7 +1293,7 @@ async function refresh() {
       asked = await refreshData(version);
     }
     if (version !== generation) return;
-    showStale("");
+    say("stale", "");
     if (!asked) { showConnection("Sin consultar"); return; }
     showConnection("Conectado", "ok");
     readAt = new Date().toLocaleTimeString();
@@ -1288,8 +1304,9 @@ async function refresh() {
     if (version !== generation) return;
     showConnection("Error de consulta", "bad");
     if (error.status === 401) $("access").open = true;
-    showStale(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
+    sayStale("stale", error, automatic);
   } finally {
+    await incident;
     refreshing--;
   }
 }
@@ -1510,7 +1527,7 @@ async function refreshCaptures(version) {
   const running = data.items.find((capture) => capture.state === "running");
   if (running) {
     const left = Date.parse(running.started_at) + running.duration_seconds * 1000 - Date.now();
-    captureTimer = setTimeout(() => { if (current.id === "captures" && $("auto-refresh").checked) refresh(); }, Math.max(left, 0) + 1500);
+    captureTimer = setTimeout(() => { if (current.id === "captures" && $("auto-refresh").checked) refresh(true); }, Math.max(left, 0) + 1500);
   }
 }
 
@@ -1790,6 +1807,7 @@ $("topology-source").addEventListener("change", () => { // nothing of the last n
   forgetNode();
   $("topology-graph").replaceChildren();
   restore("topology-count");
+  forgetTime();
   refresh();
 });
 $("detail-window").addEventListener("change", () => refresh());
@@ -1860,11 +1878,12 @@ function selecting() {
 setInterval(() => {
   if (!$("auto-refresh").checked || document.hidden || refreshing) return;
   if (selecting()) {
+    if (["actions", "grafana", "prometheus"].includes(current.id)) return; // nothing there gets old
     showConnection(readAt ? `En pausa desde ${readAt}` : "En pausa");
     $("updated").textContent = `Última consulta: ${readAt || "ninguna"}. En pausa mientras haya texto seleccionado.`;
     return;
   }
-  refresh();
+  refresh(true);
 }, 15000);
 restoreSession();
 actionChanged();

@@ -24,7 +24,8 @@
    de los trabajos configurados. Si falla alguna consulta, un aviso dice por qué y
    lo que no se ha podido leer lo pone («No se ha podido leer»): no es lo mismo que
    no tener datos. Lo que falla al pulsar un botón se dice en otro aviso, que sigue
-   ahí hasta la siguiente acción.
+   ahí hasta la siguiente acción. La ventana de un incidente, que tapa la página,
+   tiene también esos dos avisos.
 
 La página y sus recursos son públicos para que el navegador pueda cargarlos;
 esto no hace pública la API. Si auth está activada, las consultas requieren un
@@ -163,8 +164,8 @@ pantalla.
   se puede hacer: **Reconocer**, **Resolver** o **Cerrar**, con un motivo opcional. Al
   pulsar su título se abre una ventana con la descripción, las causas probables (que se
   pueden confirmar o descartar), quién ha hecho qué y **Descargar el informe**, en
-  Markdown. **Silencios** tiene **Quitar** (uno que se repite se quita entero), y
-  **Anomalías**, **Falso positivo**: no se
+  Markdown. Mientras está abierta se actualiza con la página. **Silencios** tiene
+  **Quitar** (uno que se repite se quita entero), y **Anomalías**, **Falso positivo**: no se
   vuelve a avisar de ella en 30 días. Todo esto necesita un token de operador; con otro,
   un aviso lo dice.
 - **Inventario** (con subredes, gateways, VLAN, los vecinos del host y las
