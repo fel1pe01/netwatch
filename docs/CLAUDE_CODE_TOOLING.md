@@ -1,11 +1,11 @@
 # Herramientas de Claude Code para Netwatch
 
 Qué se usa para desarrollar Netwatch con Claude Code, qué se ha descartado y por qué, y cómo se reparte el
-trabajo entre subagentes. Revisado el 2026-12-28 con Claude Code 2.1.292.
+trabajo entre subagentes. Revisado el 2026-12-31 con Claude Code 2.1.358.
 
 Lo que se carga al abrir el repositorio, lo que cuesta y cómo instalarlo en otra máquina está en
-[.claude/README.md](../.claude/README.md). «Comprobada» quiere decir que se ejecutó ese día; lo que no se pudo
-comprobar lo dice.
+[.claude/README.md](../.claude/README.md). «Comprobada» quiere decir que se ejecutó en una de estas revisiones; lo
+que no se pudo comprobar lo dice.
 
 ## Decisiones
 
@@ -16,7 +16,7 @@ comprobar lo dice.
 | Subagentes `rust-reviewer`, `security-reviewer` y `sqlite-reviewer` | `.claude/agents/`, reescritos a partir de ECC | Revisan un cambio antes del commit con las reglas de Netwatch | Comprobada: revisaron el repositorio entero | Se conservan |
 | Skills `verify-change` y `new-migration` | `.claude/skills/`, reescritas a partir de ECC | Qué ejecutar según lo que se ha tocado; cómo escribir una migración sin perder datos | Comprobada | Se conservan |
 | Plugin `security-guidance` 2.0.27 | Anthropic | Avisa al editar código peligroso y busca claves en cada commit | Activo | Se conserva |
-| Plugin `claude-security` 0.13.1 | Anthropic | Análisis de seguridad del repositorio entero | Activo. Ese día no se lanzó ningún análisis | Se conserva, solo cuando se pide |
+| Plugin `claude-security` 0.13.1 | Anthropic | Análisis de seguridad del repositorio entero | Activo. No se ha lanzado ningún análisis | Se conserva, solo cuando se pide |
 | Plugin `rust-analyzer-lsp` 1.0.0 | Anthropic | Dónde se define algo y quién lo usa | Comprobada: responde cuando acaba de indexar | Se conserva |
 | Subagentes `Explore`, `Plan` y `general-purpose` | Incluidos en Claude Code | Buscar, diseñar e investigar sin llenar el contexto de la sesión principal | Comprobada: `Plan` y `general-purpose` | Se usan sin copiarlos al proyecto |
 | Skills `/code-review`, `/simplify`, `/security-review` y `claude-api` | Incluidas en Claude Code | Otra revisión de un diff; la referencia de la API para `src/assistant.rs` | Disponibles | Se usan cuando toca |
@@ -27,7 +27,7 @@ comprobar lo dice.
 
 | Recurso | Procedencia | Utilidad | Compatibilidad | Decisión |
 |---|---|---|---|---|
-| Subagente [`web-reviewer`](#web-reviewer) | `.claude/agents/`, reescrito a partir de `click-path-audit`, `a11y-architect` y `make-interfaces-feel-better`, de ECC | Revisa `web/`, de lo que nadie miraba el comportamiento | Sus instrucciones, comprobadas. Que se cargue con su nombre, no: solo ocurre al empezar una sesión | Se incorpora |
+| Subagente [`web-reviewer`](#web-reviewer) | `.claude/agents/`, reescrito a partir de `click-path-audit`, `a11y-architect` y `make-interfaces-feel-better`, de ECC | Revisa `web/`, de lo que nadie miraba el comportamiento | Comprobada: se carga con su nombre, y ha revisado la página en siete rondas | Se incorpora |
 | [`axe-core`](#accesibilidad-con-axe-core) 4.14.1 | npm, de Deque (MPL-2.0) | Mide la accesibilidad de cada página | Comprobada | Se incorpora, solo para los tests |
 | [Lista de migraciones](#lista-de-migraciones) | Propia | Impide editar una migración que ya está aplicada en alguna base | Comprobada | Se incorpora |
 | [`cargo-llvm-cov`](#cobertura-con-cargo-llvm-cov) 0.9.4 | crates.io (Apache-2.0 o MIT) | Qué código no ejecuta ningún test | Comprobada | En la máquina de quien lo necesite. Ni en el proyecto ni en la CI |
@@ -81,7 +81,7 @@ Mustafa). Se miró la versión 2.2.3, commit `1ac9ecb`. Nada de su código se ha
 | Cambiar el esquema | `new-migration` antes; `sqlite-reviewer` después |
 | Cambiar la web | `npm run test:web`, las imágenes de `SHOTS=…` y `web-reviewer` |
 | Probar | `verify-change`; `cargo llvm-cov` para saber qué no se prueba |
-| Revisar | Los revisores que correspondan, a la vez; `/code-review` para un pull request |
+| Revisar | Los revisores que correspondan, a la vez, [hasta que solo queden detalles](#revisar-lo-corregido); `/code-review` para un pull request |
 | Seguridad | `security-reviewer`, `cargo deny`, `cargo audit` y `scripts/check_secrets.sh`; `/claude-security` si se pide |
 | Rendimiento | `scripts/load_test.sh` |
 | Documentar | Los tests de scripts, que fallan si se cita algo que ya no existe |
@@ -102,7 +102,7 @@ Mustafa). Se miró la versión 2.2.3, commit `1ac9ecb`. Nada de su código se ha
 - **Configuración:** `.claude/agents/web-reviewer.md`. Modelo Sonnet, sin herramientas de edición.
 - **Uso:** lo pide `CLAUDE.md` al cambiar `web/`. A mano: «revisa este cambio con web-reviewer».
 - **Riesgos y límites:** lee código e imágenes, no maneja el navegador, así que cada hallazgo hay que reproducirlo.
-  Un subagente nuevo solo se carga al empezar una sesión.
+  Como cualquier subagente nuevo, solo se carga al empezar una sesión.
 
 ### Accesibilidad con axe-core
 
@@ -155,7 +155,8 @@ van uno detrás de otro, repartir solo cuesta más.
    hallazgos caben y que termine con lo que no ha podido comprobar. Se lanzan todos a la vez.
 3. **Contrastar.** La sesión principal abre el código de cada hallazgo antes de aceptarlo. Si dos subagentes no
    coinciden, o si el fallo es grave, lo decide un test que falle.
-4. **Integrar.** Un tema por commit, con su test. El revisor que corresponda mira el resultado.
+4. **Integrar.** Un tema por commit, con su test. Los revisores que correspondan miran el resultado, y otra vez lo
+   que se corrija por ellos, hasta que solo queden detalles.
 5. **Probar y documentar.** `verify-change`, y los documentos en el mismo cambio.
 
 Mientras la sesión principal compila, los demás no ejecutan `cargo`: se bloquean entre sí y no hay memoria para
@@ -178,13 +179,37 @@ Siete subagentes a la vez, todos de solo lectura, sobre el repositorio entero:
 
 En total, 1,7 millones de tokens y 20 minutos. Dos de los fallos más graves los encontraron dos subagentes cada uno,
 sin verse: es la mejor señal de que un hallazgo es cierto. Una auditoría así compensa antes de una versión, no
-después de cada cambio. Los hallazgos y lo que se hizo con cada uno están en [ROADMAP.md](ROADMAP.md).
+después de cada cambio. Los hallazgos y lo que se hizo con cada uno están en la sección P de
+[AUDIT_FINAL_REPORT.md](../AUDIT_FINAL_REPORT.md).
+
+### Revisar lo corregido
+
+El 2026-12-31, con las correcciones ya en commits, los revisores del proyecto las miraron en ocho rondas. Cada
+una veía solo lo que había cambiado desde la anterior, en una copia aparte (`git worktree`) para poder seguir trabajando:
+
+| Ronda | Subagentes, a la vez | Tokens | Tiempo |
+|---|---|---|---|
+| 1, la rama entera | `rust-reviewer` (dos), `security-reviewer`, `sqlite-reviewer`, `web-reviewer` | 1.132.376 | 8 min |
+| 2 | `rust-reviewer`, `security-reviewer`, `sqlite-reviewer`, `web-reviewer` | 604.611 | 5 min |
+| 3 | `rust-reviewer`, `security-reviewer`, `web-reviewer` | 451.958 | 4 min |
+| 4 | `rust-reviewer`, `web-reviewer` | 206.761 | 3 min |
+| 5 | `rust-reviewer`, `web-reviewer` | 258.964 | 3 min |
+| 6 | `rust-reviewer`, `web-reviewer` | 203.362 | 2 min |
+| 7, solo la página | `web-reviewer` | 55.416 | 1 min |
+| 8, solo un commit del servidor | `rust-reviewer` | 65.587 | 1 min |
+
+En total, 3 millones de tokens: más que la auditoría. Las primeras rondas encontraron fallos serios en las
+propias correcciones, y casi todas alguno que la anterior había metido. Por eso una sola no basta cuando el cambio es
+grande, y por eso conviene que cada una mire poco: la de un commit cuesta casi veinte veces menos que la de la rama.
+Se para cuando una ronda solo trae detalles, como la octava.
+
+Que un test pase no dice que sirva. Los de cada corrección se probaron además deshaciéndola: si ninguno falla, falta
+un test o sobra código. Así aparecieron varios tests que faltaban y alguna condición que ya no hacía nada.
 
 ## Lo que hay que hacer a mano
 
 | Qué | Por qué | Cómo |
 |---|---|---|
-| Cargar un subagente nuevo | Claude Code los lee al empezar la sesión | Empezar otra sesión y pedirle una revisión con `web-reviewer` |
 | Arrancar Docker | Sin él no se ejecutan `promtool`, `actionlint`, `gitleaks`, la imagen ni el stack de Compose | Arrancarlo antes de `./scripts/check.sh`. Si no, eso solo lo comprueba la CI |
 | Iniciar sesión en GitHub | Son credenciales de una persona | `gh auth login`, después de instalar `gh`. Sin él se puede ver si la CI pasa, pero no sus registros |
 | Preparar otra máquina | Los plugins se instalan una vez en cada una | Las órdenes de [.claude/README.md](../.claude/README.md#en-otra-máquina) |
@@ -202,3 +227,4 @@ después de cada cambio. Los hallazgos y lo que se hizo con cada uno están en [
 |---|---|
 | 2026-12-24 | Primera evaluación de ECC 2.2.3. Tres subagentes, dos skills y tres plugins |
 | 2026-12-28 | Segunda evaluación. `web-reviewer`, `axe-core`, la lista de migraciones, la cobertura y el reparto del trabajo |
+| 2026-12-31 | `web-reviewer`, comprobado con su nombre. Cómo se revisa lo corregido y lo que cuesta. El código de Windows y de macOS se comprueba desde Linux [sin instalar otro compilador](TESTING.md#checking-windows-and-macos-from-linux) |

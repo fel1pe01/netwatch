@@ -28,6 +28,7 @@ Los tres primeros se probaron el 2026-12-24 con seis defectos puestos a propósi
 un límite quitado en `netflow.rs`, una tabla padre rehecha con `DROP TABLE` y un `INSERT OR REPLACE` sobre
 `devices`. `rust-reviewer` encontró los seis; los otros dos, los de su área. Después, con el último cambio real
 del repo sin commitear, una sesión normal cargó `new-migration` y lanzó los tres revisores sin pedírselo.
+`web-reviewer` se probó el 2026-12-31 con los cambios de una rama, en siete rondas: de todas salieron fallos ciertos.
 
 ## Lo que cuesta
 
@@ -35,7 +36,8 @@ Medido el 2026-12-24 en WSL con 7,7 GB de RAM:
 
 - `security-guidance`: 0 tokens fijos, solo los de cada aviso, y unos 0,45 s por edición y por mensaje.
 - Cada revisión de aquel cambio de 5 archivos, a precio de API: `rust-reviewer` 0,14 $ y 29 s,
-  `sqlite-reviewer` 0,14 $ y 35 s, `security-reviewer` 0,94 $ y 209 s (usa Opus).
+  `sqlite-reviewer` 0,14 $ y 35 s, `security-reviewer` 0,94 $ y 209 s (usa Opus). `web-reviewer`, medido el
+  2026-12-31, entre 55.416 tokens y un minuto, para un commit, y 206.196 y cinco, para una rama entera.
 - `claude-security`: unos 1.900 tokens fijos por sesión. Un análisis gasta mucho más y pide confirmación.
 - `rust-analyzer`: unos 2,8 GB de RAM mientras la sesión sigue abierta. Si falta memoria,
   `claude plugin disable rust-analyzer-lsp@claude-plugins-official`.
