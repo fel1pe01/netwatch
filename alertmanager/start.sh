@@ -13,7 +13,7 @@ api=${TELEGRAM_API_BASE_URL:-https://api.telegram.org}
 # What goes into the configuration: one line, and all of it as expected
 is() { [ "$(printf '%s' "$1" | wc -l)" -eq 0 ] && printf '%s\n' "$1" | grep -Eq "^($2)\$"; }
 off() { echo "Telegram will not tell when netwatch is down: $1" >&2; }
-# The secrets go to files in memory (a tmpfs), which stay out of the disk and of the backups
+# The secrets go to files in memory (a tmpfs), so neither the volume nor the backups have them
 work=$(mktemp -d)
 # Takes the mark out of its lines, and does what the rest of the arguments say, in a copy
 fill() {

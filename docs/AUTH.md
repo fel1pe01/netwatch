@@ -315,8 +315,9 @@ docker compose logs alertmanager | grep NETWATCH_ALERTMANAGER_TOKEN   # dice alg
 ```
 
 `alertmanager/start.sh` lo deja en un archivo en memoria que solo lee Alertmanager, y se lo pone a cada
-`webhook_configs`. No está en `alertmanager.yml` ni en las copias de seguridad. Después de `rotate alertmanager`,
-repite la segunda orden.
+`webhook_configs`. No está en `alertmanager.yml` ni en las copias de seguridad. Como todo lo que se pasa por
+`.env`, sí está en el entorno de los dos contenedores: quien puede usar Docker en ese equipo lo ve con
+`docker inspect`, y Docker lo guarda con sus datos. Después de `rotate alertmanager`, repite la segunda orden.
 
 La forma `${VAR:?mensaje}` hace que Compose falle si la variable no existe, en
 lugar de pasar un valor vacío (Netwatch tampoco arrancaría: un token vacío se

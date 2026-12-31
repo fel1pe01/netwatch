@@ -149,7 +149,7 @@ services:
       - alertmanager-data:/alertmanager
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - ./alertmanager/start.sh:/etc/alertmanager/start.sh:ro
-    # start.sh writes the tokens here, which must not reach the disk
+    # start.sh writes the tokens here: in memory, and not in the volume
     tmpfs:
       - /tmp
     environment:
