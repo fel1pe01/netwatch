@@ -649,8 +649,8 @@ Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno n
 
 Rama `fix/audit-findings`, que sale de `main` (`503e58d`, la versión 0.1.1) y contiene `chore/claude-tooling`. Es el
 resultado de auditar el repositorio entero con siete subagentes a la vez y de revisar después lo corregido, hasta que
-solo quedaron detalles ([cómo se hizo](docs/CLAUDE_CODE_TOOLING.md#cómo-se-reparte-el-trabajo)). No se ha empujado a
-GitHub, así que la CI no la ha ejecutado. Sustituye a O.1 y O.3. Lo que se ha hecho encima está en P.4.
+solo quedaron detalles ([cómo se hizo](docs/CLAUDE_CODE_TOOLING.md#cómo-se-reparte-el-trabajo)). Sustituye a O.1 y O.3.
+Lo que se ha hecho encima está en P.4, con lo que ha dicho la CI de todo ello.
 
 ### P.1 Comprobaciones
 
@@ -715,10 +715,6 @@ deshacía.
 ### P.3 Pendiente
 
 - **Sin verificar:**
-  - **La CI.** No ha visto la rama. Del código que solo existe en Windows o en macOS se sabe que pasa `clippy`; sus
-    tests no se han ejecutado.
-  - **La compilación dentro de la imagen.** El stack se probó con el binario compilado fuera de ella, porque en el disco
-    de este equipo no cabe el compilador del `Dockerfile`. La CI construye la imagen entera en el pull request.
   - **Un bloqueo sin explicar.** El 2026-12-28, una ejecución de once suites de tests se quedó parada y se cortó a los
     diez minutos, sin que se viera si era un test o la compilación. No se ha repetido: ni en doce rondas seguidas,
     siete de ellas con uno o dos núcleos, ni después.
@@ -728,8 +724,8 @@ deshacía.
 ### P.4 La hoja de ruta, en `feat/after-the-audit`
 
 Esa rama sale de `fix/audit-findings` y hace los cinco puntos que quedaban en la
-[hoja de ruta](docs/ROADMAP.md#after-the-audit-2026-12-31). Tampoco se ha empujado. La han revisado cinco subagentes, y
-otros dos lo que corrigieron los primeros.
+[hoja de ruta](docs/ROADMAP.md#after-the-audit-2026-12-31). La han revisado cinco subagentes, y otros dos lo que
+corrigieron los primeros.
 
 | Qué | Commits |
 |---|---|
@@ -751,6 +747,11 @@ otros dos lo que corrigieron los primeros.
 | `cargo audit` y `cargo deny check advisories bans licenses sources` | como en P.1 |
 | `./scripts/check_observability.sh`, `./scripts/check_workflows.sh` y `./scripts/check_secrets.sh` | correctos |
 | `./scripts/compose_smoke.sh --no-build`, con el binario de esta rama dentro de la imagen | correcto. El webhook de Alertmanager pasa con su token, y sin él contesta 401 |
+
+La CI pasó entera sobre `e4992a7` en un [ensayo](https://github.com/fel1pe01/netwatch/actions/runs/53039196431), que no publica nada: las
+comprobaciones de Linux, los tests en Windows y en macOS, la imagen compilada con el `Dockerfile`, el stack, los
+binarios de Windows y macOS, el E2E en Apple silicon y la versión como borrador. El primero falló en Windows, y solo en
+un test: exigía que valieran allí los ejemplos que activan las capturas (`e4992a7`).
 
 Lo que sigue sin verificar es lo de P.3.
 
