@@ -1487,7 +1487,9 @@ its response forbids framing. Used by the web UI ([WEB.md](WEB.md)).
 Sending requires `telegram.enabled: true` plus `TELEGRAM_BOT_TOKEN` and
 `TELEGRAM_CHAT_ID`; otherwise send endpoints return **503**. Sends are a single
 attempt (no retry). Errors: **400** Telegram rejected the message (e.g. invalid
-HTML; Telegram's description is included), **502** Telegram/network failure.
+HTML; Telegram's description is included), **502** Telegram answered with an
+error or could not be reached, **504** it did not answer (since 2026-12-31; until
+then, 502): the message may be there, so look at the chat before sending it again.
 Error bodies never contain the bot token. See [TELEGRAM.md](TELEGRAM.md).
 
 #### GET /api/v1/telegram/status

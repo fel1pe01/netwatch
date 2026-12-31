@@ -224,7 +224,7 @@ impl TelegramNotifier {
                 error!("Telegram rejected the message (not retrying): {}", err);
                 return Err(err);
             }
-            let (wait, hopeless) = if let ApiError::Transport(_) = &err {
+            let (wait, hopeless) = if let ApiError::Transport(_) | ApiError::Unanswered(_) = &err {
                 unanswered = unanswered.saturating_add(1);
                 let wait = backoff(unanswered).clamp(Duration::from_secs(1), MAX_BLIND_WAIT);
                 (wait, began.elapsed() + wait > GIVE_UP)

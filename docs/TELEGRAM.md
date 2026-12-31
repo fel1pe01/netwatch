@@ -312,8 +312,8 @@ La página **Telegram** de la web ([WEB.md](WEB.md)) usa estas rutas ([API.md](A
 | `GET /api/v1/alerts/received` | cualquiera | Las últimas 50 notificaciones del webhook, que se pierden al reiniciar |
 
 Se intenta una sola vez, y el resultado se ve al momento: `400` si Telegram rechaza el mensaje,
-`502` si no responde y `503` si no está configurado. El log guarda quién envió y cuántos caracteres,
-no el texto.
+`502` si da un error o no hay conexión, `504` si no contesta, que no quiere decir que no haya llegado, y
+`503` si no está configurado. El log guarda quién envió y cuántos caracteres, no el texto.
 
 ## Entrega
 

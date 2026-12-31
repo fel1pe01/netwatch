@@ -28,6 +28,8 @@ enum MockReply {
     Ok,
     BadRequest,
     ServerError,
+    /// 200, and something that is not of Telegram
+    Unreadable,
 }
 
 #[derive(Clone)]
@@ -59,6 +61,7 @@ async fn mock_send(
             axum::http::StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error_code": 502, "description": "Bad Gateway"})),
         ),
+        MockReply::Unreadable => (axum::http::StatusCode::OK, Json(json!("<html>"))),
     }
 }
 
@@ -336,6 +339,18 @@ async fn telegram_errors_are_mapped_without_leaking_token() {
     .await;
     assert_eq!(code, 502);
     assert!(!body.to_string().contains(BOT_TOKEN));
+
+    // It is not known whether this one was sent
+    let srv = spawn(Some((MockReply::Unreadable, false))).await;
+    let message = json!({"text": "hola"});
+    let path = "/api/v1/telegram/messages";
+    let (code, body) = api_post(&srv, path, Some(OPERATOR), message).await;
+    assert_eq!(code, 504);
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("Telegram did not answer, and the message may be there"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

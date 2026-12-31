@@ -248,23 +248,25 @@ function send(path, method = "GET", body, timeoutMs = 15000, given = null) {
 }
 
 // Why there is no answer, which the browser says in its own words. What was to be changed may have been
-const noAnswer = (why, method = "GET") => Object.assign(new Error(why), { unsure: method !== "GET" });
+const noAnswer = (why, changes = false) => Object.assign(new Error(why), { unsure: changes });
 
-async function answered(work, method) {
+async function answered(work, changes) {
   try { return await work; } catch (error) {
     if (error.name === "AbortError") throw error; // nobody waits for it any more
-    throw noAnswer(error.name === "TimeoutError" ? "el servidor no ha contestado a tiempo" : "no hay conexión con el servidor", method);
+    throw noAnswer(error.name === "TimeoutError" ? "el servidor no ha contestado a tiempo" : "no hay conexión con el servidor", changes);
   }
 }
 
-async function request(path, method, body, signal) {
-  const response = await answered(send(path, method, body, undefined, signal), method);
-  const text = await answered(response.text(), method);
+async function request(path, method = "GET", body, signal) {
+  const changes = method !== "GET" && !path.endsWith("?dry_run=true");
+  const response = await answered(send(path, method, body, undefined, signal), changes);
+  const text = await answered(response.text(), changes);
   let result;
-  try { result = JSON.parse(text); } catch { throw noAnswer(`respuesta no válida (${response.status}): ${text.slice(0, 200)}`, method); }
+  try { result = JSON.parse(text); } catch { throw noAnswer(`respuesta no válida (${response.status}): ${text.slice(0, 200)}`, changes); }
   if (!response.ok || (result && typeof result === "object" && result.error)) {
     const why = display(result.error || result.message || result);
-    throw Object.assign(new Error(`HTTP ${response.status}: ${named(REFUSALS, why)}`), { status: response.status });
+    // 504: the one that is behind, Telegram or the server of a proxy, has not answered
+    throw Object.assign(new Error(`HTTP ${response.status}: ${named(REFUSALS, why)}`), { status: response.status, unsure: changes && response.status === 504 });
   }
   return result;
 }

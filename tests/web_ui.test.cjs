@@ -1937,6 +1937,15 @@ test("received Alertmanager notifications can be resent and errors are shown", a
   await page.getByText("No se sabe si se ha enviado: no hay conexión con el servidor", { exact: true }).waitFor();
   assert.match(await page.locator("#tg-history li").first().textContent(), /^sin respuestaMensajehola/);
   assert.deepEqual([mock.sent[1].body.text, await page.locator("#tg-text").inputValue()], ["hola", "hola"]);
+  // Neither does the server always know
+  await page.route("**/api/v1/telegram/messages", (route) => route.fulfill({ status: 504, json: { error: "Telegram did not answer" } }));
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram", exact: true }).click();
+  await page.getByText("No se sabe si se ha enviado: HTTP 504: Telegram did not answer", { exact: true }).waitFor();
+  // Nothing is sent to see how it would be
+  await page.route("**/api/v1/telegram/alertmanager?dry_run=true", (route) => route.abort());
+  await page.getByRole("button", { name: "Vista previa de NetwatchDown" }).click();
+  await page.getByText("«Vista previa de NetwatchDown» no se ha podido hacer: no hay conexión con el servidor", { exact: true }).waitFor();
 });
 
 test("telegram sending is disabled when the bot is not configured", async (t) => {

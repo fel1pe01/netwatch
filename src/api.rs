@@ -895,6 +895,11 @@ fn telegram_error(e: telegram_api::ApiError) -> ApiError {
             bad_gateway(format!("Telegram API error: {description}"))
         }
         Transport(description) => bad_gateway(format!("Telegram unreachable: {description}")),
+        // Whoever sends it again may send it twice
+        Unanswered(description) => api_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            &format!("Telegram did not answer, and the message may be there: {description}"),
+        ),
     }
 }
 

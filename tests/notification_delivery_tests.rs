@@ -179,11 +179,13 @@ async fn server_errors_are_retried_and_bad_requests_are_not() {
 async fn a_telegram_that_cannot_be_reached_is_waited_for() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let sending = tokio::spawn(async move { notifier(&base, 0).send(&hello()).await });
+    let mut sending = tokio::spawn(async move { notifier(&base, 0).send(&hello()).await });
     // More times than what `max_retries` allows, which is for when it answers
     for _ in 0..2 {
-        let (connection, _) = listener.accept().await.unwrap();
-        drop(connection);
+        tokio::select! {
+            connection = listener.accept() => drop(connection.unwrap()),
+            sent = &mut sending => panic!("it does not wait: {sent:?}"),
+        }
     }
     let mock = Mock::default();
     let app = Router::new()
