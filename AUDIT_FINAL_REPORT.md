@@ -10,9 +10,8 @@
 ---
 
 > **Estado a 2026-12-22:** la tabla de hallazgos (sección B) tiene el estado actual
-> de cada uno, comprobado en el código; el estado verificado del proyecto está en la
-> sección M. El resto del informe (secciones A, C a L) es el registro histórico de
-> la auditoría del 2026-11-09 y su seguimiento, con las cifras de entonces.
+> de cada uno, comprobado en el código. El estado verificado del proyecto está en la última
+> sección, la P; las anteriores son el registro de cada revisión, con las cifras de entonces.
 
 ## A. Estado Inicial (Phase 1 - Auditoría Inicial)
 
@@ -589,6 +588,8 @@ Sustituye a M.1 y M.3.
 
 ## O. Estado verificado a 2026-12-28
 
+> El estado posterior está en la sección P.
+
 Ramas `feat/release-rehearsal`, que sale de `main` (`b6b8a26`, con todo lo de la sección N) y se fusionó en el PR 4,
 `feat/licence` (PR 8, de la que salió la versión 0.1.0), `chore/update-dependencies` (PR 9) y `feat/licence-texts`.
 Sustituye a N.1 y N.3.
@@ -641,6 +642,88 @@ Además, `9f4298b` prueba algo que nadie había comprobado: con el disco lleno n
   - Netwatch como servicio de Windows y de macOS (`docs/OPERATIONS.md`): en Windows se ha construido la tarea programada sin registrarla.
   - La imagen de arm64 en un equipo de ese tipo.
   - Las API reales de Telegram y de Claude, y LLDP o SNMP con equipos reales.
+
+---
+
+## P. Estado verificado a 2026-12-31
+
+Rama `fix/audit-findings`, que sale de `main` (`503e58d`, la versión 0.1.1) y contiene `chore/claude-tooling`. Es el
+resultado de auditar el repositorio entero con siete subagentes a la vez y de revisar después lo corregido, hasta que
+solo quedaron detalles ([cómo se hizo](docs/CLAUDE_CODE_TOOLING.md#cómo-se-reparte-el-trabajo)). No se ha empujado a
+GitHub, así que la CI no la ha ejecutado. Sustituye a O.1 y O.3.
+
+### P.1 Comprobaciones
+
+| Comprobación | Resultado |
+|---|---|
+| `cargo test --locked --all-targets --all-features --no-fail-fast` | 870 pasan, 0 fallan, 0 ignorados |
+| `cargo test --locked --doc --all-features`, `cargo fmt`, `cargo clippy ... -D warnings`, `cargo build --locked --release` | correctos |
+| `cargo clippy ... -D warnings` del código de Windows y del de macOS, desde Linux ([cómo](docs/TESTING.md#checking-windows-and-macos-from-linux)) | correcto |
+| `npm run test:web` | 64 pasan |
+| Tests de scripts Python | 69 pasan |
+| `./scripts/e2e_smoke.sh` | 94 pasan, 0 fallan, 0 sin implementar |
+| `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
+| `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 1 aviso de un crate sin mantenimiento (`chrono`), que `.cargo/deny.toml` ignora con su motivo |
+| Primer arranque con una base de la 0.1.1 que tiene un millón de resultados, otro de agentes y 300.000 eventos | contesta a los 2,6 segundos, y la base ocupa 79 MB más |
+| La alerta nueva de Prometheus (`NetwatchRoundsSkipped`) con las series de su test | cuadra con un cálculo aparte de `increase()`. Falta `promtool` (P.3) |
+
+### P.2 Hallazgos nuevos, corregidos en esta rama
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| SEC-025 | El límite de peticiones no contaba las que llevaban un token no válido: cualquiera podía hacerlas sin fin, y cada una dejaba en el log la ruta que quisiera. Además, con `telegram.forward_alertmanager` un `viewer` podía escribir en el chat a través del webhook | `18f3a08`, `2d43057` y `9025e0a`: tienen su propia cuenta, por red en IPv6, que no le quita sitio a quien tiene token. El webhook pide `operator` |
+| SEC-026 | En una red con NAT64, `64:ff9b::10.0.0.1` es `10.0.0.1`, y la política SSRF solo miraba la dirección IPv6. Las de metadatos de AWS y de Google Cloud en IPv6 pasaban con `allow_private_ips` | `20dbb86` |
+| SEC-027 | Quien falsificara la dirección de un exportador permitido podía hacer que cada byte de un registro de NetFlow costara 256 pasos, y ocupar con plantillas más de la mitad de la memoria que `compose.yaml` da a netwatch | `fbd4485` |
+| SEC-028 | El error de un check guardaba entero lo que contestara el servidor, en los resultados, los eventos, el incidente y Telegram | `0f9ffa9`: 1024 caracteres como mucho |
+| SEC-029 | Detrás de un proxy que escribe el puerto del cliente, la dirección que se contaba era la que el cliente dijera en `X-Forwarded-For`. Las cuentas podían crecer sin límite | `2d43057` |
+| SEC-030 | Las pruebas que un `viewer` puede pedir a la API contaban en las métricas: unas pocas a un puerto cerrado disparaban `NetwatchHighFailureRate`, y muchas buenas tapaban una avería | `6d132fd` |
+| CODE-031 | Si SQLite no aceptaba la alerta de una caída, por estar bloqueada más de 5 segundos o el disco lleno, no había incidente ni aviso. Si era la recuperación, el incidente se quedaba abierto | `496b234` y `18bd7c4`: lo que no se puede guardar espera en orden y se repite cada 5 segundos |
+| CODE-032 | Un equipo SNMP al que se le cambiaba la dirección en la configuración no se volvía a guardar nunca, y parecía caído | `babab6a` y `d3ec3f9` |
+| CODE-033 | Un contador SNMP que baja, porque alguien lo pone a cero, contaba como una vuelta completa: millones de terabits por segundo. Las interfaces sin `ifXTable` no tenían nombre | `babab6a` |
+| CODE-034 | El check ICMP daba por perdidos los ecos que aún iban de camino, si tardaban más que el tiempo entre dos | `583bec9` |
+| CODE-035 | Un silencio por subred no alcanzaba a las reglas ni a los objetivos de un check web cuya dirección lleva ruta, y la caída de su puerta de enlace no lo explicaba | `2722e2d` |
+| CODE-036 | Recién instalado, un solo check fallido abría un incidente crítico de SLO | `c8540d3`: hacen falta tres |
+| CODE-037 | Los incidentes de lo que se quita de la configuración, y los de una puerta de enlace que deja de serlo, no se cerraban nunca | `3c8c62a`, `33737e5`, `9ca3b5b` y `55c4c7b`: se cierran al arrancar, diciendo por qué, y los resultados que quedan no los vuelven a abrir |
+| CODE-038 | Después de un rato con el reloj adelantado, lo guardado entonces pasaba por ser lo último hasta que llegaba esa fecha: una caída podía parecer un éxito | `d2e3f70` y `18bd7c4` |
+| CODE-039 | Un check y un equipo SNMP con el mismo id se sumaban en su SLO: con el ping caído y SNMP bien, 50 % | `98be4c8` y `08128ca` |
+| CODE-040 | Con un millón de resultados, una página de los que pasaron tardaba 1,3 segundos. La limpieza borraba un mes de una vez, con la base bloqueada para lo demás, y no limpiaba el histórico de SNMP si no llegaba nada | `cba03a3`, `7952544` y `06017e4` |
+| CODE-041 | Un agente con el disco lleno enviaba el mismo lote una y otra vez, y el central lo daba por vivo. Un lote más grande de lo que acepta el proxy del central dejaba la cola parada para siempre | `e53fb85`, `2b92ab0` y `36d8acb` |
+| CODE-042 | Si la base estaba ocupada al empezar un hallazgo de tráfico, había incidente pero nada que lo explicara ni lo cerrara tras un reinicio | `d6f00c0` |
+| CODE-043 | Pedir un informe con un binario nuevo ponía la base al día, y el servidor anterior, aún en marcha, no podía volver a arrancar | `798a079`: los informes solo leen |
+| CODE-044 | Los certificados, los puertos y la carpeta de las capturas se miraban después de poner la base al día: con algo mal no arrancaba la versión nueva, y la anterior tampoco | `85d0c12`, `ebe1f25` y `f3ca684` |
+| CODE-045 | El informe de un incidente de DNS proponía una orden `dig` que preguntaba otra cosa, o que no era una orden | `a16269b` |
+| CODE-046 | En la página, lo que no se podía leer salía como «sin datos», una caída podía verse en verde durante cinco minutos, y cada consulta automática se llevaba el foco, la selección y lo que se estaba escribiendo | `3d6609e`, `9e206f4`, `eb35637`, `6740c5d`, `7838aca`, `b18c42c`, `5555179` y `e4035f5` |
+| CODE-047 | 31 barreras de accesibilidad en la página: contraste, tablas a las que no llegaba el teclado, grupos sin nombre | `5ed1847`, con un test que mira cada página |
+| CODE-048 | La hoja de ruta daba por hecho el aviso 30, 14 y 7 días antes de que caduque un certificado. Había un solo umbral, y lo que hacía era que el check fallara | `379757d` y `81bbddc`: `expiry_warning_days` |
+| CODE-049 | Un mensaje enviado a mano a Telegram y que se quedaba sin respuesta se daba por fallido: quien lo repetía podía enviarlo dos veces | `e4035f5`, `1522ee7` y `621f302`: la página dice que no se sabe, y la API contesta 504 en vez de 502 |
+| OBS-012 | Con el disco lleno o la base bloqueada no se enteraba nadie: `/health` decía `ok`, y el central veía al agente en línea | `1dc3e51` y `eb83336`: lo dice en el chat a los dos minutos, y `/health` contesta 503 |
+| OBS-013 | Los avisos que esperaban la conexión con Telegram se perdían al reiniciar | `0cf1038` y `008d46b` |
+| OBS-014 | Cuando los checks no caben en su intervalo se saltan rondas, y solo lo decía un contador | `3ff01b5` y `ec59990` |
+| OBS-015 | Las métricas no contaban los checks de la configuración: ni `NetwatchHighFailureRate` ni los paneles sabían nada de ellos | `ff75896` |
+| OBS-016 | La API no decía cómo está todo ahora: había que deducirlo de la topología, que se calcula cada cinco minutos | `dca1925`, `598cec0` y `ec7942e`: `GET /api/v1/overview` |
+| OPS-010 | Editar una migración ya aplicada no hacía fallar ningún test, y dejaba sin servicio a quien actualizara | `d9adc41` |
+| DOC-005 | Los ejemplos completos de `docs/CONFIGURATION.md` no cargaban, el `docker run` documentado dejaba la API inaccesible y la recuperación a mano mezclaba dos bases | `7b77ad1`: un test carga cada ejemplo de los documentos |
+
+Las revisiones de lo corregido encontraron más fallos en las propias correcciones, y por eso varias filas tienen más de
+un commit. Los más serios: los resultados de un check retirado volvían a abrir el incidente que se acababa de cerrar
+(`33737e5`), un objetivo de SLO sin tipo dejaba de avisar (`08128ca`), el aviso de un certificado podía cerrarse con uno
+caducado todavía en servicio (`81bbddc`), y en la página un repintado automático podía llevar el foco de «Reconocer» a
+«Resolver» (`b18c42c`). `d4ca866`, `25d5202`, `4803c57` y `27f3a88` añaden tests de lo que nadie habría notado si se
+deshacía.
+
+### P.3 Pendiente
+
+- **Sin verificar:**
+  - **La CI.** No ha visto la rama. Del código que solo existe en Windows o en macOS se sabe que pasa `clippy`; sus
+    tests no se han ejecutado.
+  - **Lo que necesita Docker**, que no estaba en marcha: `promtool`, `amtool`, `actionlint`, `gitleaks`, la imagen y
+    `scripts/compose_smoke.sh`. La rama cambia `compose.yaml`, `alertmanager/alertmanager.yml` y las reglas de
+    Prometheus, así que hay que pasarlo antes de fusionarla. La CI lo hace en el pull request.
+  - **Un bloqueo sin explicar.** El 2026-12-28, una ejecución de once suites de tests se quedó parada y se cortó a los
+    diez minutos, sin que se viera si era un test o la compilación. No se ha repetido: ni en doce rondas seguidas,
+    siete de ellas con uno o dos núcleos, ni después.
+  - Lo que necesita un Mac, una cuenta o un equipo real: sigue como en O.3.
+- **Para más adelante, y lo que se ha dejado así a propósito:** [docs/ROADMAP.md](docs/ROADMAP.md#after-the-audit-2026-12-31).
 
 ---
 

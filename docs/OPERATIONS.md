@@ -1033,7 +1033,7 @@ Before the upgrade:
 At the first start:
 
 - The migration `20261228000000` changes indexes, not rows. In a test with a million results, as many
-  from agents and 300 000 events it took between 3 and 9 seconds, and 84 MB more of disk.
+  from agents and 300 000 events it took between 2 and 9 seconds, and some 80 MB more of disk.
   `20261229000000` adds an empty table, and `20261231000000` an index of the checks that failed: with
   a million results, less than a second and less than 1 MB.
 - The incidents of the checks, SNMP targets, rules and objectives that are no longer in the

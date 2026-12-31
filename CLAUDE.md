@@ -272,8 +272,8 @@ externo.
   vigente es `config.example.yaml`), `test-config.yaml`, `tmp_sqlx/`, `backups/` y los
   `netwatch.sqlite*` de la raíz.
 - **Documentos históricos con cifras viejas:** `AUDIT_REPORT.md`, `docs/CHANGES_MADE.md`,
-  `docs/audits/`, `docs/checkpoints/`, `docs/ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` y las secciones A a M
-  de `AUDIT_FINAL_REPORT.md`.
+  `docs/audits/`, `docs/checkpoints/`, `docs/ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` y las secciones A a O
+  de `AUDIT_FINAL_REPORT.md` (la P dice cómo está ahora).
 - **Documentos vigentes:** `README.md`, `docs/COMMANDS.md`, `docs/CONFIGURATION.md`, `docs/API.md`,
   `docs/AUTH.md`, `docs/TESTING.md`, `docs/OPERATIONS.md`, `docs/ARCHITECTURE.md` y, por objetivo,
   `docs/IMPLEMENTATION_STATUS.md` y `docs/ROADMAP.md`.

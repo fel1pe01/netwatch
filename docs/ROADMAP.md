@@ -20,6 +20,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 them; `tests/roadmap_test.py` fails if one of them no longer exists.
 
 ### Phase Status Summary
+All the objectives are done. What comes next is in [After the Audit](#after-the-audit-2026-12-31).
+
 - **P0**: ✅ Complete — config, storage, scheduler and monitoring persistence. The first version, [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0), was released on 2026-12-27
 - **P1**: ✅ **Complete** — events, incidents, alerts, correlation and auto-resolve; synthetic checks with the latency of each phase; Telegram notifications with retries and a queue (tested against a mock Bot API, not the real one); Prometheus rules unit-tested with promtool; stack validated with `scripts/compose_smoke.sh`. The detail of a device and the topology are pages of the web UI instead of Grafana dashboards (2026-12-25)
 - **P2**: ✅ **Complete** — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅; traps/informs v1/v2c/v3, VLAN model and UCD-SNMP MIB ✅ (2026-12-23)
@@ -399,7 +401,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 
 ### Acceptance Criteria
 - [x] Discovery runs record every interface/route/device with timestamp
-- [x] Diff between two discovery snapshots shows all changes
+- [x] Diff between two discovery snapshots shows all changes: of devices, interfaces, addresses, networks and the links between them (`TopologyDiff`). A route that changes is an event of its own (`route_changed`)
 - [x] Drift detection: expected inventory (from config) vs. discovered → report (`inventory`, `src/drift.rs`, `GET /api/v1/inventory/drift`, `netwatch inventory drift`; `tests/drift_tests.rs`). Until 2026-12-24 the comparison existed but nothing used it
 - [x] What differs and lasts opens an incident, and it is a possible cause of the others (`inventory_drift`, `inventory_restored`)
 - [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`, `route_changed` and `inventory_drift` events; `timeline_includes_configuration_changes_before_the_incident`)
@@ -489,7 +491,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 - Report: available headroom, projected exhaustion date
 
 ### Acceptance Criteria
-- [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23)
+- [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23). Of SNMP there are only the days that `snmp.history_retention_days` keeps: 14 by default, up to 365
 - [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs`
 - [x] Report generated via CLI **and API** (`/api/v1/capacity/report`), includes uncertainty disclaimer — markdown/JSON
 - [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs`
@@ -608,3 +610,48 @@ A feature is **Done** when:
 8. No secrets in code/config/examples
 9. Cardinality policy respected (metrics)
 10. Security review: no SSRF, no plaintext secrets, input validation
+
+---
+
+## After the Audit (2026-12-31)
+
+The whole repository was audited from 2026-12-28 to 2026-12-31. What was found and corrected is in section P of
+[AUDIT_FINAL_REPORT.md](../AUDIT_FINAL_REPORT.md); this is what is left.
+
+### Next, in this order
+
+1. **Delete old closed incidents.** Every table that grows with time has its retention except `incidents`, its
+   causes and `silences`. Somebody has to decide first for how long they are wanted, because what is deleted does
+   not come back. Done when there is an option for it, the `retention_prune` job applies it and a test covers it.
+2. **A token between Alertmanager and netwatch in the Compose stack.** The webhook now asks for the token of an
+   `operator`. In `alertmanager/alertmanager.yml` it is only a comment, the stack does not mount the file with it,
+   and `scripts/compose_smoke.sh` makes the webhook a public path. Done when the smoke test passes with the
+   authentication on. It needs Docker.
+3. **Limits for each agent.** An agent stores in its central as many rows as it sends, until
+   `collector.retention_days` deletes them, and it is the agent that says which site it is of. Done when there is
+   a maximum for each one and the site goes with its token.
+4. **30 days of SNMP history.** The capacity trends of objective 14 would then see a whole month by default.
+   Done when hourly averages outlive the raw samples, so that the database hardly grows.
+5. **Check now.** Whoever has just repaired something waits for the next round of its check. Done when the page
+   of an entity has a button that runs it at once and records the result like any other.
+
+Smaller, whenever that code is touched:
+
+- `GET /api/v1/checks?protocol=` reads the whole table when few rows match.
+- The start and the end of each flow are decoded, and nothing reads them. `Storage::insert_observation` and the
+  tables `observations` and `vlans` are left from the first version, without use.
+- The titles of the incidents and the errors of the server are in English, and the page is in Spanish.
+- The page of an entity makes about 44 requests a minute, of the 100 that `rate_limit` allows by default.
+
+### Left as it is on purpose
+
+- **What an operator resolves by hand is told again after a restart** if its rule, its objective or its certificate
+  still fails. The other choice is to be silent about something that goes on.
+- **A wrong token is not slowed down more than any other request.** With 256 random bits there is nothing to guess.
+- **An agent does not discard what its central refuses.** If a proxy says that a single result or the topology is too
+  large (413), the queue waits, and the log says why.
+- **The last minutes of a traffic finding can be lost** if the server stops while the database accepts nothing.
+- **A certificate that is renewed while the server is stopped and its alert is silenced** is told when the silence
+  ends, and resolved an hour later.
+- **An SLO objective without `entity_type`** takes the results of whatever has that id. If a check and an SNMP device
+  share it, say the type.
