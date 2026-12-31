@@ -52,6 +52,7 @@ docker build -t netwatch .
 docker run -d \
   --name netwatch \
   -p 8085:8080 \
+  -e NETWATCH_LISTEN=0.0.0.0:8080 \
   -v $(pwd)/config.example.yaml:/data/netwatch.yaml:ro \
   -v netwatch-data:/data \
   netwatch
@@ -114,11 +115,14 @@ them. In the image they are also in `/usr/share/doc/netwatch/`.
 cargo build --release
 
 # Create config
-cp config.example.yaml netwatch.yaml
-# Edit netwatch.yaml as needed
+cp config.example.yaml config.yaml
+# Edit config.yaml as needed
+
+# Create an API token: without one, every /api/v1/* call answers 401 (AUTH.md)
+./scripts/api_token.py create admin --role administrator
 
 # Run server
-./target/release/netwatch --config netwatch.yaml
+./target/release/netwatch --config config.yaml
 
 # Test CLI
 ./target/release/netwatch monitor ping 1.2.3.4
@@ -147,8 +151,9 @@ curl http://localhost:8080/health
 # Metrics
 curl http://localhost:8080/metrics
 
-# API test
+# API test, with the token of the quick start (AUTH.md)
 curl -X POST http://localhost:8080/api/v1/monitor/ping \
+  -H "Authorization: Bearer $(grep '^NETWATCH_ADMIN_TOKEN=' .env | cut -d= -f2-)" \
   -H "Content-Type: application/json" \
   -d '{"target":"1.2.3.4"}'
 ```
@@ -312,9 +317,8 @@ docker compose --profile core --profile observability up -d
 # Complete stack
 docker compose --profile full up -d
 
-# Custom config
-docker compose -f compose.yaml -f docker-compose.override.yaml \
-  --profile full up -d
+# Your config.yaml instead of the example (tokens: AUTH.md#docker-compose)
+NETWATCH_CONFIG_FILE=./config.yaml docker compose --profile full up -d
 ```
 
 If there is no image of netwatch on the computer, Compose downloads that of the latest release, and only builds one
@@ -641,7 +645,7 @@ its details are not limited.
 
 ```bash
 # Local
-./target/release/netwatch --config netwatch.yaml 2>&1 | tee netwatch.log
+./target/release/netwatch --config config.yaml 2>&1 | tee netwatch.log
 
 # Docker
 docker logs -f netwatch
@@ -677,7 +681,7 @@ sqlite3 /data/netwatch.sqlite
 .tables
 .schema devices
 SELECT * FROM devices LIMIT 10;
-SELECT * FROM observations ORDER BY observed_at DESC LIMIT 20;
+SELECT observed_at, entity_id, protocol, success, latency_ms, error FROM check_results ORDER BY observed_at DESC LIMIT 20;
 SELECT * FROM incidents WHERE state = 'open';
 ```
 
@@ -786,8 +790,8 @@ docker restart netwatch
 # Enable debug logging
 NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml
 
-# Docker
-docker run -e NETWATCH_LOG_LEVEL=debug netwatch
+# Docker Compose
+NETWATCH_LOG_LEVEL=debug docker compose --profile core up -d netwatch
 ```
 
 In a Netwatch that is running, change `logging.level` and
@@ -863,41 +867,24 @@ The RTO grows with the data: the SQLite verification reads the whole database, a
 
 Keep a copy of the passphrase away from the backups and from this host: without it they are useless. Without the scripts, `gpg --decrypt stack-<UTC>.tar.gpg | tar -xf -` opens one. It has to ask for the passphrase: `gpg` also opens, without a word, a file that is not encrypted, which anybody who can write there could leave in its place. The scripts refuse it.
 
-### Manual SQLite backup (binary install, without the scripts)
-
-```bash
-# Online backup (SQLite supports online backup)
-sqlite3 /data/netwatch.sqlite ".backup /backup/netwatch_$(date +%F).sqlite"
-
-# Or copy files (ensure no writes)
-docker stop netwatch
-cp /data/netwatch.sqlite /backup/netwatch_$(date +%F).sqlite
-docker start netwatch
-```
-
-### Automated Backup
-
-```bash
-#!/bin/bash
-# /etc/cron.daily/netwatch-backup
-BACKUP_DIR="/backup/netwatch"
-mkdir -p "$BACKUP_DIR"
-sqlite3 /data/netwatch.sqlite ".backup $BACKUP_DIR/netwatch_$(date +%F).sqlite"
-# Keep 30 days
-find "$BACKUP_DIR" -name "netwatch_*.sqlite" -mtime +30 -delete
-```
-
 ### Recovery
 
+Do not copy the database by hand: it is in WAL mode, so `netwatch.sqlite` alone can lack what was last
+written, and a `netwatch.sqlite-wal` or `-shm` left beside a restored file belongs to the old one. The
+scripts above take care of both.
+
+Binary install: stop netwatch, restore, and start it again. Give `--db` the file of `storage.path`, and run
+the script as the user netwatch runs as: only that user can read the restored file.
+
 ```bash
-# Stop service
-docker stop netwatch
+./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db /path/to/netwatch.sqlite --force
+```
 
-# Restore
-cp /backup/netwatch_2024-01-15.sqlite /data/netwatch.sqlite
+Docker Compose: the database is in the volume `netwatch-data`, not in a path of the host. Use
+`backup_stack.sh` and `restore_stack.sh`, which stop or pause the containers themselves:
 
-# Start service
-docker start netwatch
+```bash
+./scripts/restore_stack.sh backups/stack-<UTC> --force
 ```
 
 ### Point-in-Time Recovery

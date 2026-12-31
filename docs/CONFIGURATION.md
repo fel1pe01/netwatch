@@ -103,6 +103,9 @@ telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_I
   retry_backoff_seconds: 5
   forward_alertmanager: false
 
+telegram_bot:
+  commands_enabled: false
+
 auth:
   enabled: true
   tokens: {}
@@ -406,7 +409,7 @@ capacity:
 | `enabled` | bool | `true` | Run the `capacity_planning` job, which warns about what is running out |
 | `interval` | u64 | `3600` | Seconds between two looks (must be > 0) |
 | `warn_within_days` | u32 | `14` | Days in advance (at most 365). `0`: it never warns |
-| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). No more than `snmp.history_retention_days` and `scheduler.check_results_retention_days` keep |
+| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). No more than `snmp.history_retention_days` and `scheduler.check_results_retention_days` keep: interfaces, CPU and memory use at most `snmp.history_retention_days` (`14` by default), although this window is 30 days |
 | `saturation_threshold_pct` | f64 | `80` | Percent of the speed of an interface and, in the report, of the capacity of a latency |
 | `min_samples` | usize | `10` | Report: hours with checks to talk about a trend (at least 3) |
 | `confidence_level` | f64 | `0.95` | Report: of the interval of its dates. `0.8`, `0.9`, `0.95` or `0.99` |
@@ -972,7 +975,7 @@ inventory:
   report_unexpected: [route]
   devices:
     - { id: "printer", address: "192.0.2.20", mac: "00:00:5e:00:53:20" }
-    - { id: "core-sw-1", model: "C9300-24T", software_version: "17.9.4" }
+    - { id: "core-sw-1", model: "C9300-24T", software_version: "17.9.4" }   # one of snmp.targets
   interfaces:
     - { name: "eth0", address: "192.0.2.5", mtu: 1500, state: "up" }
     - { device: "core-sw-1", name: "Gi1/0/24", state: "up", speed_mbps: 1000, vlan: 10 }
@@ -1118,6 +1121,8 @@ ssrf:
 | `max_redirects` | u32 | `10` | Maximum number of redirects an HTTP check follows (each hop is validated again) |
 | `dns_timeout_ms` | u64 | `5000` | Timeout for DNS resolution |
 | `validate_dns_rebinding` | bool | `true` | No effect, kept for compatibility: probes connect to the addresses they validated and never resolve the name again, so rebinding between check and connection cannot happen |
+| `allowed_ports` | Vec<u16> | `[]` | Allowed ports (empty = all ports allowed) |
+| `blocked_ports` | Vec<u16> | `[]` | Blocked ports (takes precedence over allowed) |
 
 What is blocked unless allowed (since 2026-12-23 also for the IPv6 forms):
 
@@ -1131,8 +1136,6 @@ What is blocked unless allowed (since 2026-12-23 also for the IPv6 forms):
 An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) is judged as the IPv4 address it
 carries. Until 2026-12-23 the mapped, unspecified and IPv6 private forms were allowed,
 and `allowed_cidrs`/`blocked_cidrs` only took IPv4.
-| `allowed_ports` | Vec<u16> | `[]` | Allowed ports (empty = all ports allowed) |
-| `blocked_ports` | Vec<u16> | `[]` | Blocked ports (takes precedence over allowed) |
 
 ### Rate Limiting Configuration
 
@@ -1213,14 +1216,19 @@ nothing changes. Details, and what to expect in systemd and Docker:
 
 1. Copy the example:
    ```bash
-   cp config.example.yaml netwatch.yaml
+   cp config.example.yaml config.yaml
    ```
 
-2. Edit `netwatch.yaml` with your settings
+2. Edit `config.yaml` with your settings
 
 3. Run with custom config:
    ```bash
-   ./target/release/netwatch --config netwatch.yaml
+   ./target/release/netwatch --config config.yaml
+   ```
+
+   With Docker Compose, mount it instead of the example:
+   ```bash
+   NETWATCH_CONFIG_FILE=./config.yaml docker compose --profile core up -d
    ```
 
 ## Docker Configuration
@@ -1229,7 +1237,7 @@ In Docker Compose, the config is mounted as a volume:
 
 ```yaml
 volumes:
-  - ./config.example.yaml:/data/netwatch.yaml:ro
+  - ${NETWATCH_CONFIG_FILE:-./config.example.yaml}:/data/netwatch.yaml:ro
 ```
 
 The container uses `CMD ["--config", "/data/netwatch.yaml"]` to load it.
@@ -1244,6 +1252,9 @@ environment:
 ```
 
 ## Common Configuration Patterns
+
+Both files are complete. They take the API token from `NETWATCH_ADMIN_TOKEN`, which has to be set, in the
+environment or in `.env` ([AUTH.md](AUTH.md)): without it Netwatch does not start.
 
 ### Minimal Production Config
 
@@ -1336,6 +1347,21 @@ telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_I
 
 telegram_bot:                # who may ask: TELEGRAM_ALLOWED_USER_IDS env var
   commands_enabled: true
+
+auth:
+  enabled: true
+  tokens:
+    "${NETWATCH_ADMIN_TOKEN}":
+      username: "admin"
+      role: "administrator"
+      permissions: ["Read", "Write", "Configure", "Admin"]
+
+tls:
+  enabled: false
+
+ssrf: {}          # the defaults: private and loopback targets are blocked
+
+rate_limit: {}    # the defaults: 100 requests a minute for each client
 ```
 
 ### Development/Test Config
@@ -1391,6 +1417,24 @@ synthetic_checks:
 
 telegram:
   enabled: false
+
+telegram_bot:
+  commands_enabled: false
+
+auth:
+  enabled: true
+  tokens:
+    "${NETWATCH_ADMIN_TOKEN}":
+      username: "admin"
+      role: "administrator"
+      permissions: ["Read", "Write", "Configure", "Admin"]
+
+tls:
+  enabled: false
+
+ssrf: {}          # the defaults: private and loopback targets are blocked
+
+rate_limit: {}    # the defaults: 100 requests a minute for each client
 ```
 
 ## Validation

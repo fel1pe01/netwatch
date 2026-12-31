@@ -28,6 +28,7 @@ logging:
 discovery:
   enabled: true
   interval: 300
+  absence_multiplier: 3             # absent when not seen for interval x this
   # Keep the machines the kernel sees in its own networks (ARP and IPv6 neighbour discovery) and
   # draw them in the topology: in a network with visitors, a record of who was there and when
   neighbors: true
@@ -94,6 +95,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  inventory_retention_days: 30      # of interfaces, routes and neighbours that are gone
   retention_prune_interval: 3600
 
 capacity:
@@ -125,6 +127,8 @@ anomaly:
   # rules:
   #   - { tags: ["backup"], detectors: [] }                   # nothing is looked for in these
   #   - { entities: ["wan"], detectors: ["spike"], min_absolute_change: 50 }
+  #   # sensitivity: higher finds less; default, the one above
+  #   - { entities: ["vpn"], sensitivity: 1.0 }
 
 alert:
   enabled: true
@@ -341,6 +345,8 @@ slo:
   #     entity_type: "device"       # device (default) | service | interface | gateway
   #     protocol: "icmp"            # optional; omit to use all protocols
   #     target: 99.9                # availability target, percent
+  #     # fast_burn_rate: 14.4      # of this objective only; default, the ones above
+  #     # slow_burn_rate: 6
 
 # Multi-site monitoring (docs/OPERATIONS.md). Agents at each site check the same targets and
 # forward results, events and topology to a central Netwatch, which compares the sites.
@@ -479,6 +485,9 @@ inventory:
   #     model: "C9300-24T"
   #     serial_number: "FOC1234X0AB"
   #     software_version: "17.9.4"
+  #     # sys_name: "core-sw-1"     # also from SNMP; default, not compared
+  #     # vendor: "Cisco"
+  #     # location: "rack 4"
   interfaces: []
   # interfaces:
   #   - { name: "eth0", address: "192.0.2.5", mtu: 1500, state: "up" }

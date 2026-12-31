@@ -239,8 +239,10 @@ auth:
 
 Reglas (si no se cumplen, el servidor no arranca):
 
-- `role` en minúsculas: `administrator`, `operator` o `viewer`.
-- `permissions` es obligatorio. Usa los de la tabla de roles. El control de
+- `role` en minúsculas: `administrator`, `operator`, `viewer` o `agent` (solo para
+  [multi-sitio](#roles)).
+- `permissions` es obligatorio. Los de cada rol son los que escribe
+  `scripts/api_token.py`; para `agent`, ninguno (`[]`). El control de
   acceso de la API se basa en `role`.
 - Cada `${VAR}` sin valor por defecto debe existir en el entorno. Si falta,
   el arranque se detiene con

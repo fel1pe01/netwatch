@@ -31,7 +31,7 @@ cargo build --locked --release
 
 ```bash
 ./target/release/netwatch --version
-# Salida esperada: "netwatch 0.1.0" (o versión actual en Cargo.toml)
+# Salida esperada: "netwatch " y la versión de Cargo.toml
 ```
 
 ---
@@ -133,7 +133,7 @@ auth:
   tokens:
     "${NETWATCH_ADMIN_TOKEN}":
       username: "admin"
-      role: "administrator"            # administrator | operator | viewer (minúsculas)
+      role: "administrator"            # administrator | operator | viewer | agent (minúsculas)
       permissions: ["Read", "Write", "Configure", "Admin"]   # obligatorio
 ```
 

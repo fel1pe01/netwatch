@@ -11,8 +11,8 @@ Run these yourself — don't ask the user.
 | Task | Command |
 |------|---------|
 | Clean build | `cargo clean` |
-| Format check | `cargo fmt --check` |
-| Lint (strict) | `cargo clippy --all-targets --all-features -- -D warnings` |
+| Format check | `cargo fmt --all -- --check` |
+| Lint (strict) | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
 | Unit + integration tests | `cargo test --locked --all-targets --all-features --no-fail-fast` |
 | Doc tests | `cargo test --locked --doc --all-features` |
 | Release build | `cargo build --locked --release` |
@@ -60,8 +60,8 @@ src/
   notifications.rs     # TelegramNotifier (rate limited, retry/backoff)
   observability.rs     # Grafana/Prometheus links for the web UI: URLs, health + frame probes
   ssrf.rs              # SSRF protection (CIDR/hostname allow/block lists)
-  rate_limit.rs        # IP-based rate limiter (dashmap)
-  auth.rs              # Token auth (optional), public paths
+  rate_limit.rs        # Rate limiter by client address or by user (dashmap)
+  auth.rs              # Bearer tokens and roles (on by default), public paths
   tls.rs               # TLS config loading (rustls)
   monitoring/          # ICMP, TCP, DNS, HTTP, TLS check implementations
   discovery/           # Interfaces, routes, neighbours, VLANs: linux/, macos.rs, windows.rs
@@ -72,7 +72,8 @@ src/
   event_recorder.rs    # Persists every EventBus event in events_v2
   root_cause.rs, timeline.rs # Probable causes of what fails, and what happened when
   alertmanager.rs      # Alertmanager webhook payloads and Telegram formatting
-  telegram_bot.rs      # Telegram bot client (sanitized errors, no token in URLs)
+  telegram_api.rs      # Bot API client (errors never carry the token)
+  telegram_bot/        # Command bot: who it answers, buttons, screens, actions, digest
   telegram_config.rs   # Telegram settings, from env/.env only
   traffic.rs           # Interface traffic ranking from SNMP history
   capacity_interfaces.rs, capacity_devices.rs, capacity_watch.rs # Capacity trends and early warning
@@ -145,8 +146,8 @@ Key sections:
 - `alert` — 8 rule types (`AlertCondition` in `src/config.rs`)
 - `capacity` — linear regression, reports
 - `ssrf` — CIDR/hostname allow/block, DNS rebinding protection
-- `rate_limit` — IP-based, excluded paths
-- `auth` — optional token auth, public paths
+- `rate_limit` — by client address or by user (`key_type`), excluded paths, trusted proxies
+- `auth` — token auth, on by default (without tokens `/api/v1/*` answers 401), public paths
 - `tls` — HTTPS server cert/key
 - `snmp` — `targets[]` (v2c/v3, secrets via `${VAR}`), polled every `interval`, optional history; targets must pass `ssrf.*`
 
@@ -154,7 +155,7 @@ Key sections:
 
 ## Testing
 
-- **Unit/integration**: `cargo test` (in-process, with mocks of SNMP, Telegram, Grafana and NetFlow exporters). Measure the total, do not copy it: `docs/TESTING.md`, "Measuring the totals"
+- **Unit/integration**: `cargo test --locked --all-targets --all-features --no-fail-fast` (in-process, with mocks of SNMP, Telegram, Grafana and NetFlow exporters). Measure the total, do not copy it: `docs/TESTING.md`, "Measuring the totals"
 - **E2E smoke**: `./scripts/e2e_smoke.sh` against the release binary
 - **Known failures**: listed in `scripts/known-failures.txt` (basename only, one per line, `#` comments)
 - **CI parity**: `scripts/check.sh` mirrors `.github/workflows/ci.yml` (if present); keep in sync
@@ -204,7 +205,7 @@ Key sections:
 - **SQLite WAL mode** — `netwatch.sqlite-wal`/`-shm` files appear; don't commit them.
 - **`cargo clean` before `check.sh`** — required for true CI parity (clean build from scratch).
 - **`known-failures.txt`** — only suppresses "known" label in summary; tests still run and fail.
-- **Toolchain drift**: CI may use newer `stable` than local; pin `RUST_TOOLCHAIN` in CI if needed.
+- **Toolchain drift**: the CI pins `RUST_TOOLCHAIN` in `.github/workflows/ci.yml`; `scripts/check.sh` warns if the local `rustc` is another.
 - **`.env` is auto-loaded** (`dotenvy`, from the working directory or a parent) at startup; variables already set in the process environment win.
 - **`${VAR}` is expanded in the whole YAML text, comments included**: a commented `"${X}"` without default makes startup fail if `X` is unset.
 - **Migrations are embedded** (`storage::MIGRATOR` = `sqlx::migrate!`, `build.rs` reruns on `migrations/` changes): the binary works from any directory; a stale `/data/migrations` in an old Docker volume is ignored.
@@ -223,4 +224,4 @@ Key sections:
 - `docs/TESTING.md` — test organization, fixtures
 - `docs/OPERATIONS.md` — deployment, backup/restore, monitoring
 - `docs/CONFIGURATION.md` — config reference
-- `AUDIT_FINAL_REPORT.md` — latest audit summary
+- `AUDIT_FINAL_REPORT.md` — audit report; sections A to M are historical

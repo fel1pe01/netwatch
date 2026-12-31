@@ -174,7 +174,7 @@ List persisted network interfaces. Requires authentication (Viewer role minimum)
       "state": "up",
       "source": "discovery",
       "confidence": "high",
-      "observed_at": "up",
+      "observed_at": "2026-11-22T20:21:57.163262192+00:00",
       "created_at": "2026-11-22T20:21:57.163262192+00:00",
       "updated_at": "2026-11-22T20:21:57.163262192+00:00",
       "last_seen": "2026-11-22T20:21:57.163262192+00:00",
@@ -208,7 +208,7 @@ List persisted network interfaces. Requires authentication (Viewer role minimum)
 **Query Parameters:**
 - `limit` (1-500, default 50) — Page size
 - `offset` (≥0, default 0) — Page offset
-- `device_id` — Filter by device ID
+- `id` — Filter by device ID (the `device_id` field)
 - `name` — Filter by interface name
 - `present` (`true`|`false`) — Filter by presence status
 - `order_by` — Sort field (`id`, `device_id`, `name`, `mac`, `mtu`, `state`, `created_at`, `updated_at`)
@@ -391,9 +391,11 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 
 **Status Codes:**
 - `200 OK` - Check completed (success or failure)
-- `400 Bad Request` - Invalid request body
+- `400 Bad Request` - The body is not valid JSON, or `count` or `timeout_ms` is out of range
 - `401 Unauthorized` - Missing or invalid token
-- `415 Unsupported Media Type` - Invalid Content-Type
+- `415 Unsupported Media Type` - `Content-Type` is not `application/json`
+- `422 Unprocessable Entity` - A field is missing or of another type
+- `429 Too Many Requests` - [Rate limit](#rate-limiting)
 - `503 Service Unavailable` - Internal error (DB unavailable)
 
 ---
@@ -442,10 +444,12 @@ Perform a TCP connection check. Requires a valid token (any role, Viewer include
 | `evidence` | string | Always `"tcp_probe"` |
 
 **Status Codes:**
-- `200 OK` - Check completed
-- `400 Bad Request` - Invalid request body
+- `200 OK` - Check completed (success or failure)
+- `400 Bad Request` - The body is not valid JSON, or `timeout_ms` is out of range
 - `401 Unauthorized` - Missing or invalid token
-- `415 Unsupported Media Type` - Invalid Content-Type
+- `415 Unsupported Media Type` - `Content-Type` is not `application/json`
+- `422 Unprocessable Entity` - A field is missing or of another type
+- `429 Too Many Requests` - [Rate limit](#rate-limiting)
 - `503 Service Unavailable` - Internal error (DB unavailable)
 
 ---
@@ -942,7 +946,7 @@ grows in the SNMP history, and when the threshold will be reached.
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d` (no more than `snmp.history_retention_days` keeps) |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`. It uses at most `snmp.history_retention_days` of history (`14` by default), also with `30d` |
 | `threshold` | `capacity.saturation_threshold_pct` (`80`) | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
 
@@ -972,7 +976,7 @@ Viewer role (since 2026-12-23). The same model applied to the CPU load and the m
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d` |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`. It uses at most `snmp.history_retention_days` of history (`14` by default), also with `30d` |
 | `cpu_threshold` | `80` | 1-100 (percent) |
 | `memory_threshold` | `85` | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
@@ -1520,44 +1524,28 @@ works without Telegram configured.
 
 ### Error Responses
 
-All endpoints may return standard error responses:
+What netwatch refuses is answered with JSON, `{"error": "..."}`:
 
-**400 Bad Request**
-```json
-{
-  "error": "Invalid request: missing required field 'target'"
-}
-```
+| Status | Example of `error` |
+|--------|--------------------|
+| `400 Bad Request` | `timeout_ms must be between 1 and 60000` |
+| `401 Unauthorized` | `Unauthorized` |
+| `403 Forbidden` | `Forbidden` (the role is not enough); for an agent token, `Forbidden: agent tokens can only send to /api/v1/agents/*` |
+| `404 Not Found` | `incident not found` (nothing has that id) |
+| `429 Too Many Requests` | `Too many requests: try again in 42 s` |
+| `503 Service Unavailable` | `Internal server error` (the database failed) |
 
-**401 Unauthorized**
-```json
-{
-  "error": "Unauthorized"
-}
-```
+A request that cannot be read is answered in **plain text**, not JSON:
 
-**403 Forbidden**
-```json
-{
-  "error": "Forbidden: insufficient role"
-}
-```
+| Status | When | Body |
+|--------|------|------|
+| `400 Bad Request` | The body is not valid JSON | `Failed to parse the request body as JSON: …` |
+| `400 Bad Request` | A query parameter of another type, such as `limit=abc` | `Failed to deserialize query string: …` |
+| `413 Payload Too Large` | The body is too large | `Failed to buffer the request body: length limit exceeded` |
+| `415 Unsupported Media Type` | `Content-Type` is not `application/json` | ``Expected request with `Content-Type: application/json` `` |
+| `422 Unprocessable Entity` | A field is missing or of another type | ``Failed to deserialize the JSON body into the target type: missing field `target` at line 1 column 2`` |
 
-**415 Unsupported Media Type**
-```json
-{
-  "error": "Content-Type must be application/json"
-}
-```
-
-**503 Service Unavailable**
-```json
-{
-  "error": "Internal server error"
-}
-```
-
-All error responses use uniform JSON format: `{"error": "..."}`
+A path that does not exist (`404`) and a method that a path does not take (`405`) have an empty body.
 
 ---
 
@@ -1582,7 +1570,8 @@ within the limit, and one for each client that goes over it in a window.
 
 ## CORS
 
-No CORS headers are currently set. All origins are allowed by default.
+Netwatch sends no CORS headers: a browser does not let a page of another origin (another host or port)
+read the API. The web UI is served by netwatch itself, and programs such as `curl` are not affected.
 
 ---
 

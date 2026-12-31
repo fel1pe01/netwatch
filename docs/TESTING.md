@@ -358,22 +358,26 @@ async fn test_your_endpoint() {
 
 ### Test Utilities
 
-Common helpers in `tests/http_integration_tests.rs`:
+Each file in `tests/` has its own Rust helpers. Those of the HTTP tests:
 
 ```rust
-// Spawn isolated test server
+// tests/http_integration_tests.rs (and tests/metrics_cardinality_test.rs has its own)
+async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) { ... }
+
+// tests/inventory_endpoints_tests.rs
 async fn spawn_test_server(auth_enabled: bool) -> (String, tokio::task::JoinHandle<()>, String) { ... }
-
-// Spawn test server with roles for MAC visibility testing
-async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>) { ... }
-
-// HTTP auth headers
+async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>) { ... } // MAC visibility
 fn make_auth_headers(token: &str) -> reqwest::header::HeaderMap { ... }
+```
 
-// Assertions
-fn assert_status(url: &str, expected: &str, desc: &str) { ... }
-fn assert_json_field(url: &str, field: &str, expected: &str, desc: &str) { ... }
-fn assert_metrics_contains(pattern: &str, desc: &str) { ... }
+The assertions of the E2E smoke test are bash functions of `scripts/e2e_smoke.sh`:
+
+```bash
+assert_status URL EXPECTED DESCRIPTION
+assert_json_field URL FIELD EXPECTED DESCRIPTION    # FIELD is a jq filter
+assert_json_field_exists URL FIELD DESCRIPTION
+assert_metrics_contains PATTERN DESCRIPTION
+assert_metrics_not_contains PATTERN DESCRIPTION
 ```
 
 ## Test Database
