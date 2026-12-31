@@ -516,12 +516,20 @@ sudo apt install gcc-mingw-w64-x86-64 && rustup target add x86_64-pc-windows-gnu
 cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
 cargo test --locked --target x86_64-pc-windows-gnu --all-targets --all-features --no-run   # says where each .exe is
 
-# macOS: only the check. For the C of the dependencies, two scripts: `zig ar "$@"`, and `zig cc -target
-# aarch64-macos` without the options of Apple's (-arch, -isysroot, --target, -mmacosx-version-min, -gdwarf-*)
-rustup target add aarch64-apple-darwin
-SDKROOT=/tmp CC_aarch64_apple_darwin=/path/mac-cc AR_aarch64_apple_darwin=/path/mac-ar \
-  cargo clippy --locked --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
+# macOS, or Windows without MinGW: only clippy. It links nothing, so in the place of a C compiler this is
+# enough: it says which one it is, and leaves an empty file where each object goes
+cat > /tmp/no-cc <<'EOF'
+#!/bin/bash
+for a in "$@"; do [ "$a" = -E ] && exec gcc -E "${@: -1}"; done
+for a in "$@"; do case "$last $a" in "-o "* | *.a) : > "$a" ;; esac; last=$a; done
+EOF
+chmod +x /tmp/no-cc && rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+for t in aarch64_apple_darwin x86_64_pc_windows_gnu; do export CC_$t=/tmp/no-cc CXX_$t=/tmp/no-cc AR_$t=/tmp/no-cc; done
+CARGO_TARGET_DIR=/tmp/other-systems cargo clippy --locked --target aarch64-apple-darwin \
+  --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
 ```
+
+What that leaves in `/tmp/other-systems` (850 MB) is of no use for anything else: delete it when you finish.
 
 Under WSL, copy the `.exe` files to a folder of Windows and run them from the repository, where they look for
 `config.example.yaml` and the fixtures. `cli_tests` also needs to know where `netwatch.exe` is: set
