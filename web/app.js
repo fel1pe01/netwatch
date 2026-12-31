@@ -214,9 +214,14 @@ function say(id, text) {
 
 // What an action answers stays until the next one: the automatic query does not take it away, and says
 // what it has to say somewhere else. The window of an incident covers the page, so there it is said too.
-// Whoever does the same again is answered again
-function showNotice(message) {
-  [["notice", message], ["incident-notice", $("incident").open ? message : ""]].forEach(([id, text]) => {
+// Whoever does the same again is answered again. With the name of an action, it takes the place of what that
+// one had said, and leaves what others have said meanwhile
+const notices = new Map();
+function showNotice(message, name = "") {
+  if (!name) notices.clear();
+  notices.set(name, message);
+  const all = [...notices.values()].filter(Boolean).join("\n");
+  [["notice", all], ["incident-notice", $("incident").open ? all : ""]].forEach(([id, text]) => {
     $(id).textContent = "";
     say(id, text);
   });
@@ -295,7 +300,7 @@ const listOf = (node) => node.closest(".table-wrap");
 const working = new Set();      // the buttons (keyOf) whose request has no answer yet
 
 function tellFailure(error, name) {
-  showNotice(error.unsure ? `No se sabe si «${name}» se ha hecho: ${error.message}` : `«${name}» no se ha podido hacer: ${error.message}`);
+  showNotice(error.unsure ? `No se sabe si «${name}» se ha hecho: ${error.message}` : `«${name}» no se ha podido hacer: ${error.message}`, name);
 }
 
 // What a button asks for, once at a time. If the token changes meanwhile, nobody sees the answer
@@ -328,7 +333,7 @@ function change(button, work, done) {
     } catch (error) { if (mine === session) tellFailure(error, name); }
     if (mine === session) old = await reread();
   }, () => {
-    if (made && old && !told) showNotice(`«${name}» se ha hecho.`);
+    if (made && old && !told) showNotice(`«${name}» se ha hecho.`, name);
   });
 }
 
@@ -1490,9 +1495,9 @@ async function sendToChat(button, kind, summary, work, done) {
   await act(button, work, (result) => {
     addHistory(kind, summary, "ok");
     done(result);
-  }, (error) => {
+  }, (error, name) => {
     addHistory(kind, summary, error.unsure ? "warn" : "bad", error.message);
-    showNotice(`${error.unsure ? "No se sabe si se ha enviado" : "No se ha podido enviar"}: ${error.message}`);
+    showNotice(`${error.unsure ? "No se sabe si se ha enviado" : "No se ha podido enviar"}: ${error.message}`, name);
   });
   allowSending();
 }
@@ -1873,10 +1878,10 @@ $("action-form").addEventListener("submit", async (event) => {
   $("action-result").textContent = `Ejecutando «${name}»…`;
   await act(event.submitter, () => request(template.replace("{id}", encodeURIComponent(id)), method, body), (result) => {
     $("action-result").textContent = JSON.stringify(result, null, 2);
-  }, (error) => {
+  }, (error, name) => {
     const why = `${error.unsure ? "No se sabe si se ha hecho" : "Error"}: ${error.message}`;
     $("action-result").textContent = why;
-    showNotice(why);
+    showNotice(why, name);
   });
 });
 $("connect").addEventListener("click", () => {
@@ -1922,10 +1927,13 @@ $("silence-form").addEventListener("submit", (event) => {
   });
 });
 // For whoever has just repaired it, and does not want to wait for its turn
-$("detail-check").addEventListener("click", () => change($("detail-check"), () => {
-  showNotice(`Comprobando «${entity}»…`); // it can take some seconds
-  return request("/api/v1/checks/run", "POST", { entity_id: entity });
-}, (result) => { showNotice(foundText(result)); return true; }));
+$("detail-check").addEventListener("click", () => {
+  const button = $("detail-check"), name = nameOf(button);
+  change(button, () => {
+    showNotice(`Comprobando «${entity}»…`, name); // it can take some seconds
+    return request("/api/v1/checks/run", "POST", { entity_id: entity });
+  }, (result) => { showNotice(foundText(result), name); return true; });
+});
 $("incident-leave").addEventListener("click", () => $("incident").close());
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); applyQuery(); });
 $("table-filter").addEventListener("input", applyFilter);

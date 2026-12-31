@@ -447,6 +447,34 @@ test("an incident is attended to from its row", async (t) => {
   assert.equal(mock.done.at(-1).path, "/api/v1/incidents/db/resolve");
 });
 
+test("how each action went is said, although another one ends meanwhile", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open"), incident("web", "open")]);
+  const attend = async (what, id) => {
+    page.once("dialog", (question) => question.accept(""));
+    await page.getByRole("button", { name: `${what} el incidente «Check failed: ${id}»` }).click();
+  };
+  const said = (...lines) => page.waitForFunction((expected) => document.getElementById("notice").textContent === expected, lines.join("\n"));
+  const failed = (what, id) => `«${what} el incidente «Check failed: ${id}»» no se ha podido hacer: HTTP 409: invalid transition`;
+  // The first one is done and waits for the page, which cannot be read. The second one cannot be done
+  const reads = slow(t, "/api/v1/incidents");
+  await attend("Reconocer", "db");
+  while (!mock.done.length) await page.waitForTimeout(5);
+  Object.assign(mock, { refuse: [409, { error: "invalid transition" }], broken: "/api/v1/incidents" });
+  t.after(() => { mock.broken = null; });
+  await attend("Reconocer", "web");
+  await said(failed("Reconocer", "web"));
+  reads.answer();
+  await said(failed("Reconocer", "web"), "«Reconocer el incidente «Check failed: db»» se ha hecho.");
+  // Or neither can
+  const { answer } = slow(t, "/api/v1/incidents/db/resolve");
+  await attend("Resolver", "db");
+  await said("");
+  await attend("Resolver", "web");
+  await said(failed("Resolver", "web"));
+  answer();
+  await said(failed("Resolver", "web"), failed("Resolver", "db"));
+});
+
 test("what has no answer may have been done", async (t) => {
   const page = await openIncidents(t, [incident("db", "open")]), rows = page.locator("#data-result");
   await page.route("**/db/resolve", async (route) => { await route.fetch(); await route.abort(); });
