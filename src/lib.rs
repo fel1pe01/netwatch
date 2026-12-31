@@ -21,6 +21,7 @@ pub mod capacity_planning;
 pub mod capacity_watch;
 #[path = "capture.rs"]
 pub mod capture;
+pub mod certificates;
 #[path = "check_recorder.rs"]
 pub mod check_recorder;
 mod command;

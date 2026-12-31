@@ -532,6 +532,23 @@ impl SyntheticChecksConfig {
         })
     }
 
+    /// What to tell the operator of the checks that fail before they warn that their certificate
+    /// expires.
+    fn late_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.checks.iter().filter_map(|check| {
+            let first = *check.expiry_warning_days.iter().max()?;
+            let fails = check.check_expiry_days?;
+            (check.enabled && fails >= u64::from(first)).then(|| {
+                format!(
+                    "synthetic check {}: with less than {fails} days left it fails \
+                     (check_expiry_days), so none of its warnings comes before \
+                     (expiry_warning_days)",
+                    check.id
+                )
+            })
+        })
+    }
+
     /// Every check has an id of its own. Tags follow the SNMP target rule: at most 16, each
     /// 1-64 printable characters. HTTP headers must be valid (and not connection headers), at
     /// most 32; `ca_file` must hold at least one certificate; the options of a DNS or TLS check
@@ -584,7 +601,12 @@ pub struct SyntheticCheck {
     pub headers: Option<Vec<(String, String)>>,
     pub timeout_ms: Option<u64>,
     pub record_type: Option<String>,
+    /// `tls` only: the check fails when the certificate has fewer days left.
     pub check_expiry_days: Option<u64>,
+    /// `tls` only: an alert when the certificate has less than these days left, more serious
+    /// with each one. The check goes on passing.
+    #[serde(default)]
+    pub expiry_warning_days: Vec<u32>,
     pub verify_hostname: Option<bool>,
     pub enabled: bool,
     /// `icmp` only: echo requests per run (1-20, default 5); loss and jitter are
@@ -624,6 +646,14 @@ impl SyntheticCheck {
         }
         if self.starttls.is_some() && self.check_type != SyntheticCheckType::Tls {
             return Err("starttls is for tls checks".to_string());
+        }
+        let warnings = &self.expiry_warning_days;
+        if !warnings.is_empty() && self.check_type != SyntheticCheckType::Tls {
+            return Err("expiry_warning_days is for tls checks".to_string());
+        }
+        let different: HashSet<&u32> = warnings.iter().filter(|days| **days > 0).collect();
+        if warnings.len() > 3 || different.len() < warnings.len() {
+            return Err("expiry_warning_days takes up to three different numbers".to_string());
         }
         if dns {
             self.dns().map(|_| ())?;
@@ -1570,6 +1600,7 @@ impl Config {
         }
         warnings.extend(self.capacity.too_short());
         warnings.extend(self.synthetic_checks.too_slow(self.scheduler.concurrency));
+        warnings.extend(self.synthetic_checks.late_warnings());
         if !self.api.enabled {
             warnings.push(
                 "api.enabled: false, so there is no API, web page or webhook of Alertmanager"

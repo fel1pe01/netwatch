@@ -21,7 +21,7 @@ contradicted the code and were removed; they are in the git history.
 | 10 | Root cause analysis | Done | `root_cause.rs`, `timeline.rs`, `incident_api.rs` | `root_cause_tests.rs`, `incident_api_tests.rs` |
 | 11 | Change audit and drift | Done | `inventory.rs`, `drift.rs` | `drift_tests.rs` |
 | 12 | Maintenance and silences | Done | `silences.rs` | `silence_tests.rs` |
-| 13 | Synthetic monitoring | Done, without OCSP or cipher policy | `monitoring/http.rs`, `monitoring/dns.rs`, `monitoring/tcp.rs`, `monitoring/tls.rs`, `monitoring/starttls.rs` | `http_probe_tests.rs`, `tls_check_tests.rs`, `monitoring_tests.rs` |
+| 13 | Synthetic monitoring | Done, without OCSP or cipher policy | `monitoring/http.rs`, `monitoring/dns.rs`, `monitoring/tcp.rs`, `monitoring/tls.rs`, `monitoring/starttls.rs`, `certificates.rs` | `http_probe_tests.rs`, `tls_check_tests.rs`, `monitoring_tests.rs` |
 | 14 | Capacity planning | Done | `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_watch.rs`, `capacity_planning.rs` | `capacity_tests.rs`, `traffic_tests.rs` |
 | 15 | Incident reports | Done | `incident_report.rs` | `incident_report_tests.rs` |
 | 16 | Disaster recovery | Done | `scripts/backup.sh`, `scripts/restore.sh`, `scripts/backup_stack.sh`, `scripts/restore_stack.sh`, `scripts/backup_crypto.sh` | `backup_stack_test.py`; `scripts/backup_restore_drill.sh`, `scripts/compose_smoke.sh` |

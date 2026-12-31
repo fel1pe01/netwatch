@@ -1,3 +1,4 @@
+use crate::certificates::ExpiryWatch;
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
 use crate::config::{web_url, Config, SyntheticCheck, SyntheticCheckType};
 use crate::discovery::routing::RouteEntry;
@@ -62,6 +63,8 @@ pub async fn register_monitoring_jobs(
             recorder
                 .restore(&storage.pool, &entity_id, &EntityType::Service)
                 .await?;
+            let expiry = ExpiryWatch::new(check, &storage.pool, event_bus.clone()).await?;
+            let expiry = Arc::new(expiry.map(Mutex::new));
 
             let job = Job {
                 name: job_name.clone(),
@@ -71,8 +74,14 @@ pub async fn register_monitoring_jobs(
                     let probe = probe.clone();
                     let policy = policy.clone();
                     let entity_id = entity_id.clone();
+                    let expiry = expiry.clone();
                     Box::pin(async move {
-                        let (res, phases, quality) = probe.run(&policy).await;
+                        let Found {
+                            result: res,
+                            phases,
+                            quality,
+                            valid_until,
+                        } = probe.run(&policy).await;
                         let proto = &res.protocol;
 
                         // Record synthetic check metrics
@@ -100,6 +109,9 @@ pub async fn register_monitoring_jobs(
                             .record(&entity_id, &EntityType::Service, outcome)
                             .await;
 
+                        if let (Some(watch), Some(valid_until)) = (&*expiry, valid_until) {
+                            watch.lock().await.look(valid_until, Utc::now()).await?;
+                        }
                         Ok(())
                     })
                 }),
@@ -639,6 +651,16 @@ enum Probe {
     },
 }
 
+/// What a run of a probe finds out.
+struct Found {
+    result: HealthCheckResult,
+    phases: CheckPhases,
+    /// `icmp` only
+    quality: Option<PingQuality>,
+    /// `tls` only: when the certificate expires
+    valid_until: Option<DateTime<Utc>>,
+}
+
 impl Probe {
     fn new(check: &SyntheticCheck) -> std::result::Result<Self, String> {
         let host = check.target.clone();
@@ -682,29 +704,37 @@ impl Probe {
         })
     }
 
-    async fn run(
-        &self,
-        policy: &SsrfPolicy,
-    ) -> (HealthCheckResult, CheckPhases, Option<PingQuality>) {
-        let (res, phases) = match self {
+    async fn run(&self, policy: &SsrfPolicy) -> Found {
+        let (mut quality, mut valid_until) = (None, None);
+        let (result, phases) = match self {
             Self::Http(check) => {
                 let (res, timings) = run_http_check(policy, check).await;
                 (res, timings.phases)
             }
             Self::Dns(check) => run_dns_check(policy, check).await,
             Self::Tcp(check) => run_tcp_check(Some(policy), check).await,
-            Self::Tls(check) => run_tls_check(policy, check).await,
+            Self::Tls(check) => {
+                let (res, phases, date) = run_tls_check(policy, check).await;
+                valid_until = date;
+                (res, phases)
+            }
             Self::Icmp {
                 target,
                 count,
                 timeout_ms,
             } => {
-                let (res, quality) =
+                let (res, of_the_burst) =
                     run_icmp_check(Some(policy), target, *count, *timeout_ms).await;
-                return (res, CheckPhases::default(), quality);
+                quality = of_the_burst;
+                (res, CheckPhases::default())
             }
         };
-        (res, phases, None)
+        Found {
+            result,
+            phases,
+            quality,
+            valid_until,
+        }
     }
 }
 

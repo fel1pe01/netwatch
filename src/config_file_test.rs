@@ -315,6 +315,23 @@ fn a_round_that_does_not_fit_in_its_interval_is_told() {
     assert_eq!(checks(1, ", timeout_ms: 61000").len(), 1);
 }
 
+#[test]
+fn a_check_that_fails_before_it_warns_is_told() {
+    let warnings = |fails: u32, enabled: bool| {
+        let check = format!(
+            "    - {{id: shop, name: shop, check_type: tls, target: a.example, enabled: {enabled}, \
+             check_expiry_days: {fails}, expiry_warning_days: [14, 30]}}\n"
+        );
+        let here = "    # Example synthetic checks:\n";
+        let mut warnings = read(&example(&[(here, &check)])).unwrap().warnings();
+        warnings.retain(|warning| warning.starts_with("synthetic check shop"));
+        warnings
+    };
+    let told = warnings(30, true);
+    assert!(told[0].contains("with less than 30 days left it fails"));
+    assert!(warnings(29, true).is_empty() && warnings(30, false).is_empty());
+}
+
 /// The tokens of the API are names too, and the name of what is ignored goes to the log.
 #[test]
 fn a_secret_that_is_out_of_place_is_not_told() {

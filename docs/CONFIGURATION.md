@@ -597,6 +597,7 @@ synthetic_checks:
 | `dnssec` | bool | No | `dns` (default `false`): the answer must have a signature that is valid up to the root zone |
 | `starttls` | Option<string> | No | `tls`: `smtp` (port 587), `imap` (143), `pop3` (110) or `ftp` (21), for the ports that begin in clear text: the check asks for TLS and then does the handshake |
 | `check_expiry_days` | Option<u64> | No | `tls`: fail when the certificate expires in fewer days |
+| `expiry_warning_days` | Vec<u32> | No | `tls`: an incident before the certificate expires, while the check goes on passing. Up to three numbers of days, such as `[30, 14, 7]` ([below](#before-a-certificate-expires)) |
 | `verify_hostname` | Option<bool> | No | `tls` (default `true`): the certificate must name `target` (wildcards and IP SANs are honoured). `false` still verifies the chain and the dates, and accepts a certificate issued for another name |
 | `enabled` | bool | Yes | Enable/disable this check |
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
@@ -703,6 +704,31 @@ stop the startup and the reload. Until 2026-12-23 an unknown `record_type` asked
 records, `expected_body` did nothing in a `tcp` check, a list of ports in `ssrf.allowed_ports`
 refused every `icmp` check, and the errors of `tcp`, `dns` and `icmp` checks said `SSRF validation
 failed` whatever had happened.
+
+#### Before a certificate expires
+
+With `check_expiry_days` the check fails, as if the service were down. `expiry_warning_days` gives
+notice instead (since 2026-12-31):
+
+```yaml
+    - id: "shop_certificate"
+      name: "Certificate of the shop"
+      check_type: "tls"
+      target: "shop.example.com"
+      expiry_warning_days: [30, 14, 7]
+      enabled: true
+```
+
+With less than 30 days left there is an `info` incident, which is `warning` with less than 14 and
+`critical` with less than 7. Each step is notified. With two numbers they are `warning` and
+`critical`, and a single one is `warning`. The incident ends when the runs of the check have found
+only a renewed certificate for 15 minutes: a name may have several servers, not all renewed at once.
+
+- If the certificate renews itself, the first number must be less than the days that it has left
+  then, or there will be an incident before each renewal. One of 90 days that is renewed 30 days
+  before its end goes with `[21, 14, 7]`.
+- Leave `check_expiry_days` out, or make it less than the first number. If not, the check fails before
+  it gives notice, and the startup says so.
 
 ### Telegram Configuration
 

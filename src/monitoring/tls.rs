@@ -112,26 +112,34 @@ fn client_config(check: &TlsCheck) -> anyhow::Result<Arc<rustls::ClientConfig>> 
 }
 
 /// Runs one check. Never fails: problems end up in the result; SSRF refusals carry the
-/// evidence `ssrf_validation`, every other failure `tls_probe`.
+/// evidence `ssrf_validation`, every other failure `tls_probe`. The date is when the certificate
+/// expires, if the handshake got that far.
 pub async fn run_tls_check(
     policy: &SsrfPolicy,
     check: &TlsCheck,
-) -> (HealthCheckResult, CheckPhases) {
-    let mut phases = CheckPhases::default();
+) -> (HealthCheckResult, CheckPhases, Option<DateTime<Utc>>) {
+    let (mut phases, mut valid_until) = (CheckPhases::default(), None);
     let outcome = match client_config(check) {
         Err(e) => Err(Failure::Phase("tls", format!("{e:#}"))),
         Ok(config) => {
             let started = Instant::now();
             let deadline =
                 tokio::time::Instant::now() + Duration::from_millis(check.timeout_ms.max(1));
-            probe(policy, check, config, deadline, &mut phases)
-                .await
-                .map(|()| started.elapsed().as_millis())
+            probe(
+                policy,
+                check,
+                config,
+                deadline,
+                &mut phases,
+                &mut valid_until,
+            )
+            .await
+            .map(|()| started.elapsed().as_millis())
         }
     };
     let target = format!("{}:{}", check.host, check.port);
     let result = HealthCheckResult::new(target, "tls", check.timeout_ms, "tls_probe", outcome);
-    (result, phases)
+    (result, phases, valid_until)
 }
 
 /// Connects, completes the handshake and looks at the days left on the certificate.
@@ -141,6 +149,7 @@ async fn probe(
     config: Arc<rustls::ClientConfig>,
     deadline: tokio::time::Instant,
     phases: &mut CheckPhases,
+    valid_until: &mut Option<DateTime<Utc>>,
 ) -> Result<(), Failure> {
     let host = connect::parse_host(&check.host);
     let mut stream = connect::open(Some(policy), &host, check.port, deadline, phases).await?;
@@ -157,6 +166,7 @@ async fn probe(
         .map_err(|e| Failure::Phase("tls", format!("unparsable certificate: {e}")))?;
     let not_after = DateTime::from_timestamp(x509.validity().not_after.timestamp(), 0)
         .ok_or_else(|| Failure::Phase("tls", "certificate expiry out of range".to_string()))?;
+    *valid_until = Some(not_after);
     let days = (not_after - Utc::now()).num_days();
     match check.check_expiry_days {
         Some(limit) if days < limit as i64 => Err(Failure::Unexpected(format!(

@@ -4,6 +4,7 @@
 //! somebody closed it. This ends those alerts, saying why, and [`Checked`] keeps the results that
 //! are left behind from opening them again.
 
+use crate::certificates::PREFIX as CERTIFICATE;
 use crate::config::{AlertRule, Config, ALERT_TOPOLOGY};
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::topology_builder::gateway_node_id;
@@ -179,6 +180,8 @@ struct Watched<'a> {
     rules: Vec<&'a AlertRule>,
     /// Their keys, with the protocol that they are about if it is only one
     objectives: HashMap<String, Option<&'a str>>,
+    /// The checks that warn before their certificate expires
+    certificates: HashSet<&'a str>,
     flows: bool,
 }
 
@@ -187,6 +190,7 @@ impl<'a> Watched<'a> {
         let runs = |job: &str| jobs.contains(&job);
         let rules = config.alert.rules.iter();
         let objectives = config.slo.objectives.iter();
+        let checks = config.synthetic_checks.checks.iter();
         Self {
             checked: Checked::new(config, jobs, None),
             gateways: runs("gateway_checks"),
@@ -200,6 +204,11 @@ impl<'a> Watched<'a> {
                     .collect(),
                 false => HashMap::new(),
             },
+            certificates: checks
+                .filter(|check| !check.expiry_warning_days.is_empty())
+                .map(|check| check.id.as_str())
+                .filter(|id| runs(&format!("synthetic_check_{id}")))
+                .collect(),
             flows: config.flows.enabled,
         }
     }
@@ -243,6 +252,9 @@ impl<'a> Watched<'a> {
                 true => unchecked(Some(protocol)),
             };
         }
+        if key.starts_with(CERTIFICATE) && !self.certificates.contains(id) {
+            return Some(format!("nobody looks at the certificate of {id} any more"));
+        }
         (key.starts_with(FLOW) && !self.flows).then(|| "flow records are turned off".to_string())
     }
 }
@@ -282,6 +294,10 @@ synthetic_checks:
   checks:
     - {id: web, name: web, check_type: https, target: example.com, enabled: true}
     - {id: off, name: off, check_type: tcp, target: example.com, enabled: false}
+    - {id: shop, name: shop, check_type: tls, target: example.com, enabled: true,
+       expiry_warning_days: [30]}
+    - {id: shut, name: shut, check_type: tls, target: example.com, enabled: false,
+       expiry_warning_days: [30]}
 snmp:
   enabled: true
   targets: [{id: "sw:1", address: 10.0.0.1, version: v2c, community: x}]
@@ -305,8 +321,9 @@ slo:
     - {entity_id: gateway-10.0.0.1, entity_type: service, target: 99}
 flows: {enabled: true}
 "#;
-    const JOBS: [&str; 5] = [
+    const JOBS: [&str; 6] = [
         "synthetic_check_web",
+        "synthetic_check_shop",
         "snmp_poll_sw:1",
         "gateway_checks",
         "alert_evaluation",
@@ -350,6 +367,7 @@ flows: {enabled: true}
             ("alert:net:network:discovery", "network", "System"),
             ("slo_burn:web:any", "web", "Device"),
             ("slo_burn:web:https", "web", "Device"),
+            ("cert_expiry:shop", "shop", "Service"),
             ("flow:scan:10.0.0.9", "10.0.0.9", "Device"),
             // These end their own
             ("collector_error:x", "x", "Collector"),
@@ -384,6 +402,9 @@ flows: {enabled: true}
             ("slo_burn:web:icmp", "web", "Service"),
             ("slo_burn:web:tcp", "web", "Service"),
             ("slo_burn:past:any", "past", "Device"),
+            // It has no warnings now, and the other one does not run
+            ("cert_expiry:web", "web", "Service"),
+            ("cert_expiry:shut", "shut", "Service"),
         ];
         assert_eq!(
             orphans(CONFIG, &JOBS, &alerts),
@@ -400,6 +421,8 @@ flows: {enabled: true}
                 "web no longer has this objective",
                 "web is no longer checked with tcp",
                 "past is no longer checked",
+                "nobody looks at the certificate of web any more",
+                "nobody looks at the certificate of shut any more",
             ]
         );
         // Everything turned off

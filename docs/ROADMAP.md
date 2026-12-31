@@ -442,7 +442,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 scheduler, monitoring, storage
-**Tests:** `tests/http_probe_tests.rs::measures_dns_connect_and_time_to_first_byte`, `tests/tls_check_tests.rs::the_expiry_threshold_fails_the_check`, `tests/monitoring_tests.rs::the_greeting_of_the_server_can_be_checked`
+**Tests:** `tests/http_probe_tests.rs::measures_dns_connect_and_time_to_first_byte`, `tests/tls_check_tests.rs::the_expiry_threshold_fails_the_check`, `tests/tls_check_tests.rs::a_certificate_about_to_expire_is_told_and_its_check_passes`, `tests/monitoring_tests.rs::the_greeting_of_the_server_can_be_checked`
 
 ### Required Features
 - HTTP/HTTPS: status code, body match, cert validation, redirect chain
@@ -460,7 +460,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 - [x] TCP check reads the greeting of the server (2026-12-23, `the_greeting_of_the_server_can_be_checked`)
 - [x] STARTTLS for SMTP, IMAP, POP3 and FTP (2026-12-23, `starttls_reaches_the_certificate_of_a_mail_server`; checked with a public mail server)
 - Closed without implementing: OCSP (rustls does not evaluate it and the authorities are retiring it) and a cipher suite policy (rustls only negotiates TLS 1.2 and 1.3 with authenticated encryption)
-- [x] TLS check warns 30/14/7 days before expiry
+- [x] TLS check warns 30/14/7 days before expiry: `expiry_warning_days`, an incident that is more serious with each step while the check passes (2026-12-31, `src/certificates.rs`; until then there was only one threshold, `check_expiry_days`, which makes the check fail)
 - [x] Metrics: `netwatch_synthetic_check_total_duration_seconds` histogram and `netwatch_synthetic_checks_total` counter, labelled by `protocol` — until 2026-12-22 the histograms used `target`, which exported every configured host/URL (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`)
 - [x] Per-phase latency of HTTP/HTTPS checks (since 2026-12-23): the probe opens the connection itself (hyper + rustls) and measures DNS resolution, TCP connect, TLS handshake and time to first byte, summed over redirects; stored in `check_results` (`dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`, `phases` in `GET /api/v1/checks`) and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (`tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`). The DNS/TCP/TLS/TTFB histograms exported until 2026-12-22 were fixed fractions of the total and were removed then. DNS, TCP and TLS checks store and export their phases too
 - [x] Redirect chain: followed up to `ssrf.max_redirects`, every hop validated by the SSRF policy (host, port and each resolved address); credentials are not sent to another origin

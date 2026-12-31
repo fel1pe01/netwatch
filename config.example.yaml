@@ -249,7 +249,8 @@ synthetic_checks:
     #   check_type: "tls"
     #   target: "example.com"
     #   port: 443
-    #   check_expiry_days: 30
+    #   expiry_warning_days: [30, 14, 7]  # an incident with less than these left, worse each time
+    #   # check_expiry_days: 3            # the check fails with less than these left
     #   verify_hostname: true
     #   # starttls: "smtp"          # or imap, pop3, ftp: ports that begin in clear text
     #   timeout_ms: 5000
