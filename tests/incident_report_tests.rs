@@ -138,6 +138,41 @@ async fn report_has_timeline_measurements_and_diagnostics() {
 }
 
 #[tokio::test]
+async fn what_a_dns_check_asks_can_be_asked_by_hand() {
+    let (st, _dir) = storage().await;
+    let id = seed(&st, true).await;
+    for target in [
+        "intranet.example (A)",
+        "intranet.example (AAAA) @10.0.0.53:53",
+        "_sip._tcp.example.com (SRV) @[2001:db8::53]:5353",
+        "192.0.2.7 (PTR)",
+        // Nothing to paste in a terminal
+        "$(reboot).example (TXT)",
+        "-f/etc/passwd (A)",
+        "-x (A)",
+        "example.com (A; reboot)",
+        "example.com (A) @ns.example; reboot",
+    ] {
+        insert_check(&st, target, "dns", false, 1500, false).await;
+    }
+    insert_check(&st, "-f", "icmp", false, 1500, false).await;
+    let report = build_report(&st, &id, &ReportOptions::default(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.diagnostic_commands,
+        [
+            "dig -x 192.0.2.7",
+            "dig @10.0.0.53 intranet.example AAAA",
+            "dig @2001:db8::53 -p 5353 _sip._tcp.example.com SRV",
+            "dig intranet.example A",
+            "ping -c 4 10.0.0.1",
+            "traceroute 10.0.0.1",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn report_never_contains_secrets() {
     let (st, _dir) = storage().await;
     let id = seed(&st, true).await;
