@@ -1131,11 +1131,13 @@ What is blocked unless allowed (since 2026-12-23 also for the IPv6 forms):
 - private `10/8`, `172.16/12`, `192.168/16` and IPv6 unique-local `fc00::/7` and
   site-local `fec0::/10` (`allow_private_ips`);
 - link-local `169.254/16`, `fe80::/10` (`allow_link_local`), multicast and broadcast;
-- the cloud metadata address `169.254.169.254`, always (even with `allow_private_ips`).
+- the cloud metadata addresses, always (even with `allow_private_ips`): `169.254.169.254` and
+  those of the IPv6 networks of AWS (`fd00:ec2::254`) and Google Cloud (`fd20:ce::254`).
 
 An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) is judged as the IPv4 address it
-carries. Until 2026-12-23 the mapped, unspecified and IPv6 private forms were allowed,
-and `allowed_cidrs`/`blocked_cidrs` only took IPv4.
+carries. One that a network translates or tunnels to an IPv4 address needs both to be allowed:
+NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`) and `::a.b.c.d`. The prefix where each network puts
+its own NAT64 (`64:ff9b:1::/48`) counts as private.
 
 ### Rate Limiting Configuration
 
