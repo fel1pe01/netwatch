@@ -484,6 +484,29 @@ mod burn_alerts {
         assert_eq!(event.severity, netwatch::events::Severity::Critical);
     }
 
+    /// After a restart without its check, the failures of the last hours are still there.
+    #[tokio::test]
+    async fn an_objective_of_what_is_no_longer_checked_is_not_judged() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        seed_hour(&st, true).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut config = Config::default();
+        config.synthetic_checks.checks = vec![netwatch::config::SyntheticCheck {
+            id: "device-1".to_string(),
+            check_type: netwatch::config::SyntheticCheckType::Icmp,
+            ..Default::default()
+        }];
+        for (jobs, events) in [(&[][..], 0), (&["synthetic_check_device-1"][..], 1)] {
+            let checked = netwatch::unwatched::Checked::new(&config, jobs, None);
+            let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone()).with_checked(checked);
+            monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+            assert_eq!(rx.len(), events, "{jobs:?}");
+        }
+        assert_eq!(rx.try_recv().unwrap().dedup_key, "slo_burn:device-1:icmp");
+    }
+
     #[tokio::test]
     async fn healthy_or_missing_data_emits_nothing() {
         let dir = tempdir().unwrap();

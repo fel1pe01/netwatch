@@ -13,6 +13,7 @@
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::silences::SilenceStore;
 use crate::storage::alert_announced;
+use crate::unwatched::Checked;
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -397,6 +398,8 @@ pub struct SloMonitor {
     last: HashMap<String, BurnStatus>,
     labels: crate::silences::EntityLabels,
     thresholds: BurnThresholds,
+    /// What the server checks, if it is known.
+    checked: Option<Checked>,
 }
 
 impl SloMonitor {
@@ -407,6 +410,7 @@ impl SloMonitor {
             last: HashMap::new(),
             labels: crate::silences::EntityLabels::default(),
             thresholds: BurnThresholds::default(),
+            checked: None,
         }
     }
 
@@ -422,6 +426,13 @@ impl SloMonitor {
         self
     }
 
+    /// What the server checks: an objective of anything else is not evaluated. The results of
+    /// before could still announce it, and there would be no more to end it.
+    pub fn with_checked(mut self, checked: Checked) -> Self {
+        self.checked = Some(checked);
+        self
+    }
+
     pub async fn evaluate(
         &mut self,
         objectives: &[SloObjective],
@@ -429,6 +440,14 @@ impl SloMonitor {
     ) -> Result<(), SloError> {
         let mut tally: HashMap<&'static str, i64> = HashMap::new();
         for obj in objectives {
+            let key = obj.key();
+            let has = |checked: &Checked| checked.has(&obj.entity_id, obj.protocol.as_deref());
+            if !self.checked.as_ref().is_none_or(has) {
+                *tally.entry("no_data").or_default() += 1;
+                // Its alert has been ended (`unwatched`), and it could come back
+                self.last.remove(&key);
+                continue;
+            }
             let run = |window| {
                 compute_slo(
                     &self.pool,
@@ -452,7 +471,6 @@ impl SloMonitor {
             };
             let status = burn.status;
             *tally.entry(status.as_str()).or_default() += 1;
-            let key = obj.key();
             let previous = match self.last.get(&key) {
                 Some(p) => *p,
                 // After a restart, recover only what had been announced before it.

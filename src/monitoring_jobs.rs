@@ -14,19 +14,20 @@ use crate::monitoring::{
 use crate::scheduler::{all_of, Job, Scheduler};
 use crate::ssrf::SsrfPolicy;
 use crate::storage::{
-    alerts_announced, has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage,
-    UpsertRouteMessage,
+    has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
 };
 use crate::topology_builder::{gateway_node_id, watched_routes};
+use crate::unwatched::{alerting_gateways, Gateways};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures::future::{join_all, BoxFuture};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Mutex};
 
-/// Register monitoring jobs from configuration
+/// Register monitoring jobs from configuration. Returns the default gateways that are pinged, if
+/// they are, as their job finds them.
 pub async fn register_monitoring_jobs(
     scheduler: &mut Scheduler,
     storage: Arc<Storage>,
@@ -34,7 +35,7 @@ pub async fn register_monitoring_jobs(
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     config: &Config,
     ssrf_policy: Arc<SsrfPolicy>,
-) -> Result<()> {
+) -> Result<Option<Gateways>> {
     let recorder = Arc::new(CheckRecorder::new(
         (&config.scheduler).into(),
         check_result_tx.clone(),
@@ -110,68 +111,28 @@ pub async fn register_monitoring_jobs(
     // Gateways of the default routes (entity type Gateway, id gateway-<ip>, the
     // topology node of the gateway): their incidents suppress those of what depends on
     // them (topology GatewayOf / DependsOn edges).
+    let mut gateways = None;
     if config.discovery.enabled && config.discovery.monitor_gateways {
         let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
-        let storage = storage.clone();
-        let recorder = recorder.clone();
-        let bus = event_bus.clone();
-        let known = Arc::new(tokio::sync::Mutex::new(KnownGateways::default()));
+        let (tell, now) = watch::channel(BTreeSet::new());
+        gateways = Some(now);
+        let checks = Arc::new(GatewayChecks {
+            storage: storage.clone(),
+            recorder: recorder.clone(),
+            bus: event_bus.clone(),
+            known: Mutex::default(),
+            tell,
+        });
         scheduler.add_job(Job {
             name: "gateway_checks".to_string(),
             interval,
             task: Arc::new(move || {
-                let storage = storage.clone();
-                let recorder = recorder.clone();
-                let bus = bus.clone();
-                let known = known.clone();
+                let checks = checks.clone();
                 Box::pin(async move {
                     let routes = crate::discovery::routing::discover_routes()
                         .await
                         .context("the routing table is unreadable")?;
-                    let routes = watched_routes(&storage.pool, routes).await?;
-                    let mut known = known.lock().await;
-                    if known.left.is_none() {
-                        let alert = format!("check_failed:{}", gateway_node_id(""));
-                        let alerts = alerts_announced(&storage.pool, &alert).await?;
-                        let ip = |key: String| key.strip_prefix(&alert).map(str::to_string);
-                        known.left = Some(alerts.into_iter().filter_map(ip).collect());
-                    }
-                    let gateways = known.update(&routes);
-                    for gateway in known.replaced() {
-                        let id = gateway_node_id(&gateway);
-                        let why = "is no longer the default gateway";
-                        crate::unwatched::end_of(&storage.pool, &bus, &id, why).await?;
-                        known.left.get_or_insert_default().remove(&gateway);
-                    }
-                    for entity_id in known.never_seen() {
-                        recorder
-                            .restore(&storage.pool, &entity_id, &EntityType::Gateway)
-                            .await?;
-                        let answered = has_passed_a_check(&storage.pool, &entity_id).await?;
-                        known.answered.insert(entity_id, answered);
-                    }
-                    // At once: the silence of one must not delay the others. No SSRF policy:
-                    // the address is the kernel's next hop for the default route, not user
-                    // input (the policy refuses private addresses, which gateways usually are).
-                    let pings = gateways.iter().map(|ip| run_icmp_check(None, ip, 3, 1000));
-                    let results = join_all(pings).await;
-                    for (gateway, (res, quality)) in gateways.iter().zip(results) {
-                        let entity_id = gateway_node_id(gateway);
-                        if !known.says_something(&entity_id, res.success) {
-                            tracing::debug!(
-                                "{} has never answered a ping: its silence is no outage",
-                                entity_id
-                            );
-                            continue;
-                        }
-                        res.count();
-                        let mut outcome = CheckOutcome::from(res);
-                        outcome.quality = quality;
-                        recorder
-                            .record(&entity_id, &EntityType::Gateway, outcome)
-                            .await;
-                    }
-                    Ok(())
+                    checks.run(routes).await
                 })
             }),
         });
@@ -239,7 +200,66 @@ pub async fn register_monitoring_jobs(
         scheduler.add_job(job);
     }
 
-    Ok(())
+    Ok(gateways)
+}
+
+/// The job that pings the default gateways.
+struct GatewayChecks {
+    storage: Arc<Storage>,
+    recorder: Arc<CheckRecorder>,
+    bus: Arc<EventBus>,
+    known: Mutex<KnownGateways>,
+    /// Which ones they are now
+    tell: watch::Sender<BTreeSet<String>>,
+}
+
+impl GatewayChecks {
+    async fn run(&self, routes: Vec<RouteEntry>) -> Result<()> {
+        let pool = &self.storage.pool;
+        let routes = watched_routes(pool, routes).await?;
+        let mut known = self.known.lock().await;
+        if known.left.is_none() {
+            known.left = Some(alerting_gateways(pool).await?);
+        }
+        let gateways = known.update(&routes);
+        // Before their alerts end, or a rule could open one more
+        self.tell.send_replace(known.ids().into_iter().collect());
+        for gateway in known.replaced() {
+            let id = gateway_node_id(&gateway);
+            let why = "is no longer the default gateway";
+            crate::unwatched::end_of(pool, &self.bus, &id, why).await?;
+            known.left.get_or_insert_default().remove(&gateway);
+        }
+        for entity_id in known.never_seen() {
+            self.recorder
+                .restore(pool, &entity_id, &EntityType::Gateway)
+                .await?;
+            let answered = has_passed_a_check(pool, &entity_id).await?;
+            known.answered.insert(entity_id, answered);
+        }
+        // At once: the silence of one must not delay the others. No SSRF policy: the address is
+        // the kernel's next hop for the default route, not user input (the policy refuses
+        // private addresses, which gateways usually are).
+        let pings = gateways.iter().map(|ip| run_icmp_check(None, ip, 3, 1000));
+        let results = join_all(pings).await;
+        for (gateway, (res, quality)) in gateways.iter().zip(results) {
+            let entity_id = gateway_node_id(gateway);
+            if !known.says_something(&entity_id, res.success) {
+                tracing::debug!(
+                    "{} has never answered a ping: its silence is no outage",
+                    entity_id
+                );
+                continue;
+            }
+            res.count();
+            let mut outcome = CheckOutcome::from(res);
+            outcome.quality = quality;
+            self.recorder
+                .record(&entity_id, &EntityType::Gateway, outcome)
+                .await;
+        }
+        Ok(())
+    }
 }
 
 /// What the gateway job remembers between runs.
@@ -695,6 +715,8 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incidents::{Incident, IncidentEngine, IncidentSeverity, IncidentStore};
+    use crate::state_tracker::StateTrackerConfig;
 
     fn route(destination: &str, gateway: Option<&str>, mask: Option<&str>) -> RouteEntry {
         RouteEntry {
@@ -705,6 +727,73 @@ mod tests {
             mask: mask.map(str::to_string),
             evidence: "routing_table",
         }
+    }
+
+    /// The router changes twice, and the first time netwatch was not running.
+    #[tokio::test]
+    async fn the_alerts_of_a_gateway_end_when_another_one_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = Arc::new(Storage::connect(path.to_str().unwrap()).await.unwrap());
+        let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+        let (tx, _results) = mpsc::channel(100);
+        let (tell, now) = watch::channel(BTreeSet::new());
+        let checks = GatewayChecks {
+            storage: storage.clone(),
+            recorder: Arc::new(CheckRecorder::new(
+                StateTrackerConfig::default(),
+                tx,
+                bus.clone(),
+            )),
+            bus: bus.clone(),
+            known: Mutex::default(),
+            tell,
+        };
+        // A rule fires for a gateway, and an objective of it is not met
+        let alerts = async |gateway: &str| {
+            for key in [
+                format!("alert:down:{gateway}:icmp"),
+                format!("slo_burn:{gateway}:any"),
+            ] {
+                let incident = Incident::new(
+                    key,
+                    gateway.to_string(),
+                    "Gateway".to_string(),
+                    IncidentSeverity::Warning,
+                    gateway.to_string(),
+                    None,
+                    Vec::new(),
+                    HashMap::new(),
+                    None,
+                );
+                store.create(&incident).await.unwrap();
+            }
+        };
+        let mut then = async || {
+            while let Ok(event) = rx.try_recv() {
+                engine.process_event(event).await.unwrap();
+            }
+            let active = store.list_active().await.unwrap();
+            active.into_iter().map(|i| i.entity_id).collect::<Vec<_>>()
+        };
+        let by = |gateway| vec![route("0.0.0.0", Some(gateway), None)];
+        alerts("gateway-127.0.0.9").await;
+        checks.run(by("127.0.0.1")).await.unwrap();
+        assert_eq!(then().await, Vec::<String>::new());
+        assert_eq!(*now.borrow(), ["gateway-127.0.0.1".to_string()].into());
+
+        alerts("gateway-127.0.0.1").await;
+        checks.run(by("127.0.0.1")).await.unwrap();
+        // Its link is down
+        checks.run(Vec::new()).await.unwrap();
+        assert_eq!(then().await.len(), 2);
+        assert_eq!(*now.borrow(), ["gateway-127.0.0.1".to_string()].into());
+        checks.run(by("127.0.0.2")).await.unwrap();
+        assert_eq!(then().await, Vec::<String>::new());
+        assert_eq!(*now.borrow(), ["gateway-127.0.0.2".to_string()].into());
     }
 
     #[test]

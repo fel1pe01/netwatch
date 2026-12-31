@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use netwatch::alerts::AlertEngine;
-use netwatch::config::{AlertCondition, AlertConfig, AlertRule, AlertSeverity};
+use netwatch::config::{AlertCondition, AlertConfig, AlertRule, AlertSeverity, Config};
 use netwatch::discovery::interfaces::LocalInterface;
 use netwatch::event_recorder::to_event_v2;
 use netwatch::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
@@ -12,10 +12,12 @@ use netwatch::silences::SilenceStore;
 use netwatch::storage::{CheckResultMessage, CheckResultWriter, Storage};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
+use netwatch::unwatched::{end_of, Checked};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::broadcast::Receiver;
+use tokio::sync::watch;
 
 fn rule(condition: AlertCondition) -> AlertRule {
     AlertRule {
@@ -390,6 +392,65 @@ async fn a_topology_rule_fires_while_its_window_has_changes() {
         .unwrap();
     assert_eq!(kinds(&rules.evaluate().await), CLEARS);
     assert!(rules.active().await.is_empty());
+    // Or the clock was ahead when it changed
+    sqlx::query("UPDATE events_v2 SET event_ts = ?")
+        .bind((Utc::now() + Duration::hours(2)).to_rfc3339())
+        .execute(&rules.storage.pool)
+        .await
+        .unwrap();
+    assert!(rules.evaluate().await.is_empty());
+}
+
+/// The server starts without a check that was failing a moment ago: its alert has just ended, and
+/// there will be no result that ends another one.
+#[tokio::test]
+async fn the_last_failure_of_a_check_that_was_taken_out_fires_no_rule() {
+    let mut rules = Rules::new(vec![rule(AlertCondition::Down)]).await;
+    rules.check(30, None).await;
+    let mut config = Config::default();
+    rules.alerts = rules.alerts.with_checked(Checked::new(&config, &[], None));
+    assert!(rules.evaluate().await.is_empty());
+
+    config.synthetic_checks.checks = vec![netwatch::config::SyntheticCheck {
+        id: "web".to_string(),
+        target: "http://web.example".to_string(),
+        ..Default::default()
+    }];
+    let checked = Checked::new(&config, &["synthetic_check_web"], None);
+    rules.alerts = rules.alerts.with_checked(checked);
+    assert_eq!(kinds(&rules.evaluate().await), FIRES);
+}
+
+/// Another gateway takes the place of one that is down, which ends its alert, and later it is the
+/// default one again.
+#[tokio::test]
+async fn the_rule_of_a_gateway_that_comes_back_fires_again() {
+    let mut down = rule(AlertCondition::Down);
+    down.entity_type = "gateway".to_string();
+    down.protocol = None;
+    let mut rules = Rules::new(vec![down]).await;
+    let first = "gateway-10.0.0.1";
+    let (tell, gateways) = watch::channel([first.to_string()].into());
+    rules.alerts = rules
+        .alerts
+        .with_checked(Checked::new(&Config::default(), &[], Some(gateways)));
+    rules
+        .check_of(first, "Gateway", "icmp", Utc::now(), None)
+        .await;
+    assert_eq!(kinds(&rules.evaluate().await), FIRES);
+
+    tell.send_replace(["gateway-10.0.0.2".to_string()].into());
+    let bus = EventBus::new();
+    let mut ended = bus.subscribe();
+    let why = "is no longer the default gateway";
+    end_of(&rules.storage.pool, &bus, first, why).await.unwrap();
+    let ended = ended.try_recv().unwrap();
+    rules.incidents.process_event(ended).await.unwrap();
+    assert!(rules.active().await.is_empty());
+    assert!(rules.evaluate().await.is_empty(), "nobody pings it");
+
+    tell.send_replace([first.to_string()].into());
+    assert_eq!(kinds(&rules.evaluate().await), FIRES);
 }
 
 #[tokio::test]

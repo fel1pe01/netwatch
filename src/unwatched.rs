@@ -1,7 +1,8 @@
 //! The alerts that nothing would end. What opens an incident is what closes it: a check that
 //! passes, a rule that is no longer met. When that is taken out of the configuration, or the
 //! default gateway is another one, nobody looks at it any more and its incident would last until
-//! somebody closed it. This ends those alerts, saying why.
+//! somebody closed it. This ends those alerts, saying why, and [`Checked`] keeps the results that
+//! are left behind from opening them again.
 
 use crate::config::{AlertRule, Config, ALERT_TOPOLOGY};
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
@@ -9,7 +10,8 @@ use crate::topology_builder::gateway_node_id;
 use anyhow::Result;
 use chrono::{SecondsFormat, Utc};
 use sqlx::SqlitePool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use tokio::sync::watch;
 
 /// Metadata of an event that ends an alert which has not cleared: why it ends.
 pub const REASON: &str = "reason";
@@ -18,6 +20,62 @@ const CHECK: &str = "check_failed:";
 const RULE: &str = "alert:";
 const OBJECTIVE: &str = "slo_burn:";
 const FLOW: &str = "flow:";
+
+/// The ids of the default gateways: they change while the server runs.
+pub type Gateways = watch::Receiver<BTreeSet<String>>;
+
+/// What the server checks now. The results outlive their check, so whoever judges those of the
+/// last hours asks here first: the alert of something that nobody checks would never end.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    entities: HashMap<String, HashSet<&'static str>>,
+    /// `None` if nobody pings them
+    gateways: Option<Gateways>,
+}
+
+impl Checked {
+    /// `jobs` are the ones that the scheduler is going to run.
+    pub fn new(config: &Config, jobs: &[&str], gateways: Option<Gateways>) -> Self {
+        let runs = |job: &str| jobs.contains(&job);
+        let mut entities: HashMap<String, HashSet<&str>> = HashMap::new();
+        for check in &config.synthetic_checks.checks {
+            if runs(&format!("synthetic_check_{}", check.id)) {
+                let protocols = entities.entry(check.id.clone()).or_default();
+                protocols.insert(check.protocol());
+            }
+        }
+        for target in &config.snmp.targets {
+            if runs(&format!("snmp_poll_{}", target.id)) {
+                let protocols = entities.entry(target.id.clone()).or_default();
+                protocols.insert("snmp");
+            }
+        }
+        if runs("health_check_icmp") {
+            entities
+                .entry("local".to_string())
+                .or_default()
+                .insert("icmp");
+        }
+        Self { entities, gateways }
+    }
+
+    /// The protocols that an entity is checked with: none if it is not.
+    pub fn protocols(&self, id: &str) -> HashSet<&'static str> {
+        let mut protocols = self.entities.get(id).cloned().unwrap_or_default();
+        if let Some(gateways) = &self.gateways {
+            if gateways.borrow().contains(id) {
+                protocols.insert("icmp");
+            }
+        }
+        protocols
+    }
+
+    /// Whether an entity is checked: with this protocol, if there is one.
+    pub fn has(&self, id: &str, protocol: Option<&str>) -> bool {
+        let protocols = self.protocols(id);
+        protocol.map_or(!protocols.is_empty(), |p| protocols.contains(p))
+    }
+}
 
 /// An alert with its incident open, or that waits for the end of a silence or of an outage.
 #[derive(Debug, sqlx::FromRow)]
@@ -61,15 +119,30 @@ pub async fn end_orphans(
     Ok(())
 }
 
+/// Whether an alert comes from the checks of its entity.
+fn of_checks(alert: &Announced) -> bool {
+    let key = &alert.dedup_key;
+    [CHECK, RULE, OBJECTIVE].iter().any(|k| key.starts_with(k))
+}
+
 /// Ends the alerts about the checks of an entity that has just stopped being watched.
 pub async fn end_of(pool: &SqlitePool, bus: &EventBus, entity_id: &str, why: &str) -> Result<()> {
-    let of_checks = |key: &str| [CHECK, RULE, OBJECTIVE].iter().any(|k| key.starts_with(k));
     for alert in announced(pool).await? {
-        if alert.entity_id == entity_id && of_checks(&alert.dedup_key) {
+        if alert.entity_id == entity_id && of_checks(&alert) {
             end(bus, &alert, &format!("{entity_id} {why}")).await?;
         }
     }
     Ok(())
+}
+
+/// The default gateways of now or of before (their addresses) whose checks have an alert.
+pub async fn alerting_gateways(pool: &SqlitePool) -> Result<BTreeSet<String>> {
+    let alerts = announced(pool).await?.into_iter().filter(of_checks);
+    let address = |alert: Announced| {
+        let id = alert.entity_id;
+        id.strip_prefix(&gateway_node_id("")).map(str::to_string)
+    };
+    Ok(alerts.filter_map(address).collect())
 }
 
 async fn end(bus: &EventBus, alert: &Announced, why: &str) -> Result<()> {
@@ -92,45 +165,32 @@ async fn end(bus: &EventBus, alert: &Announced, why: &str) -> Result<()> {
 
 /// What the server is going to look at.
 struct Watched<'a> {
-    /// The protocols that each entity is checked with
-    checked: HashMap<&'a str, HashSet<&'static str>>,
+    checked: Checked,
     /// The job of the gateways ends the alerts of those that are no longer one
     gateways: bool,
     rules: Vec<&'a AlertRule>,
-    objectives: HashSet<String>,
+    /// Their keys, with the protocol that they are about if it is only one
+    objectives: HashMap<String, Option<&'a str>>,
     flows: bool,
 }
 
 impl<'a> Watched<'a> {
     fn new(config: &'a Config, jobs: &[&str]) -> Self {
         let runs = |job: &str| jobs.contains(&job);
-        let mut checked: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for check in &config.synthetic_checks.checks {
-            if runs(&format!("synthetic_check_{}", check.id)) {
-                let protocols = checked.entry(&check.id).or_default();
-                protocols.insert(check.protocol());
-            }
-        }
-        for target in &config.snmp.targets {
-            if runs(&format!("snmp_poll_{}", target.id)) {
-                checked.entry(&target.id).or_default().insert("snmp");
-            }
-        }
-        if runs("health_check_icmp") {
-            checked.entry("local").or_default().insert("icmp");
-        }
         let rules = config.alert.rules.iter();
         let objectives = config.slo.objectives.iter();
         Self {
-            checked,
+            checked: Checked::new(config, jobs, None),
             gateways: runs("gateway_checks"),
             rules: match runs("alert_evaluation") {
                 true => rules.filter(|rule| rule.enabled).collect(),
                 false => Vec::new(),
             },
             objectives: match runs("slo_burn_rate") {
-                true => objectives.map(|objective| objective.key()).collect(),
-                false => HashSet::new(),
+                true => objectives
+                    .map(|objective| (objective.key(), objective.protocol.as_deref()))
+                    .collect(),
+                false => HashMap::new(),
             },
             flows: config.flows.enabled,
         }
@@ -139,14 +199,19 @@ impl<'a> Watched<'a> {
     /// Why nothing looks at what an alert is about, unless something does.
     fn gone(&self, alert: &Announced) -> Option<String> {
         let (key, id) = (alert.dedup_key.as_str(), alert.entity_id.as_str());
-        let unchecked = || format!("{id} is no longer checked");
+        let unchecked = |protocol: Option<&str>| {
+            (!self.checks(id, protocol)).then(|| match protocol {
+                Some(protocol) => format!("{id} is no longer checked with {protocol}"),
+                None => format!("{id} is no longer checked"),
+            })
+        };
         if key.starts_with(CHECK) {
-            return (!self.checks(id, None)).then(unchecked);
+            return unchecked(None);
         }
         if key.starts_with(OBJECTIVE) {
-            return match self.objectives.contains(key) {
-                false => Some(format!("{id} no longer has this objective")),
-                true => (!self.checks(id, None)).then(unchecked),
+            return match self.objectives.get(key) {
+                None => Some(format!("{id} no longer has this objective")),
+                Some(protocol) => unchecked(*protocol),
             };
         }
         if key.starts_with(RULE) {
@@ -166,17 +231,14 @@ impl<'a> Watched<'a> {
                 && rule.protocol.as_deref().is_none_or(|p| p == protocol);
             return match applies {
                 false => Some(format!("the rule {} no longer applies to {id}", rule.id)),
-                true => (!self.checks(id, Some(protocol)))
-                    .then(|| format!("{id} is no longer checked with {protocol}")),
+                true => unchecked(Some(protocol)),
             };
         }
         (key.starts_with(FLOW) && !self.flows).then(|| "flow records are turned off".to_string())
     }
 
     fn checks(&self, id: &str, protocol: Option<&str>) -> bool {
-        let with = |known: &HashSet<&str>| protocol.is_none_or(|p| known.contains(p));
-        self.checked.get(id).is_some_and(with)
-            || self.gateways && id.starts_with(&gateway_node_id(""))
+        self.checked.has(id, protocol) || self.gateways && id.starts_with(&gateway_node_id(""))
     }
 }
 
@@ -184,8 +246,8 @@ impl<'a> Watched<'a> {
 mod tests {
     use super::*;
 
-    /// What of this configuration is no longer looked at, with the reason.
-    fn orphans(config: &str, jobs: &[&str], alerts: &[(&str, &str, &str)]) -> Vec<String> {
+    /// The sections of a configuration, with the defaults for the rest.
+    fn whole(config: &str) -> serde_json::Value {
         let mut whole = serde_json::to_value(Config::default()).unwrap();
         let sections: serde_json::Value = yaml_serde::from_str(config).unwrap();
         for (name, section) in sections.as_object().unwrap() {
@@ -193,7 +255,12 @@ mod tests {
                 whole[name][option] = value.clone();
             }
         }
-        let config: Config = serde_json::from_value(whole).unwrap();
+        whole
+    }
+
+    /// What of this configuration is no longer looked at, with the reason.
+    fn orphans(config: &str, jobs: &[&str], alerts: &[(&str, &str, &str)]) -> Vec<String> {
+        let config: Config = serde_json::from_value(whole(config)).unwrap();
         let watched = Watched::new(&config, jobs);
         let gone = |(key, id, entity_type): &(&str, &str, &str)| {
             watched.gone(&Announced {
@@ -224,7 +291,11 @@ alert:
     - {id: net, name: n, entity_type: topology, enabled: true, severity: warning,
        cooldown_seconds: 0, condition: {type: topology_change, window_seconds: 60}}
 slo:
-  objectives: [{entity_id: web, target: 99}, {entity_id: past, target: 99}]
+  objectives:
+    - {entity_id: web, target: 99}
+    - {entity_id: web, protocol: https, target: 99}
+    - {entity_id: web, protocol: tcp, target: 99}
+    - {entity_id: past, target: 99}
 flows: {enabled: true}
 "#;
     const JOBS: [&str; 5] = [
@@ -234,6 +305,23 @@ flows: {enabled: true}
         "alert_evaluation",
         "slo_burn_rate",
     ];
+
+    #[test]
+    fn what_is_checked_now_is_known_with_its_protocols() {
+        let (tell, gateways) = watch::channel(BTreeSet::new());
+        let config = serde_json::from_value(whole(CONFIG)).unwrap();
+        let checked = Checked::new(&config, &JOBS, Some(gateways));
+        assert!(checked.has("web", None) && checked.has("web", Some("https")));
+        assert!(checked.has("sw:1", Some("snmp")));
+        assert!(!checked.has("web", Some("tcp")));
+        assert!(!checked.has("off", None) && !checked.has("local", None));
+        let gateway = "gateway-10.0.0.1";
+        assert!(!checked.has(gateway, None));
+        tell.send_replace([gateway.to_string()].into());
+        assert!(checked.has(gateway, Some("icmp")) && !checked.has(gateway, Some("tcp")));
+        tell.send_replace(["gateway-10.0.0.2".to_string()].into());
+        assert!(!checked.has(gateway, None));
+    }
 
     #[test]
     fn what_is_watched_goes_on() {
@@ -249,6 +337,7 @@ flows: {enabled: true}
             ("alert:slow:1:web:https", "web", "Service"),
             ("alert:net:network:discovery", "network", "System"),
             ("slo_burn:web:any", "web", "Device"),
+            ("slo_burn:web:https", "web", "Device"),
             ("flow:scan:10.0.0.9", "10.0.0.9", "Device"),
             // These end their own
             ("collector_error:x", "x", "Collector"),
@@ -269,6 +358,7 @@ flows: {enabled: true}
             // It was a check of its port
             ("alert:slow:1:web:tcp", "web", "Service"),
             ("slo_burn:web:icmp", "web", "Service"),
+            ("slo_burn:web:tcp", "web", "Service"),
             ("slo_burn:past:any", "past", "Device"),
         ];
         assert_eq!(
@@ -281,6 +371,7 @@ flows: {enabled: true}
                 "the rule only_tcp no longer applies to web",
                 "web is no longer checked with tcp",
                 "web no longer has this objective",
+                "web is no longer checked with tcp",
                 "past is no longer checked",
             ]
         );

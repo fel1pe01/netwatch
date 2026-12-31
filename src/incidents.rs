@@ -15,6 +15,7 @@ use crate::silences::{EntityLabels, Silence, SilenceStore};
 use crate::storage::{is_transient_storage_error, not_ahead};
 use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
+use crate::unwatched::Checked;
 
 #[derive(Debug, Error)]
 pub enum IncidentError {
@@ -856,21 +857,26 @@ impl IncidentStore {
     }
 
     /// Whether something else with the id of an entity is down: a device that answers to SNMP can
-    /// have a check with its same id, and one incident for both.
+    /// have a check with its same id, and one incident for both. Not if it is no longer checked:
+    /// nobody would ever say that it works.
     async fn another_is_down(
         &self,
         event: &Event,
         failures_threshold: u32,
+        checked: Option<&Checked>,
     ) -> Result<bool, IncidentError> {
+        let protocols = checked.map(|checked| checked.protocols(&event.entity_id));
         let last: Option<(bool, i64)> = sqlx::query_as(
             "SELECT success, consecutive_failures FROM check_results \
-             WHERE entity_id = ? AND entity_type <> ? AND observed_at > ? AND observed_at <= ? \
+             WHERE entity_id = ?1 AND entity_type <> ?2 AND observed_at > ?3 AND observed_at <= ?4 \
+               AND (?5 IS NULL OR protocol IN (SELECT value FROM json_each(?5))) \
              ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(&event.entity_id)
         .bind(format!("{:?}", event.entity_type))
         .bind((Utc::now() - FRESH).to_rfc3339())
         .bind(not_ahead(Utc::now()))
+        .bind(protocols.map(|p| serde_json::to_string(&p)).transpose()?)
         .fetch_optional(&self.pool)
         .await?;
         let threshold = i64::from(failures_threshold);
@@ -1082,6 +1088,8 @@ pub struct IncidentEngine {
     notification_manager: Option<Arc<NotificationManager>>,
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
     entity_labels: Arc<EntityLabels>,
+    /// What the server checks, if it is known.
+    checked: Option<Checked>,
     /// What the database has not taken yet, in the order in which it happened.
     pending: VecDeque<Event>,
     /// Times that the first of `pending` has been tried in vain.
@@ -1105,6 +1113,7 @@ impl IncidentEngine {
             store,
             notification_manager: None,
             entity_labels: Arc::new(EntityLabels::default()),
+            checked: None,
             pending: VecDeque::new(),
             retries: 0,
         }
@@ -1119,6 +1128,12 @@ impl IncidentEngine {
     /// Addresses and tags of configured entities, used to match `subnet`/`tag` silences.
     pub fn with_entity_labels(mut self, labels: Arc<EntityLabels>) -> Self {
         self.entity_labels = labels;
+        self
+    }
+
+    /// What the server checks: the last result of anything else does not keep an incident open.
+    pub fn with_checked(mut self, checked: Checked) -> Self {
+        self.checked = Some(checked);
         self
     }
 
@@ -1497,7 +1512,7 @@ impl IncidentEngine {
         if event.event_type == EventType::CheckCompleted
             && self
                 .store
-                .another_is_down(&event, self.failures_threshold)
+                .another_is_down(&event, self.failures_threshold, self.checked.as_ref())
                 .await?
         {
             tracing::debug!(
@@ -1798,6 +1813,37 @@ mod tests {
         // SNMP works again: it is not over
         assert_eq!(happens(completed.clone(), EntityType::Device, 0).await, 1);
         assert_eq!(happens(completed, EntityType::Service, 0).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_check_that_was_taken_out_does_not_keep_an_outage_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let mut config = crate::config::Config::default();
+        let device = r#"{"id": "gw", "address": "10.0.0.1", "version": "v2c", "community": "x"}"#;
+        config.snmp.targets = vec![serde_json::from_str(device).unwrap()];
+        config.synthetic_checks.checks = vec![crate::config::SyntheticCheck {
+            id: "gw".to_string(),
+            check_type: crate::config::SyntheticCheckType::Icmp,
+            ..Default::default()
+        }];
+        let mut outage = alert(EventType::CheckFailed, ago(0));
+        outage.entity_id = "gw".to_string();
+        outage.dedup_key = "check_failed:gw".to_string();
+        outage.entity_type = EntityType::Device;
+        let mut recovery = outage.clone();
+        recovery.event_type = EventType::CheckCompleted;
+        // The last ping, before the restart, had no answer either
+        check(&engine, "gw", ago(5), 3).await;
+        engine.process_event(outage).await.unwrap();
+        let gw = ["gw".to_string()];
+        let both = ["synthetic_check_gw", "snmp_poll_gw"];
+        for (jobs, open) in [(&both[..], 1), (&both[1..], 0)] {
+            engine.checked = Some(Checked::new(&config, jobs, None));
+            engine.process_event(recovery.clone()).await.unwrap();
+            let active = engine.store.active_of(&gw, ago(60)).await.unwrap();
+            assert_eq!(active.len(), open, "{jobs:?}");
+        }
     }
 
     /// The database gave up after the incident and before the rest: the event comes again.

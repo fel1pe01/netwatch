@@ -31,6 +31,7 @@ use netwatch::telegram_bot::digest::Digest;
 use netwatch::telegram_config::{get_telegram_config, init_telegram_config};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
+use netwatch::unwatched::Checked;
 use serde_json::to_string;
 use std::io::Write;
 use std::path::PathBuf;
@@ -628,13 +629,6 @@ async fn main() -> Result<()> {
         )))
         .with_notification_manager(notification_manager.clone());
 
-    // Initialize alert engine
-    let alert_engine = Arc::new(tokio::sync::Mutex::new(AlertEngine::new(
-        storage.pool.clone(),
-        event_bus.clone(),
-        config.alert.rules.clone(),
-    )));
-
     // Initialize scheduler. A job that keeps failing opens an incident of its own.
     let mut scheduler = Scheduler::new(config.scheduler.concurrency).with_failure_events(
         event_bus.clone(),
@@ -661,7 +655,7 @@ async fn main() -> Result<()> {
     ));
 
     // Register health check jobs from config
-    register_monitoring_jobs(
+    let gateways = register_monitoring_jobs(
         &mut scheduler,
         storage.clone(),
         event_bus.clone(),
@@ -918,12 +912,17 @@ async fn main() -> Result<()> {
         scheduler.add_job(job);
     }
 
+    // Every job that checks something is already there
+    let checked = Checked::new(&config, &scheduler.job_names(), gateways);
+    let incident_engine = incident_engine.with_checked(checked.clone());
+
     // Register SLO burn-rate job
     if config.slo.enabled && !config.slo.objectives.is_empty() {
         let monitor = Arc::new(tokio::sync::Mutex::new(
             netwatch::slo::SloMonitor::new(storage.pool.clone(), event_bus.clone())
                 .with_thresholds(config.slo.thresholds())
-                .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
+                .with_labels(netwatch::silences::EntityLabels::from_config(&config))
+                .with_checked(checked.clone()),
         ));
         let objectives = Arc::new(config.slo.objectives.clone());
         let job = netwatch::scheduler::Job {
@@ -1000,7 +999,9 @@ async fn main() -> Result<()> {
 
     // Register alert evaluation job
     if config.alert.enabled.unwrap_or(true) {
-        let alert_engine = alert_engine.clone();
+        let (pool, rules) = (storage.pool.clone(), config.alert.rules.clone());
+        let alert_engine = AlertEngine::new(pool, event_bus.clone(), rules).with_checked(checked);
+        let alert_engine = Arc::new(tokio::sync::Mutex::new(alert_engine));
         let interval = Duration::from_secs(config.alert.interval.unwrap_or(60));
         let job = netwatch::scheduler::Job {
             name: "alert_evaluation".to_string(),
