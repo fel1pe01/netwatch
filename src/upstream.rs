@@ -496,8 +496,6 @@ pub struct Forwarder {
     batch_size: usize,
     /// `batch_size`, or the central's `collector.max_batch` if it is smaller.
     batch_limit: AtomicUsize,
-    /// [`MAX_BATCH_BYTES`], or less if what is in front of the central takes less.
-    batch_bytes: AtomicUsize,
     max_buffered: u64,
     flush_every: Duration,
     heartbeat_every: Duration,
@@ -570,7 +568,6 @@ impl Forwarder {
             config_hash,
             batch_size: config.batch_size,
             batch_limit: AtomicUsize::new(config.batch_size),
-            batch_bytes: AtomicUsize::new(MAX_BATCH_BYTES),
             max_buffered: config.max_buffered,
             flush_every: Duration::from_secs(config.flush_interval_seconds),
             heartbeat_every: Duration::from_secs(config.heartbeat_interval_seconds),
@@ -708,6 +705,9 @@ impl Forwarder {
 
     async fn send_batches(&self) -> Result<u64, Failure> {
         let mut accepted = 0;
+        // Less if a proxy in front of the central takes less, which is found out each time: once it
+        // is put right, sending little at once an agent that is behind would never catch up
+        let mut max_bytes = MAX_BATCH_BYTES;
         for batch in 0..MAX_BATCHES_PER_FLUSH {
             let limit = self.batch_limit.load(Ordering::Relaxed);
             let mut queued = next_batch(&self.pool, limit).await.map_err(storage)?;
@@ -719,17 +719,15 @@ impl Forwarder {
                 // without ever leaving the outbox
                 try_to_write(&self.pool).await.map_err(storage)?;
             }
-            let fit = fitting(&queued, self.batch_bytes.load(Ordering::Relaxed));
+            let fit = fitting(&queued, max_bytes);
             let more = queued.len() == limit || fit < queued.len();
             queued.truncate(fit);
             accepted += match self.send_batch(&queued).await {
-                // A proxy that takes less than the central: the same batch would be refused for ever
+                // The same batch would be refused for ever
                 Err(Failure::Refused(413, _)) if queued.len() > 1 => {
                     let bytes: usize = queued.iter().map(|q| q.payload.len()).sum();
-                    tracing::info!(
-                        "The central does not take {bytes} bytes at once: sending half from now on"
-                    );
-                    self.batch_bytes.store(bytes / 2, Ordering::Relaxed);
+                    tracing::info!("The central does not take {bytes} bytes at once: sending half");
+                    max_bytes = bytes / 2;
                     continue;
                 }
                 sent => sent?,
@@ -1005,8 +1003,11 @@ mod tests {
     async fn a_batch_that_a_proxy_does_not_take_goes_in_parts() {
         use crate::multisite::Tally;
         use axum::{http::StatusCode, routing::post, Json, Router};
+        static TAKES: AtomicUsize = AtomicUsize::new(500);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
         let central = post(|body: axum::body::Bytes| async move {
-            if body.len() > 500 {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            if body.len() > TAKES.load(Ordering::Relaxed) {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
             let batch: Batch = serde_json::from_slice(&body).unwrap();
@@ -1051,6 +1052,13 @@ mod tests {
         let sent = forwarder.flush().await;
         assert!(matches!(sent, Err(Failure::Refused(413, _))), "{sent:?}");
         assert_eq!(pending(&pool).await.unwrap(), 1);
+
+        // Once the proxy has been put right, everything goes at once again
+        TAKES.store(usize::MAX, Ordering::Relaxed);
+        ASKED.store(0, Ordering::Relaxed);
+        queue(vec!["x".repeat(100); 9]).await;
+        assert_eq!(forwarder.flush().await.unwrap(), 10);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     }
 
     #[test]
