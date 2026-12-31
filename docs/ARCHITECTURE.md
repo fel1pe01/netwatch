@@ -173,12 +173,12 @@ graph LR
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
 `build.rs` recompiles when the folder changes). A fresh database
-has these tables (listed on 2026-12-28): `agent_topology`, `agents`, `anomalies`, `capacity_watch`, `captures`, `check_results`,
+has these tables (listed on 2026-12-31): `agent_topology`, `agents`, `anomalies`, `capacity_watch`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
 `incident_causes`, `incidents`, `interfaces`, `inventory_findings`, `neighbors`, `networks`,
 `observations`, `pending_notices`, `remote_check_results`, `remote_events`, `routes`, `silences`,
-`sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
-`snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
+`sites`, `snmp_device_history`, `snmp_device_hours`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`,
+`snmp_interface_hours`, `snmp_interfaces`, `snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
 `upstream_outbox`, and `services` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with

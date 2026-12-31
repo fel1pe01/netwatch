@@ -47,7 +47,7 @@ snmp:
   interval: 60
   max_interfaces: 256               # interfaces read per device
   history_interval_seconds: 300     # interface traffic history point per target (0 = off)
-  history_retention_days: 14
+  history_retention_days: 14        # of the samples; their hourly averages, as long as capacity needs
   # Traps and informs. Accepted only with one of the communities (v1/v2c) or the credentials of
   # one of the users (SNMPv3), from allowed_sources and within max_per_second; kept
   # retention_days in SQLite (GET /api/v1/snmp/traps). linkDown/linkUp from a target triggers an

@@ -1,8 +1,9 @@
-//! Capacity trend of SNMP device CPU and memory (Objective 14), from `snmp_device_history`:
-//! the model of the interfaces (hourly averages, least squares, time to a threshold with a
-//! 95 % interval from the slope's standard error).
+//! Capacity trend of SNMP device CPU and memory (Objective 14), from the averages of
+//! `snmp_device_hours`: the model of the interfaces (growth of each week or least squares, time
+//! to a threshold with a 95 % interval).
 
 use crate::capacity_interfaces::{assess, Assessment};
+use crate::snmp_store::hour_of;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -62,18 +63,15 @@ pub async fn device_capacity(
     thresholds: Thresholds,
     target_id: Option<&str>,
 ) -> Result<Vec<DeviceCapacity>> {
-    let since = (now - window).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // With no samples of one of them, SQLite answers NULL to the division
     let rows = sqlx::query_as::<_, Bucket>(
-        "SELECT h.target_id, CAST(strftime('%s', h.observed_at) AS INTEGER) / 3600 AS hour, \
-                AVG(h.cpu_load_percent) AS cpu, \
-                AVG(CASE WHEN h.memory_total_bytes > 0 \
-                    THEN 100.0 * h.memory_used_bytes / h.memory_total_bytes END) AS memory, \
-                d.sys_name \
-         FROM snmp_device_history h LEFT JOIN snmp_devices d ON d.target_id = h.target_id \
-         WHERE h.observed_at >= ?1 AND (?2 IS NULL OR h.target_id = ?2) \
-         GROUP BY h.target_id, hour ORDER BY h.target_id, hour",
+        "SELECT h.target_id, h.hour, h.cpu_percent / h.cpu_samples AS cpu, \
+                h.memory_percent / h.memory_samples AS memory, d.sys_name \
+         FROM snmp_device_hours h LEFT JOIN snmp_devices d ON d.target_id = h.target_id \
+         WHERE h.hour >= ?1 AND (?2 IS NULL OR h.target_id = ?2) \
+         ORDER BY h.target_id, h.hour",
     )
-    .bind(&since)
+    .bind(hour_of(now - window))
     .bind(target_id)
     .fetch_all(pool)
     .await?;

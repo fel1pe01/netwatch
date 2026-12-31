@@ -8,7 +8,7 @@ use crate::{
     anomaly, capture, flows, incidents, multisite, neighbor_store, silences, snmp_store, snmp_traps,
 };
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
 /// For how many days each thing is kept.
@@ -19,6 +19,8 @@ pub struct Retention {
     inventory: u32,
     flows: u32,
     snmp: u32,
+    /// The averages of its hours
+    trends: Duration,
     traps: u32,
     collector: CollectorConfig,
 }
@@ -33,6 +35,7 @@ impl Retention {
             inventory: scheduler.inventory_retention_days.unwrap_or(30),
             flows: config.flows.retention_days,
             snmp: config.snmp.history_retention_days,
+            trends: config.capacity.looks_back(),
             traps: config.snmp.traps.retention_days,
             collector: config.collector.clone(),
         }
@@ -50,7 +53,7 @@ impl Retention {
         let neighbors = neighbor_store::prune(pool, now, self.inventory);
         let remote = multisite::prune(pool, &self.collector, now);
         let flows = flows::prune(pool, now, self.flows, self.events);
-        let snmp = snmp_store::prune_history(pool, now, self.snmp);
+        let snmp = snmp_store::prune_history(pool, now, self.snmp, self.trends);
         let traps = snmp_traps::prune(pool, now, self.traps);
         let anomalies = anomaly::prune(pool, now, self.events);
         let captures = capture::prune(pool, now, self.events);
@@ -74,11 +77,10 @@ impl Retention {
 mod tests {
     use super::*;
     use crate::storage::Storage;
-    use chrono::Duration;
     use sqlx::AssertSqlSafe;
 
     /// With more rows the longer netwatch runs.
-    const GROW: [&str; 17] = [
+    const GROW: [&str; 19] = [
         "anomalies",
         "captures",
         "check_results",
@@ -94,7 +96,9 @@ mod tests {
         "routes",
         "silences",
         "snmp_device_history",
+        "snmp_device_hours",
         "snmp_interface_history",
+        "snmp_interface_hours",
         "snmp_traps",
     ];
 
@@ -154,6 +158,7 @@ mod tests {
                 ("captures", "state", _) => "'deleted'".into(),
                 ("silences", "entity_id", _) => "'x'".into(),
                 (_, "id", "INTEGER") => continue,
+                (_, "hour", _) => format!("unixepoch('{at}') / 3600"),
                 (.., "INTEGER") if dated => format!("unixepoch('{at}')"),
                 _ if dated => format!("'{at}'"),
                 _ if !needed => continue,

@@ -1043,7 +1043,8 @@ At the first start:
 - The migration `20261228000000` changes indexes, not rows. In a test with a million results, as many
   from agents and 300 000 events it took between 2 and 9 seconds, and some 80 MB more of disk.
   `20261229000000` adds an empty table, and `20261231000000` an index of the checks that failed: with
-  a million results, less than a second and less than 1 MB.
+  a million results, less than a second and less than 1 MB. `20261231000001` adds up the SNMP history
+  by hours: with a million samples, which are two weeks of a switch of 256 ports, 2 seconds and 3 MB.
 - The incidents of the checks, SNMP targets, rules and objectives that are no longer in the
   configuration are resolved, which nothing else would have done. Each one sends its notification,
   which says that it is no longer watched. From then on, no rule or objective judges what is no
@@ -1065,6 +1066,8 @@ What is different afterwards:
   before the database, so a start that cannot go on leaves it as it was.
 - An objective of `slo.objectives` with an `entity_type` counts only the results of that type when a
   check and an SNMP target or a gateway share its `entity_id`. Without it, all of them count, as before.
+- The capacity trends get to see a whole month, though `snmp.history_retention_days` is still 14: the
+  average of each hour is kept apart. If you raised it only for them, you can lower it again.
 - On a central, add its `site_id` to the token of each agent in `auth.tokens` (`site_id: "madrid"`, under
   `permissions`): without it the agent can say that it is of any site, and a warning at the start tells
   which ones can. `api_token.py create --role agent` now asks for `--site`.

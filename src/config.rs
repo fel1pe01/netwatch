@@ -842,6 +842,12 @@ impl CapacityConfig {
         })
     }
 
+    /// For how long the trends need the averages of the SNMP history: what the job looks back, or
+    /// the month that the API and the bot ask for.
+    pub fn looks_back(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.lookback_window_seconds).max(chrono::Duration::days(30))
+    }
+
     pub fn report(&self) -> crate::capacity_planning::CapacityConfig {
         crate::capacity_planning::CapacityConfig {
             min_samples: self.min_samples,

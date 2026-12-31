@@ -284,8 +284,8 @@ snmp:
 | `enabled` | `true` (struct default; the example file sets `false`) | Run polling jobs (only if `targets` is not empty) |
 | `interval` | `60` | Seconds between polls of each target (must be > 0 with targets) |
 | `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
-| `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point; source of `GET /api/v1/capacity/devices`) |
-| `history_retention_days` | `14` | Days of history kept (1-365; the `retention_prune` job deletes the older one, also when SNMP is turned off) |
+| `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point) |
+| `history_retention_days` | `14` | Days of history kept (1-365; the `retention_prune` job deletes the older one, also when SNMP is turned off). The [capacity trends](#capacity-planning-configuration) do not need more: the average of each hour is kept apart, for as long as they look back |
 | `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id`. A check can have the same `id`: they are the same element, with one incident until both answer |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
 | `targets[].port` | `161` | |
@@ -300,7 +300,7 @@ snmp:
 
 How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
 - One scheduler job per target. A poll reads the system group and walks IF-MIB/ifXTable (interfaces are discovered by walking, indices need not be contiguous; HC 64-bit counters are used when present, otherwise 32-bit with wrap handling). A whole poll is capped at 60 s; device-supplied text is stripped of control characters and truncated.
-- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll) and, every `history_interval_seconds`, in `snmp_interface_history` (volume ≈ up interfaces × 86400 / interval rows per day and target: 256 interfaces at 300 s is ~74k rows/day) and exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value. The same goes for a counter that is cleared, or that is read with 32 bits after having been read with 64: that poll has no rate.
+- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll) and, every `history_interval_seconds`, in `snmp_interface_history` (volume ≈ up interfaces × 86400 / interval rows per day and target: 256 interfaces at 300 s is ~74k rows/day). Each point is also added to its hour (`snmp_interface_hours`, `snmp_device_hours`; 32 bytes per interface and hour), which is what the capacity trends look at. They are exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value. The same goes for a counter that is cleared, or that is read with 32 bits after having been read with 64: that poll has no rate.
 - Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences. If what a device answers cannot be stored, the device is still up: it is the job `snmp_poll_<id>` that fails.
 - **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
 - **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
@@ -412,7 +412,7 @@ capacity:
 | `enabled` | bool | `true` | Run the `capacity_planning` job, which warns about what is running out |
 | `interval` | u64 | `3600` | Seconds between two looks (must be > 0) |
 | `warn_within_days` | u32 | `14` | Days in advance (at most 365). `0`: it never warns |
-| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). No more than `snmp.history_retention_days` and `scheduler.check_results_retention_days` keep: interfaces, CPU and memory use at most `snmp.history_retention_days` (`14` by default), although this window is 30 days |
+| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). The average of each hour of the interfaces, the CPU and the memory is kept for this long, and for 30 days at least, which the API asks for: in 30 days a switch of 256 ports takes some 6 MB, and in a year 70. The latencies of the report do not go further than `scheduler.check_results_retention_days` |
 | `saturation_threshold_pct` | f64 | `80` | Percent of the speed of an interface and, in the report, of the capacity of a latency |
 | `min_samples` | usize | `10` | Report: hours with checks to talk about a trend (at least 3) |
 | `confidence_level` | f64 | `0.95` | Report: of the interval of its dates. `0.8`, `0.9`, `0.95` or `0.99` |
@@ -425,10 +425,10 @@ Each one emits a `threshold_breached` event of the device that opens an incident
 
 - `critical` if the average of its last 24 hours with history is over the threshold.
 - `warning` if it gets there within `warn_within_days`, and it has been so for two days. It needs two
-  weeks of history (`snmp.history_retention_days` keeps them by default, and slower growths are seen
-  with 30) or, before that, three days that are almost a line, like a memory leak. The growth has to be
-  clear: the low end of its interval is at least a quarter of it. If it gets over the threshold, it is
-  told again and the incident becomes `critical`.
+  weeks of history (with the whole month slower growths are seen) or, before that, three days that are
+  almost a line, like a memory leak. The growth has to be clear: the low end of its interval is at
+  least a quarter of it. If it gets over the threshold, it is told again and the incident becomes
+  `critical`.
 
 It ends when that average is under 90 % of the threshold and, if it still grows, there are more than
 one and a half times `warn_within_days` left. A `warning` has to be so for two days, and after a jump

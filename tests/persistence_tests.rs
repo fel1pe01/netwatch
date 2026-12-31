@@ -1499,6 +1499,64 @@ async fn neighbours_survive_the_migration_that_dates_what_has_no_date() {
     assert_eq!(deleted.unwrap(), 1);
 }
 
+/// The trends look at the hours from now on: they do not start from nothing in the database of who
+/// updates.
+#[tokio::test]
+async fn the_hours_of_the_snmp_history_come_from_the_samples_that_there_are() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let old = database_before(&path, "20261231000001").await;
+    for sql in [
+        "INSERT INTO snmp_interface_history VALUES \
+           ('sw1', 1, '2026-12-30T10:00:00.000Z', 10.0, 40.0, 0, 0, 0, 0), \
+           ('sw1', 1, '2026-12-30T10:59:59.999Z', 80.0, 20.0, 0, 0, 0, 0), \
+           ('sw1', 1, '2026-12-30T11:00:00.000Z', 5.0, 6.0, 0, 0, 0, 0), \
+           ('sw1', 2, '2026-12-30T10:05:00.000Z', 7.0, 7.0, 0, 0, 0, 0), \
+           ('sw2', 1, 'not a date', 1.0, 1.0, 0, 0, 0, 0)",
+        "INSERT INTO snmp_device_history VALUES \
+           ('sw1', '2026-12-30T10:00:00.000Z', 20.0, 512, 1024), \
+           ('sw1', '2026-12-30T10:05:00.000Z', 30.0, NULL, 1024), \
+           ('sw1', '2026-12-30T10:10:00.000Z', NULL, 256, 1024), \
+           ('sw1', '2026-12-30T10:15:00.000Z', 40.0, 512, 0), \
+           ('sw2', '2026-12-30T10:00:00.000Z', NULL, NULL, 1024)",
+    ] {
+        sqlx::query(sql).execute(&old).await.unwrap();
+    }
+    old.close().await;
+
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let ten = 1_798_624_800 / 3600; // 2026-12-30 at 10:00
+    let interfaces: Vec<(String, i64, i64, f64, i64)> =
+        sqlx::query_as("SELECT * FROM snmp_interface_hours ORDER BY target_id, if_index, hour")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    let hours = [
+        ("sw1".into(), 1, ten, 120.0, 2),
+        ("sw1".into(), 1, ten + 1, 6.0, 1),
+        ("sw1".into(), 2, ten, 7.0, 1),
+    ];
+    assert_eq!(interfaces, hours);
+    let devices: Vec<(String, i64, f64, i64, f64, i64)> =
+        sqlx::query_as("SELECT * FROM snmp_device_hours ORDER BY target_id, hour")
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+    let hours = [
+        ("sw1".into(), ten, 90.0, 3, 75.0, 2),
+        ("sw2".into(), ten, 0.0, 0, 0.0, 0),
+    ];
+    assert_eq!(devices, hours);
+    let samples: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM snmp_interface_history), \
+         (SELECT COUNT(*) FROM snmp_device_history)",
+    )
+    .fetch_one(&storage.pool)
+    .await
+    .unwrap();
+    assert_eq!(samples, (5, 5));
+}
+
 /// sqlx keeps the hash of each migration that it applies, and does not open the database when the
 /// file has another one: whoever had run it is left without service. This is the list of all of
 /// them, in the format of `sha384sum`. A line that is added is a new migration; one that changes

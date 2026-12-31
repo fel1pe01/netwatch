@@ -1117,10 +1117,27 @@ mod pipeline {
         assert_eq!(points[0].cpu_load_percent, Some(30.0));
         assert_eq!(points[0].memory_total_bytes, Some(1_024_000));
 
-        let prune = |at| snmp_store::prune_history(&h.storage.pool, at, 14);
+        let month = chrono::Duration::days(30);
+        let prune = |at| snmp_store::prune_history(&h.storage.pool, at, 14, month);
+        let hours = || async {
+            let (interfaces, devices): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COALESCE(SUM(samples), 0) FROM snmp_interface_hours WHERE if_index = 2), \
+                 (SELECT COALESCE(SUM(cpu_samples), 0) FROM snmp_device_hours)",
+            )
+            .fetch_one(&h.storage.pool)
+            .await
+            .unwrap();
+            (interfaces, devices)
+        };
         assert_eq!(prune(now).await.unwrap(), 0);
+        let added = (up.len() as i64, total);
+        assert_eq!(hours().await, added);
         let removed = prune(now + chrono::Duration::days(15)).await.unwrap();
         assert_eq!(removed as i64, total + up.len() as i64);
+        // The averages stay for longer
+        assert_eq!(hours().await, added);
+        prune(now + chrono::Duration::days(31)).await.unwrap();
+        assert_eq!(hours().await, (0, 0));
     }
 
     #[tokio::test]
@@ -1380,6 +1397,46 @@ mod pipeline {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// In no table with something of the devices, neither in one that is added later.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_device_that_is_no_longer_in_the_configuration() {
+        let h = harness(true).await;
+        let pool = &h.storage.pool;
+        // The traps that it sent are kept as those of any other, until they are old
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT t.name FROM sqlite_master t JOIN pragma_table_info(t.name) c \
+             WHERE t.type = 'table' AND c.name = 'target_id' AND t.name <> 'snmp_traps'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert!(tables.len() >= 8, "{tables:?}");
+        for table in &tables {
+            let needed: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM pragma_table_info(?) WHERE \"notnull\" AND name <> 'target_id'",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let columns: String = needed.iter().map(|name| format!(", {name}")).collect();
+            let values = ", 0".repeat(needed.len());
+            let sql = format!("INSERT INTO {table} (target_id{columns}) VALUES (?{values})");
+            for device in ["mock", "gone"] {
+                let insert = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).bind(device);
+                insert.execute(pool).await.unwrap();
+            }
+        }
+        snmp_store::prune_unknown_targets(pool, &["mock".into()])
+            .await
+            .unwrap();
+        for table in &tables {
+            let sql = sqlx::AssertSqlSafe(format!("SELECT target_id FROM {table}"));
+            let left: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+            assert_eq!(left, ["mock"], "{table}");
+        }
     }
 
     #[tokio::test]

@@ -950,7 +950,7 @@ grows in the SNMP history, and when the threshold will be reached.
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`. It uses at most `snmp.history_retention_days` of history (`14` by default), also with `30d` |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`. The average of each hour is kept for 30 days since 2026-12-31, also when `snmp.history_retention_days` has already deleted its samples |
 | `threshold` | `capacity.saturation_threshold_pct` (`80`) | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
 
@@ -976,11 +976,11 @@ most constrained first. Interfaces with unknown speed are skipped.
 
 #### GET /api/v1/capacity/devices
 
-Viewer role (since 2026-12-23). The same model applied to the CPU load and the memory used (percent of total) of every SNMP device, from `snmp_device_history` (one point per `snmp.history_interval_seconds`, kept `snmp.history_retention_days`; CPU and memory come from HOST-RESOURCES-MIB or UCD-SNMP-MIB).
+Viewer role (since 2026-12-23). The same model applied to the CPU load and the memory used (percent of total) of every SNMP device, from the average of each hour of its history (one point per `snmp.history_interval_seconds`; CPU and memory come from HOST-RESOURCES-MIB or UCD-SNMP-MIB).
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`. It uses at most `snmp.history_retention_days` of history (`14` by default), also with `30d` |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`, as in the interfaces |
 | `cpu_threshold` | `80` | 1-100 (percent) |
 | `memory_threshold` | `85` | 1-100 (percent) |
 | `target_id` | all | one SNMP target |

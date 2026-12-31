@@ -10,6 +10,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use tempfile::tempdir;
 
+#[path = "support/snmp_hours.rs"]
+mod snmp_hours;
+
 fn ts(mins_ago: i64) -> String {
     (Utc::now() - Duration::minutes(mins_ago)).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -54,6 +57,7 @@ async fn add_points(st: &Storage, target: &str, idx: i64, points: &[(i64, f64, f
         .await
         .unwrap();
     }
+    snmp_hours::refill(&st.pool).await;
 }
 
 async fn seed() -> (Arc<Storage>, tempfile::TempDir) {
@@ -232,6 +236,7 @@ async fn add_device_points(st: &Storage, target: &str, points: &[(i64, Option<f6
         .await
         .unwrap();
     }
+    snmp_hours::refill(&st.pool).await;
 }
 
 #[tokio::test]

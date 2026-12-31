@@ -2,6 +2,8 @@
 //! runs out.
 
 use chrono::{DateTime, Duration, Utc};
+use netwatch::capacity_devices::{device_capacity, Thresholds};
+use netwatch::capacity_interfaces::interface_capacity;
 use netwatch::capacity_planning::{
     CapacityConfig, CapacityPlanner, CapacityReport, TrendAnalysis, TrendModel,
 };
@@ -9,8 +11,14 @@ use netwatch::capacity_watch::CapacityWatch;
 use netwatch::config::Config;
 use netwatch::events::{Event, EventBus, EventType, Severity};
 use netwatch::incidents::{IncidentEngine, IncidentSeverity, IncidentState, IncidentStore};
+use netwatch::retention::Retention;
+use netwatch::snmp::{HostResources, InterfaceMetrics};
+use netwatch::snmp_store::{record_device_history, record_history, InterfaceSample};
 use netwatch::storage::Storage;
 use std::sync::Arc;
+
+#[path = "support/snmp_hours.rs"]
+mod snmp_hours;
 
 struct Lab {
     _dir: tempfile::TempDir,
@@ -574,6 +582,7 @@ impl Watch {
             .unwrap();
         }
         tx.commit().await.unwrap();
+        snmp_hours::refill(&self.lab.storage.pool).await;
         self.look().await
     }
 
@@ -663,6 +672,133 @@ async fn what_is_running_out_is_told_in_advance_until_it_no_longer_is() {
     assert_eq!(watch.look().await.len(), 1);
     assert!(watch.open().await.is_empty());
     assert!(!watch.pending().await);
+}
+
+/// Port 7 of `sw-1`, which is of 1 Gbit/s.
+fn sample(in_bps: f64, out_bps: f64) -> InterfaceSample {
+    let metrics = serde_json::json!({
+        "if_index": 7, "if_name": "Gi0/7", "if_descr": "uplink", "if_type": 6, "if_mtu": 1500,
+        "if_speed": 1_000_000_000, "if_admin_status": 1, "if_oper_status": 1, "if_in_octets": 0,
+        "if_out_octets": 0, "counter_bits": 64, "if_in_errors": 0, "if_out_errors": 0,
+        "if_in_discards": 0, "if_out_discards": 0,
+    });
+    InterfaceSample {
+        metrics: serde_json::from_value::<InterfaceMetrics>(metrics).unwrap(),
+        in_bps: Some(in_bps),
+        out_bps: Some(out_bps),
+    }
+}
+
+/// The CPU and the memory, of 1000 bytes.
+fn host(cpu: Option<f64>, used: Option<u64>) -> HostResources {
+    HostResources {
+        cpu_load_percent: cpu,
+        memory_total_bytes: Some(1000),
+        memory_used_bytes: used,
+    }
+}
+
+/// The trends of who has just updated are those of who has had the hours from the beginning.
+#[tokio::test]
+async fn a_poll_adds_to_its_hour_what_the_migration_takes_from_its_sample() {
+    let lab = Lab::new().await;
+    let pool = &lab.storage.pool;
+    let no_memory = HostResources {
+        memory_total_bytes: Some(0),
+        ..host(Some(50.0), Some(500))
+    };
+    for (minute, port, host) in [
+        (0, (1e6, 3e6), host(Some(10.0), Some(100))),
+        (59, (5e6, 2e6), host(None, Some(300))),
+        (60, (7e6, 7e6), host(Some(20.0), None)),
+        (70, (0.0, 1.5), no_memory),
+        (125, (1.0, 0.0), host(None, None)),
+    ] {
+        let at = "2026-12-30T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = at + Duration::minutes(minute);
+        record_history(pool, "sw-1", &[sample(port.0, port.1)], at)
+            .await
+            .unwrap();
+        record_device_history(pool, "sw-1", &host, at)
+            .await
+            .unwrap();
+    }
+    let hours = || async move {
+        let ports = "SELECT target_id, if_index, hour, busier_bps, samples \
+             FROM snmp_interface_hours ORDER BY hour";
+        let devices = "SELECT target_id, hour, cpu_percent, cpu_samples, memory_percent, \
+             memory_samples FROM snmp_device_hours ORDER BY hour";
+        type Device = (String, i64, f64, i64, f64, i64);
+        let ports = sqlx::query_as::<_, (String, i64, i64, f64, i64)>(ports);
+        let devices = sqlx::query_as::<_, Device>(devices);
+        tokio::try_join!(ports.fetch_all(pool), devices.fetch_all(pool)).unwrap()
+    };
+    let polled = hours().await;
+    let ports: Vec<_> = polled.0.iter().map(|hour| (hour.3, hour.4)).collect();
+    assert_eq!(ports, [(8e6, 2), (7e6 + 1.5, 2), (1.0, 1)]);
+    let devices: Vec<_> = polled.1.iter().map(|d| (d.2, d.3, d.4, d.5)).collect();
+    let expected = [(10.0, 1, 40.0, 2), (70.0, 2, 0.0, 0), (0.0, 0, 0.0, 0)];
+    assert_eq!(devices, expected);
+    snmp_hours::refill(pool).await;
+    assert_eq!(polled, hours().await);
+}
+
+/// The samples go after two weeks, and what the trends need of them does not.
+#[tokio::test]
+async fn a_month_of_history_is_seen_though_the_samples_are_gone() {
+    let watch = Watch::new().await;
+    let (pool, now) = (&watch.lab.storage.pool, watch.lab.now);
+    // For 40 days, a third of a point more each day, and the memory twice
+    for hour in (0..40 * 24).rev() {
+        let days = f64::from(hour) / 24.0;
+        let at = now - Duration::hours(hour.into());
+        let used = (50.0 - days / 3.0) * 1e7;
+        let wrote = record_history(pool, "sw-1", &[sample(used / 2.0, used)], at).await;
+        assert_eq!(wrote.unwrap(), 1);
+        let host = HostResources {
+            cpu_load_percent: Some(40.0),
+            memory_total_bytes: Some(1_000_000),
+            memory_used_bytes: Some(800_000 - (days * 2.0 / 3.0 * 10_000.0) as u64),
+        };
+        let wrote = record_device_history(pool, "sw-1", &host, at).await;
+        assert!(wrote.unwrap());
+    }
+    // As much as the job looks back, and no less than the month that the API and the bot ask for.
+    // The longest one goes first: what is deleted does not come back
+    for (lookback, kept) in [(35, 35), (14, 30)] {
+        let mut config = Config::default();
+        config.capacity.lookback_window_seconds = lookback * 86_400;
+        Retention::new(&config).prune(pool, now).await.unwrap();
+        let all = Duration::days(40);
+        let ports = interface_capacity(pool, now, all, 80.0, None);
+        let devices = device_capacity(pool, now, all, Thresholds::default(), Some("sw-1"));
+        let (ports, devices) = tokio::try_join!(ports, devices).unwrap();
+        assert_eq!((ports.len(), devices.len()), (1, 1));
+        let resources = devices[0].resources.iter();
+        let resources = resources.map(|resource| (resource.resource, &resource.assessment));
+        let port = std::iter::once(("port", &ports[0].trend));
+        let mut seen = Vec::new();
+        for (what, trend) in port.chain(resources) {
+            assert_eq!(trend.buckets, kept * 24 + 1, "{what} {trend:?}");
+            let grows = trend.fit.as_ref().unwrap().slope_per_day;
+            let now = trend.current_pct.unwrap();
+            seen.push((what, (grows * 100.0).round(), now.round()));
+        }
+        let expected = [
+            ("port", 33.0, 50.0),
+            ("cpu", 0.0, 40.0),
+            ("memory", 67.0, 80.0),
+        ];
+        assert_eq!(seen, expected);
+    }
+    let samples: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM snmp_interface_history), \
+         (SELECT COUNT(*) FROM snmp_device_history)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(samples, (14 * 24 + 1, 14 * 24 + 1));
 }
 
 #[tokio::test]
