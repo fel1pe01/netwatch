@@ -651,7 +651,9 @@ Smaller, whenever that code is touched:
 - The start and the end of each flow are decoded, and nothing reads them. The tables `observations` and `vlans`
   are left from the first version, and nothing writes in them.
 - The titles of the incidents and the errors of the server are in English, and the page is in Spanish.
-- The page of an entity makes about 44 requests a minute, of the 100 that `rate_limit` allows by default.
+- [x] The page of an entity of SNMP made 44 requests a minute, of the 100 that `rate_limit` allows by default. Its
+  automatic query asks for all only when there is news of it, or after a minute: 17 if it is polled once a minute
+  (2026-12-31, `tests/web_ui.test.cjs`).
 
 ### Left as it is on purpose
 

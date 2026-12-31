@@ -1191,6 +1191,39 @@ async function nextQuery(page, path) {
   return new URL(response.url());
 }
 
+test("the automatic query of an entity asks for all only if there is news, or a minute later", async (t) => {
+  const path = "/api/v1/overview", view = detailFixtures[path], news = (entities) => { detailFixtures[path] = { ...view, entities, now: String(Math.random()) }; };
+  Object.assign(mock, { detail: true, asked: [] });
+  t.after(() => { Object.assign(mock, { detail: false, broken: null, overview: null }); detailFixtures[path] = view; });
+  const page = await openWithClock(t, "#detail/core-sw-1");
+  assert.equal(mock.asked.length, 11);
+  const next = async () => {
+    mock.asked = [];
+    await nextQuery(page, path);
+    return mock.asked.length === 2 ? mock.asked.map((url) => url.pathname) : mock.asked.length;
+  };
+  // Only the time of the answer is another, and what it is related to has gone down
+  const little = [path, path];
+  news(view.entities);
+  mock.overview = overviewView([entity("gateway-192.0.2.1", "down")]);
+  assert.deepEqual(await next(), little);
+  assert.deepEqual((await rowTexts(page, "#detail-relations")).map((row) => row[3]), ["caído", "caído"]);
+  assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
+  assert.equal(await page.locator("#detail-interfaces").getByText("Gi1/0/7").isVisible(), true);
+  // It has been checked again
+  const [first, ...others] = view.entities.items;
+  news({ ...view.entities, items: [{ ...first, checked_at: "2026-01-01T00:07:00Z" }, ...others] });
+  assert.equal(await next(), 11);
+  assert.deepEqual([await next(), await next(), await next(), await next()], [little, little, little, 11]);
+  // What could not be read is asked for again
+  mock.broken = "/api/v1/slo";
+  await page.locator("#refresh").click();
+  await page.getByText("Error de consulta", { exact: true }).waitFor();
+  mock.broken = null;
+  assert.equal(await next(), 11);
+  assert.deepEqual(await next(), little);
+});
+
 test("the automatic query takes nothing away from who is looking", async (t) => {
   const page = await openWithClock(t, "#monitoring");
   const path = "/api/v1/checks";

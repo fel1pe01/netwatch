@@ -146,7 +146,9 @@ pantalla.
   latencia, pérdida de paquetes, incidentes y anomalías en curso, una gráfica por
   protocolo de los 200 últimos checks, la cronología, sus relaciones (cada una con el
   estado que dicen sus checks o, si nadie la comprueba, el último descubrimiento) y sus
-  propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
+  propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces. La
+  actualización automática pide cada vez cómo está; lo demás, cuando tiene novedades o
+  al cabo de un minuto.
   Escribe su id o elígela de la lista. **Periodo** (24 horas, 7 o
   30 días) cambia la disponibilidad y la cronología. **Comprobar ahora** (desde el
   2026-12-31, con un token de operador) es para quien acaba de arreglarla: la comprueba

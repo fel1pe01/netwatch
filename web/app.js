@@ -157,6 +157,7 @@ const TELEGRAM_MAX = 4096;
 const STORAGE_KEY = "netwatch.session";
 let current = categories[0];
 let entity = "";                // the one of the detail view; without one, the list of them
+let lately = null;              // what that view has read in the last minute, for its automatic query
 let generation = 0;
 let reading = new AbortController(); // of what the current page is asking for
 let refreshing = 0;             // how many of its queries have no answer yet
@@ -1162,6 +1163,7 @@ function forgetSession() {
   initial.forEach((_, id) => restore(id));
   ["cap-form", "silence-form"].forEach((id) => $(id).reset());
   ["topology-open", "topology-source-label", "cap-form", "detail-check"].forEach((id) => { $(id).hidden = true; });
+  lately = null;
   observability = null;
   observabilityAt = 0;
   telegramConfigured = false;
@@ -1191,17 +1193,27 @@ function stateCard(checked, node, storage) {
 
 const PERIOD_HOURS = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 };
 
-async function refreshDetail(version) {
+// The automatic query asks how everything is. The rest, which is most of it, only if the entity has news, or
+// after a minute: with all of it every 15 seconds, two of these pages took what `rate_limit` allows
+async function refreshDetail(version, automatic) {
   const about = entity ? `&entity_id=${encodeURIComponent(entity)}` : "";
   const period = $("detail-window").value;
   const since = new Date(Date.now() - PERIOD_HOURS[period] * 3600000).toISOString();
-  const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`, "/api/v1/overview?limit=500"];
+  const states = ["/api/v1/overview?limit=500"], urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`];
   if (entity) {
-    urls.push(`/api/v1/overview?limit=50${about}`, `/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
+    states.push(`/api/v1/overview?limit=50${about}`);
+    urls.push(`/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
       `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`, "/api/v1/silences?active=true&limit=500");
   }
-  const { answers: [topology, checks, overview, own, slo, incidents, anomalies, timeline, silences], errors } = await requestAll(urls);
+  if (!automatic || Date.now() - lately?.at > 55000) lately = null;
+  const asked = lately ? null : requestAll(urls);
+  const { answers: [overview, own], errors } = await requestAll(states);
   if (version !== generation) return [];
+  const state = own && JSON.stringify({ ...own, now: null }), same = lately?.state === state ? lately : null;
+  const rest = same || await (asked || requestAll(urls));
+  if (version !== generation) return [];
+  const [topology, checks, slo, incidents, anomalies, timeline, silences] = rest.answers;
+  errors.push(...rest.errors);
   const nodes = new Map((topology?.nodes || []).map((node) => [node.id, node]));
   const results = checks?.items || [];
   const byId = (view) => new Map(view?.entities.items.toReversed().map((one) => [one.id, one])); // of two with the same id, the worst
@@ -1264,14 +1276,18 @@ async function refreshDetail(version) {
 
   const polled = protocols.has("snmp");
   $("detail-snmp").hidden = !polled;
-  if (!polled) return errors;
-  const target = `target_id=${encodeURIComponent(entity)}`, history = "/api/v1/snmp/devices/history";
-  const snmp = await requestAll([`${history}?${target}`, `/api/v1/snmp/interfaces?${target}`]);
-  if (version !== generation) return [];
-  const [past, ports] = snmp.answers.map((answer) => answer && rowsOf(answer));
-  drawCharts($("detail-resources"), past && historyCharts(history, past));
-  table($("detail-interfaces"), ports, PORT_COLUMNS);
-  return errors.concat(snmp.errors);
+  if (same) return errors;
+  if (polled) {
+    const target = `target_id=${encodeURIComponent(entity)}`, history = "/api/v1/snmp/devices/history";
+    const snmp = await requestAll([`${history}?${target}`, `/api/v1/snmp/interfaces?${target}`]);
+    if (version !== generation) return [];
+    const [past, ports] = snmp.answers.map((answer) => answer && rowsOf(answer));
+    drawCharts($("detail-resources"), past && historyCharts(history, past));
+    table($("detail-interfaces"), ports, PORT_COLUMNS);
+    errors.push(...snmp.errors);
+  }
+  lately = errors.length ? null : { ...rest, state, at: Date.now() };
+  return errors;
 }
 
 // What the checks that somebody has asked for have found
@@ -1349,7 +1365,7 @@ async function readAll(automatic) {
   const incident = refreshIncident(version, automatic);
   try {
     if (current.id === "overview" || current.id === "detail") {
-      const errors = await (current.id === "detail" ? refreshDetail : refreshOverview)(version);
+      const errors = await (current.id === "detail" ? refreshDetail : refreshOverview)(version, automatic);
       if (errors.length) throw Object.assign(new Error([...new Set(errors.map(({ message }) => message))].join("\n")), { status: errors[0].status });
     } else if (current.id === "topology") {
       await refreshTopology(version);
