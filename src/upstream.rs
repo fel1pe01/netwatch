@@ -705,11 +705,16 @@ impl Forwarder {
 
     async fn send_batches(&self) -> Result<u64, Failure> {
         let mut accepted = 0;
-        for _ in 0..MAX_BATCHES_PER_FLUSH {
+        for batch in 0..MAX_BATCHES_PER_FLUSH {
             let limit = self.batch_limit.load(Ordering::Relaxed);
             let mut queued = next_batch(&self.pool, limit).await.map_err(storage)?;
             if queued.is_empty() {
                 break;
+            }
+            if batch == 0 {
+                // What it sends is a sign of life too, and the same batch would go once and again
+                // without ever leaving the outbox
+                try_to_write(&self.pool).await.map_err(storage)?;
             }
             let fit = fitting(&queued, MAX_BATCH_BYTES);
             let more = queued.len() == limit || fit < queued.len();
@@ -946,6 +951,40 @@ mod tests {
             change(&mut c);
             assert!(c.validate().is_err());
         }
+    }
+
+    /// Its database takes nothing: the batch would go once and again without leaving the outbox,
+    /// and the central would take the agent for one that watches.
+    #[tokio::test]
+    async fn nothing_is_sent_that_could_not_be_crossed_out() {
+        use sqlx::Connection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let path = path.to_str().unwrap();
+        let storage = crate::storage::Storage::connect_with_options(path, 50);
+        let pool = storage.await.unwrap().pool;
+        let mut tx = pool.begin().await.unwrap();
+        enqueue(&mut tx, Kind::Event, &"x").await.unwrap();
+        tx.commit().await.unwrap();
+        let config = UpstreamConfig {
+            url: "http://127.0.0.1:1".into(),
+            allow_http: true,
+            ..enabled()
+        };
+        let (_tell, hash) = watch::channel(String::new());
+        let forwarder = Forwarder::new(&config, "token".into(), pool.clone(), hash).unwrap();
+        let sent = forwarder.send_batches().await;
+        assert!(
+            matches!(sent, Err(Failure::Unavailable(_))),
+            "nobody is there: {sent:?}"
+        );
+
+        let mut other = sqlx::SqliteConnection::connect(path).await.unwrap();
+        let hold = sqlx::query("BEGIN IMMEDIATE");
+        hold.execute(&mut other).await.unwrap();
+        let sent = forwarder.send_batches().await;
+        assert!(matches!(sent, Err(Failure::Storage(_))), "{sent:?}");
+        assert_eq!(pending(&pool).await.unwrap(), 1);
     }
 
     #[test]
