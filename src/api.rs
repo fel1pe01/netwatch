@@ -646,6 +646,8 @@ fn check_timeout(timeout_ms: u64) -> Result<(), ApiError> {
     ))
 }
 
+/// Its result goes nowhere else, nor does that of `tcp_handler`: whoever reads can ask for them, and
+/// the alerts of Prometheus watch the checks of the configuration.
 pub async fn ping_handler(
     State(state): State<AppState>,
     Json(req): Json<PingRequest>,
@@ -665,7 +667,6 @@ pub async fn ping_handler(
         req.timeout_ms,
     )
     .await;
-    res.count();
     let mut body = json!(res);
     if let (Some(quality), Some(_)) = (quality, req.count) {
         body["quality"] = json!(quality);
@@ -693,7 +694,6 @@ pub async fn tcp_handler(
         expected_banner: None,
     };
     let (res, _) = run_tcp_check(Some(state.ssrf_state.policy()), &check).await;
-    res.count();
     Ok(Json(res))
 }
 

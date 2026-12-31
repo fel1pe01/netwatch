@@ -772,27 +772,22 @@ test_metrics_before_checks() {
     # They are not part of AppMetrics and may not be present immediately after startup.
 }
 
-test_metrics_after_icmp_check() {
-    # Make an ICMP check via HTTP
-    http_post "${BASE_URL}/api/v1/monitor/ping" '{"target":"127.0.0.1","timeout_ms":2000}'
-
+# Los checks que se cuentan son los del servidor. Sin ninguno configurado, un ping a este equipo.
+test_metrics_of_the_checks() {
+    local i=0 body=""
+    while [[ ${i} -lt 50 ]] && ! grep -qF 'netwatch_health_checks_total{protocol="icmp"}' <<< "${body}"; do
+        sleep 0.2
+        body=$(curl -s "${BASE_URL}/metrics" 2>/dev/null || echo "")
+        i=$((i + 1))
+    done
     assert_metrics_contains 'netwatch_health_checks_total{protocol="icmp"}' "Metrics: ICMP total counter"
     assert_metrics_contains 'netwatch_health_check_latency_seconds' "Metrics: ICMP latency histogram"
 }
 
-test_metrics_after_tcp_check() {
-    # Make a TCP check via HTTP
-    if ! start_listener; then
-        return
-    fi
-
-    http_post "${BASE_URL}/api/v1/monitor/tcp" \
-        "{\"host\":\"127.0.0.1\",\"port\":${LISTENER_PORT},\"timeout_ms\":2000}"
-
-    assert_metrics_contains 'netwatch_health_checks_total{protocol="tcp"}' "Metrics: TCP total counter"
-    assert_metrics_contains 'netwatch_health_check_latency_seconds' "Metrics: TCP latency histogram"
-
-    stop_listener
+# Los que se piden por la API, no: los puede pedir cualquiera que lea.
+test_metrics_of_an_api_check() {
+    http_post "${BASE_URL}/api/v1/monitor/tcp" '{"host":"127.0.0.1","port":1,"timeout_ms":2000}'
+    assert_metrics_not_contains 'netwatch_health_checks_total{protocol="tcp"}' "Metrics: API check not counted"
 }
 
 test_metrics_cardinality() {
@@ -940,6 +935,8 @@ EOF
     else
         fail "Incidents: no open incident for a failing check: $(curl -s "${BASE_URL}/api/v1/incidents")"
     fi
+    assert_metrics_contains 'netwatch_health_checks_total{protocol="tcp"}' "Metrics: TCP total counter"
+    assert_metrics_contains 'netwatch_health_check_failures_total{protocol="tcp"}' "Metrics: TCP failure counter"
     test_the_cause_of_the_incident
     start_listener "${port}" || return
     if wait_incident resolved 15; then
@@ -983,8 +980,8 @@ main() {
 
     log "=== Metrics Tests ==="
     test_metrics_before_checks
-    test_metrics_after_icmp_check
-    test_metrics_after_tcp_check
+    test_metrics_of_the_checks
+    test_metrics_of_an_api_check
     test_metrics_cardinality
     test_app_metrics_no_labels
 

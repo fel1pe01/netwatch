@@ -281,64 +281,44 @@ async fn http_metrics_endpoint_before_checks() {
     // Scheduler metrics (netwatch_scheduler_jobs_total, netwatch_scheduler_errors_total)
     // are CounterVec with 'job' label and only appear when scheduler jobs run.
     // They are not part of AppMetrics anymore.
-    // Health check metrics may be present from other tests due to shared registry.
 }
 
+/// Any viewer can ask for them, and the alerts of Prometheus are about the checks of the configuration.
 #[tokio::test]
-async fn http_metrics_after_icmp_check() {
+async fn the_checks_asked_for_by_the_api_are_not_counted_in_the_metrics() {
     let (base_url, _handle) = spawn_test_server().await;
     let client = Client::new();
 
-    let req = json!({"target": "127.0.0.1", "timeout_ms": 2000});
-    client
-        .post(format!("{}/api/v1/monitor/ping", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
+    for (kind, check, success) in [
+        ("ping", json!({"target": "127.0.0.1"}), true),
+        (
+            "ping",
+            json!({"target": "10.255.255.1", "timeout_ms": 1000}),
+            false,
+        ),
+        ("tcp", json!({"host": "127.0.0.1", "port": 1}), false),
+    ] {
+        let resp = client
+            .post(format!("{base_url}/api/v1/monitor/{kind}"))
+            .json(&check)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["success"], success, "{body}");
+        assert_eq!(body["error"].is_string(), !success, "{body}");
+    }
 
     let resp = client
-        .get(format!("{}/metrics", base_url))
+        .get(format!("{base_url}/metrics"))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("netwatch_health_checks_total{protocol=\"icmp\"}"));
-    assert!(body.contains("netwatch_health_check_latency_seconds"));
-    // Failure metric only appears on failed checks; this check succeeds
-}
-
-#[tokio::test]
-async fn http_metrics_after_tcp_check() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        let (_socket, _) = listener.accept().await.unwrap();
-    });
-
-    let (base_url, _handle) = spawn_test_server().await;
-    let client = Client::new();
-
-    let req = json!({"host": "127.0.0.1", "port": port, "timeout_ms": 2000});
-    client
-        .post(format!("{}/api/v1/monitor/tcp", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    let resp = client
-        .get(format!("{}/metrics", base_url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("netwatch_health_checks_total{protocol=\"tcp\"}"));
-    assert!(body.contains("netwatch_health_check_latency_seconds"));
+    // Nothing else runs checks in the tests of this file
+    let metrics = resp.text().await.unwrap();
+    assert!(!metrics.contains("netwatch_health_check"), "{metrics}");
 }
 
 #[tokio::test]
@@ -401,74 +381,4 @@ async fn http_ping_invalid_content_type() {
         .unwrap();
 
     assert_eq!(resp.status(), 415);
-}
-
-#[tokio::test]
-async fn http_metrics_after_icmp_failure() {
-    // Restart server to get clean metrics
-    let (base_url, _handle) = spawn_test_server().await;
-    let client = Client::new();
-
-    // Make an ICMP check that will fail (unreachable target)
-    let req = json!({"target": "10.255.255.1", "timeout_ms": 1000});
-    let resp = client
-        .post(format!("{}/api/v1/monitor/ping", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    // The ping should fail (unreachable)
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["protocol"], "icmp");
-    assert_eq!(body["success"], false);
-    assert!(body["error"].is_string());
-
-    // Check metrics
-    let resp = client
-        .get(format!("{}/metrics", base_url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let metrics_body = resp.text().await.unwrap();
-    assert!(metrics_body.contains("netwatch_health_checks_total{protocol=\"icmp\"}"));
-    assert!(metrics_body.contains("netwatch_health_check_failures_total{protocol=\"icmp\"}"));
-}
-
-#[tokio::test]
-async fn http_metrics_after_tcp_failure() {
-    // Restart server to get clean metrics
-    let (base_url, _handle) = spawn_test_server().await;
-    let client = Client::new();
-
-    // Make a TCP check that will fail (closed port)
-    let req = json!({"host": "127.0.0.1", "port": 54321, "timeout_ms": 1000});
-    let resp = client
-        .post(format!("{}/api/v1/monitor/tcp", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    // The TCP check should fail (connection refused)
-    assert_eq!(resp.status(), 200);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["protocol"], "tcp");
-    assert_eq!(body["success"], false);
-    assert!(body["error"].is_string());
-
-    // Check metrics
-    let resp = client
-        .get(format!("{}/metrics", base_url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let metrics_body = resp.text().await.unwrap();
-    assert!(metrics_body.contains("netwatch_health_checks_total{protocol=\"tcp\"}"));
-    assert!(metrics_body.contains("netwatch_health_check_failures_total{protocol=\"tcp\"}"));
 }

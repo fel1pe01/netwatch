@@ -4,6 +4,7 @@ use netwatch::config::Config;
 use netwatch::monitoring::metrics::{
     HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS, HEALTH_CHECK_TOTAL,
 };
+use netwatch::monitoring::{run_icmp_check, run_tcp_check, TcpCheck};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
@@ -79,33 +80,36 @@ fn parse_metric_labels(metrics_text: &str, metric_name: &str) -> Vec<Vec<String>
     labels_list
 }
 
+/// The metrics after a ping that is answered and a connection that is not.
+async fn metrics_after_some_checks() -> String {
+    let (ping, _) = run_icmp_check(None, "127.0.0.1", 1, 2000).await;
+    ping.count();
+    let closed = TcpCheck {
+        host: "127.0.0.1".to_string(),
+        port: 1,
+        timeout_ms: 2000,
+        expected_banner: None,
+    };
+    let (connection, _) = run_tcp_check(None, &closed).await;
+    connection.count();
+
+    let (base_url, _handle) = spawn_test_server().await;
+    let resp = reqwest::get(format!("{base_url}/metrics")).await.unwrap();
+    let body = resp.text().await.unwrap();
+    for series in [
+        "netwatch_health_checks_total{protocol=\"icmp\"}",
+        "netwatch_health_checks_total{protocol=\"tcp\"}",
+        "netwatch_health_check_failures_total{protocol=\"tcp\"}",
+        "netwatch_health_check_latency_seconds_count{protocol=\"icmp\"}",
+    ] {
+        assert!(body.contains(series), "{series} is not in {body}");
+    }
+    body
+}
+
 #[tokio::test]
 async fn test_health_check_metrics_only_protocol_label() {
-    let (base_url, _handle) = spawn_test_server().await;
-    let client = Client::new();
-
-    let req = serde_json::json!({"target": "127.0.0.1", "timeout_ms": 2000});
-    client
-        .post(format!("{}/api/v1/monitor/ping", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    let req = serde_json::json!({"host": "127.0.0.1", "port": 8080, "timeout_ms": 2000});
-    client
-        .post(format!("{}/api/v1/monitor/tcp", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    let resp = client
-        .get(format!("{}/metrics", base_url))
-        .send()
-        .await
-        .unwrap();
-    let body = resp.text().await.unwrap();
+    let body = metrics_after_some_checks().await;
 
     let forbidden_labels = [
         "host",
@@ -154,31 +158,7 @@ async fn test_health_check_metrics_only_protocol_label() {
 
 #[tokio::test]
 async fn test_health_check_protocol_values() {
-    let (base_url, _handle) = spawn_test_server().await;
-    let client = Client::new();
-
-    let req = serde_json::json!({"target": "127.0.0.1", "timeout_ms": 2000});
-    client
-        .post(format!("{}/api/v1/monitor/ping", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    let req = serde_json::json!({"host": "127.0.0.1", "port": 8080, "timeout_ms": 2000});
-    client
-        .post(format!("{}/api/v1/monitor/tcp", base_url))
-        .json(&req)
-        .send()
-        .await
-        .unwrap();
-
-    let resp = client
-        .get(format!("{}/metrics", base_url))
-        .send()
-        .await
-        .unwrap();
-    let body = resp.text().await.unwrap();
+    let body = metrics_after_some_checks().await;
 
     for metric_name in [
         "netwatch_health_checks_total",

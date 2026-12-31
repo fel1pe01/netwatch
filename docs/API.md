@@ -349,6 +349,7 @@ Alias for `GET /api/v1/devices` (maintained for compatibility).
 #### POST /api/v1/monitor/ping
 
 Perform an ICMP ping check. Requires a valid token (any role, Viewer included; the probe goes through the SSRF policy).
+Its result is only in the answer: it is not stored, it opens no incident and, since 2026-12-31, the metrics do not count it.
 
 **Request:**
 ```json
@@ -368,7 +369,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
   "protocol": "icmp",
   "timestamp": "2024-01-15T10:30:00Z",
   "success": true,
-  "latency_ms": 1.23,
+  "latency_ms": 1,
   "error": null,
   "observed_at": "2024-01-15T10:30:00Z",
   "timeout_ms": 2000,
@@ -383,7 +384,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 | `protocol` | string | Always `"icmp"` |
 | `timestamp` | string | Check timestamp (RFC3339) |
 | `success` | boolean | Check result |
-| `latency_ms` | number | Round-trip time in milliseconds |
+| `latency_ms` | integer/null | Round-trip time in whole milliseconds; `null` if it failed |
 | `error` | string/null | Error message if failed |
 | `observed_at` | string | Observation timestamp |
 | `timeout_ms` | integer | Configured timeout |
@@ -403,6 +404,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 #### POST /api/v1/monitor/tcp
 
 Perform a TCP connection check. Requires a valid token (any role, Viewer included; the probe goes through the SSRF policy).
+Its result is only in the answer, like that of `monitor/ping`.
 
 **Request:**
 ```json
@@ -422,7 +424,7 @@ Perform a TCP connection check. Requires a valid token (any role, Viewer include
   "protocol": "tcp",
   "timestamp": "2024-01-15T10:30:00Z",
   "success": true,
-  "latency_ms": 2.45,
+  "latency_ms": 2,
   "error": null,
   "observed_at": "2024-01-15T10:30:00Z",
   "timeout_ms": 2000,
@@ -437,7 +439,7 @@ Perform a TCP connection check. Requires a valid token (any role, Viewer include
 | `protocol` | string | Always `"tcp"` |
 | `timestamp` | string | Check timestamp |
 | `success` | boolean | Connection result |
-| `latency_ms` | number | Connection time in milliseconds |
+| `latency_ms` | integer/null | Connection time in whole milliseconds; `null` if it failed |
 | `error` | string/null | Error message if failed |
 | `observed_at` | string | Observation timestamp |
 | `timeout_ms` | integer | Configured timeout |
@@ -471,7 +473,7 @@ List check results with pagination. Requires authentication (Viewer role minimum
       "protocol": "icmp",
       "target": "192.168.1.1",
       "success": true,
-      "latency_ms": 1.23,
+      "latency_ms": 1,
       "error": null,
       "packet_loss_pct": 0.0,
       "jitter_ms": 0.04,

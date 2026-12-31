@@ -505,7 +505,7 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `up{job="netwatch"}` | gauge | Service up (1) or down (0) | `== 0` for 1m |
 | `netwatch_uptime_seconds` | gauge | Uptime in seconds | N/A |
 | `netwatch_config_reloads_total` | counter | Times the configuration was read again on `SIGHUP`, by `result` (`ok`, `error`) | `error` > 0 |
-| `netwatch_health_checks_total` | counter | Total checks by protocol | N/A |
+| `netwatch_health_checks_total` | counter | Checks of the server, by protocol. The ones asked for with `POST /api/v1/monitor/*` do not count (they did until 2026-12-31: any viewer could raise the failure rate) | N/A |
 | `netwatch_health_check_failures_total` | counter | Failed checks by protocol | Rate > 0.1 |
 | `netwatch_health_check_latency_seconds` | histogram | Check latency | p95 > 1s |
 | `netwatch_scheduler_jobs_total` | counter | Jobs started, by job name (see the note below) | N/A |
