@@ -496,6 +496,8 @@ pub struct Forwarder {
     batch_size: usize,
     /// `batch_size`, or the central's `collector.max_batch` if it is smaller.
     batch_limit: AtomicUsize,
+    /// [`MAX_BATCH_BYTES`], or less if what is in front of the central takes less.
+    batch_bytes: AtomicUsize,
     max_buffered: u64,
     flush_every: Duration,
     heartbeat_every: Duration,
@@ -568,6 +570,7 @@ impl Forwarder {
             config_hash,
             batch_size: config.batch_size,
             batch_limit: AtomicUsize::new(config.batch_size),
+            batch_bytes: AtomicUsize::new(MAX_BATCH_BYTES),
             max_buffered: config.max_buffered,
             flush_every: Duration::from_secs(config.flush_interval_seconds),
             heartbeat_every: Duration::from_secs(config.heartbeat_interval_seconds),
@@ -716,10 +719,21 @@ impl Forwarder {
                 // without ever leaving the outbox
                 try_to_write(&self.pool).await.map_err(storage)?;
             }
-            let fit = fitting(&queued, MAX_BATCH_BYTES);
+            let fit = fitting(&queued, self.batch_bytes.load(Ordering::Relaxed));
             let more = queued.len() == limit || fit < queued.len();
             queued.truncate(fit);
-            accepted += self.send_batch(&queued).await?;
+            accepted += match self.send_batch(&queued).await {
+                // A proxy that takes less than the central: the same batch would be refused for ever
+                Err(Failure::Refused(413, _)) if queued.len() > 1 => {
+                    let bytes: usize = queued.iter().map(|q| q.payload.len()).sum();
+                    tracing::info!(
+                        "The central does not take {bytes} bytes at once: sending half from now on"
+                    );
+                    self.batch_bytes.store(bytes / 2, Ordering::Relaxed);
+                    continue;
+                }
+                sent => sent?,
+            };
             if let Some(last) = queued.last() {
                 ack(&self.pool, last.seq).await.map_err(storage)?;
             }
@@ -984,6 +998,58 @@ mod tests {
         hold.execute(&mut other).await.unwrap();
         let sent = forwarder.send_batches().await;
         assert!(matches!(sent, Err(Failure::Storage(_))), "{sent:?}");
+        assert_eq!(pending(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_a_proxy_does_not_take_goes_in_parts() {
+        use crate::multisite::Tally;
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let central = post(|body: axum::body::Bytes| async move {
+            if body.len() > 500 {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let batch: Batch = serde_json::from_slice(&body).unwrap();
+            let events = Tally {
+                accepted: batch.events.len() as u64,
+                ..Tally::default()
+            };
+            Ok(Json(IngestSummary {
+                events,
+                ..IngestSummary::default()
+            }))
+        });
+        let app = Router::new().route("/api/v1/agents/ingest", central);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = crate::storage::Storage::connect(path.to_str().unwrap()).await;
+        let pool = storage.unwrap().pool;
+        let queue = async |items: Vec<String>| {
+            let mut tx = pool.begin().await.unwrap();
+            for item in items {
+                enqueue(&mut tx, Kind::Event, &item).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        };
+        queue(vec!["x".repeat(100); 10]).await;
+        let config = UpstreamConfig {
+            url,
+            allow_http: true,
+            ..enabled()
+        };
+        let (_tell, hash) = watch::channel(String::new());
+        let forwarder = Forwarder::new(&config, "token".into(), pool.clone(), hash).unwrap();
+        assert_eq!(forwarder.flush().await.unwrap(), 10);
+        assert_eq!(pending(&pool).await.unwrap(), 0);
+
+        // One that does not fit on its own waits: it is not lost, and somebody has to know
+        queue(vec!["x".repeat(1000)]).await;
+        let sent = forwarder.flush().await;
+        assert!(matches!(sent, Err(Failure::Refused(413, _))), "{sent:?}");
         assert_eq!(pending(&pool).await.unwrap(), 1);
     }
 

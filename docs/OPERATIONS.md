@@ -1070,6 +1070,9 @@ when the central is unreachable.
 
 1. Serve HTTPS (`tls.enabled`, optionally `require_client_auth` for mTLS; or a TLS proxy in
    front, listed in `rate_limit.trusted_proxies`). Agents refuse a plain `http://` central.
+   A proxy should take bodies of 8 MiB, as the central does (in nginx, `client_max_body_size 8m;`, which
+   is 1 MB if nobody says so). With less, an agent that is behind sends smaller batches, but a topology
+   that does not fit does not arrive.
 2. Enable the collector (it needs `auth.enabled`) and create one token per agent. The token's
    username is the agent id, and it is good for nothing but sending as that agent:
 
