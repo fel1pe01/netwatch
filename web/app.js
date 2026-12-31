@@ -247,19 +247,21 @@ function send(path, method = "GET", body, timeoutMs = 15000, given = null) {
   return fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, cache: "no-store" });
 }
 
-// Without an answer, the browser says why in its own words
-async function answered(work) {
+// Why there is no answer, which the browser says in its own words. What was to be changed may have been
+const noAnswer = (why, method = "GET") => Object.assign(new Error(why), { unsure: method !== "GET" });
+
+async function answered(work, method) {
   try { return await work; } catch (error) {
     if (error.name === "AbortError") throw error; // nobody waits for it any more
-    throw new Error(error.name === "TimeoutError" ? "el servidor no ha contestado a tiempo" : "no hay conexión con el servidor");
+    throw noAnswer(error.name === "TimeoutError" ? "el servidor no ha contestado a tiempo" : "no hay conexión con el servidor", method);
   }
 }
 
 async function request(path, method, body, signal) {
-  const response = await answered(send(path, method, body, undefined, signal));
-  const text = await answered(response.text());
+  const response = await answered(send(path, method, body, undefined, signal), method);
+  const text = await answered(response.text(), method);
   let result;
-  try { result = JSON.parse(text); } catch { throw new Error(`Respuesta no válida (${response.status}): ${text.slice(0, 200)}`); }
+  try { result = JSON.parse(text); } catch { throw noAnswer(`respuesta no válida (${response.status}): ${text.slice(0, 200)}`, method); }
   if (!response.ok || (result && typeof result === "object" && result.error)) {
     const why = display(result.error || result.message || result);
     throw Object.assign(new Error(`HTTP ${response.status}: ${named(REFUSALS, why)}`), { status: response.status });
@@ -289,7 +291,7 @@ const listOf = (node) => node.closest(".table-wrap");
 const working = new Set();      // the buttons (keyOf) whose request has no answer yet
 
 function tellFailure(error, name) {
-  showNotice(`«${name}» no se ha podido hacer: ${error.message}`);
+  showNotice(error.unsure ? `No se sabe si «${name}» se ha hecho: ${error.message}` : `«${name}» no se ha podido hacer: ${error.message}`);
 }
 
 // What a button asks for, once at a time. If the token changes meanwhile, nobody sees the answer
@@ -318,10 +320,7 @@ function change(button, work, done) {
       const result = await work();
       made = true;
       if (mine === session) done?.(result);
-    } catch (error) {
-      if (mine === session && error.status) tellFailure(error, name);
-      else if (mine === session) showNotice(`No se sabe si «${name}» se ha hecho: ${error.message}`);
-    }
+    } catch (error) { if (mine === session) tellFailure(error, name); }
     if (mine === session) old = await reread();
   }, () => {
     if (made && old) showNotice(`«${name}» se ha hecho.`);
@@ -1430,11 +1429,13 @@ function alertPayload() {
   };
 }
 
-function addHistory(kind, summary, ok, detail) {
+const SENT = { ok: "enviado", bad: "error", warn: "sin respuesta" };
+
+function addHistory(kind, summary, tone, detail) {
   const list = $("tg-history");
   list.querySelector(".hint")?.remove();
-  const item = element("li", ok ? "ok" : "bad");
-  item.append(element("span", "badge " + (ok ? "ok" : "bad"), ok ? "enviado" : "error"), element("strong", "", kind), element("span", "", summary));
+  const item = element("li", tone);
+  item.append(element("span", `badge ${tone}`, SENT[tone]), element("strong", "", kind), element("span", "", summary));
   if (detail) item.append(element("small", "", detail));
   item.append(element("time", "", new Date().toLocaleTimeString()));
   list.prepend(item);
@@ -1452,11 +1453,11 @@ function sendAlert(button, payload, label) {
 
 async function sendToChat(button, kind, summary, work, done) {
   await act(button, work, (result) => {
-    addHistory(kind, summary, true);
+    addHistory(kind, summary, "ok");
     done(result);
   }, (error) => {
-    addHistory(kind, summary, false, error.message);
-    showNotice(`No se ha podido enviar: ${error.message}`);
+    addHistory(kind, summary, error.unsure ? "warn" : "bad", error.message);
+    showNotice(`${error.unsure ? "No se sabe si se ha enviado" : "No se ha podido enviar"}: ${error.message}`);
   });
   allowSending();
 }
@@ -1838,18 +1839,21 @@ $("action-form").addEventListener("submit", async (event) => {
   await act(event.submitter, () => request(template.replace("{id}", encodeURIComponent(id)), method, body), (result) => {
     $("action-result").textContent = JSON.stringify(result, null, 2);
   }, (error) => {
-    $("action-result").textContent = `Error: ${error.message}`;
-    showNotice(error.message);
+    const why = `${error.unsure ? "No se sabe si se ha hecho" : "Error"}: ${error.message}`;
+    $("action-result").textContent = why;
+    showNotice(why);
   });
 });
 $("connect").addEventListener("click", () => {
   const header = $("token-header").value.trim();
   if (!header) { showNotice("Introduce el nombre de la cabecera de autenticación."); return; }
+  try { new Headers({ [header]: $("token").value }); } catch { showNotice("La cabecera o el token tienen caracteres que no se pueden enviar."); return; }
   if (token !== $("token").value || tokenHeader !== header) forgetSession();
   token = $("token").value;
   tokenHeader = header;
   folds = true;
   saveSession();
+  showNotice("");
   refresh();
 });
 $("token").addEventListener("keydown", (event) => { if (event.key === "Enter") $("connect").click(); });

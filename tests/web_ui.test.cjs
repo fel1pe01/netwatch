@@ -330,6 +330,11 @@ test("login rejects a missing token and displays authenticated summary", async (
   await connect(page);
   assert.equal(await page.locator("#summary .metric").count(), 6);
   assert.equal(await page.locator("#latency-chart svg circle").count(), 1);
+  // Copied with something that is not seen
+  await page.locator("#token").fill(`${token}\u200b`);
+  await page.locator("#connect").click();
+  await page.getByText("La cabecera o el token tienen caracteres que no se pueden enviar.", { exact: true }).waitFor();
+  await connect(page);
   assert.equal(await page.locator("#notice").isHidden(), true);
 });
 
@@ -1659,7 +1664,11 @@ test("captures ask before keeping the content and explain what fails", async (t)
   await page.locator("#cap-list").getByText("en marcha").waitFor();
   assert.equal(mock.captureCalls[0].body.payload, true);
   await page.getByRole("button", { name: "Descargar la captura «motivo gone»" }).click();
-  await page.getByText("HTTP 409: this capture has no file").waitFor();
+  await page.getByText("«Descargar la captura «motivo gone»» no se ha podido hacer: HTTP 409: this capture has no file", { exact: true }).waitFor();
+  // Nothing changes with a download, with or without an answer
+  await page.route("**/pcap", (route) => route.abort());
+  await page.getByRole("button", { name: "Descargar la captura «motivo gone»" }).click();
+  await page.getByText("«Descargar la captura «motivo gone»» no se ha podido hacer: no hay conexión con el servidor", { exact: true }).waitFor();
 });
 
 test("captures that are off can only be read, and need an administrator", async (t) => {
@@ -1709,6 +1718,16 @@ test("maintenance actions require confirmation and show API results", async (t) 
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Ejecutar operación" }).click();
   await page.getByText(/"cancelled": true/).waitFor();
+  const result = page.locator("#action-result");
+  await page.route("**/api/v1/silences/silence-1", (route) => route.fulfill({ status: 504, contentType: "text/html", body: "<h1>Gateway Timeout</h1>" }));
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Ejecutar operación" }).click();
+  await result.getByText("No se sabe si se ha hecho: respuesta no válida (504): <h1>Gateway Timeout</h1>", { exact: true }).waitFor();
+  await page.route("**/api/v1/incidents/i-1", (route) => route.abort());
+  await page.locator("#action").selectOption({ label: "Detalle de incidente" });
+  await page.locator("#action-id").fill("i-1");
+  await page.getByRole("button", { name: "Ejecutar operación" }).click();
+  await result.getByText("Error: no hay conexión con el servidor", { exact: true }).waitFor();
   await page.locator("#action").selectOption({ label: "Crear silencio" });
   await page.locator("#action-body").fill("{");
   await page.getByRole("button", { name: "Ejecutar operación" }).click();
@@ -1907,8 +1926,17 @@ test("received Alertmanager notifications can be resent and errors are shown", a
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Enviar NetwatchDown a Telegram" }).click();
   await page.locator("#tg-history li.bad").waitFor();
-  assert.match(await page.locator("#notice").textContent(), /Bad Gateway/);
+  assert.equal(await page.locator("#notice").textContent(), "No se ha podido enviar: HTTP 502: Telegram API error: Bad Gateway");
   assert.equal(mock.sent[0].body.groupLabels.alertname, "NetwatchDown");
+  // It may have got there: whoever sends it again has to know
+  mock.failSend = false;
+  await page.route("**/api/v1/telegram/messages", async (route) => { await route.fetch(); await route.abort(); });
+  await page.locator("#tg-text").fill("hola");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram", exact: true }).click();
+  await page.getByText("No se sabe si se ha enviado: no hay conexión con el servidor", { exact: true }).waitFor();
+  assert.match(await page.locator("#tg-history li").first().textContent(), /^sin respuestaMensajehola/);
+  assert.deepEqual([mock.sent[1].body.text, await page.locator("#tg-text").inputValue()], ["hola", "hola"]);
 });
 
 test("telegram sending is disabled when the bot is not configured", async (t) => {

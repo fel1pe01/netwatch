@@ -258,7 +258,8 @@ de operador o administrador, y cada envío pide confirmación.
   canal.
 - **Envíos de esta sesión**: resultado de cada envío desde esta página
   (se pierde al recargar). Los errores de Telegram, como HTML no válido,
-  aparecen aquí y en el aviso superior.
+  aparecen aquí y en el aviso superior. **Sin respuesta** quiere decir que no se
+  sabe si ha llegado: mira el chat antes de enviarlo otra vez.
 
 ## Limitaciones
 
