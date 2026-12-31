@@ -7,7 +7,6 @@
 use crate::snmp_store::hour_of;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use futures::TryStreamExt;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
@@ -375,15 +374,14 @@ pub struct InterfaceCapacity {
     pub trend: Assessment,
 }
 
+/// An interface whose speed is known: without it, nobody can say how full it is.
 #[derive(sqlx::FromRow)]
-struct Bucket {
+struct Port {
     target_id: String,
+    device_name: Option<String>,
     if_index: i64,
-    hour: i64,
-    busier_bps: f64,
     if_name: Option<String>,
     speed_bps: i64,
-    sys_name: Option<String>,
 }
 
 pub async fn interface_capacity(
@@ -393,43 +391,49 @@ pub async fn interface_capacity(
     threshold_pct: f64,
     target_id: Option<&str>,
 ) -> Result<Vec<InterfaceCapacity>> {
-    // Hourly average of the busier direction; interfaces with an unknown speed cannot be judged
-    let mut rows = sqlx::query_as::<_, Bucket>(
-        "SELECT h.target_id, h.if_index, h.hour, h.busier_bps / h.samples AS busier_bps, \
-                i.if_name, i.speed_bps, d.sys_name \
-         FROM snmp_interface_hours h \
-         JOIN snmp_interfaces i ON i.target_id = h.target_id AND i.if_index = h.if_index \
-         LEFT JOIN snmp_devices d ON d.target_id = h.target_id \
-         WHERE h.hour >= ?1 AND i.speed_bps > 0 AND (?2 IS NULL OR h.target_id = ?2) \
-         ORDER BY h.target_id, h.if_index, h.hour",
+    let ports = sqlx::query_as::<_, Port>(
+        "SELECT i.target_id, d.sys_name AS device_name, i.if_index, i.if_name, i.speed_bps \
+         FROM snmp_interfaces i LEFT JOIN snmp_devices d ON d.target_id = i.target_id \
+         WHERE i.speed_bps > 0 AND (?1 IS NULL OR i.target_id = ?1) \
+         ORDER BY i.target_id, i.if_index",
     )
-    .bind(hour_of(now - window))
     .bind(target_id)
-    .fetch(pool);
+    .fetch_all(pool)
+    .await?;
 
     let origin = now.timestamp() as f64;
     let mut out: Vec<(f64, InterfaceCapacity)> = Vec::new();
-    // There can be millions, and only those of one interface are in memory: they come in order
-    let mut points: Vec<(f64, f64)> = Vec::new();
-    let mut next = rows.try_next().await?;
-    while let Some(b) = next {
-        let day = (b.hour as f64 * 3600.0 - origin) / SECS_PER_DAY; // <= 0: days before now
-        points.push((day, b.busier_bps / b.speed_bps as f64 * 100.0));
-        next = rows.try_next().await?;
-        let same = |n: &Bucket| n.if_index == b.if_index && n.target_id == b.target_id;
-        if next.as_ref().is_some_and(same) {
+    for port in ports {
+        // Hourly average of the busier direction. Those of all the interfaces can be millions, so
+        // each one is read apart
+        let hours: Vec<(i64, f64)> = sqlx::query_as(
+            "SELECT hour, busier_bps / samples FROM snmp_interface_hours \
+             WHERE target_id = ? AND if_index = ? AND hour >= ? ORDER BY hour",
+        )
+        .bind(&port.target_id)
+        .bind(port.if_index)
+        .bind(hour_of(now - window))
+        .fetch_all(pool)
+        .await?;
+        if hours.is_empty() {
             continue;
         }
+        let points: Vec<(f64, f64)> = hours
+            .into_iter()
+            .map(|(hour, busier_bps)| {
+                let day = (hour as f64 * 3600.0 - origin) / SECS_PER_DAY; // <= 0: days before now
+                (day, busier_bps / port.speed_bps as f64 * 100.0)
+            })
+            .collect();
         let a = assess(&points, threshold_pct);
-        points.clear();
         out.push((
             a.urgency(),
             InterfaceCapacity {
-                target_id: b.target_id,
-                device_name: b.sys_name,
-                if_index: b.if_index,
-                if_name: b.if_name,
-                speed_bps: b.speed_bps,
+                target_id: port.target_id,
+                device_name: port.device_name,
+                if_index: port.if_index,
+                if_name: port.if_name,
+                speed_bps: port.speed_bps,
                 status: a.status,
                 buckets: a.buckets,
                 current_utilization_pct: a.current_pct,

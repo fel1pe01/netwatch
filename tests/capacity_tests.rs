@@ -801,7 +801,7 @@ async fn a_month_of_history_is_seen_though_the_samples_are_gone() {
     assert_eq!(samples, (14 * 24 + 1, 14 * 24 + 1));
 }
 
-/// They are read one after another, and the next one can have the same number in another device.
+/// Another one can have the same number in another device.
 #[tokio::test]
 async fn each_port_is_judged_by_its_own_hours() {
     let Lab { _dir, storage, now } = Lab::new().await;
@@ -849,6 +849,13 @@ async fn each_port_is_judged_by_its_own_hours() {
         found,
         expected.map(|(d, p, hours, pct)| (d, p, hours as usize, pct))
     );
+
+    // Of one device, and not so far back
+    let ports = interface_capacity(&storage.pool, now, Duration::hours(9), 80.0, Some("sw-2"));
+    let ports = ports.await.unwrap();
+    let mut found: Vec<_> = ports.iter().map(|p| (p.if_index, p.buckets)).collect();
+    found.sort_unstable();
+    assert_eq!(found, [(2, 10), (3, 10)]);
 }
 
 #[tokio::test]
