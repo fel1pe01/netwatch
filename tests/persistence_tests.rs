@@ -701,6 +701,53 @@ async fn the_last_rows_of_a_list_come_from_an_index() {
     }
 }
 
+/// They are few among all the results, and they are what is looked for.
+#[tokio::test]
+async fn the_checks_that_failed_are_not_searched_among_the_rest() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    for (id, success, observed_at) in [
+        ("first", false, "2026-12-01T00:00:00+00:00"),
+        ("passed", true, "2026-12-02T00:00:00+00:00"),
+        ("last", false, "2026-12-03T00:00:00+00:00"),
+    ] {
+        sqlx::query(
+            "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, success, \
+             observed_at, created_at) VALUES (?1, 'web', 'Service', 'x', 'tcp', ?2, ?3, ?3)",
+        )
+        .bind(id)
+        .bind(success)
+        .bind(observed_at)
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+    }
+    for (success, expected) in [(false, vec!["last", "first"]), (true, vec!["passed"])] {
+        let filter = CheckResultsFilter {
+            success: Some(success),
+            limit: 10,
+            ..CheckResultsFilter::default()
+        };
+        let page = get_check_results(&storage.pool, filter).await.unwrap();
+        let ids: Vec<&str> = page.items.iter().map(|check| check.id.as_str()).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(page.total, expected.len() as i64);
+    }
+    for query in [
+        "SELECT * FROM check_results WHERE success = 0 ORDER BY observed_at DESC LIMIT 50",
+        "SELECT COUNT(*) FROM check_results WHERE success = 0",
+    ] {
+        let plan = format!("EXPLAIN QUERY PLAN {query}");
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(plan))
+            .fetch_all(&storage.pool)
+            .await
+            .unwrap();
+        let used = |step: &(i64, i64, i64, String)| step.3.contains("idx_check_results_failed");
+        assert!(plan.iter().any(used), "{query}: {plan:?}");
+    }
+}
+
 /// What does not fit in one deletion goes in the next ones, and what is kept does not stop them.
 #[tokio::test]
 async fn pruning_deletes_many_rows_little_by_little() {

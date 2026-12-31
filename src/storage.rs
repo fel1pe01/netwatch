@@ -846,7 +846,7 @@ const PRUNE_BATCH: i64 = 10_000;
 
 /// Repeats a deletion until there is nothing left to delete, and between one and the next leaves
 /// the database to the others for as long as it has had it. `sql` has two parameters: what is
-/// kept, and how many rows it may take. Returns how many rows went.
+/// kept, and how many rows it takes if there are that many. Returns how many rows went.
 pub(crate) async fn prune_in_batches<T>(
     pool: &SqlitePool,
     sql: &'static str,
@@ -860,10 +860,10 @@ where
         let started = std::time::Instant::now();
         let deletion = sqlx::query(sql).bind(keep.clone()).bind(PRUNE_BATCH);
         let deleted = deletion.execute(pool).await?.rows_affected();
-        if deleted == 0 {
-            return Ok(total);
-        }
         total += deleted;
+        if deleted < PRUNE_BATCH as u64 {
+            return Ok(total); // the next one would only look for what is not there
+        }
         tokio::time::sleep(started.elapsed()).await;
     }
 }
@@ -968,9 +968,8 @@ pub async fn get_check_results(
         args.push(proto);
     }
     if let Some(s) = filter.success {
-        where_clauses.push("success = ?".to_string());
-        // Bound as text, and the column has integers
-        args.push(i64::from(s).to_string());
+        // Not bound: with a parameter SQLite cannot use the index of the ones that failed
+        where_clauses.push(format!("success = {}", i64::from(s)));
     }
     if let Some(s) = filter.since {
         where_clauses.push("observed_at >= ?".to_string());
