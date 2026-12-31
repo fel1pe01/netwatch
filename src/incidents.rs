@@ -445,12 +445,15 @@ impl IncidentStore {
         Ok(incident.clone())
     }
 
+    /// The active incident of an alert or, without one, the last that it had. An active one can
+    /// be older than another that is over: somebody opened it again, or the clock was ahead.
     pub async fn find_by_dedup_key(
         &self,
         dedup_key: &str,
     ) -> Result<Option<Incident>, IncidentError> {
         let row = sqlx::query_as::<_, IncidentRow>(
-            "SELECT * FROM incidents WHERE dedup_key = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM incidents WHERE dedup_key = ? \
+             ORDER BY state IN ('open', 'acknowledged') DESC, created_at DESC LIMIT 1",
         )
         .bind(dedup_key)
         .fetch_optional(&self.pool)
@@ -758,7 +761,7 @@ impl IncidentStore {
                             WHERE i.dedup_key = 'check_failed:' || e.value \
                               AND i.state IN ('open', 'acknowledged')), \
                     (SELECT MAX(observed_at) FROM check_results \
-                     WHERE entity_id = e.value AND observed_at > ?2 \
+                     WHERE entity_id = e.value AND observed_at > ?2 AND observed_at <= ?3 \
                        AND last_state_change = 1 AND success = 1) \
              FROM json_each(?1) e \
              JOIN check_results c ON c.id = (SELECT id FROM check_results \
@@ -805,12 +808,14 @@ impl IncidentStore {
     ) -> Result<bool, IncidentError> {
         let worked: Option<String> = sqlx::query_scalar(
             "SELECT MAX((SELECT observed_at FROM check_results \
-                         WHERE entity_id = d.value AND success = 1 AND observed_at > ?2 \
+                         WHERE entity_id = d.value AND success = 1 \
+                           AND observed_at > ?2 AND observed_at <= ?3 \
                          ORDER BY observed_at DESC LIMIT 1)) \
              FROM json_each(?1) d",
         )
         .bind(serde_json::to_string(dependents)?)
         .bind((now - ABANDONED).to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_one(&self.pool)
         .await?;
         let Some(worked) = worked else {
@@ -822,10 +827,12 @@ impl IncidentStore {
                               WHERE entity_id = ?1 AND observed_at <= ?2 \
                               ORDER BY observed_at DESC LIMIT 1), 0) \
                 AND NOT EXISTS (SELECT 1 FROM check_results \
-                                WHERE entity_id = ?1 AND observed_at > ?2 AND success = 1)",
+                                WHERE entity_id = ?1 AND observed_at > ?2 AND observed_at <= ?3 \
+                                  AND success = 1)",
         )
         .bind(entity)
         .bind(before.to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_one(&self.pool)
         .await?;
         Ok(!was_failing)
@@ -839,10 +846,11 @@ impl IncidentStore {
     ) -> Result<(i64, i64), IncidentError> {
         Ok(sqlx::query_as(
             "SELECT COUNT(*), COUNT(CASE WHEN success = 0 THEN 1 END) FROM check_results \
-             WHERE entity_id = ? AND observed_at > ?",
+             WHERE entity_id = ? AND observed_at > ? AND observed_at <= ?",
         )
         .bind(entity_id)
         .bind(since.to_rfc3339())
+        .bind(not_ahead(Utc::now()))
         .fetch_one(&self.pool)
         .await?)
     }
@@ -873,9 +881,11 @@ impl IncidentStore {
     async fn last_failure(&self, entity_id: &str) -> Result<Option<CheckEvidence>, IncidentError> {
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT target, protocol, error FROM check_results \
-             WHERE entity_id = ? AND success = 0 ORDER BY observed_at DESC LIMIT 1",
+             WHERE entity_id = ? AND success = 0 AND observed_at <= ? \
+             ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(entity_id)
+        .bind(not_ahead(Utc::now()))
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(target, protocol, error)| CheckEvidence {
@@ -1023,6 +1033,29 @@ const SYMPTOM_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
 /// not been checked for this long is dropped.
 const ABANDONED: chrono::Duration = chrono::Duration::hours(24);
 
+/// What an event does to the incidents. The rest of the bus is not for the engine.
+enum Effect {
+    Opens,
+    Ends,
+}
+
+impl Effect {
+    fn of(event_type: &EventType) -> Option<Self> {
+        match event_type {
+            EventType::CheckFailed
+            | EventType::ThresholdBreached
+            | EventType::AnomalyDetected
+            | EventType::CollectorError
+            | EventType::InventoryDrift => Some(Self::Opens),
+            EventType::CheckCompleted
+            | EventType::ThresholdRecovered
+            | EventType::CollectorRecovered
+            | EventType::InventoryRestored => Some(Self::Ends),
+            _ => None,
+        }
+    }
+}
+
 /// What decides whether an alert opens its incident now.
 struct Situation {
     now: DateTime<Utc>,
@@ -1109,7 +1142,7 @@ impl IncidentEngine {
                     };
                     // Behind what waits: it is tried again with the next tick
                     let waiting = !self.pending.is_empty();
-                    self.pending.extend(events);
+                    self.keep(events);
                     if !waiting {
                         self.process_pending().await;
                     }
@@ -1127,6 +1160,11 @@ impl IncidentEngine {
             }
         }
         Ok(())
+    }
+
+    fn keep(&mut self, events: Vec<Event>) {
+        let concerns = |event: &Event| Effect::of(&event.event_type).is_some();
+        self.pending.extend(events.into_iter().filter(concerns));
     }
 
     /// An alert is emitted once, so the one that the database does not take now is kept for the
@@ -1271,12 +1309,8 @@ impl IncidentEngine {
         situation: &mut Option<Situation>,
     ) -> Result<()> {
         let entity_id = event.entity_id.clone();
-        match event.event_type {
-            EventType::CheckFailed
-            | EventType::ThresholdBreached
-            | EventType::AnomalyDetected
-            | EventType::CollectorError
-            | EventType::InventoryDrift => {
+        match Effect::of(&event.event_type) {
+            Some(Effect::Opens) => {
                 let current = match situation.take() {
                     Some(known) => known,
                     None => self.situation().await?,
@@ -1284,13 +1318,8 @@ impl IncidentEngine {
                 self.handle_firing_event(event, situation.insert(current))
                     .await?;
             }
-            EventType::CheckCompleted
-            | EventType::ThresholdRecovered
-            | EventType::CollectorRecovered
-            | EventType::InventoryRestored => {
-                self.handle_recovery_event(event).await?;
-            }
-            _ => return Ok(()),
+            Some(Effect::Ends) => self.handle_recovery_event(event).await?,
+            None => return Ok(()),
         }
         if situation
             .as_ref()
@@ -1402,9 +1431,10 @@ impl IncidentEngine {
             .find_by_dedup_key(&event.dedup_key)
             .await?
             .filter(Incident::is_active);
+        let mut absorbed = false;
         if let Some(existing) = active {
             let evidence = serde_json::to_value(&event.evidence)?;
-            let absorbed = self.store.modify(&existing.id, |incident| {
+            let changed = self.store.modify(&existing.id, |incident| {
                 // Unless somebody has just closed it
                 if !incident.is_active() {
                     return Ok(None);
@@ -1422,41 +1452,40 @@ impl IncidentEngine {
                 }
                 Ok(Some(worse && !quiet))
             });
-            if let Some((incident, Some(tell))) = absorbed.await? {
+            if let Some((incident, Some(tell))) = changed.await? {
                 // First of all: nothing would tell it later
                 if let (true, Some(nm)) = (tell, &self.notification_manager) {
                     nm.tell(News::Worse, &incident);
                 }
-                return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
+                absorbed = true;
+            }
+        }
+        if !absorbed {
+            let labels = event.metadata.get("labels").cloned();
+            let labels = labels
+                .and_then(|labels| serde_json::from_value(labels).ok())
+                .unwrap_or_default();
+            let mut incident = Incident::new(
+                event.dedup_key.clone(),
+                event.entity_id.clone(),
+                format!("{:?}", event.entity_type),
+                severity,
+                title,
+                Some(description),
+                vec![serde_json::to_value(&event.evidence)?],
+                labels,
+                event.correlation_id.clone(),
+            );
+            incident.set_cooldown(self.cooldown_seconds);
+            self.store.create(&incident).await?;
+            if let Some(nm) = &self.notification_manager {
+                nm.tell(News::Opened, &incident);
             }
         }
 
-        let labels = event.metadata.get("labels").cloned();
-        let labels = labels
-            .and_then(|labels| serde_json::from_value(labels).ok())
-            .unwrap_or_default();
-
-        let mut incident = Incident::new(
-            event.dedup_key.clone(),
-            event.entity_id.clone(),
-            format!("{:?}", event.entity_type),
-            severity,
-            title,
-            Some(description),
-            vec![serde_json::to_value(&event.evidence)?],
-            labels,
-            event.correlation_id.clone(),
-        );
-        incident.set_cooldown(self.cooldown_seconds);
-
-        self.store.create(&incident).await?;
-
-        if let Some(nm) = &self.notification_manager {
-            nm.tell(News::Opened, &incident);
-        }
-
+        // Also with the incident already open: when the database gives up in the middle, the event
+        // is handled again and this is what was left to do
         self.silences.discard_deferred(&event.dedup_key).await?;
-
         if event.event_type == EventType::CheckFailed {
             self.mark_symptoms(&event.entity_id, &dependents, situation.now)
                 .await?;
@@ -1771,6 +1800,80 @@ mod tests {
         assert_eq!(happens(completed, EntityType::Service, 0).await, 0);
     }
 
+    /// The database gave up after the incident and before the rest: the event comes again.
+    #[tokio::test]
+    async fn an_outage_that_is_handled_again_marks_its_symptoms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(1)))
+            .await
+            .unwrap();
+        let mut outage = alert(EventType::CheckFailed, ago(0));
+        outage.entity_id = "gw".to_string();
+        outage.dedup_key = "check_failed:gw".to_string();
+        let created = Incident::new(
+            outage.dedup_key.clone(),
+            "gw".to_string(),
+            "Service".to_string(),
+            IncidentSeverity::Warning,
+            "gw".to_string(),
+            None,
+            Vec::new(),
+            HashMap::new(),
+            None,
+        );
+        engine.store.create(&created).await.unwrap();
+        engine.process_event(outage).await.unwrap();
+        assert_eq!(engine.store.list_active().await.unwrap().len(), 2);
+        let symptoms = engine.store.symptoms().await.unwrap();
+        assert_eq!(symptoms.len(), 1);
+        assert_eq!(symptoms[0].labels["root_cause_entity"], "gw");
+    }
+
+    /// Somebody opened again an incident older than the last one.
+    #[tokio::test]
+    async fn a_recovery_ends_the_incident_that_is_open_and_not_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let failed = alert(EventType::CheckFailed, ago(0));
+        let mut recovered = failed.clone();
+        recovered.event_type = EventType::CheckCompleted;
+        for _ in 0..2 {
+            engine.process_event(failed.clone()).await.unwrap();
+            engine.process_event(recovered.clone()).await.unwrap();
+        }
+        let first = engine.store.list_all(10, 0).await.unwrap().pop().unwrap();
+        let reopened = engine
+            .store
+            .modify(&first.id, |i| i.reopen("ana".to_string(), None));
+        reopened.await.unwrap().unwrap();
+        // It takes what happens to its entity
+        engine.process_event(failed).await.unwrap();
+        assert_eq!(engine.store.list_all(10, 0).await.unwrap().len(), 2);
+        engine.process_event(recovered).await.unwrap();
+        assert_eq!(active(&engine).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_what_opens_or_ends_an_incident_waits_for_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let kinds = [
+            EventType::CheckFailed,
+            EventType::TopologyChanged,
+            EventType::SnmpTrap,
+            EventType::CheckCompleted,
+        ];
+        engine.keep(kinds.map(|kind| alert(kind, ago(0))).into());
+        let kept: Vec<&str> = engine
+            .pending
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(kept, ["check_failed", "check_completed"]);
+    }
+
     #[tokio::test]
     async fn an_alert_that_outlives_the_outage_has_time_to_clear() {
         // Ten minutes, or the time that the condition looks back
@@ -1838,6 +1941,50 @@ mod tests {
             .unwrap();
         assert_eq!(active(&engine).await, 0);
         assert_eq!(engine.silences.deferred().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_outage_from_the_future_explains_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        // With the clock ahead the gateway failed and came back, and `web` worked
+        check(&engine, "gw", ago(-179), 3).await;
+        check(&engine, "gw", ago(-180), 0).await;
+        check(&engine, "web", ago(-180), 0).await;
+        check(&engine, "gw", ago(0), 0).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_result_from_the_future_does_not_say_what_a_gateway_can_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&dir).await;
+        let web = ["web".to_string()];
+        let can_break = async || {
+            engine
+                .store
+                .can_break("gw", &web, Utc::now())
+                .await
+                .unwrap()
+        };
+        // `web` works, with the gateway failing for longer
+        for minutes in [20, 10, 0] {
+            check(&engine, "gw", ago(minutes), 3).await;
+        }
+        check(&engine, "web", ago(1), 0).await;
+        assert!(!can_break().await);
+        check(&engine, "gw", ago(-180), 0).await;
+        assert!(!can_break().await, "the gateway has not worked since then");
+        sqlx::query("DELETE FROM check_results WHERE entity_id = 'web'")
+            .execute(&engine.store.pool)
+            .await
+            .unwrap();
+        check(&engine, "web", ago(-180), 0).await;
+        assert!(can_break().await, "nothing says that `web` works");
     }
 
     #[tokio::test]

@@ -10,7 +10,9 @@ use crate::events::{CheckEvidence, EntityType, EventBus};
 use crate::monitoring::icmp::PingQuality;
 use crate::monitoring::{CheckPhases, HealthCheckResult};
 use crate::state_tracker::{EntityState, StateTracker, StateTrackerConfig, StateTransition};
-use crate::storage::{load_last_check_state, outage_announced, CheckResult, CheckResultMessage};
+use crate::storage::{
+    alert_announced, load_last_check_state, outage_announced, CheckResult, CheckResultMessage,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
@@ -88,16 +90,21 @@ impl CheckRecorder {
         entity_type: &EntityType,
     ) -> Result<()> {
         let type_name = format!("{:?}", entity_type);
-        let Some((success, failures, successes)) =
-            load_last_check_state(pool, entity_id, &type_name).await?
-        else {
-            return Ok(());
+        let last = load_last_check_state(pool, entity_id, &type_name).await?;
+        let announced = match last {
+            Some(_) => outage_announced(pool, entity_id, &type_name).await?,
+            // Its results are gone, or from when the clock was ahead. An incident that is still
+            // open has to end when it answers
+            None => alert_announced(pool, &format!("check_failed:{entity_id}")).await?,
         };
-        let announced = outage_announced(pool, entity_id, &type_name).await?;
+        if last.is_none() && !announced {
+            return Ok(());
+        }
+        let (failures, successes) = last.map_or((0, 0), |(_, down, up)| (down, up));
         self.tracker.lock().await.load_state(EntityState::from_db(
             entity_id.to_string(),
             type_name,
-            Some(success),
+            last.map(|(success, ..)| success),
             failures,
             successes,
             announced,

@@ -278,6 +278,39 @@ async fn a_restart_during_an_outage_does_not_announce_it_twice() {
     assert!(active(&store).await.is_empty());
 }
 
+/// The clock was two hours ahead during the outage, and it is right after the restart.
+#[tokio::test]
+async fn an_outage_whose_results_are_all_from_the_future_ends_when_it_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let bus = Arc::new(EventBus::new());
+    let mut rx = bus.subscribe();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    for seconds in 0..3 {
+        let ahead = ChronoDuration::hours(2) + ChronoDuration::seconds(seconds);
+        checks.run_at("web", false, Utc::now() + ahead).await;
+    }
+    checks.stop().await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 1);
+
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    for entity in ["web", "never-checked"] {
+        checks
+            .recorder
+            .restore(&storage.pool, entity, &EntityType::Service)
+            .await
+            .unwrap();
+    }
+    checks.run("web", false, 3).await;
+    assert!(drain(&mut engine, &mut rx).await.is_empty());
+    checks.run("web", true, 1).await;
+    checks.run("never-checked", true, 1).await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 1);
+    assert!(active(&store).await.is_empty());
+}
+
 #[tokio::test]
 async fn an_outage_that_never_got_its_incident_is_announced_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -636,7 +669,9 @@ async fn an_outage_and_a_recovery_wait_for_the_database() {
     locker.execute("BEGIN EXCLUSIVE").await.unwrap();
     let retries = netwatch::incidents::INCIDENT_RETRIES_TOTAL.get();
     announce("web", false).await.unwrap();
+    announce("brief", false).await.unwrap();
     announce("old", true).await.unwrap();
+    announce("brief", true).await.unwrap();
     for _ in 0..3000 {
         if netwatch::incidents::INCIDENT_RETRIES_TOTAL.get() > retries {
             break;
@@ -649,7 +684,9 @@ async fn an_outage_and_a_recovery_wait_for_the_database() {
 
     locker.execute("ROLLBACK").await.unwrap();
     drop(locker);
-    wait_for("old", IncidentState::Resolved).await;
+    // In the order in which they happened: what came back before it could be told is over
+    wait_for("brief", IncidentState::Resolved).await;
+    assert_eq!(state("old").await, Some(IncidentState::Resolved));
     assert_eq!(state("web").await, Some(IncidentState::Open));
     engine.abort();
 }
