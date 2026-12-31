@@ -614,19 +614,22 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// The folder of the captures, which only its owner can open.
+/// The folder of the captures, which only its owner can open: whoever runs netwatch.
 pub fn private_directory(directory: &Path) -> Result<()> {
     if !directory.exists() {
+        let cannot = || format!("cannot create capture.directory {directory:?}");
+        // The one it is in is not private: it may be that of the database
+        if let Some(parent) = directory.parent() {
+            std::fs::create_dir_all(parent).with_context(cannot)?;
+        }
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(directory)
-            .with_context(|| format!("cannot create capture.directory {directory:?}"))?;
+        builder.create(directory).with_context(cannot)?;
     }
-    let known = std::fs::metadata(directory)
-        .with_context(|| format!("cannot read capture.directory {directory:?}"))?;
+    let cannot = || format!("cannot read capture.directory {directory:?}");
+    let known = std::fs::metadata(directory).with_context(cannot)?;
     #[cfg(unix)]
     if std::os::unix::fs::PermissionsExt::mode(&known.permissions()) & 0o077 != 0 {
         bail!("capture.directory {directory:?} must be private (chmod 700)");
@@ -634,6 +637,7 @@ pub fn private_directory(directory: &Path) -> Result<()> {
     if !known.is_dir() {
         bail!("capture.directory {directory:?} is not a directory");
     }
+    std::fs::read_dir(directory).with_context(cannot)?;
     Ok(())
 }
 
