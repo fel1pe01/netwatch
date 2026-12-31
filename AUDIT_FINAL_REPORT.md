@@ -665,7 +665,8 @@ GitHub, así que la CI no la ha ejecutado. Sustituye a O.1 y O.3.
 | `NETWATCH_BIN=target/release/netwatch ./scripts/backup_restore_drill.sh` | correcto |
 | `cargo audit` y `cargo deny check advisories bans licenses sources` | sin vulnerabilidades; 1 aviso de un crate sin mantenimiento (`chrono`), que `.cargo/deny.toml` ignora con su motivo |
 | Primer arranque con una base de la 0.1.1 que tiene un millón de resultados, otro de agentes y 300.000 eventos | contesta a los 2,6 segundos, y la base ocupa 79 MB más |
-| La alerta nueva de Prometheus (`NetwatchRoundsSkipped`) con las series de su test | cuadra con un cálculo aparte de `increase()`. Falta `promtool` (P.3) |
+| `./scripts/check_observability.sh`, `./scripts/check_workflows.sh` y `./scripts/check_secrets.sh` | `promtool` (19 reglas y sus tests), `amtool` y `actionlint`, correctos; `gitleaks`, ninguna clave en 318 commits |
+| `./scripts/compose_smoke.sh --no-build`, con una imagen que lleva el binario ya compilado | correcto, con sus avisos, su copia y su restauración |
 
 ### P.2 Hallazgos nuevos, corregidos en esta rama
 
@@ -716,9 +717,8 @@ deshacía.
 - **Sin verificar:**
   - **La CI.** No ha visto la rama. Del código que solo existe en Windows o en macOS se sabe que pasa `clippy`; sus
     tests no se han ejecutado.
-  - **Lo que necesita Docker**, que no estaba en marcha: `promtool`, `amtool`, `actionlint`, `gitleaks`, la imagen y
-    `scripts/compose_smoke.sh`. La rama cambia `compose.yaml`, `alertmanager/alertmanager.yml` y las reglas de
-    Prometheus, así que hay que pasarlo antes de fusionarla. La CI lo hace en el pull request.
+  - **La compilación dentro de la imagen.** El stack se probó con el binario compilado fuera de ella, porque en el disco
+    de este equipo no cabe el compilador del `Dockerfile`. La CI construye la imagen entera en el pull request.
   - **Un bloqueo sin explicar.** El 2026-12-28, una ejecución de once suites de tests se quedó parada y se cortó a los
     diez minutos, sin que se viera si era un test o la compilación. No se ha repetido: ni en doce rondas seguidas,
     siete de ellas con uno o dos núcleos, ni después.

@@ -210,7 +210,7 @@ un test o sobra código. Así aparecieron varios tests que faltaban y alguna con
 
 | Qué | Por qué | Cómo |
 |---|---|---|
-| Arrancar Docker | Sin él no se ejecutan `promtool`, `actionlint`, `gitleaks`, la imagen ni el stack de Compose | Arrancarlo antes de `./scripts/check.sh`. Si no, eso solo lo comprueba la CI |
+| Arrancar Docker | Sin él no se ejecutan `promtool`, `actionlint`, `gitleaks`, la imagen ni el stack de Compose | Arrancarlo antes de `./scripts/check.sh`. Si no, eso solo lo comprueba la CI. En WSL, con Docker Desktop, hay que activar además la distribución en *Settings → Resources → WSL integration* |
 | Iniciar sesión en GitHub | Son credenciales de una persona | `gh auth login`, después de instalar `gh`. Sin él se puede ver si la CI pasa, pero no sus registros |
 | Preparar otra máquina | Los plugins se instalan una vez en cada una | Las órdenes de [.claude/README.md](../.claude/README.md#en-otra-máquina) |
 
