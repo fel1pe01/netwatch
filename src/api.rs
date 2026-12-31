@@ -2287,11 +2287,13 @@ pub async fn capture_file_handler(
 // ---- Multi-site (Objective 9) ---------------------------------------------
 
 /// What agents send is taken only while `collector.enabled`, and only with a token of
-/// role `agent` whose username is the agent id in the body.
+/// role `agent` whose username is the agent id in the body, and whose site, if it has one,
+/// is that of the body.
 fn check_agent(
     state: &AppState,
     user: Option<axum::Extension<AuthUser>>,
     agent_id: &str,
+    site_id: &str,
 ) -> Result<(), ApiError> {
     if !state.config.collector.enabled {
         return Err(api_error(
@@ -2317,7 +2319,13 @@ fn check_agent(
             "agent_id does not match the token",
         ));
     }
-    Ok(())
+    match user.site_id {
+        Some(site) if site != site_id => Err(api_error(
+            StatusCode::FORBIDDEN,
+            &format!("site_id does not match the token, which is of {site}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The format version and the site of a batch or a topology.
@@ -2359,7 +2367,7 @@ pub async fn agent_register_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(info): Json<crate::multisite::AgentInfo>,
 ) -> Result<Json<crate::multisite::RegisterAnswer>, ApiError> {
-    check_agent(&state, user, &info.agent_id)?;
+    check_agent(&state, user, &info.agent_id, &info.site_id)?;
     info.validate()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
     let now = Utc::now();
@@ -2387,7 +2395,7 @@ pub async fn agent_heartbeat_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(info): Json<crate::multisite::AgentInfo>,
 ) -> Result<Json<Value>, ApiError> {
-    check_agent(&state, user, &info.agent_id)?;
+    check_agent(&state, user, &info.agent_id, &info.site_id)?;
     info.validate()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
     let known = crate::multisite::heartbeat(&state.storage.pool, &info, Utc::now())
@@ -2408,9 +2416,10 @@ pub async fn agent_ingest_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(batch): Json<crate::multisite::Batch>,
 ) -> Result<Json<crate::multisite::IngestSummary>, ApiError> {
-    check_agent(&state, user, &batch.agent_id)?;
+    check_agent(&state, user, &batch.agent_id, &batch.site_id)?;
     check_envelope(batch.schema, &batch.site_id)?;
-    let max = state.config.collector.max_batch;
+    let collector = &state.config.collector;
+    let max = collector.max_batch;
     if batch.results.len() + batch.events.len() > max {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -2427,6 +2436,7 @@ pub async fn agent_ingest_handler(
         &results,
         &events,
         now,
+        collector,
     )
     .await
     .map_err(|e| collector_failure("Failed to store a batch of an agent", e))?;
@@ -2444,7 +2454,7 @@ pub async fn agent_topology_put_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(report): Json<crate::multisite::TopologyReport>,
 ) -> Result<Json<Value>, ApiError> {
-    check_agent(&state, user, &report.agent_id)?;
+    check_agent(&state, user, &report.agent_id, &report.site_id)?;
     check_envelope(report.schema, &report.site_id)?;
     report
         .validate()

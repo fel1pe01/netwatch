@@ -628,9 +628,12 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
    of an `operator`: `./scripts/api_token.py create alertmanager --role operator` creates it, and both containers take
    it from `.env`. `alertmanager/start.sh` keeps it in a file in memory. The smoke test passes with the authentication
    on, and the webhook is no longer a public path in it.
-3. **Limits for each agent.** An agent stores in its central as many rows as it sends, until
-   `collector.retention_days` deletes them, and it is the agent that says which site it is of. Done when there is
-   a maximum for each one and the site goes with its token.
+3. [x] **Limits for each agent** (2026-12-31). Of each one the central keeps its newest 10 million results and
+   100 000 events (`collector.max_results_per_agent`, `collector.max_events_per_agent`), also between two rounds of
+   the job that deletes: whoever sends too much loses its own history
+   (`tests/multisite_tests.rs::of_each_agent_the_newest_are_kept`). And its token says which site it is of
+   (`site_id`, which `api_token.py` asks for): the central refuses any other one
+   (`tests/multisite_tests.rs::an_agent_is_of_the_site_of_its_token`).
 4. **30 days of SNMP history.** The capacity trends of objective 14 would then see a whole month by default.
    Done when hourly averages outlive the raw samples, so that the database hardly grows.
 5. **Check now.** Whoever has just repaired something waits for the next round of its check. Done when the page

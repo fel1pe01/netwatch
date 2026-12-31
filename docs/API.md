@@ -1307,7 +1307,7 @@ Since 2026-12-23. Agents (Netwatch instances with `upstream.enabled`) forward wh
 
 #### What agents send
 
-Only for tokens with role **agent**, and only for the agent the token names: the `agent_id` in the body must be the token's `username`. `401` without a token, `403` for any other role or agent, `404` while `collector.enabled` is `false`. Netwatch agents make these calls by themselves; they are described here for other clients.
+Only for tokens with role **agent**, and only for the agent the token names: the `agent_id` in the body must be the token's `username`, and the `site_id` that of the token if it has one (since 2026-12-31). `401` without a token, `403` for any other role, agent or site, `404` while `collector.enabled` is `false`. Netwatch agents make these calls by themselves; they are described here for other clients.
 
 | Endpoint | Body | Answer |
 |----------|------|--------|
@@ -1342,7 +1342,7 @@ Viewer role. `{ total, stale_after_seconds, items }`, one item per registered ag
 
 #### GET /api/v1/agents/results and /api/v1/agents/events
 
-Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events). An agent that goes `stale` does.
+Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`, and only the newest `collector.max_results_per_agent` and `collector.max_events_per_agent` of each agent. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events). An agent that goes `stale` does.
 
 #### GET /api/v1/agents/topology?agent_id=ID
 

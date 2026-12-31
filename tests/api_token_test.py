@@ -5,6 +5,7 @@ La prueba de extremo a extremo usa el binario release (target/release/netwatch o
 NETWATCH_BIN) y se omite si no existe.
 """
 
+import json
 import os
 import re
 import shutil
@@ -88,14 +89,30 @@ class ApiTokenScript(unittest.TestCase):
         self.assertNotIn(self.env_value("NETWATCH_OPS_TEAM_TOKEN"), listing)
 
     def test_agent_tokens_only_send(self):
-        out = self.run_script("create", "agent-madrid", "--role", "agent").stdout
-        self.assertIn('upstream.agent_id: "agent-madrid"', out)
+        out = self.run_script("create", "agent-madrid", "--role", "agent", "--site", "madrid").stdout
+        self.assertIn('upstream.agent_id: "agent-madrid", upstream.site_id: "madrid"', out)
         self.assertIn("NETWATCH_UPSTREAM_TOKEN", out)
         self.assertIn('"${NETWATCH_AGENT_MADRID_TOKEN}":\n      username: "agent-madrid"\n'
-                      '      role: "agent"\n      permissions: []\n', self.config.read_text(encoding="utf-8"))
+                      '      role: "agent"\n      permissions: []\n      site_id: "madrid"\n',
+                      self.config.read_text(encoding="utf-8"))
+        self.assertIn(" agent (madrid) ", self.run_script("list").stdout)
         # El usuario es el agent_id, que no admite '@'
-        bad = self.run_script("create", "b", "--role", "agent", "--username", "a@b", ok=False)
-        self.assertIn("usuario no válido", bad.stderr)
+        for more, why in [
+            (["--role", "agent", "--site", "x", "--username", "a@b"], "usuario no válido"),
+            (["--role", "agent"], "falta --site"),
+            (["--role", "agent", "--site", 'x"'], "sitio no válido"),
+            (["--role", "agent", "--site", "x\n"], "sitio no válido"),
+            (["--site", "x"], "--site es solo para --role agent"),
+        ]:
+            bad = self.run_script("create", "b", *more, ok=False)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn(why, bad.stderr)
+            self.assertIsNone(self.env_value("NETWATCH_B_TOKEN"))
+
+        # El de antes no lo dice
+        text = self.config.read_text(encoding="utf-8").replace('      site_id: "madrid"\n', "")
+        self.config.write_text(text, encoding="utf-8")
+        self.assertIn(" agent (SIN SITIO) ", self.run_script("list").stdout)
 
     def test_existing_env_lines_are_preserved(self):
         self.env_file.write_text("TELEGRAM_CHAT_ID=-100123  # canal\nAPI_TOKEN='x'")
@@ -171,7 +188,7 @@ class ApiTokenEndToEnd(unittest.TestCase):
         base = [sys.executable, str(SCRIPT), "--config", str(work / "config.yaml"),
                 "--env-file", str(work / ".env")]
         for args in (["create", "viewer"], ["create", "ops", "--role", "operator"],
-                     ["create", "agent-1", "--role", "agent"]):
+                     ["create", "agent-1", "--role", "agent", "--site", "lab"]):
             subprocess.run(base + args, check=True, capture_output=True, env=clean_env())
         config = work / "config.yaml"
         text = config.read_text(encoding="utf-8")
@@ -215,9 +232,10 @@ class ApiTokenEndToEnd(unittest.TestCase):
         self.assertEqual(agent.returncode, 0, agent.stdout + agent.stderr)
         self.assertIn("Rol: agent", agent.stdout)
 
-        def status_of(token):
-            request = urllib.request.Request(url + "/api/v1/devices",
-                                             headers={"Authorization": f"Bearer {token}"})
+        def status_of(token, path="/api/v1/devices", body=None):
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            data = None if body is None else json.dumps(body).encode()
+            request = urllib.request.Request(url + path, data=data, headers=headers)
             try:
                 with urllib.request.urlopen(request, timeout=5) as answer:
                     return answer.status
@@ -225,8 +243,14 @@ class ApiTokenEndToEnd(unittest.TestCase):
                 error.close()
                 return error.code
 
-        # Tras rotar o revocar vale lo anterior, hasta que Netwatch lee el cambio
         env_text = (work / ".env").read_text(encoding="utf-8")
+        # El sitio del token es el que vale
+        agent_token = re.search(r"^NETWATCH_AGENT_1_TOKEN=(.+)$", env_text, re.M).group(1)
+        for site, status in [("other", 403), ("lab", 200)]:
+            body = {"agent_id": "agent-1", "site_id": site}
+            self.assertEqual(status_of(agent_token, "/api/v1/agents/register", body), status)
+
+        # Tras rotar o revocar vale lo anterior, hasta que Netwatch lee el cambio
         revoked = re.search(r"^NETWATCH_VIEWER_TOKEN=(.+)$", env_text, re.M).group(1)
         for args in (["rotate", "ops"], ["revoke", "viewer", "--yes"]):
             subprocess.run(base + args, check=True, capture_output=True, env=clean_env())

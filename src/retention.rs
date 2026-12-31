@@ -48,7 +48,7 @@ impl Retention {
         let silences = silences::prune(pool, now, silences_days);
         let inventory = prune_absent_inventory(pool, self.inventory);
         let neighbors = neighbor_store::prune(pool, now, self.inventory);
-        let remote = multisite::prune(pool, self.collector.keep_since(now));
+        let remote = multisite::prune(pool, &self.collector, now);
         let flows = flows::prune(pool, now, self.flows, self.events);
         let snmp = snmp_store::prune_history(pool, now, self.snmp);
         let traps = snmp_traps::prune(pool, now, self.traps);

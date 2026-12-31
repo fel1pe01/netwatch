@@ -7,6 +7,7 @@ valor nunca se escribe en el YAML. Netwatch lee el .env al arrancar y con SIGHUP
 
 Subcomandos:
   create NOMBRE [--role R]  Genera el token, lo guarda en .env y lo registra
+                            (el de un agente, con --role agent --site SITIO)
   list                      Lista los tokens registrados (sin mostrar valores)
   rotate NOMBRE             Cambia el valor en .env (la config no cambia)
   revoke NOMBRE             Lo quita de la config y del .env
@@ -223,6 +224,7 @@ class Config:
                     "var": var.group(1) if var else None,
                     "username": fields.get("username", "?"),
                     "role": fields.get("role", "?"),
+                    "site": fields.get("site_id"),
                     "lines": (i, j),
                 }
             )
@@ -232,7 +234,7 @@ class Config:
     def find(self, var: str) -> dict | None:
         return next((e for e in self.entries() if e["var"] == var), None)
 
-    def add(self, var: str, username: str, role: str) -> None:
+    def add(self, var: str, username: str, role: str, site: str | None = None) -> None:
         perms = ", ".join(f'"{p}"' for p in ROLES[role])
         entry = [
             f'    "${{{var}}}":\n',
@@ -240,6 +242,8 @@ class Config:
             f'      role: "{role}"\n',
             f"      permissions: [{perms}]\n",
         ]
+        if site:
+            entry.append(f'      site_id: "{site}"\n')
         tokens = self._tokens_line()
         if tokens is not None:
             line = self.lines[tokens]
@@ -295,6 +299,12 @@ def cmd_create(args) -> int:
     username = args.username or args.name.lower()
     if not (AGENT_RE if args.role == "agent" else USER_RE).match(username):
         raise Fail(f"usuario no válido: {username!r}")
+    if args.role == "agent" and not args.site:
+        raise Fail("falta --site: el sitio del agente, para que no pueda decir que es de otro")
+    if args.role != "agent" and args.site:
+        raise Fail("--site es solo para --role agent")
+    if args.site and not AGENT_RE.fullmatch(args.site):
+        raise Fail(f"sitio no válido: {args.site!r}")
     env = EnvFile(args.env_file)
     config = open_config(args.config, create=True)
     if config.find(var):
@@ -302,7 +312,7 @@ def cmd_create(args) -> int:
     if env.get(var):
         raise Fail(f"{var} ya existe en {args.env_file} (usa rotate o revoke)")
     token = new_token()
-    config.add(var, username, args.role)
+    config.add(var, username, args.role, args.site)
     env.set(var, token)
     notes = env.save()
     config.save()
@@ -317,8 +327,8 @@ def cmd_create(args) -> int:
         print(f"  Valor:  {token}")
     print(f"  Vale desde que Netwatch lo lea ({APPLY}); después: verify", args.name)
     if args.role == "agent":
-        print(f'  En el agente: upstream.agent_id: "{username}" y ese valor en'
-              " NETWATCH_UPSTREAM_TOKEN (su .env)")
+        print(f'  En el agente: upstream.agent_id: "{username}", upstream.site_id: "{args.site}"'
+              " y ese valor en NETWATCH_UPSTREAM_TOKEN (su .env)")
     return 0
 
 
@@ -329,7 +339,7 @@ def cmd_list(args) -> int:
     if not entries:
         print(f"No hay tokens en {args.config} (auth.tokens vacío): toda la API da 401.")
         return 0
-    print(f"{'VARIABLE / CLAVE':34} {'USUARIO':16} {'ROL':14} ESTADO")
+    print(f"{'VARIABLE / CLAVE':34} {'USUARIO':16} {'ROL':22} ESTADO")
     for entry in entries:
         if entry["var"]:
             value = os.environ.get(entry["var"]) or env.get(entry["var"])
@@ -339,7 +349,10 @@ def cmd_list(args) -> int:
         else:
             state = "valor literal en el YAML (no gestionado)"
             label = "literal " + mask(entry["key"])
-        print(f"{label:34} {entry['username']:16} {entry['role']:14} {state}")
+        role = entry["role"]
+        if role == "agent":
+            role += f" ({entry['site'] or 'SIN SITIO'})"
+        print(f"{label:34} {entry['username']:16} {role:22} {state}")
     return 0
 
 
@@ -453,6 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--role", choices=sorted(ROLES), default="viewer",
                         help="rol (por defecto viewer, el mínimo)")
     create.add_argument("--username", help="nombre en logs y auditoría (por defecto NOMBRE)")
+    create.add_argument("--site", help="con --role agent, su sitio: el de upstream.site_id")
     create.add_argument("--quiet", action="store_true", help="no imprime el valor")
     create.set_defaults(func=cmd_create)
 

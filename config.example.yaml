@@ -353,13 +353,16 @@ slo:
 # Multi-site monitoring (docs/OPERATIONS.md). Agents at each site check the same targets and
 # forward results, events and topology to a central Netwatch, which compares the sites.
 #
-# Central: takes them from tokens with role "agent", whose username is the agent_id
-# (./scripts/api_token.py create agent-madrid --role agent). Needs auth.enabled.
+# Central: takes them from tokens with role "agent", whose username is the agent_id, and which
+# say its site (./scripts/api_token.py create agent-madrid --role agent --site madrid). Needs
+# auth.enabled.
 collector:
   enabled: false
   stale_after_seconds: 120          # an agent silent for longer is "stale"
   retention_days: 30                # of remote results and events
   max_batch: 1000                   # results plus events per request (at most 1000)
+  max_results_per_agent: 10000000   # an agent that sends more loses its oldest ones; about 4 GB
+  max_events_per_agent: 100000
 
 # Agent: everything it stores is also queued in SQLite and sent to the central, so neither a
 # restart nor a central that is down loses results. The token of the agent comes only from
@@ -369,7 +372,7 @@ upstream:
   enabled: false
   url: ""                           # https://central.example:8080
   agent_id: ""                      # username of the token at the central
-  site_id: ""                       # e.g. "madrid"
+  site_id: ""                       # e.g. "madrid": the site_id of that token
   ca_file: ""                       # CA (PEM) of the central, instead of the system store
   client_cert_file: ""              # mTLS: certificate and key (PEM) of this agent
   client_key_file: ""

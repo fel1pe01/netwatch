@@ -1034,6 +1034,9 @@ Before the upgrade:
 - **The first start deletes the incidents that ended more than 90 days ago**, with what was decided about
   their causes, and the silences of that time. To keep them for longer, write how many days in
   `scheduler.incidents_retention_days` before you start it (99999 is for ever).
+- **On a central, it also deletes the oldest results of an agent that has more than 10 million, and its
+  oldest events beyond 100 000.** If you want more, set `collector.max_results_per_agent` and
+  `collector.max_events_per_agent` before.
 
 At the first start:
 
@@ -1062,6 +1065,9 @@ What is different afterwards:
   before the database, so a start that cannot go on leaves it as it was.
 - An objective of `slo.objectives` with an `entity_type` counts only the results of that type when a
   check and an SNMP target or a gateway share its `entity_id`. Without it, all of them count, as before.
+- On a central, add its `site_id` to the token of each agent in `auth.tokens` (`site_id: "madrid"`, under
+  `permissions`): without it the agent can say that it is of any site, and a warning at the start tells
+  which ones can. `api_token.py create --role agent` now asks for `--site`.
 
 ### Rolling Upgrade (Zero Downtime)
 
@@ -1111,7 +1117,7 @@ when the central is unreachable.
    is 1 MB if nobody says so). With less, an agent that is behind sends smaller batches, but a topology
    that does not fit does not arrive.
 2. Enable the collector (it needs `auth.enabled`) and create one token per agent. The token's
-   username is the agent id, and it is good for nothing but sending as that agent:
+   username is the agent id, and it is good for nothing but sending as that agent, from that site:
 
    ```yaml
    collector:
@@ -1119,7 +1125,7 @@ when the central is unreachable.
    ```
 
    ```bash
-   ./scripts/api_token.py create agent-madrid --role agent   # prints the token once
+   ./scripts/api_token.py create agent-madrid --role agent --site madrid   # prints the token once
    ```
 
 3. Restart Netwatch and check the token: `./scripts/api_token.py verify agent-madrid`. The agents
@@ -1132,7 +1138,7 @@ upstream:
   enabled: true
   url: "https://central.example:8080"
   agent_id: "agent-madrid"          # the username of the token
-  site_id: "madrid"
+  site_id: "madrid"                 # the site of the token
   # ca_file: "/etc/netwatch/ca.pem"             # private CA of the central
   # client_cert_file: "/etc/netwatch/agent.pem" # if the central requires mTLS
   # client_key_file: "/etc/netwatch/agent.key"
@@ -1158,6 +1164,14 @@ echo 'NETWATCH_UPSTREAM_TOKEN=nw_...' >> .env && chmod 600 .env   # the token of
   is shared by all agents behind the same address: raise it, or use `key_type: "token"`.
 - **Alerts**: each agent opens and notifies its own incidents. They reach the central as events
   (`GET /api/v1/agents/events`) and do not open incidents there; that an agent says nothing does.
+- **Another site**: if the agent and its token do not say the same `site_id`, the central refuses what
+  it sends (`403`) and the log of the agent says which one it expects. Nothing is lost while somebody
+  corrects it: it waits in the queue.
+- **Disk of the central**: a result takes about 420 bytes with its indexes. Of each agent the central keeps
+  the newest 10 million (`collector.max_results_per_agent`) and 100 000 events
+  (`collector.max_events_per_agent`): one that sends more, by mistake or because somebody has its
+  token, loses its own history and not that of the others. Every hour the log says which ones are there
+  (`has sent more than`).
 
 ### Watching the agents
 

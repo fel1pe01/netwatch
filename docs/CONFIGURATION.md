@@ -886,6 +886,8 @@ collector:                    # on the central
   stale_after_seconds: 120
   retention_days: 30
   max_batch: 1000
+  max_results_per_agent: 10000000
+  max_events_per_agent: 100000
 
 upstream:                     # on each agent
   enabled: false
@@ -909,9 +911,11 @@ upstream:                     # on each agent
 | `collector.stale_after_seconds` | `120` | An agent that sends nothing for longer is `stale` (30-86400; at least a few of its heartbeats), and an incident says so until it is back |
 | `collector.retention_days` | `30` | Remote results and events older than this are deleted by the `retention_prune` job (1-365) |
 | `collector.max_batch` | `1000` | Results plus events per request (1-1000). Agents learn it when they register and send smaller batches |
+| `collector.max_results_per_agent` | `10000000` | The newest results of each agent that are kept (1000-1000000000), since 2026-12-31. If it sends more in `retention_days`, its oldest ones go before, and the log says so every hour. The default is 30 days of 115 checks every 30 seconds, some 4 GB: 420 bytes for each result |
+| `collector.max_events_per_agent` | `100000` | The same of its events (1000-1000000000). One usually takes 500 bytes, and at most 70 KB |
 | `upstream.enabled` | `false` | Queue every check result and event, and send them and the topology to the central |
 | `upstream.url` | `""` | Base URL of the central: `https`, no credentials, query or fragment. Operator configuration, so it does not go through `ssrf` (a central is often at a private address); redirects are not followed |
-| `upstream.agent_id`, `upstream.site_id` | `""` | 1-64 characters out of `A-Z a-z 0-9 . _ -`. `agent_id` must be the `username` of the token at the central. Several agents may share a site |
+| `upstream.agent_id`, `upstream.site_id` | `""` | 1-64 characters out of `A-Z a-z 0-9 . _ -`. At the central, `agent_id` must be the `username` of the token, and `site_id` its `site_id` if it has one. Several agents may share a site |
 | `upstream.ca_file` | `""` | PEM CA certificates to trust for the central, **instead of** the system store |
 | `upstream.client_cert_file`, `upstream.client_key_file` | `""` | Client certificate and key (PEM) for a central with `tls.require_client_auth`; both or none |
 | `upstream.allow_http` | `false` | Accept an `http://` URL. The token then travels in clear: labs only |
@@ -1069,6 +1073,11 @@ auth:
       username: "admin"
       role: "administrator"
       permissions: ["Read", "Write", "Configure", "Admin"]
+    "${NETWATCH_AGENT_MADRID_TOKEN}":
+      username: "agent-madrid"
+      role: "agent"
+      permissions: []
+      site_id: "madrid"            # solo para agent: no puede decir que es de otro sitio
 ```
 
 Cómo generar, registrar, usar y rotar tokens: [AUTH.md](AUTH.md).

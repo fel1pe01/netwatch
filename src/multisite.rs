@@ -11,7 +11,7 @@
 //! to a schema it does not know.
 
 use crate::check_recorder::MAX_ERROR_CHARS;
-use crate::storage::{prune_in_batches, CheckResult, EventV2};
+use crate::storage::{prune_in_batches, CheckResult, EventV2, PRUNE_BATCH};
 use crate::topology::{TopologyEdge, TopologyNode};
 use chrono::{DateTime, Duration, Utc};
 use once_cell::sync::Lazy;
@@ -93,6 +93,13 @@ pub struct CollectorConfig {
     /// register and send smaller batches).
     #[serde(default = "default_max_batch")]
     pub max_batch: usize,
+    /// How many results of each agent are kept: beyond them the oldest go, however recent
+    /// they are.
+    #[serde(default = "default_max_results")]
+    pub max_results_per_agent: u32,
+    /// The same of its events, each of which can take a hundred times more.
+    #[serde(default = "default_max_events")]
+    pub max_events_per_agent: u32,
 }
 
 fn default_stale_after() -> u64 {
@@ -107,6 +114,15 @@ fn default_max_batch() -> usize {
     MAX_BATCH_LIMIT
 }
 
+/// 30 days of 115 checks every 30 seconds.
+fn default_max_results() -> u32 {
+    10_000_000
+}
+
+fn default_max_events() -> u32 {
+    100_000
+}
+
 impl Default for CollectorConfig {
     fn default() -> Self {
         Self {
@@ -114,6 +130,8 @@ impl Default for CollectorConfig {
             stale_after_seconds: default_stale_after(),
             retention_days: default_retention_days(),
             max_batch: default_max_batch(),
+            max_results_per_agent: default_max_results(),
+            max_events_per_agent: default_max_events(),
         }
     }
 }
@@ -130,6 +148,16 @@ impl CollectorConfig {
             return Err(format!(
                 "collector.max_batch must be between 1 and {MAX_BATCH_LIMIT}"
             ));
+        }
+        for (name, max) in [
+            ("max_results_per_agent", self.max_results_per_agent),
+            ("max_events_per_agent", self.max_events_per_agent),
+        ] {
+            if !(1000..=1_000_000_000).contains(&max) {
+                return Err(format!(
+                    "collector.{name} must be between 1000 and 1000000000"
+                ));
+            }
         }
         Ok(())
     }
@@ -596,7 +624,8 @@ async fn touch(
 }
 
 /// Stores the results and events of a registered agent in one transaction, ignoring
-/// the ones already stored. Returns what was new and what was not.
+/// the ones already stored. Returns what was new and what was not. An agent that has more
+/// than `limits` allows loses its oldest ones.
 pub async fn ingest(
     pool: &SqlitePool,
     agent_id: &str,
@@ -604,6 +633,7 @@ pub async fn ingest(
     results: &[RemoteResult],
     events: &[RemoteEvent],
     now: DateTime<Utc>,
+    limits: &CollectorConfig,
 ) -> Result<(Tally, Tally), CollectorError> {
     let mut tx = pool.begin().await?;
     touch(&mut tx, agent_id, now).await?;
@@ -674,11 +704,12 @@ pub async fn ingest(
         }
     }
     let newest = newest.map(|t| t.to_rfc3339());
-    sqlx::query(
+    let (all_results, all_events): (i64, i64) = sqlx::query_as(
         "UPDATE agents SET results_received = results_received + ?, \
          events_received = events_received + ?, last_result_at = \
          CASE WHEN ? IS NOT NULL AND (last_result_at IS NULL OR last_result_at < ?) \
-         THEN ? ELSE last_result_at END WHERE agent_id = ?",
+         THEN ? ELSE last_result_at END WHERE agent_id = ? \
+         RETURNING results_received, events_received",
     )
     .bind(i64::try_from(new_results.accepted).unwrap_or(i64::MAX))
     .bind(i64::try_from(new_events.accepted).unwrap_or(i64::MAX))
@@ -686,10 +717,134 @@ pub async fn ingest(
     .bind(&newest)
     .bind(&newest)
     .bind(agent_id)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    for (of, max, all, new) in [
+        (
+            &RESULTS,
+            limits.max_results_per_agent,
+            all_results,
+            new_results,
+        ),
+        (&EVENTS, limits.max_events_per_agent, all_events, new_events),
+    ] {
+        if time_to_count(max, all, new.accepted) {
+            // What arrived is stored: the agent must not send it again because of this
+            if let Err(e) = keep_newest(pool, of, agent_id, max).await {
+                tracing::warn!("Failed to delete what agent {agent_id} has over its maximum: {e}");
+            }
+        }
+    }
     Ok((new_results, new_events))
+}
+
+/// A table with what the agents send, and how to find in it the oldest of one of them. The index
+/// has the date and the agent: if it is not named, SQLite takes the key of the table, which does
+/// not have the date, and reads every row of the agent.
+struct Sent {
+    what: &'static str,
+    count: &'static str,
+    /// The first and the last date of the oldest ones.
+    oldest: &'static str,
+    /// Some of those between two dates, from the oldest. Says the dates of what went.
+    delete: &'static str,
+}
+
+macro_rules! sent {
+    ($what:literal, $table:literal, $index:literal, $at:literal) => {
+        Sent {
+            what: $what,
+            count: concat!("SELECT COUNT(*) FROM ", $table, " WHERE agent_id = ?"),
+            oldest: concat!(
+                "SELECT MIN(at), MAX(at) FROM (SELECT ",
+                $at,
+                " AS at FROM ",
+                $table,
+                " INDEXED BY ",
+                $index,
+                " WHERE agent_id = ? ORDER BY ",
+                $at,
+                " LIMIT ?)"
+            ),
+            delete: concat!(
+                "DELETE FROM ",
+                $table,
+                " WHERE rowid IN (SELECT rowid FROM ",
+                $table,
+                " INDEXED BY ",
+                $index,
+                " WHERE agent_id = ? AND ",
+                $at,
+                " BETWEEN ? AND ? ORDER BY ",
+                $at,
+                " LIMIT ?) RETURNING ",
+                $at
+            ),
+        }
+    };
+}
+
+const RESULTS: Sent = sent!(
+    "results",
+    "remote_check_results",
+    "idx_remote_check_results_newest",
+    "observed_at"
+);
+const EVENTS: Sent = sent!(
+    "events",
+    "remote_events",
+    "idx_remote_events_newest",
+    "event_ts"
+);
+
+/// Whether an agent that has just sent `new` ones, `all` since it is known, has to be counted.
+/// To count takes a while when they are millions: it is done once in a while, and before there is
+/// more than a hundredth too many.
+fn time_to_count(max: u32, all: i64, new: u64) -> bool {
+    let every = i64::from(max / 100).clamp(1, PRUNE_BATCH);
+    let before = all.saturating_sub(i64::try_from(new).unwrap_or(i64::MAX));
+    all > i64::from(max) && all / every != before / every
+}
+
+/// Deletes what an agent has sent but the newest `max`. Returns how many went, and whether it
+/// has all that it can.
+async fn keep_newest(
+    pool: &SqlitePool,
+    sent: &Sent,
+    agent_id: &str,
+    max: u32,
+) -> Result<(u64, bool), sqlx::Error> {
+    // Both see the same rows, even if somebody else is deleting them. And what goes is told by its
+    // date: two requests of the agent at the same time delete the same, and not twice as much
+    let mut tx = pool.begin().await?;
+    let count = sqlx::query_scalar::<_, i64>(sent.count).bind(agent_id);
+    let over = count.fetch_one(&mut *tx).await? - i64::from(max);
+    if over <= 0 {
+        return Ok((0, over == 0));
+    }
+    let oldest = sqlx::query_as(sent.oldest).bind(agent_id).bind(over);
+    let (mut from, until): (String, String) = oldest.fetch_one(&mut *tx).await?;
+    tx.rollback().await?;
+
+    let mut total = 0;
+    loop {
+        let started = std::time::Instant::now();
+        let deletion = sqlx::query_scalar(sent.delete)
+            .bind(agent_id)
+            .bind(&from)
+            .bind(&until)
+            .bind(PRUNE_BATCH);
+        let gone: Vec<String> = deletion.fetch_all(pool).await?;
+        let more = gone.len() as i64 == PRUNE_BATCH;
+        total += gone.len() as u64;
+        // The next one goes on from there, and does not look again at those of the other agents
+        match gone.into_iter().max() {
+            Some(last) if more => from = last,
+            _ => return Ok((total, true)),
+        }
+        tokio::time::sleep(started.elapsed()).await;
+    }
 }
 
 /// Replaces the topology of a registered agent.
@@ -1217,10 +1372,14 @@ fn relate_sites(views: &mut [SiteView]) {
     });
 }
 
-/// Deletes the remote results and events older than `before`. Agents and their last
-/// topology stay. Returns how many rows went.
-pub async fn prune(pool: &SqlitePool, before: DateTime<Utc>) -> Result<u64, sqlx::Error> {
-    let before = before.to_rfc3339();
+/// Deletes the remote results and events that are too old, and of each agent the oldest ones
+/// if it has too many. Agents and their last topology stay. Returns how many rows went.
+pub async fn prune(
+    pool: &SqlitePool,
+    limits: &CollectorConfig,
+    now: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let before = limits.keep_since(now).to_rfc3339();
     let results = prune_in_batches(
         pool,
         "DELETE FROM remote_check_results WHERE rowid IN \
@@ -1236,7 +1395,28 @@ pub async fn prune(pool: &SqlitePool, before: DateTime<Utc>) -> Result<u64, sqlx
         before,
     )
     .await?;
-    Ok(results + events)
+    let mut over = 0;
+    let agents: Vec<String> = sqlx::query_scalar("SELECT agent_id FROM agents")
+        .fetch_all(pool)
+        .await?;
+    for agent_id in agents {
+        for (sent, max) in [
+            (&RESULTS, limits.max_results_per_agent),
+            (&EVENTS, limits.max_events_per_agent),
+        ] {
+            let (gone, full) = keep_newest(pool, sent, &agent_id, max).await?;
+            over += gone;
+            if full {
+                let what = sent.what;
+                tracing::warn!(
+                    "Agent {agent_id} has sent more than {max} {what} in {} days: only the \
+                     newest ones are kept (collector.max_{what}_per_agent)",
+                    limits.retention_days
+                );
+            }
+        }
+    }
+    Ok(results + events + over)
 }
 
 #[cfg(test)]
@@ -1256,6 +1436,18 @@ mod tests {
             jitter_ms: Some(0.4),
             observed_at: now,
         }
+    }
+
+    /// Every hundredth of the maximum, and never later than what one deletion takes.
+    #[test]
+    fn an_agent_is_counted_once_in_a_while() {
+        assert!(!time_to_count(1000, 1009, 9) && time_to_count(1000, 1010, 1));
+        assert!(time_to_count(1000, 1025, 20) && !time_to_count(1000, 1029, 4));
+        assert!(!time_to_count(1000, 1010, 0), "nothing new");
+        assert!(!time_to_count(1000, 1000, 1000), "it cannot have too many");
+        let millions = |all: i64, new| time_to_count(20_000_000, 20_000_000 + all, new);
+        assert!(!millions(9_999, 9_999) && millions(10_000, 1));
+        assert!(!time_to_count(3, 3, 3) && time_to_count(3, 4, 1));
     }
 
     #[test]

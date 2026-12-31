@@ -1612,6 +1612,9 @@ impl Config {
                     .to_string(),
             );
         }
+        if self.collector.enabled {
+            warnings.extend(self.auth.agents_of_any_site());
+        }
         let bot = &self.telegram_bot;
         if bot.bot_token.is_empty() || bot.chat_id.is_empty() {
             for (enabled, what) in [

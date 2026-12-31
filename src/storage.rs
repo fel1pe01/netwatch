@@ -874,7 +874,7 @@ pub async fn has_passed_a_check(pool: &SqlitePool, entity_id: &str) -> Result<bo
 
 /// Rows that one deletion takes at most. SQLite has a single writer: a month of results that goes
 /// at once makes the rest wait for longer than they do.
-const PRUNE_BATCH: i64 = 10_000;
+pub(crate) const PRUNE_BATCH: i64 = 10_000;
 
 /// Repeats a deletion until there is nothing left to delete, and between one and the next leaves
 /// the database to the others for as long as it has had it. `sql` has two parameters: what is

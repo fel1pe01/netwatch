@@ -1,3 +1,4 @@
+use crate::multisite::valid_ident;
 use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -60,6 +61,9 @@ pub struct AuthUser {
     pub username: String,
     pub role: Role,
     pub permissions: Vec<Permission>,
+    /// The site of an agent: with it, the collector takes nothing that says to be of another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<String>,
 }
 
 impl AuthUser {
@@ -69,7 +73,25 @@ impl AuthUser {
             username,
             role,
             permissions,
+            site_id: None,
         }
+    }
+
+    fn check_site(&self) -> Result<(), String> {
+        let Some(site) = &self.site_id else {
+            return Ok(());
+        };
+        let wrong = if self.role != Role::Agent {
+            "is only for the role agent"
+        } else if !valid_ident(site) {
+            "must be 1-64 characters out of A-Z a-z 0-9 . _ -"
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "auth.tokens: site_id of {:?} {wrong}",
+            self.username
+        ))
     }
 
     pub fn has_permission(&self, perm: Permission) -> bool {
@@ -99,7 +121,7 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     /// Rejects empty or blank token keys, typically a `"${VAR}"` whose
-    /// variable exists but is empty.
+    /// variable exists but is empty, and a site that no agent can have.
     pub fn validate(&self) -> Result<(), String> {
         if self.tokens.keys().any(|t| t.trim().is_empty()) {
             return Err(
@@ -108,7 +130,21 @@ impl AuthConfig {
                     .to_string(),
             );
         }
-        Ok(())
+        self.tokens.values().try_for_each(AuthUser::check_site)
+    }
+
+    /// What to tell the operator if there are agents that can say that they are of any site.
+    pub fn agents_of_any_site(&self) -> Option<String> {
+        let users = self.tokens.values();
+        let free = users.filter(|user| user.role == Role::Agent && user.site_id.is_none());
+        let mut names: Vec<&str> = free.map(|user| user.username.as_str()).collect();
+        names.sort_unstable();
+        (!names.is_empty()).then(|| {
+            format!(
+                "auth.tokens: without site_id, an agent can say that it is of any site ({})",
+                names.join(", ")
+            )
+        })
     }
 }
 
@@ -270,6 +306,42 @@ mod tests {
         ok.tokens
             .insert("nw_token".into(), AuthUser::new("z".into(), Role::Viewer));
         assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn only_an_agent_has_a_site_and_whoever_has_none_is_told() {
+        let of = |name: &str, role, site: Option<&str>| {
+            let user = AuthUser::new(name.into(), role);
+            let site_id = site.map(String::from);
+            (format!("token-{name}"), AuthUser { site_id, ..user })
+        };
+        let config = |users: Vec<(String, AuthUser)>| AuthConfig {
+            tokens: users.into_iter().collect(),
+            ..AuthConfig::default()
+        };
+        for (user, why) in [
+            (
+                of("ana", Role::Viewer, Some("madrid")),
+                "\"ana\" is only for",
+            ),
+            (
+                of("a-1", Role::Agent, Some("a site")),
+                "\"a-1\" must be 1-64",
+            ),
+            (of("a-1", Role::Agent, Some("")), "\"a-1\" must be 1-64"),
+        ] {
+            let refused = config(vec![user]).validate().unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert!(!refused.contains("token-"), "{refused}");
+        }
+
+        let ana = of("ana", Role::Administrator, None);
+        let good = config(vec![ana.clone(), of("a-1", Role::Agent, Some("madrid"))]);
+        good.validate().unwrap();
+        assert_eq!(good.agents_of_any_site(), None);
+        let free = |name| of(name, Role::Agent, None);
+        let told = config(vec![ana, free("a-3"), free("a-2")]).agents_of_any_site();
+        assert!(told.unwrap().ends_with("(a-2, a-3)"));
     }
 
     #[test]

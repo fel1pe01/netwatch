@@ -332,6 +332,29 @@ fn a_check_that_fails_before_it_warns_is_told() {
     assert!(warnings(29, true).is_empty() && warnings(30, false).is_empty());
 }
 
+/// Whoever has the token of an agent could make it pass for any other site.
+#[test]
+fn an_agent_that_chooses_its_site_is_told() {
+    let warnings = |site: &str, collects: bool| {
+        let token =
+            format!("  tokens:\n    nw_1: {{username: a-1, role: agent, permissions: []{site}}}\n");
+        let enabled = format!("collector:\n  enabled: {collects}\n");
+        let changes = [
+            ("  tokens: {}\n", token.as_str()),
+            ("collector:\n  enabled: false\n", enabled.as_str()),
+        ];
+        let file = read(&example(&changes)).unwrap();
+        file.config.validate().unwrap();
+        assert_eq!(file.unknown, Vec::<String>::new());
+        let mut warnings = file.warnings();
+        warnings.retain(|warning| warning.contains("site"));
+        warnings
+    };
+    assert_eq!(warnings("", true).len(), 1);
+    assert!(warnings("", true)[0].contains("(a-1)"));
+    assert!(warnings("", false).is_empty() && warnings(", site_id: lab", true).is_empty());
+}
+
 /// The tokens of the API are names too, and the name of what is ignored goes to the log.
 #[test]
 fn a_secret_that_is_out_of_place_is_not_told() {
@@ -464,7 +487,7 @@ fn an_option_that_is_left_out_has_its_default() {
 fn values_that_leave_the_server_without_work_are_refused() {
     Config::default().validate().unwrap();
     type Change = fn(&mut Config);
-    let cases: [(&str, Change); 9] = [
+    let cases: [(&str, Change); 11] = [
         ("agent.listen", |c| c.agent.listen = "localhost".into()),
         ("Invalid blocked CIDR", |c| {
             c.ssrf.blocked_cidrs = vec!["10.0.0.0/99".into()]
@@ -490,6 +513,12 @@ fn values_that_leave_the_server_without_work_are_refused() {
         ("requires api.enabled", |c| {
             c.collector.enabled = true;
             c.api.enabled = false;
+        }),
+        ("collector.max_results_per_agent", |c| {
+            c.collector.max_results_per_agent = 999
+        }),
+        ("collector.max_events_per_agent", |c| {
+            c.collector.max_events_per_agent = 1_000_000_001
         }),
     ];
     for (told, change) in cases {
