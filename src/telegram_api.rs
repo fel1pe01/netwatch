@@ -31,7 +31,7 @@ pub enum ApiError {
         retry_after: Option<u64>,
         description: String,
     },
-    /// 5xx of Telegram or of a proxy in front of it.
+    /// 5xx of Telegram or of a proxy in front of it, except 504.
     #[error("server error: {0}")]
     Upstream(String),
     /// There was no connection: nothing has been asked for.
@@ -238,6 +238,8 @@ impl BotApi {
                 description,
             },
             400..=499 => ApiError::Rejected { code, description },
+            // A proxy that has asked Telegram, and got no answer
+            504 => ApiError::Unanswered(description),
             _ => ApiError::Upstream(description),
         })
     }
@@ -320,8 +322,9 @@ impl BotApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
     use tokio::io::AsyncReadExt;
-    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio::net::{TcpListener, TcpSocket};
 
     fn button(text: &str) -> Button {
         Button {
@@ -405,19 +408,18 @@ mod tests {
         assert!(!format!("{error} {error:?}").contains("secret"));
     }
 
-    #[tokio::test]
+    /// Its clock moves on its own to the first limit that there is, that of the connection.
+    #[tokio::test(start_paused = true)]
     async fn nothing_is_sent_through_a_connection_that_is_never_made() {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(1).unwrap();
         let address = listener.local_addr().unwrap();
         // Nobody accepts them, and there is a moment when no more of them fit
-        let second = Duration::from_secs(1);
-        let mut waiting = Vec::new();
-        while let Ok(Ok(one)) = tokio::time::timeout(second, TcpStream::connect(address)).await {
-            waiting.push(one);
-        }
-        let api = BotApi::new(&format!("http://{address}"), "123:secret", second);
+        let connect = || TcpStream::connect_timeout(&address, Duration::from_secs(1));
+        let _waiting: Vec<_> = std::iter::from_fn(|| connect().ok()).collect();
+        let base = format!("http://{address}");
+        let api = BotApi::new(&base, "123:secret", Duration::from_secs(10));
         let error = api.call("sendMessage", &json!({})).await.unwrap_err();
         assert!(matches!(error, ApiError::Transport(_)), "{error}");
     }

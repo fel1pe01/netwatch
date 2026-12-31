@@ -753,7 +753,7 @@ telegram:
 | `enabled` | bool | `false` | Enable Telegram: incident notifications and sending from the web UI/API (`/api/v1/telegram/*`) |
 | `parse_mode` | string | `"HTML"` | Only `HTML`: the messages are written in it, and any other value stops the start (since 2026-12-25; before, `Markdown` was accepted and the messages showed their tags or were rejected) |
 | `timeout_seconds` | u64 | `10` | Request timeout (1-120) |
-| `max_retries` | u32 | `3` | How many times a notification is sent again after a 429 or a 5xx (UI/API sends make one attempt). Without a connection to Telegram this does not count: it keeps trying for a day (since 2026-12-25) |
+| `max_retries` | u32 | `3` | How many times a notification is sent again after a 429 or a 5xx (UI/API sends make one attempt). Without a connection to Telegram, or without an answer (a 504 of a proxy is that), this does not count: it keeps trying for a day (since 2026-12-25) |
 | `retry_backoff_seconds` | u64 | `5` | Base backoff for retries |
 | `forward_alertmanager` | bool | `false` | Forward every notification received on `/api/v1/alerts/webhook` to Telegram (502 on failure so Alertmanager retries) |
 | `api_base_url` | string | `"https://api.telegram.org"` | Bot API base URL for the notifier and the command bot: a [self-hosted Bot API server](https://github.com/tdlib/telegram-bot-api) or a mock. `TELEGRAM_API_BASE_URL` overrides it when not empty. Must be `http`/`https` with a host, without credentials, query or fragment (startup fails otherwise). The bot token is appended to it (`<base>/bot<token>/sendMessage`), so use `https` unless the server is on a trusted network. Operator configuration only, so it does not go through `ssrf` (since 2026-12-23) |

@@ -319,11 +319,12 @@ Se intenta una sola vez, y el resultado se ve al momento: `400` si Telegram rech
 
 - Los avisos van a una cola de 256 mensajes que se entrega en orden y aparte: un Telegram lento o
   caído no retrasa las incidencias ni la API. Si se llena, lo nuevo se descarta y se cuenta.
-- **Sin conexión, los avisos esperan**: se intenta cada vez más despacio, hasta una vez por minuto,
-  durante un día. Cuando la red vuelve llegan en orden y con su hora. El recordatorio, el resumen y
-  las novedades esperan a que la cola se vacíe, y entonces cuentan cómo está todo en ese momento.
+- **Sin conexión, o si nadie contesta, los avisos esperan**: se intenta cada vez más despacio, hasta una
+  vez por minuto, durante un día. Un `504` es de un proxy al que Telegram no le ha contestado, y cuenta
+  como tal. Cuando la red vuelve llegan en orden y con su hora. El recordatorio, el resumen y las
+  novedades esperan a que la cola se vacíe, y entonces cuentan cómo está todo en ese momento.
 - Si Telegram contesta con un error se repite hasta `max_retries` veces: tras un `429`, cuando lo
-  pide; tras un `5xx`, a los 5, 10, 20 s… (`retry_backoff_seconds`). Nunca se esperan más de 5
+  pide; tras otro `5xx`, a los 5, 10, 20 s… (`retry_backoff_seconds`). Nunca se esperan más de 5
   minutos. Los demás `4xx` no se repiten.
 - Lo que falta por contar de las incidencias se guarda en la base de datos: si Netwatch se para sin
   haberlo entregado, lo cuenta al arrancar, en orden, si no ha pasado un día. Un corte justo después de
