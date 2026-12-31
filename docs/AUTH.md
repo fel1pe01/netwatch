@@ -327,7 +327,9 @@ Comprobado en `src/api.rs` (2026-12-23):
   `username`. Cualquier otra petición, lecturas incluidas, recibe `403`, y los
   demás roles tampoco pueden enviar como agentes. Un token por agente:
   `./scripts/api_token.py create agent-madrid --role agent` (ver
-  `docs/OPERATIONS.md`, sección multi-sitio).
+  `docs/OPERATIONS.md`, sección multi-sitio). El sitio lo dice el agente, no el
+  token, y cuánto escribe solo lo limitan `rate_limit` y la retención. Si se filtra
+  uno, cámbialo: lo que se haya enviado con él lleva su `agent_id`.
 - Las capturas de paquetes son la única operación exclusiva de `administrator`;
   en todo lo demás equivale a `operator`. Usa un token de `operator` para el día
   a día y reserva el de `administrator`.

@@ -487,6 +487,10 @@ in the summary of the bot and in the log (`Nothing can be stored since`). An age
 deployment stops giving signs of life, and its central opens the incident. What was already measured is
 stored when the database is back.
 
+Use that `503` to know, not to restart: a restart frees no disk, and loses the results that wait in
+memory. Docker and Compose only mark the container as unhealthy; in Kubernetes, use `/health` for the
+readiness probe and a TCP one for liveness.
+
 ### Metrics Endpoint
 
 ```bash
@@ -505,7 +509,7 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `up{job="netwatch"}` | gauge | Service up (1) or down (0) | `== 0` for 1m |
 | `netwatch_uptime_seconds` | gauge | Uptime in seconds | N/A |
 | `netwatch_config_reloads_total` | counter | Times the configuration was read again on `SIGHUP`, by `result` (`ok`, `error`) | `error` > 0 |
-| `netwatch_health_checks_total` | counter | Checks of the server, by protocol. The ones asked for with `POST /api/v1/monitor/*` do not count (they did until 2026-12-31: any viewer could raise the failure rate) | N/A |
+| `netwatch_health_checks_total` | counter | Checks of the server, by protocol: those of the configuration (since 2026-12-31), the gateways, the SNMP polls and the self-check. The ones asked for with `POST /api/v1/monitor/*` do not count (they did until that day: any viewer could raise the failure rate) | N/A |
 | `netwatch_health_check_failures_total` | counter | Failed checks by protocol | Rate > 0.1 |
 | `netwatch_health_check_latency_seconds` | histogram | Check latency | p95 > 1s |
 | `netwatch_scheduler_jobs_total` | counter | Jobs started, by job name (see the note below) | N/A |
@@ -1015,16 +1019,44 @@ an older one still sends them.
 
 ### Alerts, Tokens and Indexes (2026-12-28)
 
+Before the upgrade:
+
 - **Alertmanager needs the token of an `operator`** to send its notifications to
-  `/api/v1/alerts/webhook`: that of a `viewer` gets a `403`, and nothing arrives. Change it before
-  the upgrade. It is not needed if the path is one of `auth.public_paths`.
-- Run `./scripts/backup.sh` before the upgrade: the previous version does not start with a
-  database that the new one has opened.
+  `/api/v1/alerts/webhook`: that of a `viewer` gets a `403`, and nothing arrives. It is not needed if
+  the path is one of `auth.public_paths`.
+- If `rate_limit.trusted_proxies` has a whole network, such as the one of Docker, leave only the
+  addresses of the proxies: whoever connects from one of them says who it is
+  ([why](CONFIGURATION.md#rate-limiting-configuration)).
+- Run `./scripts/backup.sh`: the previous version does not start with a database that the new one has
+  opened.
+
+At the first start:
+
 - The migration `20261228000000` changes indexes, not rows. In a test with a million results, as many
   from agents and 300 000 events it took between 3 and 9 seconds, and 84 MB more of disk.
-- The first start resolves the incidents of the checks, SNMP targets, rules and objectives that are
-  no longer in the configuration, which nothing else would have ended. Each one sends its
-  notification, which says that it is no longer watched.
+  `20261229000000` adds an empty table, and `20261231000000` an index of the checks that failed: with
+  a million results, less than a second and less than 1 MB.
+- The incidents of the checks, SNMP targets, rules and objectives that are no longer in the
+  configuration are resolved, which nothing else would have done. Each one sends its notification,
+  which says that it is no longer watched. From then on, no rule or objective judges what is no
+  longer checked, even if its last results are still stored.
+
+What is different afterwards:
+
+- `NetwatchHighFailureRate` (more than 10 % of the checks of a protocol fail for 5 minutes) and the
+  dashboards now see the checks of the configuration too. With few checks of a protocol, one that is
+  down is enough: that alert arrives as well as its incident. The new rule `NetwatchRoundsSkipped`
+  warns when a job does not keep up with its interval.
+- `/health` answers `503` while nothing can be stored ([Health Checks](#health-checks)).
+- What had not been told about an incident when Netwatch stopped is told at the next start, if it is
+  less than a day old. A message that was on its way at that moment may arrive twice.
+- `capacity report`, `incident report`, `topology export` and `inventory` only read the
+  database. They no longer create it nor bring it up to date: with one of another version they say so
+  and end.
+- The certificates, the token for the central, the ports and the folder of the captures are looked at
+  before the database, so a start that cannot go on leaves it as it was.
+- An objective of `slo.objectives` with an `entity_type` counts only the results of that type when a
+  check and an SNMP target or a gateway share its `entity_id`. Without it, all of them count, as before.
 
 ### Rolling Upgrade (Zero Downtime)
 

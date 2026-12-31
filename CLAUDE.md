@@ -116,14 +116,16 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   `scheduler.consecutive_failures_threshold` fallos seguidos se abre un incidente del job.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
   TLS; HTTP/HTTPS y TLS miden además cada fase). Todo resultado, también el de SNMP, pasa por
-  `check_recorder.rs`: guarda la fila y emite el evento cuando `state_tracker.rs` (histéresis: caído
-  tras N fallos, recuperado tras M éxitos) dice que cambia el estado. Nadie más filtra esa decisión.
+  `check_recorder.rs`: lo cuenta en las métricas, guarda la fila y emite el evento cuando `state_tracker.rs`
+  (histéresis: caído tras N fallos, recuperado tras M éxitos) dice que cambia el estado. Nadie más filtra esa
+  decisión.
 - **Eventos e incidentes:** `events.rs` (EventBus broadcast) → `event_recorder.rs` (persiste los
   eventos) → `incidents.rs`, que correlaciona con las aristas de topología (`topology::Dependencies`):
   la alerta que explica una caída de la que depende la entidad se guarda en `deferred_alerts`, como
   las silenciadas, y se vuelve a mirar cada 5 s. No se descarta: `CheckFailed` solo se emite una vez
   por caída. `unwatched.rs` termina, al arrancar, las alertas de lo que ya no está en la configuración, y
-  las de una puerta de enlace que ha dejado de serlo.
+  las de una puerta de enlace que ha dejado de serlo; su `Checked` dice qué se comprueba ahora, y lo demás
+  no lo juzga nadie aunque queden sus resultados.
   `root_cause.rs` deduce las causas probables de los checks guardados y la topología (agrupa lo que
   falla a la vez por lo que tiene en común), `timeline.rs` junta lo ocurrido en una lista e
   `incident_report.rs` genera los informes de incidente; sus rutas están en `incident_api.rs`.
