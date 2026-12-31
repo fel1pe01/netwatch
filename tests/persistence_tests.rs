@@ -701,9 +701,8 @@ async fn the_last_rows_of_a_list_come_from_an_index() {
     }
 }
 
-/// They are few among all the results, and they are what is looked for.
 #[tokio::test]
-async fn the_checks_that_failed_are_not_searched_among_the_rest() {
+async fn the_checks_that_failed_are_told_from_the_rest() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("t.sqlite");
     let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
@@ -733,18 +732,6 @@ async fn the_checks_that_failed_are_not_searched_among_the_rest() {
         let ids: Vec<&str> = page.items.iter().map(|check| check.id.as_str()).collect();
         assert_eq!(ids, expected);
         assert_eq!(page.total, expected.len() as i64);
-    }
-    for query in [
-        "SELECT * FROM check_results WHERE success = 0 ORDER BY observed_at DESC LIMIT 50",
-        "SELECT COUNT(*) FROM check_results WHERE success = 0",
-    ] {
-        let plan = format!("EXPLAIN QUERY PLAN {query}");
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(plan))
-            .fetch_all(&storage.pool)
-            .await
-            .unwrap();
-        let used = |step: &(i64, i64, i64, String)| step.3.contains("idx_check_results_failed");
-        assert!(plan.iter().any(used), "{query}: {plan:?}");
     }
 }
 

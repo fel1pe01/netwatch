@@ -947,48 +947,51 @@ pub struct CheckResultsFilter {
     pub offset: i64,
 }
 
+impl CheckResultsFilter {
+    /// How many there are, a page of them (its size and what goes before it are bound last), and
+    /// what to bind to both.
+    fn queries(&self) -> (String, String, Vec<String>) {
+        let mut conditions = Vec::new();
+        let mut args = Vec::new();
+        for (condition, value) in [
+            ("entity_id = ?", self.entity_id.clone()),
+            ("entity_type = ?", self.entity_type.clone()),
+            ("protocol = ?", self.protocol.clone()),
+            ("observed_at >= ?", self.since.map(|at| at.to_rfc3339())),
+            ("observed_at <= ?", self.until.map(|at| at.to_rfc3339())),
+        ] {
+            if let Some(value) = value {
+                conditions.push(condition);
+                args.push(value);
+            }
+        }
+        // Not bound: with a parameter SQLite cannot use the index of the ones that failed
+        conditions.extend(self.success.map(|passed| match passed {
+            true => "success = 1",
+            false => "success = 0",
+        }));
+        let matching = match conditions.is_empty() {
+            true => String::new(),
+            false => format!("WHERE {}", conditions.join(" AND ")),
+        };
+        (
+            format!("SELECT COUNT(*) FROM check_results {matching}"),
+            format!(
+                "SELECT * FROM check_results {matching} \
+                 ORDER BY observed_at DESC LIMIT ? OFFSET ?"
+            ),
+            args,
+        )
+    }
+}
+
 /// Get check results with pagination
 pub async fn get_check_results(
     pool: &SqlitePool,
     filter: CheckResultsFilter,
 ) -> Result<PaginatedResponse<CheckResult>> {
-    let mut where_clauses = Vec::new();
-    let mut args: Vec<String> = vec![];
-
-    if let Some(eid) = filter.entity_id {
-        where_clauses.push("entity_id = ?".to_string());
-        args.push(eid);
-    }
-    if let Some(etype) = filter.entity_type {
-        where_clauses.push("entity_type = ?".to_string());
-        args.push(etype);
-    }
-    if let Some(proto) = filter.protocol {
-        where_clauses.push("protocol = ?".to_string());
-        args.push(proto);
-    }
-    if let Some(s) = filter.success {
-        // Not bound: with a parameter SQLite cannot use the index of the ones that failed
-        where_clauses.push(format!("success = {}", i64::from(s)));
-    }
-    if let Some(s) = filter.since {
-        where_clauses.push("observed_at >= ?".to_string());
-        args.push(s.to_rfc3339());
-    }
-    if let Some(u) = filter.until {
-        where_clauses.push("observed_at <= ?".to_string());
-        args.push(u.to_rfc3339());
-    }
-
-    let where_sql = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", where_clauses.join(" AND "))
-    };
-
-    // Count total
-    let count_query = format!("SELECT COUNT(*) FROM check_results {}", where_sql);
-    // WHERE fragments are literals; filter values are bound separately.
+    let (count_query, items_query, args) = filter.queries();
+    // The conditions are literals; the values of the filter are bound separately.
     let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
@@ -999,10 +1002,6 @@ pub async fn get_check_results(
     let limit = filter.limit.clamp(1, 500);
     let offset = filter.offset.max(0);
 
-    let items_query = format!(
-        "SELECT * FROM check_results {} ORDER BY observed_at DESC LIMIT ? OFFSET ?",
-        where_sql
-    );
     let mut items_q = sqlx::query_as::<_, CheckResultRow>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
@@ -1607,5 +1606,30 @@ impl EventV2Row {
             metadata: self.metadata,
             created_at: self.created_at.parse()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They are few among all the results, and they are what is looked for.
+    #[tokio::test]
+    async fn the_checks_that_failed_are_not_searched_among_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+        let filter = CheckResultsFilter {
+            success: Some(false),
+            ..CheckResultsFilter::default()
+        };
+        let (count, page, _) = filter.queries();
+        for query in [count, page] {
+            let plan = AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(plan).fetch_all(&storage.pool).await.unwrap();
+            let used = |step: &(i64, i64, i64, String)| step.3.contains("idx_check_results_failed");
+            assert!(plan.iter().any(used), "{query}: {plan:?}");
+        }
     }
 }
