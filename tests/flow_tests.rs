@@ -484,6 +484,39 @@ async fn a_restart_keeps_the_last_minute_and_the_open_findings() {
     collector.stop().await;
 }
 
+/// Its incident is open, and nothing would show what was found nor end it after a restart.
+#[tokio::test]
+async fn a_finding_that_the_database_refused_at_first_is_stored_later() {
+    let (storage, _dir) = storage().await;
+    let sql = |text: &'static str| sqlx::query(text).execute(&storage.pool);
+    sql("CREATE TRIGGER busy BEFORE INSERT ON flow_findings \
+         BEGIN SELECT RAISE(ABORT, 'busy'); END")
+    .await
+    .unwrap();
+    let bus = Arc::new(EventBus::new());
+    let mut events = bus.subscribe();
+    let mut config = from_loopback(vec![rule(RuleKind::PortScan, 5)]);
+    config.rules[0].resolve_after_seconds = 3600;
+    let collector = Collector::start(&config, &storage.pool, &bus).await;
+    collector.send(V5);
+    let told = tokio::time::timeout(Duration::from_secs(60), events.recv());
+    let told = told.await.unwrap().unwrap();
+    assert_eq!(told.event_type, EventType::AnomalyDetected);
+    let findings = || flows::list_findings(&storage.pool, &NO_FILTER, 10, 0);
+    assert_eq!(findings().await.unwrap().1, 0);
+
+    sql("DROP TRIGGER busy").await.unwrap();
+    eventually("the finding", || async {
+        collector.send(V5);
+        findings().await.unwrap().1 == 1
+    })
+    .await;
+    let finding = findings().await.unwrap().0.remove(0);
+    assert_eq!(told.metadata["finding_id"], finding.id);
+    assert_eq!((finding.kind, finding.ended_at), (RuleKind::PortScan, None));
+    collector.stop().await;
+}
+
 #[tokio::test]
 async fn after_a_restart_known_destinations_are_not_new() {
     let (storage, _dir) = storage().await;

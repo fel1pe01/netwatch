@@ -494,41 +494,31 @@ fn ts(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// Whole each time: one that could not be stored when it started is stored while it goes on.
 async fn store_change(pool: &SqlitePool, change: &Change) -> Result<()> {
-    match change {
-        Change::Started(f) => {
-            sqlx::query(
-                "INSERT INTO flow_findings (id, rule_id, kind, source, target, severity, value, \
-                 threshold, usual, started_at, last_seen_at, evidence) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&f.id)
-            .bind(&f.rule_id)
-            .bind(f.kind.as_str())
-            .bind(&f.source)
-            .bind(&f.target)
-            .bind(serde_json::to_value(&f.severity)?.as_str())
-            .bind(f.value)
-            .bind(f.threshold)
-            .bind(f.usual)
-            .bind(ts(f.started_at))
-            .bind(ts(f.last_seen_at))
-            .bind(serde_json::to_string(&f.evidence)?)
-            .execute(pool)
-            .await?;
-        }
-        Change::Continued(f) | Change::Ended(f) => {
-            sqlx::query(
-                "UPDATE flow_findings SET value = ?, last_seen_at = ?, ended_at = ? WHERE id = ?",
-            )
-            .bind(f.value)
-            .bind(ts(f.last_seen_at))
-            .bind(f.ended_at.map(ts))
-            .bind(&f.id)
-            .execute(pool)
-            .await?;
-        }
-    }
+    let (Change::Started(f) | Change::Continued(f) | Change::Ended(f)) = change;
+    sqlx::query(
+        "INSERT INTO flow_findings (id, rule_id, kind, source, target, severity, value, \
+         threshold, usual, started_at, last_seen_at, ended_at, evidence) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (id) DO UPDATE SET value = excluded.value, \
+         last_seen_at = excluded.last_seen_at, ended_at = excluded.ended_at",
+    )
+    .bind(&f.id)
+    .bind(&f.rule_id)
+    .bind(f.kind.as_str())
+    .bind(&f.source)
+    .bind(&f.target)
+    .bind(serde_json::to_value(&f.severity)?.as_str())
+    .bind(f.value)
+    .bind(f.threshold)
+    .bind(f.usual)
+    .bind(ts(f.started_at))
+    .bind(ts(f.last_seen_at))
+    .bind(f.ended_at.map(ts))
+    .bind(serde_json::to_string(&f.evidence)?)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
