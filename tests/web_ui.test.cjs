@@ -105,7 +105,7 @@ const detailFixtures = {
   "/api/v1/overview": overviewView([
     entity("core-sw-1", "down", { entity_type: "Device", protocol: "icmp", since: "2026-01-01T00:03:00Z", error: "3 of 5 lost", silenced: true }),
     entity("core-sw-1", "up", { entity_type: "Device", protocol: "snmp" }), // the same id in two ways: the worst counts
-  ]),
+  ], { incidents: { total: 2, open: 1, items: [] } }),
   "/api/v1/topology": {
     nodes: [
       { id: "core-sw-1", label: "core", node_type: "device", state: "degraded", properties: { vendor: "<b>Example</b>", tags: ["core", "rack4"], ports: 48 } },
@@ -341,7 +341,7 @@ test("the first page tells what is wrong now, the worst first", async (t) => {
   await connect(page);
   assert.deepEqual(await cards(page, "summary"), [
     "Caídos | 1 | No responden", "Con problemas | 2 | Han fallado, se recuperan o tienen un incidente", "Sin datos recientes | 1 | Se deberían comprobar y no hay resultados",
-    "Bien | 1 | De 5 que se comprueban", "Sin atender | 2 | De 3 incidentes en curso", "Netwatch | bien | Mide, guarda y avisa",
+    "Bien | 1 | De 5 que se comprueban", "Sin atender | 2 | De 3 incidentes en curso", "Netwatch | bien | Mide y guarda",
   ]);
   const since = await page.evaluate((date) => new Date(date).toLocaleString(), at), checked = await page.evaluate(() => new Date("2026-01-01T00:06:00Z").toLocaleString());
   assert.deepEqual(await rowTexts(page, "#troubled"), [
@@ -360,11 +360,20 @@ test("the first page tells what is wrong now, the worst first", async (t) => {
     return (await cards(page, "summary")).at(-1);
   };
   const silent = { silent_agents: [{ agent_id: "a", site_id: "lisboa", last_seen_at: at }] }, jobs = { failing_jobs: ["snmp", "dns"] };
+  const noneDown = async () => [await page.locator("#summary .metric.good span").allTextContents(), await page.locator("#troubled").textContent()];
   assert.equal(await own({ ...silent }), "Netwatch | bien | Sin noticias de otros sitios: lisboa");
-  assert.equal(await own({ ...silent, ...jobs }), "Netwatch | con fallos | No terminan bien: snmp, dns");
-  assert.equal(await own({ ...silent, ...jobs, storage: { failing_since: at, error: "database or disk is full" } }), `Netwatch | no puede guardar | Desde ${since}: database or disk is full. Lo demás es de antes.`);
-  assert.equal(await page.locator("#troubled").textContent(), "Todo lo que se comprueba responde (1).");
+  assert.deepEqual(await noneDown(), [["Caídos"], "Todo lo que se comprueba responde (1)."]);
   assert.equal(await page.locator("#ongoing").textContent(), "No hay ningún incidente en curso.");
+  // If it does not measure or store, that nothing fails is what was known before
+  const before = [[], "Según los últimos resultados guardados, no falla nada (1)."];
+  assert.equal(await own({ ...silent, ...jobs }), "Netwatch | con fallos | No terminan bien: snmp, dns");
+  assert.deepEqual(await noneDown(), before);
+  assert.equal(await own({ ...silent, ...jobs, storage: { failing_since: at, error: "database or disk is full" } }), `Netwatch | no puede guardar | Desde ${since}: database or disk is full. Lo demás es de antes.`);
+  assert.deepEqual(await noneDown(), before);
+  // Those that do not fit are counted, and one that nobody knows how it is spoils the good news too
+  await own({ entities: { total: 4, items: [entity("cam", "unknown")] }, health: [{ health: "unknown", count: 3 }, { health: "up", count: 1 }] });
+  assert.equal(await page.locator("#troubled-more").textContent(), "Hay 2 más: están en la lista de Detalle.");
+  assert.deepEqual(await page.locator("#summary .metric.good span").allTextContents(), ["Netwatch"]);
 
   // Nothing to check yet, and nothing that could be read
   await own({});
@@ -473,10 +482,16 @@ test("what an entity says is silenced and valued from its detail", async (t) => 
   const anomalies = [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "db", protocol: "tcp", description: "Sudden increase", started_at: "2026-01-01T00:03:00Z", ended_at: null, false_positive: null }, { id: "a-2", severity: "warning", kind: "drift", entity_id: "db", protocol: "tcp", description: "Slower", started_at: "2026-01-01T00:03:00Z", ended_at: null, false_positive: true }];
   const answer = (items) => (route) => route.request().method() === "GET" ? route.fulfill({ json: { items, total: items.length, limit: 50, offset: 0 } }) : route.fallback();
   assert.equal(await page.locator("#detail-silences").textContent(), "No está silenciado.");
+  const said = [], local = (date) => page.evaluate((at) => new Date(at).toLocaleString(), date);
+  page.on("dialog", (dialog) => said.push(dialog.message()));
   await page.route("**/api/v1/silences?**", answer(silences));
   await page.route("**/api/v1/anomalies?**", answer(anomalies));
   await page.locator("#silence-minutes").selectOption({ label: "4 horas" });
   await page.locator("#silence-reason").fill(" Cambio de disco ");
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Silenciar", exact: true }).click();
+  assert.deepEqual(mock.done, []);
+  page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Silenciar", exact: true }).click();
   await page.locator("#detail-silences").getByText("Cambio de disco").waitFor();
   assert.equal(await page.locator("#silence-reason").inputValue(), "");
@@ -489,10 +504,116 @@ test("what an entity says is silenced and valued from its detail", async (t) => 
   const valued = page.waitForResponse((response) => response.url().endsWith("/anomalies/a-1/feedback"));
   await page.getByRole("button", { name: /^Falso positivo/ }).click();
   await valued;
+  // Each question says what is going to change
+  assert.match(said[0], /^¿Silenciar los avisos de «db» hasta \d/);
+  assert.deepEqual(said.slice(2), [
+    `¿Quitar el silencio «Cambio de disco» (db), puesto hasta ${await local("2100-01-01T00:00:00Z")}? Lo que haya fallado mientras tanto se avisará.`,
+    `¿Marcar como falso positivo «Sudden increase» de db, desde ${await local("2026-01-01T00:03:00Z")}? No se volverá a avisar de ella en 30 días.`,
+  ]);
   assert.deepEqual(mock.done, [
     { method: "POST", path: "/api/v1/silences", body: { entity_id: "db", reason: "Cambio de disco", duration_minutes: 240 } },
     { method: "DELETE", path: "/api/v1/silences/s-1", body: null }, { method: "POST", path: "/api/v1/anomalies/a-1/feedback", body: { false_positive: true } },
   ]);
+});
+
+test("silences and anomalies are dealt with from their pages too", async (t) => {
+  const recurrence = { days: ["tue", "sun"], weeks_of_month: [2, -1], start: "22:00", duration_minutes: 180, timezone: "Europe/Madrid" };
+  const silence = (id, more) => ({ id, entity_id: null, entity_type: null, subnet: null, tag: null, reason: id, created_by: "ana", starts_at: "2026-01-01T00:00:00Z", expires_at: "2100-01-01T00:00:00Z", cancelled_at: null, cancelled_by: null, recurrence: null, ...more });
+  const rows = {
+    "/api/v1/silences": [
+      silence("parches", { entity_type: "device", tag: "core", recurrence }), silence("cierre", { subnet: "192.0.2.0/24", recurrence: { days_of_month: [1, 31], start: "00:30", duration_minutes: 60 } }),
+      silence("pasado", { expires_at: "2026-01-02T00:00:00Z" }), silence("quitado", { cancelled_at: "2026-01-02T00:00:00Z", cancelled_by: "ana" }),
+    ],
+    "/api/v1/anomalies": [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "db", protocol: "tcp", description: "Slow", started_at: "2026-01-01T00:03:00Z", ended_at: null, false_positive: null }],
+  };
+  const page = await openIncidents(t, []);
+  await page.route(/\/api\/v1\/(silences|anomalies)\?/, (route) => {
+    const items = rows[new URL(route.request().url()).pathname];
+    return route.fulfill({ json: { items, total: items.length, limit: 50, offset: 0 } });
+  });
+  const resource = async (label) => { await page.locator("#resource").selectOption({ label }); await page.locator("#data-result button").first().waitFor(); };
+  await resource("Silencios");
+  const when = "martes, domingo (2.º, último del mes) a las 22:00, 180 minutos (Europe/Madrid)";
+  assert.deepEqual((await rowTexts(page, "#data-result")).map((row) => [row.at(-1), row[7]]), [
+    ["Quitar", when], ["Quitar", "día 1, 31 de cada mes a las 00:30, 60 minutos (UTC)"], ["", "—"], ["", "—"],
+  ]);
+  const said = [];
+  page.on("dialog", (dialog) => { said.push(dialog.message()); return dialog.accept(); });
+  const answered = (path) => page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  const cancelled = answered("/api/v1/silences/parches");
+  await page.getByRole("button", { name: "Quitar el silencio «parches»" }).click();
+  await cancelled;
+  await resource("Anomalías");
+  const valued = answered("/api/v1/anomalies/a-1/feedback");
+  await page.getByRole("button", { name: "Falso positivo: «Slow» de db" }).click();
+  await valued;
+  // The one that comes back is taken away with all its times
+  assert.ok(said[0].startsWith("¿Quitar el silencio «parches» (tipo dispositivo, etiqueta core), puesto hasta "), said[0]);
+  assert.ok(said[0].includes(`? Se quita entero, no solo esta vez: ${when}. `), said[0]);
+  assert.deepEqual(mock.done.map(({ method, path }) => `${method} ${path}`), ["DELETE /api/v1/silences/parches", "POST /api/v1/anomalies/a-1/feedback"]);
+});
+
+test("of two incidents with the same title, only the one that is chosen changes", async (t) => {
+  const same = { title: "Check failed: web" };
+  const page = await openIncidents(t, [incident("one", "open", same), incident("two", "open", same)]);
+  const { answer } = slow(t, "/api/v1/incidents/two/acknowledge");
+  const button = (row) => page.locator("#data-result tbody tr").nth(row).getByRole("button", { name: /^Reconocer/ });
+  const said = [];
+  page.on("dialog", (dialog) => { said.push(dialog.message()); return dialog.accept(""); });
+  await button(1).press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#data-result button:disabled").length === 1);
+  assert.deepEqual([await button(0).isDisabled(), await button(1).isDisabled()], [false, true]);
+  // Painted again meanwhile, it is still waiting: it cannot be asked for twice
+  mock.incidents[0].severity = "warning";
+  await page.locator("#refresh").evaluate((one) => one.click());
+  await page.locator("#data-result .badge", { hasText: "aviso" }).waitFor();
+  assert.deepEqual([await button(0).isDisabled(), await button(1).isDisabled()], [false, true]);
+  await page.evaluate(() => document.activeElement.blur());
+  answer();
+  await page.locator("#data-result").getByText("atendido").waitFor();
+  assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/two/acknowledge"]);
+  assert.match(said[0], /^Reconocer el incidente «Check failed: web» de two, abierto desde .+\. Motivo \(opcional\):$/);
+  // Its button is not there any more, and the keyboard goes on from its row
+  await page.waitForFunction(() => document.activeElement.closest("tr")?.rowIndex === 2);
+});
+
+test("the window of an incident is that of the one that was asked for", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open"), incident("web", "open")]);
+  const dialog = page.getByRole("dialog"), title = page.locator("#incident-title");
+  const open = (id) => page.locator("#data-result").getByRole("button", { name: `Ver el incidente «Check failed: ${id}»`, exact: true }).click();
+  // Another page has been opened while it was read
+  let { answer } = slow(t, "/api/v1/incidents/db");
+  let read = page.waitForResponse((response) => response.url().endsWith("/incidents/db"));
+  await open("db");
+  await page.evaluate(() => { location.hash = "#monitoring"; });
+  await page.locator("#data-title").getByText("Checks", { exact: true }).waitFor();
+  answer();
+  await (await read).finished();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await dialog.isVisible(), false);
+  // Another one has been opened while the first one was changed
+  await page.goBack();
+  await open("db");
+  await dialog.waitFor();
+  ({ answer } = slow(t, "/api/v1/incidents/db/acknowledge"));
+  page.once("dialog", (question) => question.accept(""));
+  read = page.waitForResponse((response) => response.url().endsWith("/db/acknowledge"));
+  await dialog.getByRole("button", { name: /^Reconocer/ }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await open("web");
+  await title.getByText("Check failed: web").waitFor();
+  answer();
+  await (await read).finished();
+  await page.locator("#data-result .badge", { hasText: "atendido" }).waitFor();
+  assert.equal(await title.textContent(), "Check failed: web");
+  // Somebody else was faster: it says why it could not be done, and how it has been left
+  mock.refuse = [409, { error: "invalid transition" }];
+  mock.incidents[1].state = "resolved";
+  page.once("dialog", (question) => question.accept(""));
+  await dialog.getByRole("button", { name: /^Resolver/ }).click();
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  assert.equal(await dialog.getByText("HTTP 409: invalid transition").isVisible(), true);
+  assert.match(await dialog.locator("#incident-facts").textContent(), /^críticaresuelto web/);
 });
 
 test("in a phone, the panel of the token folds once it works", async (t) => {
@@ -603,7 +724,7 @@ test("the detail of an entity joins what is known of it", async (t) => {
   assert.equal(last("/api/v1/slo").get("window"), "7d");
   const days = (Date.now() - new Date(last("/api/v1/timeline").get("since"))) / 86400000;
   assert.ok(Math.abs(days - 7) < 0.01, `${days}`);
-  assert.ok(mock.asked.every((url) => ["/api/v1/topology", "/api/v1/silences"].includes(url.pathname) || ["entity_id", "target_id"].some((key) => url.searchParams.get(key) === "core-sw-1")));
+  assert.ok(mock.asked.every((url) => ["/api/v1/topology", "/api/v1/silences", "/api/v1/overview"].includes(url.pathname) || ["entity_id", "target_id"].some((key) => url.searchParams.get(key) === "core-sw-1")));
 
   // From one entity to another, and back
   await page.locator("#detail-relations a", { hasText: "web/shop" }).click();
@@ -700,6 +821,51 @@ test("the ports of one device are never shown under the name of another", async 
   assert.equal(await page.locator("#detail-resources").textContent(), "");
 });
 
+test("nothing of an entity stays under the name of the next one", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  await page.locator("#silence-reason").fill("Cambio de core-sw-1");
+  const { answer } = slow(t, "/api/v1/slo");
+  const asked = page.waitForRequest((request) => request.url().includes("/slo"));
+  await page.locator("#detail-relations a", { hasText: "web/shop" }).click();
+  await asked;
+  // Until it is known how the new one is, there is nothing to read nor to silence
+  assert.equal(await page.locator("#detail-body").isVisible(), false);
+  assert.equal(await page.locator("#silence-reason").inputValue(), "");
+  answer();
+  await page.getByText("servicio · web/shop").waitFor();
+  assert.equal(await page.locator("#detail-body").isVisible(), true);
+});
+
+test("what an entity is related to is shown as it is now, not as the last topology", async (t) => {
+  mock.overview = overviewView([entity("gateway-192.0.2.1", "down"), entity("core-sw-1", "down")]); // in the topology, the gateway was fine
+  t.after(() => { mock.overview = null; });
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const states = async () => (await rowTexts(page, "#detail-relations")).map((row) => `${row[1]}: ${row[3]}`);
+  assert.deepEqual(await states(), ["gateway-192.0.2.1: caído", "web/shop: caído"]); // nobody checks the shop
+  mock.overview = overviewView([entity("gateway-192.0.2.1", "recovering"), entity("web/shop", "up")]);
+  await page.locator("#refresh").click();
+  await page.locator("#detail-relations").getByText("recuperándose").waitFor();
+  assert.deepEqual(await states(), ["gateway-192.0.2.1: recuperándose", "web/shop: bien"]);
+  // If that cannot be read, nobody knows whether the topology is of now
+  mock.broken = "/api/v1/overview";
+  await page.locator("#refresh").click();
+  await page.getByText(/HTTP 503/).waitFor();
+  assert.deepEqual(await states(), ["gateway-192.0.2.1: —", "web/shop: —"]);
+  await page.evaluate(() => { location.hash = "#detail"; });
+  await page.locator("#detail-known tbody tr").first().waitFor();
+  assert.deepEqual([...new Set((await rowTexts(page, "#detail-known")).map((row) => row[3]))], ["—"]);
+  // Nothing can be stored: how it is, is how it was. And it cannot be told who else silences it
+  mock.broken = null;
+  const view = detailFixtures["/api/v1/overview"], { storage } = view;
+  t.after(() => { view.storage = storage; });
+  view.storage = { failing_since: "2026-01-01T00:05:00Z", error: "disk is full" };
+  await page.evaluate(() => { location.hash = "#detail/core-sw-1"; });
+  await page.locator("#detail-summary").getByText(/silenciado · Netwatch no puede guardar: es de antes$/).waitFor();
+  await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
+  await page.getByText("gateway · gateway-192.0.2.1").waitFor();
+  assert.match(await page.locator("#detail-silences").textContent(), /^No tiene un silencio propio\. No se sabe si lo cubre otro más amplio/);
+});
+
 // What is asked for there (the list of devices) is not answered until `answer()`
 function slow(t, path = "/api/v1/devices") {
   let answer, givenUp;
@@ -790,9 +956,11 @@ test("the automatic query takes nothing away from who is looking", async (t) => 
   let asked = 0;
   page.on("request", (request) => { if (request.url().includes(path)) asked++; });
   await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-result td")));
+  const [, last] = /^Última consulta: (.+)$/.exec(await page.locator("#updated").textContent());
   await page.clock.runFor(16000);
   assert.equal(asked, 0);
-  assert.equal(await page.locator("#updated").textContent(), "En pausa mientras haya texto seleccionado.");
+  assert.equal(await page.locator("#connection").textContent(), `En pausa desde ${last}`);
+  assert.equal(await page.locator("#updated").textContent(), `Última consulta: ${last}. En pausa mientras haya texto seleccionado.`);
   await page.evaluate(() => getSelection().removeAllRanges());
   await nextQuery(page, path);
 });
@@ -822,8 +990,15 @@ test("the automatic query does not hide why an action failed", async (t) => {
   await page.getByText("HTTP 409: this capture has no file").waitFor();
   await nextQuery(page, "/api/v1/captures");
   assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
+  // Nor does that hide that what is on the screen is old
+  mock.captures = null;
+  await page.clock.runFor(15000);
+  await page.getByText(/^No se pudo actualizar.*HTTP 403/).waitFor();
+  assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
+  mock.captures = capturesView([]);
   await page.locator("#refresh").click();
   await page.locator("#notice").waitFor({ state: "hidden" });
+  await page.locator("#stale").waitFor({ state: "hidden" });
 });
 
 test("back returns to what was on the screen, with its query", async (t) => {
@@ -965,6 +1140,29 @@ test("another token does not see what the previous one left on the screen", asyn
   assert.equal(await page.locator("#topology-open").getAttribute("hidden"), "");
 });
 
+test("another token finds neither the last question nor what was being written", async (t) => {
+  mock.overview = overviewView([entity("db", "down", { error: "secret error" })], { incidents: { total: 1, open: 1, items: [incident("db", "open")] } });
+  mock.captures = capturesView([]);
+  t.after(() => Object.assign(mock, { overview: null, captures: null }));
+  const page = await openIncidents(t, [incident("db", "open")], "#captures");
+  await page.locator("#cap-reason").fill("Mirar al despacho 3");
+  await page.evaluate(() => { location.hash = "#detail/db"; });
+  await page.locator("#detail-silences").getByText("No está silenciado.").waitFor();
+  await page.locator("#silence-reason").fill("Cambio secreto");
+  await page.evaluate(() => { location.hash = "#overview"; });
+  await page.locator("#troubled").getByText("secret error").waitFor();
+  await page.locator("#ongoing").getByRole("button", { name: /^Ver el incidente/ }).click();
+  mock.refuse = [409, { error: "invalid transition" }];
+  page.once("dialog", (question) => question.accept(""));
+  await page.getByRole("dialog").getByRole("button", { name: /^Resolver/ }).click();
+  await page.getByRole("dialog").getByText("HTTP 409: invalid transition").waitFor();
+  await page.evaluate(() => { document.querySelector("#token").value = "of-someone-else"; document.querySelector("#connect").click(); });
+  await page.getByText(/HTTP 401/).waitFor();
+  assert.equal(await page.getByRole("dialog").isVisible(), false);
+  const left = await page.locator("main").evaluate((main) => [main.textContent, ...[...main.querySelectorAll("input")].map((input) => input.value)].join(" "));
+  assert.doesNotMatch(left, /secret|Check failed|invalid transition|despacho/i);
+});
+
 test("an address written by hand does not break the page", async (t) => {
   for (const [hash, title] of [["#%", "Resumen"], ["#nothing/%E0%A4", "Resumen"], ["#detail/%", "Detalle"], ["#detail/%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E", "Detalle"]]) {
     const page = await browser.newPage();
@@ -1034,6 +1232,9 @@ test("resource queries display rows and SNMP history chart", async (t) => {
   // Without the device there is nothing to ask for yet
   await page.locator("#resource").selectOption({ label: "Histórico de CPU y memoria" });
   await page.getByText("Escribe arriba, en los parámetros, el valor de target_id=").waitFor();
+  // Nothing has been asked for: it does not say that the token works
+  await page.locator("#connect").click();
+  assert.equal(await page.locator("#connection").textContent(), "Sin consultar");
   assert.equal(await page.locator("#history-chart").textContent(), "");
   await page.locator("#query").fill("target_id=router");
   await page.getByRole("button", { name: "Consultar" }).click();
@@ -1080,8 +1281,8 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   // As IF-MIB numbers them: 1 and 7
   assert.match((await text("SNMP y tráfico", "Interfaces SNMP"))[0], /^core-sw-1 \| 7 \| Gi1\/0\/7 \| uplink \| sin su interfaz base \| sí \| 1 Gbps \| 0 bps \| — /);
   const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
-  assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | creciendo | 60.5 | 80 | 18.77 | 12.51 | 11 | — | 1.5 | weekly | 0.98 | 100");
-  assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| faltan datos \| — \| 85 /);
+  assert.equal(devices[0], "core | core-sw-1 | CPU | 61.23 | creciendo | 60.5 | 80 | 18.77 | 12.51 | 11 | — | 1.5 | semanal | 0.98 | 100");
+  assert.match(devices[1], /^core \| core-sw-1 \| memoria \| — \| faltan datos \| — \| 85 /);
   await page.goto(`${base}/#capacity/SLO?entity_id=web&target=99.9`);
   await page.locator("#data-result").getByText("99.99", { exact: true }).waitFor();
   assert.equal((await page.locator("#data-result tbody td").allTextContents()).join(" | "), "web | 99.99 | 99.9 | 1 | rápido | 7 | 6.5 | 99999 | 100000 | 0 | 9 | 12 | 48.3 | — | —"); // one failed: it is not 100

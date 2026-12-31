@@ -72,3 +72,5 @@ dialog.card{margin:auto;width:min(900px,calc(100vw - 24px));max-height:90vh;over
 dialog h3{margin:18px 0 8px}dialog .badge{margin-right:6px}#incident-title{overflow-wrap:anywhere}#incident-description:empty,#troubled-more:empty{display:none}
 #incident-actions{display:flex;flex-wrap:wrap;gap:6px}#incident-actions button{margin:0}
 #silence-form{margin-bottom:12px}
+/* What went wrong is seen from the bottom of the page too */
+.notices,#incident-notice{position:sticky;top:0;z-index:3}

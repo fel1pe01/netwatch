@@ -126,11 +126,11 @@ const VALUE_NAMES = {
   connected_to: "conectado a", connection_rate: "muchas conexiones", contains: "contiene", correlated: "coincidencia", critical: "crítica", degraded: "fallando", depends_on: "depende de",
   device: "dispositivo", different: "distinto", dormant: "en espera", down: "caído", drift: "deriva", event: "evento", expired: "caducado", fast_burn: "muy rápido", firing: "activo", gateway_of: "gateway de",
   growing: "creciendo", incident: "incidente", info: "informativa", insufficient_data: "faltan datos", interface: "interfaz", inventory_drift: "inventario distinto", inventory_restored: "inventario correcto",
-  job: "trabajo", l2_adjacency: "vecino de", lowerlayerdown: "sin su interfaz base", missing: "falta", new_destinations: "muchos destinos", notpresent: "ausente", observed: "sus checks", offline: "caído",
+  cpu: "CPU", job: "trabajo", l2_adjacency: "vecino de", linear: "lineal", lowerlayerdown: "sin su interfaz base", memory: "memoria", missing: "falta", new_destinations: "muchos destinos", notpresent: "ausente", observed: "sus checks", offline: "caído",
   ok: "bien", online: "bien", open: "abierto", packet_capture: "captura de paquetes", partial: "en parte", pattern_break: "fuera de su patrón", pending: "pendiente", port_scan: "escaneo de puertos",
   resolved: "resuelto", route_changed: "cambio de ruta", routes_through: "sale por", saturated: "lleno", scheduler: "planificador", service: "servicio", silence: "silencio", slow_burn: "rápido",
   snmp_trap: "aviso SNMP", spike: "pico", stale: "sin noticias", subnet: "subred", system: "sistema", testing: "en pruebas", threshold_breached: "umbral superado", threshold_recovered: "umbral recuperado",
-  topology_changed: "cambio en la red", unexpected: "no esperado", unknown: "sin datos", unverified: "sin comprobar", up: "activo", volume: "mucho volumen", warning: "aviso"
+  topology_changed: "cambio en la red", unexpected: "no esperado", unknown: "sin datos", unverified: "sin comprobar", up: "activo", volume: "mucho volumen", warning: "aviso", weekly: "semanal"
 };
 const REFUSALS = { Unauthorized: "hace falta un token válido", Forbidden: "tu token no tiene permiso para esto" };
 // How IF-MIB numbers the state of a port
@@ -159,6 +159,7 @@ let entity = "";                // the one of the detail view; without one, the 
 let generation = 0;
 let reading = new AbortController(); // of what the current page is asking for
 let refreshing = 0;             // how many of its queries have no answer yet
+let readAt = "";                // the time of the last one that went well
 let token = "";
 let tokenHeader = "Authorization";
 let session = 0;                // another one with each token: see forgetSession
@@ -203,12 +204,16 @@ function element(tag, className, text) {
   return node;
 }
 
-// What an action answers stays until the next one: the automatic query does not take it away
-function showNotice(message, from = "action") {
-  const show = (id, text) => { $(id).textContent = text; $(id).hidden = !text; };
-  show("notice", message);
-  show("incident-notice", $("incident").open ? message : ""); // its window covers the other one
-  $("notice").dataset.from = message ? from : "";
+function say(id, text) {
+  $(id).textContent = text;
+  $(id).hidden = !text;
+}
+
+// What an action answers stays until the next one: the automatic query does not take it away, and
+// what it has to say itself goes in #stale
+function showNotice(message) {
+  say("notice", message);
+  say("incident-notice", $("incident").open ? message : ""); // its window covers the other one
 }
 
 function display(value) {
@@ -259,7 +264,10 @@ async function download(path, name) {
 
 // What a button does or, without a text for that, what it says
 const nameOf = (node) => node.getAttribute("aria-label") || node.getAttribute("href") || node.textContent;
-const working = new Set();      // the names of the buttons whose request has no answer yet
+const rowOf = (node) => node.closest("[data-id]")?.dataset.id;
+// Two incidents can have the same title, and their buttons say the same
+const keyOf = (node) => JSON.stringify([rowOf(node), nameOf(node)]);
+const working = new Set();      // the buttons (keyOf) whose request has no answer yet
 
 function tellFailure(error, name) {
   showNotice(`«${name}» no se ha podido hacer: ${error.message}`);
@@ -267,29 +275,29 @@ function tellFailure(error, name) {
 
 // What a button asks for, once at a time. If the token changes meanwhile, nobody sees the answer
 async function act(button, work, done, failed = tellFailure) {
-  const mine = session, name = nameOf(button);
+  const mine = session, name = nameOf(button), key = keyOf(button), focused = document.activeElement === button;
   let result, problem;
   showNotice("");
-  working.add(name);
-  button.disabled = true;
+  working.add(key);
+  button.disabled = true; // which takes the focus from it
   try { result = await work(); } catch (error) { problem = error; }
-  working.delete(name);
+  working.delete(key);
   // It may have been painted again
-  document.querySelectorAll("main button").forEach((one) => { if (nameOf(one) === name) one.disabled = false; });
+  document.querySelectorAll("main button").forEach((one) => { if (keyOf(one) === key) one.disabled = false; });
+  if (focused && document.activeElement === document.body) focusOn(key);
   if (mine !== session) return;
   await (problem ? failed(problem, name) : done(result));
 }
 
 // For what changes something. The page is read again also if it fails: somebody else may have done it
-function change(button, work, done) {
-  return act(button, work, (result) => { done?.(result); refresh(); }, (error, name) => { tellFailure(error, name); refresh(); });
+function change(button, work, done, failed) {
+  return act(button, work, (result) => { done?.(result); refresh(); }, (error, name) => { tellFailure(error, name); failed?.(); refresh(); });
 }
 
 function actionButton(label, name, onClick, style = "small") {
   const button = element("button", style, label);
   button.type = "button";
   button.setAttribute("aria-label", name);
-  button.disabled = working.has(name);
   button.addEventListener("click", () => onClick(button));
   return button;
 }
@@ -352,12 +360,21 @@ function alertRuleRow(rule) {
 }
 
 function trendRow(row) {
-  const time = row.time_to_threshold || {};
-  return { ...row, ...row.fit, days_to_threshold: time.days, days_low: time.days_low, days_high: time.days_high };
+  const time = row.time_to_threshold || {}, { model } = row.fit || {};
+  return { ...row, ...row.fit, model: model && word(model), days_to_threshold: time.days, days_low: time.days_low, days_high: time.days_high };
 }
 
 function deviceTrendRows({ target_id, device_name, resources }) {
-  return resources.map((resource) => ({ target_id, device_name, ...trendRow(resource) }));
+  return resources.map((resource) => ({ target_id, device_name, ...trendRow(resource), resource: word(resource.resource) }));
+}
+
+const WEEKDAYS = { mon: "lunes", tue: "martes", wed: "miércoles", thu: "jueves", fri: "viernes", sat: "sábado", sun: "domingo" };
+
+// When a silence that comes back is in force: "martes (2.º del mes) a las 22:00, 180 minutos (Europe/Madrid)"
+function recurrenceText({ days = [], weeks_of_month: weeks = [], days_of_month: dates = [], start, duration_minutes: minutes, timezone = "UTC" }) {
+  const which = weeks.map((week) => week < 0 ? "último" : `${week}.º`).join(", ");
+  const when = dates.length ? `día ${dates.join(", ")} de cada mes` : days.map((day) => named(WEEKDAYS, day)).join(", ") + (which && ` (${which} del mes)`);
+  return `${when} a las ${start}, ${minutes} minutos (${timezone})`;
 }
 
 // What there is in an object, without what it leaves empty: "target: db · error: timeout"
@@ -433,6 +450,7 @@ function detailAddress(id) {
 function fillCell(cell, key, value) {
   if (value === null || value === undefined || value === "") { cell.append(element("span", "muted", "—")); return; }
   if (key === "health") { const [name, colour] = HEALTH[value]; cell.append(element("span", `badge ${colour}`.trim(), name)); return; }
+  if (key === "recurrence") { cell.textContent = recurrenceText(value); return; }
   if (key === "oper_status") value = PORT_STATES[value] ?? value;
   if (key === "admin_status") value = value === 1;
   if (typeof value === "boolean") { cell.append(element("span", `badge ${tone(value)}`.trim(), value ? "sí" : "no")); return; }
@@ -468,17 +486,20 @@ function repaint(container, data, paint) {
   const now = JSON.stringify([data]);
   if (container.hasChildNodes() && painted.get(container) === now) return;
   const { scrollTop, scrollLeft } = container, focused = document.activeElement;
-  const held = focused !== container && container.contains(focused) ? nameOf(focused) : null;
+  const held = focused !== container && container.contains(focused) ? keyOf(focused) : null;
   container.replaceChildren();
   paint();
+  container.querySelectorAll("button").forEach((button) => { if (working.has(keyOf(button))) button.disabled = true; });
   painted.set(container, now);
   container.scrollTo(scrollLeft, scrollTop);
   if (held !== null) focusOn(held, container);
 }
 
-// Where the focus was, if it is there: it may have been painted again
-function focusOn(name, container = document.querySelector("main")) {
-  [...container.querySelectorAll("a, button, [tabindex]")].find((node) => nameOf(node) === name)?.focus({ preventScroll: true });
+// Where the focus was, that may have been painted again. If it is not there, something of its row
+function focusOn(key, container = $("incident").open ? $("incident") : document.querySelector("main")) {
+  const nodes = [...container.querySelectorAll("a, button:enabled, [tabindex]")], [row] = JSON.parse(key);
+  const node = nodes.find((one) => keyOf(one) === key) || nodes.find((one) => row && rowOf(one) === row);
+  node?.focus({ preventScroll: true });
 }
 
 const UNREAD = "No se ha podido leer.";
@@ -502,6 +523,7 @@ function table(container, rows, columns, { actions, opens, empty = "Sin datos pa
     const body = result.createTBody();
     objects.forEach((object) => {
       const row = body.insertRow();
+      row.dataset.id = object.id ?? object.entity_id ?? "";
       keys.forEach((key) => {
         const cell = row.insertCell(), value = object[key];
         if (opens && key === "title") { cell.append(actionButton(value, `Ver el incidente «${value}»`, (button) => opens(object, button), "link")); return; }
@@ -772,8 +794,10 @@ function paintGraph(container, nodes, edges) {
 function setCategory(category, name, query) {
   current = category;
   supersede();
+  wanted = null;
   $("incident").close();
   showNotice("");
+  say("stale", "");
   document.querySelectorAll("nav button").forEach((button) => {
     const active = button.dataset.id === category.id;
     button.classList.toggle("active", active);
@@ -794,8 +818,18 @@ function setCategory(category, name, query) {
     resourceChanged(query);
   }
   if (page === "external") openExternal(category.id);
-  if (page === "detail") $("detail-entity").value = entity;
+  if (page === "detail") {
+    $("detail-entity").value = entity;
+    if ($("detail-body").dataset.entity !== entity) leaveEntity();
+  }
   refresh();
+}
+
+// Until there is an answer about the new one, what is on the screen is of another entity, and so is the
+// silence that was half written
+function leaveEntity() {
+  ["detail-body", "detail-list"].forEach((id) => { $(id).hidden = true; });
+  $("silence-form").reset();
 }
 
 // "#incidents", "#detail/web" or, for a resource of a page, "#monitoring/Checks%20fallidos?limit=20"
@@ -894,7 +928,7 @@ function ownCard(overview, error) {
   if (storage) return ["Netwatch", "no puede guardar", `Desde ${formatDate(storage.failing_since)}: ${storage.error}. Lo demás es de antes.`, "alert"];
   if (jobs.length) return ["Netwatch", "con fallos", `No terminan bien: ${jobs.join(", ")}`, "alert"];
   if (agents.length) return ["Netwatch", "bien", `Sin noticias de otros sitios: ${agents.map((agent) => agent.site_id).join(", ")}`, "warn"];
-  return ["Netwatch", "bien", "Mide, guarda y avisa", "good"];
+  return ["Netwatch", "bien", "Mide y guarda", "good"];
 }
 
 async function refreshOverview(version) {
@@ -904,8 +938,10 @@ async function refreshOverview(version) {
   const card = (name, value, label, some, none = "") => [name, value, overview ? label : UNREAD, !overview ? "" : value > 0 ? some : none];
   const down = count("down"), unwell = count("failing", "recovering", "degraded"), unknown = count("unknown");
   const watched = overview?.entities.total, incidents = overview?.incidents;
+  // That nothing fails is only good news if everything has been looked at just now
+  const fresh = overview && !overview.storage && !overview.failing_jobs.length, sure = fresh && watched && !unknown;
   drawCards($("summary"), [
-    card("Caídos", down, "No responden", "alert", "good"),
+    card("Caídos", down, "No responden", "alert", sure ? "good" : ""),
     card("Con problemas", unwell, "Han fallado, se recuperan o tienen un incidente", "warn"),
     card("Sin datos recientes", unknown, "Se deberían comprobar y no hay resultados", "warn"),
     card("Bien", count("up"), `De ${watched} que se comprueban`, ""),
@@ -917,7 +953,8 @@ async function refreshOverview(version) {
   const troubled = overview?.entities.items.filter(({ health }) => health !== "up")
     .map(({ id, since, ...more }) => told({ entity_id: id, since: lasts(more.health) ? since : null, ...more }));
   table($("troubled"), troubled, ["entity_id", "name", "health", "since", "error", "protocol", "checked_at", "silenced"], {
-    empty: watched ? `Todo lo que se comprueba responde (${watched}).` : "Todavía no se comprueba nada: añade checks en synthetic_checks o dispositivos en snmp.targets."
+    empty: !watched ? "Todavía no se comprueba nada: añade checks en synthetic_checks o dispositivos en snmp.targets."
+      : fresh ? `Todo lo que se comprueba responde (${watched}).` : `Según los últimos resultados guardados, no falla nada (${watched}).`
   });
   const more = overview ? down + unwell + unknown - troubled.length : 0;
   $("troubled-more").textContent = more ? `Hay ${more} más: están en la lista de Detalle.` : "";
@@ -935,18 +972,21 @@ const INCIDENT_CHANGES = {
 const incidentPath = (id) => `/api/v1/incidents/${encodeURIComponent(id)}`;
 
 function incidentButtons(incident) {
-  return (INCIDENT_CHANGES[incident.state] || []).map(([label, action]) => actionButton(label, `${label} el incidente «${incident.title}»`, (button) => {
-    const reason = prompt(`${label} el incidente «${incident.title}». Motivo (opcional):`, "");
-    if (reason !== null) changeIncident(button, incident.id, action, reason.trim() ? { reason: reason.trim() } : {});
+  const { id, title, entity_id: about, created_at: since } = incident;
+  return (INCIDENT_CHANGES[incident.state] || []).map(([label, action]) => actionButton(label, `${label} el incidente «${title}»`, (button) => {
+    const reason = prompt(`${label} el incidente «${title}»${about ? ` de ${about}` : ""}, abierto desde ${formatDate(since)}. Motivo (opcional):`, "");
+    if (reason !== null) changeIncident(button, id, action, reason.trim() ? { reason: reason.trim() } : {});
   }));
 }
 
-// If its window is open, it shows how it has been left
+// If its window is open, it shows how it has been left, also when somebody else was faster
 function changeIncident(button, id, action, body) {
+  const shown = () => $("incident").open && $("incident").dataset.id === id;
+  let loaded = null;
+  const show = () => { if (loaded && shown()) showIncident(loaded); };
   return change(button, async () => {
-    await request(`${incidentPath(id)}/${action}`, "POST", body);
-    return $("incident").open ? loadIncident(id).catch(() => null) : null;
-  }, (loaded) => { if (loaded) showIncident(loaded); });
+    try { await request(`${incidentPath(id)}/${action}`, "POST", body); } finally { if (shown()) loaded = await loadIncident(id).catch(() => null); }
+  }, show, show);
 }
 
 async function loadIncident(id) {
@@ -955,17 +995,22 @@ async function loadIncident(id) {
   return { incident: incident.value, causes: causes.value && rowsOf(causes.value).map(hypothesisRow) };
 }
 
+let wanted = null; // the incident that has been asked for last, unless another page has been opened since
+
 function openIncident({ id }, button) {
-  const name = nameOf(button);
+  const key = keyOf(button);
+  wanted = id;
   act(button, () => loadIncident(id), (loaded) => {
+    if (wanted !== id) return;
     $("incident").showModal(); // before painting it, which needs its size
     showIncident(loaded);
-    $("incident").addEventListener("close", () => focusOn(name), { once: true });
+    $("incident").addEventListener("close", () => focusOn(key), { once: true });
   });
 }
 
 function showIncident({ incident, causes }) {
-  const { id, title, severity, state, entity_id: about, description, transitions } = incident;
+  const { id, title, severity, state, entity_id: about, description, transitions } = incident, actions = $("incident-actions");
+  $("incident").dataset.id = id;
   $("incident-title").textContent = title;
   const facts = element("span"), link = element("a", "", about);
   link.href = detailAddress(about);
@@ -974,8 +1019,8 @@ function showIncident({ incident, causes }) {
   fillCell(facts, "state", state);
   $("incident-facts").replaceChildren(facts, " ", link, ` · desde ${formatDate(incident.created_at)}`);
   $("incident-description").textContent = description || "";
-  $("incident-actions").replaceChildren(...incidentButtons(incident), actionButton("Descargar el informe", `Descargar el informe del incidente «${title}»`,
-    (button) => act(button, () => download(`${incidentPath(id)}/report?format=markdown`, `incidente-${id}.md`), () => {})));
+  repaint(actions, incident, () => actions.append(...incidentButtons(incident), actionButton("Descargar el informe", `Descargar el informe del incidente «${title}»`,
+    (button) => act(button, () => download(`${incidentPath(id)}/report?format=markdown`, `incidente-${id}.md`), () => {}))));
   table($("incident-causes"), causes, ["summary", "confidence_pct", "basis", "explains", "decision"], {
     empty: "No se ha encontrado ninguna.",
     actions: (cause) => [["Confirmar", true], ["Descartar", false]]
@@ -987,17 +1032,29 @@ function showIncident({ incident, causes }) {
   table($("incident-history"), history, null, { empty: "Nadie ha hecho nada todavía." });
 }
 
+// What a silence covers: all that it says has to match
+function covered({ entity_id: id, entity_type: type, subnet, tag }) {
+  return [id, type && `tipo ${word(type)}`, subnet && `red ${subnet}`, tag && `etiqueta ${tag}`].filter(Boolean).join(", ");
+}
+
 function silenceButtons(silence) {
-  if (silence.cancelled_at || Date.parse(silence.expires_at) <= Date.now()) return [];
-  return [actionButton("Quitar", `Quitar el silencio «${silence.reason}»`, (button) => {
-    if (confirm(`¿Quitar el silencio «${silence.reason}»? Lo que haya fallado mientras tanto se avisará.`)) change(button, () => request(`/api/v1/silences/${encodeURIComponent(silence.id)}`, "DELETE"));
+  const { id, reason, recurrence, expires_at: until } = silence;
+  if (silence.cancelled_at || Date.parse(until) <= Date.now()) return [];
+  return [actionButton("Quitar", `Quitar el silencio «${reason}»`, (button) => {
+    const whole = recurrence ? ` Se quita entero, no solo esta vez: ${recurrenceText(recurrence)}.` : "";
+    if (confirm(`¿Quitar el silencio «${reason}» (${covered(silence)}), puesto hasta ${formatDate(until)}?${whole} Lo que haya fallado mientras tanto se avisará.`)) {
+      change(button, () => request(`/api/v1/silences/${encodeURIComponent(id)}`, "DELETE"));
+    }
   })];
 }
 
 function anomalyButtons(anomaly) {
   if (anomaly.false_positive) return [];
-  return [actionButton("Falso positivo", `Falso positivo: «${anomaly.description}» de ${anomaly.entity_id}`, (button) => {
-    if (confirm("¿Marcarla como falso positivo? No se volverá a avisar de ella en 30 días.")) change(button, () => request(`/api/v1/anomalies/${encodeURIComponent(anomaly.id)}/feedback`, "POST", { false_positive: true }));
+  const which = `«${anomaly.description}» de ${anomaly.entity_id}`;
+  return [actionButton("Falso positivo", `Falso positivo: ${which}`, (button) => {
+    if (confirm(`¿Marcar como falso positivo ${which}, desde ${formatDate(anomaly.started_at)}? No se volverá a avisar de ella en 30 días.`)) {
+      change(button, () => request(`/api/v1/anomalies/${encodeURIComponent(anomaly.id)}/feedback`, "POST", { false_positive: true }));
+    }
   })];
 }
 
@@ -1025,8 +1082,11 @@ function forgetSession() {
   session++;
   supersede();
   $("incident").close();
+  showNotice("");
+  say("stale", "");
   SESSION_DATA.forEach((id) => $(id).replaceChildren());
   initial.forEach((_, id) => restore(id));
+  ["cap-form", "silence-form"].forEach((id) => $(id).reset());
   ["topology-open", "topology-source-label", "cap-form"].forEach((id) => { $(id).hidden = true; });
   observability = null;
   observabilityAt = 0;
@@ -1044,13 +1104,15 @@ const lasts = (health) => ["down", "failing"].includes(health); // `since` is of
 const TOPOLOGY_HEALTH = { online: "up", degraded: "failing", offline: "down" };
 const healthOfNode = (node) => TOPOLOGY_HEALTH[node.state] || "unknown";
 
-// The state of an entity as it is now if it is checked or, if it is not, as the topology says
-function stateCard(checked, node) {
+// The state of an entity as it is now if it is checked or, if it is not, as the topology says. While
+// nothing can be stored (`storage`), it is how it was
+function stateCard(checked, node, storage) {
   if (!checked && !node) return ["Estado", null, "Nadie lo comprueba"];
   const { health, since, checked_at: at, error, silenced } = checked || { health: healthOfNode(node) }, [name, tone] = HEALTH[health];
   const facts = !checked ? ["Según la topología"]
     : [lasts(health) ? `Desde ${formatDate(since)}` : at ? `Último check: ${formatDate(at)}` : "Todavía sin checks", error, silenced && "silenciado"];
-  return ["Estado", name, facts.filter(Boolean).join(" · "), { ok: "good", warn: "warn", bad: "alert" }[tone]];
+  if (storage) facts.push("Netwatch no puede guardar: es de antes");
+  return ["Estado", name, facts.filter(Boolean).join(" · "), { ok: storage ? "" : "good", warn: "warn", bad: "alert" }[tone]];
 }
 
 const PERIOD_HOURS = { "24h": 24, "7d": 7 * 24, "30d": 30 * 24 };
@@ -1059,17 +1121,20 @@ async function refreshDetail(version) {
   const about = entity ? `&entity_id=${encodeURIComponent(entity)}` : "";
   const period = $("detail-window").value;
   const since = new Date(Date.now() - PERIOD_HOURS[period] * 3600000).toISOString();
-  const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`, `/api/v1/overview?limit=500${about}`];
+  const urls = ["/api/v1/topology", `/api/v1/checks?limit=200${about}`, "/api/v1/overview?limit=500"];
   if (entity) {
-    urls.push(`/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
+    urls.push(`/api/v1/overview?limit=50${about}`, `/api/v1/slo?target=99.9&window=${period}${about}`, `/api/v1/incidents?limit=50${about}`,
       `/api/v1/anomalies?limit=50${about}`, `/api/v1/timeline?limit=50&since=${since}${about}`, "/api/v1/silences?active=true&limit=500");
   }
-  const { answers: [topology, checks, overview, slo, incidents, anomalies, timeline, silences], errors } = await requestAll(urls);
+  const { answers: [topology, checks, overview, own, slo, incidents, anomalies, timeline, silences], errors } = await requestAll(urls);
   if (version !== generation) return [];
   const nodes = new Map((topology?.nodes || []).map((node) => [node.id, node]));
   const results = checks?.items || [];
-  const checked = new Map(overview?.entities.items.toReversed().map((one) => [one.id, one])); // of two with the same id, the worst
-  const known = [...nodes.values()].map((node) => ({ entity_id: node.id, label: node.label, node_type: node.node_type, health: checked.get(node.id)?.health || healthOfNode(node) }));
+  const byId = (view) => new Map(view?.entities.items.toReversed().map((one) => [one.id, one])); // of two with the same id, the worst
+  const checked = byId(overview), itself = byId(own).get(entity);
+  // The topology is of its last discovery: it only counts for what nobody checks, if that is known
+  const healthNow = (node) => overview && (checked.get(node.id)?.health || healthOfNode(node));
+  const known = [...nodes.values()].map((node) => ({ entity_id: node.id, label: node.label, node_type: node.node_type, health: healthNow(node) }));
   new Map([...results.map((check) => [check.entity_id, check]), ...checked]).forEach(({ target, entity_type, health }, id) => {
     if (!nodes.has(id)) known.push({ entity_id: id, label: target, node_type: entity_type, health });
   });
@@ -1092,10 +1157,9 @@ async function refreshDetail(version) {
   $("detail-kind").textContent = node ? `${word(node.node_type)} · ${entity}` : !topology || !checks ? ""
     : results.length ? "No está en la topología." : "No está en la topología ni tiene checks guardados: revisa el identificador.";
   const { report } = slo || {}, latency = report?.latency_ms;
-  const underway = incidents?.items.filter(({ state }) => ["open", "acknowledged"].includes(state)).length;
-  const unusual = anomalies?.items.filter((anomaly) => !anomaly.ended_at).length;
+  const underway = own?.incidents.total, unusual = own?.anomalies; // the lists only have the last ones
   drawCards($("detail-summary"), [
-    overview ? stateCard(checked.get(entity), node) : ["Estado", null, UNREAD],
+    own ? stateCard(itself, node, own.storage) : ["Estado", null, UNREAD],
     ["Disponibilidad", percentage(report?.availability == null ? null : 100 * report.availability), report ? `${report.successful_checks} de ${report.total_checks} checks` : ""],
     ["Latencia p95", latency ? milliseconds(latency.p95) : null, latency ? `p50 ${milliseconds(latency.p50)} · p99 ${milliseconds(latency.p99)}` : "Sin medidas"],
     ["Pérdida de paquetes", percentage(report?.packet_loss_pct), report?.jitter_ms == null ? "De los checks ICMP" : `Jitter ${milliseconds(report.jitter_ms)}`, report?.packet_loss_pct > 0 ? "alert" : ""],
@@ -1108,7 +1172,7 @@ async function refreshDetail(version) {
   const relations = (topology?.edges || []).filter((edge) => edge.source === entity || edge.target === entity).map((edge) => {
     const other = edge.source === entity ? edge.target : edge.source;
     const node = nodes.get(other);
-    return { relation: `${word(edge.edge_type)} ${edge.source === entity ? "→" : "←"}`, entity_id: other, label: node?.label, health: node && healthOfNode(node), provenance: edge.provenance };
+    return { relation: `${word(edge.edge_type)} ${edge.source === entity ? "→" : "←"}`, entity_id: other, label: node?.label, health: node && healthNow(node), provenance: edge.provenance };
   });
   table($("detail-relations"), topology && relations);
   table($("detail-properties"), topology && Object.entries(node?.properties || {}).map(([property, value]) => ({ property, value })));
@@ -1117,7 +1181,8 @@ async function refreshDetail(version) {
   table($("detail-anomalies"), anomalies?.items, ["severity", "kind", "protocol", "description", "started_at", "ended_at", "false_positive"], { actions: anomalyButtons });
   table($("detail-silences"), silences?.items.filter((silence) => silence.entity_id === entity), ["reason", "starts_at", "expires_at", "recurrence", "created_by"], {
     actions: silenceButtons,
-    empty: checked.get(entity)?.silenced ? "Lo silencia otro más amplio, por etiqueta, tipo o subred: está en Incidentes, Silencios." : "No está silenciado."
+    empty: itself?.silenced ? "Lo silencia otro más amplio, por etiqueta, tipo o subred: está en Incidentes, Silencios."
+      : itself ? "No está silenciado." : "No tiene un silencio propio. No se sabe si lo cubre otro más amplio, por etiqueta, tipo o subred."
   });
   table($("detail-checks"), checks?.items, ["observed_at", "protocol", "target", "success", "latency_ms", "packet_loss_pct", "jitter_ms", "error"]);
 
@@ -1133,16 +1198,17 @@ async function refreshDetail(version) {
   return errors.concat(snmp.errors);
 }
 
+// Returns whether there was something to ask for
 async function refreshData(version) {
   const [, path, , columns, toRows] = current.resources[Number($("resource").value)];
   const missing = [...new URLSearchParams(applied)].filter(([, value]) => !value).map(([name]) => `${name}=`);
   if (missing.length) {
     clearData();
     table($("data-result"), [], null, { empty: `Escribe arriba, en los parámetros, el valor de ${missing.join(" y de ")}` });
-    return;
+    return false;
   }
   const data = await read(path + (applied ? `?${applied}` : ""));
-  if (version !== generation) return;
+  if (version !== generation) return true;
   const rows = toRows ? rowsOf(data).flatMap(toRows) : rowsOf(data);
   table($("data-result"), rows, columns, ROWS[path]);
   compareSites($("compare-chart"), path === "/api/v1/sites/compare" ? rows : []);
@@ -1153,6 +1219,7 @@ async function refreshData(version) {
     + (data.enabled === false ? " Desactivado en la configuración." : "")
     + (data.truncated ? " Hay más, que no caben aquí." : "");
   drawCharts($("history-chart"), historyCharts(path, rows));
+  return true;
 }
 
 // The topology of this instance or of the remote agent chosen in the selector, which
@@ -1176,9 +1243,9 @@ async function refresh() {
   if (current.id === "actions") return;
   if (current.id === "grafana" || current.id === "prometheus") { checkExternal(false); return; }
   const version = supersede();
+  let asked = true;
   refreshing++;
-  $("connection").textContent = "Consultando…";
-  $("connection").className = "status";
+  showConnection("Consultando…");
   try {
     if (current.id === "overview" || current.id === "detail") {
       const errors = await (current.id === "detail" ? refreshDetail : refreshOverview)(version);
@@ -1190,24 +1257,29 @@ async function refresh() {
     } else if (current.id === "captures") {
       await refreshCaptures(version);
     } else {
-      await refreshData(version);
+      asked = await refreshData(version);
     }
     if (version !== generation) return;
-    $("connection").textContent = "Conectado";
-    $("connection").className = "status ok";
-    $("updated").textContent = `Última consulta: ${new Date().toLocaleTimeString()}`;
-    if ($("notice").dataset.from === "refresh") showNotice("");
+    say("stale", "");
+    if (!asked) { showConnection("Sin consultar"); return; }
+    showConnection("Conectado", "ok");
+    readAt = new Date().toLocaleTimeString();
+    $("updated").textContent = `Última consulta: ${readAt}`;
     if (folds && token && matchMedia("(max-width: 650px)").matches) $("access").open = false;
     folds = false;
   } catch (error) {
     if (version !== generation) return;
-    $("connection").textContent = "Error de consulta";
-    $("connection").className = "status bad";
+    showConnection("Error de consulta", "bad");
     if (error.status === 401) $("access").open = true;
-    if ($("notice").dataset.from !== "action") showNotice(`No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`, "refresh");
+    say("stale", `No se pudo actualizar; los datos visibles pueden estar desactualizados: ${error.message}`);
   } finally {
     refreshing--;
   }
+}
+
+function showConnection(text, tone = "") {
+  $("connection").textContent = text;
+  $("connection").className = `status ${tone}`.trim();
 }
 
 // ---- Telegram ---------------------------------------------------------------
@@ -1299,7 +1371,7 @@ async function sendToChat(button, kind, summary, work, done) {
 }
 
 function allowSending() {
-  ["tg-send", "tg-alert-send"].forEach((id) => { $(id).disabled = !telegramConfigured || working.has(nameOf($(id))); });
+  ["tg-send", "tg-alert-send"].forEach((id) => { $(id).disabled = !telegramConfigured || working.has(keyOf($(id))); });
 }
 
 function renderReceived(data) {
@@ -1319,6 +1391,7 @@ function paintReceived(container, items) {
   const body = result.createTBody();
   items.forEach((item) => {
     const row = body.insertRow();
+    row.dataset.id = item.received_at;
     fillCell(row.insertCell(), "received_at", item.received_at);
     fillCell(row.insertCell(), "status", item.status);
     fillCell(row.insertCell(), "alertname", item.alertname);
@@ -1360,7 +1433,7 @@ function captureButtons(capture) {
     running: [["Parar", () => request(`${path}/stop`, "POST")]],
     completed: [
       ["Descargar", () => download(`${path}/pcap`, `netwatch-${capture.interface}-${capture.id}.pcap`)],
-      ["Borrar", () => request(path, "DELETE"), "¿Borrar los paquetes de esta captura? No se pueden recuperar."]
+      ["Borrar", () => request(path, "DELETE"), `¿Borrar los paquetes de la captura «${capture.reason}» (${capture.interface}, ${formatDate(capture.started_at)})? No se pueden recuperar.`]
     ]
   }[capture.state] || [];
   return actions.map(([label, action, question]) => actionButton(label, `${label} la captura «${capture.reason}»`, (button) => {
@@ -1376,6 +1449,7 @@ function captureTable(items, enabled) {
   const body = result.createTBody();
   items.forEach((capture) => {
     const row = body.insertRow();
+    row.dataset.id = capture.id;
     const cell = (key) => { const item = row.insertCell(); fillCell(item, key, capture[key]); return item; };
     cell("started_at");
     const [tone, label] = CAPTURE_STATES[capture.state] || ["", capture.state];
@@ -1710,7 +1784,11 @@ $("detail-form").addEventListener("submit", (event) => {
 $("silence-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const silence = { entity_id: entity, reason: $("silence-reason").value.trim(), duration_minutes: Number($("silence-minutes").value) };
-  change(event.submitter, () => request("/api/v1/silences", "POST", silence), () => { $("silence-reason").value = ""; });
+  const until = new Date(Date.now() + silence.duration_minutes * 60000).toLocaleString();
+  if (!confirm(`¿Silenciar los avisos de «${entity}» hasta ${until}?`)) return;
+  change(event.submitter, () => request("/api/v1/silences", "POST", silence), () => {
+    if (entity === silence.entity_id) $("silence-reason").value = "";
+  });
 });
 $("incident-leave").addEventListener("click", () => $("incident").close());
 $("query-form").addEventListener("submit", (event) => { event.preventDefault(); applyQuery(); });
@@ -1764,7 +1842,11 @@ function selecting() {
 // One that takes long is not given up to ask for the same again, and what is being copied stays
 setInterval(() => {
   if (!$("auto-refresh").checked || document.hidden || refreshing) return;
-  if (selecting()) { $("updated").textContent = "En pausa mientras haya texto seleccionado."; return; }
+  if (selecting()) {
+    showConnection(readAt ? `En pausa desde ${readAt}` : "En pausa");
+    $("updated").textContent = `Última consulta: ${readAt || "ninguna"}. En pausa mientras haya texto seleccionado.`;
+    return;
+  }
   refresh();
 }, 15000);
 restoreSession();

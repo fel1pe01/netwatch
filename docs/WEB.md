@@ -18,11 +18,13 @@
    No lo actives en equipos compartidos. Al conectar con otro token se borra de
    la página lo que se había mostrado con el anterior.
 3. La actualización automática consulta cada 15 segundos mientras la pestaña
-   está visible, y espera mientras haya texto seleccionado. Puedes desactivarla o
+   está visible, y espera mientras haya texto seleccionado: arriba pone entonces
+   «En pausa desde», con la hora de los datos. Puedes desactivarla o
    pulsar **Actualizar**. No es streaming: los datos dependen también del intervalo
    de los trabajos configurados. Si falla alguna consulta, un aviso dice por qué y
    lo que no se ha podido leer lo pone («No se ha podido leer»): no es lo mismo que
-   no tener datos.
+   no tener datos. Lo que falla al pulsar un botón se dice en otro aviso, que sigue
+   ahí hasta la siguiente acción.
 
 La página y sus recursos son públicos para que el navegador pueda cargarlos;
 esto no hace pública la API. Si auth está activada, las consultas requieren un
@@ -125,7 +127,9 @@ pantalla.
   están caídas, cuántas tienen problemas (la última comprobación ha fallado, se
   están recuperando o responden con un incidente en curso), de cuántas no hay datos
   recientes, los incidentes que nadie ha reconocido y cómo está el propio Netwatch
-  (no puede guardar, tiene trabajos que fallan o no sabe nada de otro sitio). Debajo,
+  (no puede guardar, tiene trabajos que fallan o no sabe nada de otro sitio). Que no
+  haya nada caído solo sale en verde si Netwatch mide y guarda, y si hay datos
+  recientes de todo. Debajo,
   la lista de lo que no va bien, lo peor primero, con el error y desde cuándo; los
   incidentes en curso; y la latencia de los últimos resultados (en rojo, los que
   fallaron).
@@ -139,11 +143,13 @@ pantalla.
 - **Detalle** reúne lo que se sabe de una entidad: cómo está ahora (según sus
   checks o, si nadie la comprueba, según la topología), disponibilidad,
   latencia, pérdida de paquetes, incidentes y anomalías en curso, una gráfica por
-  protocolo de los 200 últimos checks, la cronología, sus relaciones y sus
+  protocolo de los 200 últimos checks, la cronología, sus relaciones (cada una con el
+  estado que dicen sus checks o, si nadie la comprueba, el último descubrimiento) y sus
   propiedades; si responde por SNMP, también la CPU, la memoria y las interfaces.
   Escribe su id o elígela de la lista. **Periodo** (24 horas, 7 o
   30 días) cambia la disponibilidad y la cronología. **Silenciar sus avisos** los
-  calla entre 1 y 24 horas, con el motivo; para silencios programados o por
+  calla entre 1 y 24 horas, con el motivo, tras confirmar de qué entidad y hasta
+  cuándo; para silencios programados o por
   etiqueta, está **Operaciones**. Cada entidad tiene su
   dirección (`/#detail/web`; los caracteres especiales van codificados,
   `/#detail/web%2Fshop`), y a ella llevan los `entity_id` y `target_id` de las
@@ -157,7 +163,8 @@ pantalla.
   se puede hacer: **Reconocer**, **Resolver** o **Cerrar**, con un motivo opcional. Al
   pulsar su título se abre una ventana con la descripción, las causas probables (que se
   pueden confirmar o descartar), quién ha hecho qué y **Descargar el informe**, en
-  Markdown. **Silencios** tiene **Quitar**, y **Anomalías**, **Falso positivo**: no se
+  Markdown. **Silencios** tiene **Quitar** (uno que se repite se quita entero), y
+  **Anomalías**, **Falso positivo**: no se
   vuelve a avisar de ella en 30 días. Todo esto necesita un token de operador; con otro,
   un aviso lo dice.
 - **Inventario** (con subredes, gateways, VLAN, los vecinos del host y las

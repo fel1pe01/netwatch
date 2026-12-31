@@ -27,7 +27,7 @@
       <label class="inline"><input id="auto-refresh" type="checkbox" checked> Actualizar cada 15 s</label>
       <span class="hint" id="token-hint">El token solo se mantiene en esta página.</span>
     </div></details>
-    <div id="notice" class="notice" role="status" hidden></div>
+    <div class="notices"><div id="stale" class="notice" role="status" hidden></div><div id="notice" class="notice" role="status" hidden></div></div>
 
     <section id="overview" class="page">
       <div class="metrics-grid" id="summary"></div>
@@ -47,7 +47,7 @@
 
     <section id="detail" class="page" hidden>
       <form id="detail-form" class="card query-form"><label class="grow">Entidad <input id="detail-entity" list="detail-entities" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Vacío, para ver las que hay"></label><datalist id="detail-entities"></datalist><label>Periodo <select id="detail-window"><option value="24h">24 horas</option><option value="7d">7 días</option><option value="30d">30 días</option></select></label><button>Ver</button></form>
-      <article id="detail-list" class="card" hidden><h2>Elige una entidad</h2><p>Las de la topología y las que tienen checks recientes.</p><div id="detail-known" class="table-wrap"></div></article>
+      <article id="detail-list" class="card" hidden><h2>Elige una entidad</h2><p>Las de la topología y las que tienen checks recientes. El estado de lo que nadie comprueba es el del último descubrimiento.</p><div id="detail-known" class="table-wrap"></div></article>
       <div id="detail-body" hidden>
         <div class="section-heading"><div><h2 id="detail-name"></h2><p id="detail-kind"></p></div></div>
         <div class="metrics-grid" id="detail-summary"></div>
@@ -56,7 +56,7 @@
         <article class="card"><h3>Cronología del periodo</h3><p class="hint">Lo ocurrido a la entidad y a aquello de lo que depende.</p><div id="detail-timeline" class="table-wrap compact"></div></article>
         <div class="two-columns even"><article class="card"><h3>Incidentes</h3><div id="detail-incidents" class="table-wrap compact"></div></article><article class="card"><h3>Anomalías</h3><div id="detail-anomalies" class="table-wrap compact"></div></article></div>
         <article class="card"><h3>Silenciar sus avisos</h3><form id="silence-form" class="query-form"><label>Durante <select id="silence-minutes"><option value="60">1 hora</option><option value="240">4 horas</option><option value="720">12 horas</option><option value="1440">24 horas</option></select></label><label class="grow">Motivo <input id="silence-reason" maxlength="500" required autocomplete="off" placeholder="Cambio de router"></label><button>Silenciar</button></form><div id="detail-silences" class="table-wrap compact"></div></article>
-        <div class="two-columns even"><article class="card"><h3>Relaciones</h3><div id="detail-relations" class="table-wrap compact"></div></article><article class="card"><h3>Propiedades</h3><div id="detail-properties" class="table-wrap compact"></div></article></div>
+        <div class="two-columns even"><article class="card"><h3>Relaciones</h3><p class="hint">El estado de lo que nadie comprueba es el del último descubrimiento.</p><div id="detail-relations" class="table-wrap compact"></div></article><article class="card"><h3>Propiedades</h3><div id="detail-properties" class="table-wrap compact"></div></article></div>
       </div>
     </section>
 
