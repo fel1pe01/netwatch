@@ -2047,12 +2047,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_incident_of_a_deferred_alert_tells_what_fails_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        for (minutes, error) in [(9, "at first"), (1, "now"), (-180, "with the clock ahead")] {
+            check(&engine, "web", ago(minutes), 3).await;
+            sqlx::query("UPDATE check_results SET error = ? WHERE error IS NULL")
+                .bind(error)
+                .execute(&engine.store.pool)
+                .await
+                .unwrap();
+        }
+        engine
+            .silences
+            .defer_event(&alert(EventType::CheckFailed, ago(9)), "Service")
+            .await
+            .unwrap();
+        engine.process_deferred().await.unwrap();
+        let incident = &engine.store.list_active().await.unwrap()[0];
+        assert_eq!(incident.description.as_deref(), Some("icmp x: now"));
+    }
+
+    #[tokio::test]
     async fn the_deferred_failure_of_a_check_that_no_longer_runs_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine(&dir).await;
         for failures in 1..=3 {
             check(&engine, "gw", ago(4 - failures), failures).await;
         }
+        // The clock was ahead for a while: this is not of now
+        check(&engine, "web", ago(-180), 3).await;
         engine
             .silences
             .defer_event(&alert(EventType::CheckFailed, ago(2)), "Service")
