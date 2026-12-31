@@ -648,8 +648,8 @@ The whole repository was audited from 2026-12-28 to 2026-12-31. What was found a
 Smaller, whenever that code is touched:
 
 - `GET /api/v1/checks?protocol=` reads the whole table when few rows match.
-- The start and the end of each flow are decoded, and nothing reads them. `Storage::insert_observation` and the
-  tables `observations` and `vlans` are left from the first version, without use.
+- The start and the end of each flow are decoded, and nothing reads them. The tables `observations` and `vlans`
+  are left from the first version, and nothing writes in them.
 - The titles of the incidents and the errors of the server are in English, and the page is in Spanish.
 - The page of an entity makes about 44 requests a minute, of the 100 that `rate_limit` allows by default.
 

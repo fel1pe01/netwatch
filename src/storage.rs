@@ -157,28 +157,6 @@ impl Storage {
         Ok(())
     }
 
-    /// Persist a health check observation
-    pub async fn insert_observation(&self, obs: &Observation) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO observations (id, device_id, metric, value, source, confidence, observed_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&obs.id)
-        .bind(&obs.device_id)
-        .bind(&obs.metric)
-        .bind(obs.value)
-        .bind(&obs.source)
-        .bind(&obs.confidence)
-        .bind(obs.observed_at.to_rfc3339())
-        .bind(obs.created_at.to_rfc3339())
-        .bind(obs.updated_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// Latencies of the successful checks of an entity, newest first
     pub async fn get_latency_observations(
         &self,
