@@ -296,9 +296,19 @@ async fn what_could_not_be_told_is_told_after_a_restart() {
     );
     store.create(&incident).await.unwrap();
     before.tell(News::Opened, &incident);
+    let acknowledged = store.modify(&incident.id, |i| i.acknowledge("eva".into(), None));
+    before.tell(News::Acknowledged, &acknowledged.await.unwrap().unwrap().0);
     let resolved = store.modify(&incident.id, |i| i.resolve("ana".into(), None));
     before.tell(News::Resolved, &resolved.await.unwrap().unwrap().0);
-    kept(2).await;
+    // This one is opened again before anybody knows that it was over
+    let mut again = incident.clone();
+    again.id = "opened-again".to_string();
+    again.resolve("ana".into(), None).unwrap();
+    store.create(&again).await.unwrap();
+    before.tell(News::Resolved, &again);
+    let reopened = store.modify(&again.id, |i| i.reopen("ana".into(), None));
+    reopened.await.unwrap().unwrap();
+    kept(4).await;
     assert!(!before.is_idle());
     sqlx::query("INSERT INTO pending_notices (incident_id, news, created_at) VALUES (?, ?, ?)")
         .bind(&incident.id)
@@ -312,11 +322,15 @@ async fn what_could_not_be_told_is_told_after_a_restart() {
     let after = run(&base);
     kept(0).await;
     let texts = mock.texts();
-    assert_eq!(texts.len(), 2, "after a day it is no news: {texts:?}");
+    // Neither what happened a day ago nor the end of the one that goes on
+    assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(texts[0].contains("<b>Incidencia nueva</b>"), "{texts:?}");
-    assert!(texts[1].contains("Por: ana"), "{texts:?}");
+    assert!(texts[1].contains("<b>Incidencia reconocida</b>"));
+    assert!(texts[1].contains("Por: eva"), "{texts:?}");
+    assert!(texts[2].contains("<b>Incidencia resuelta</b>"));
+    assert!(texts[2].contains("Por: ana"), "{texts:?}");
     after.tell(News::Closed, &incident);
-    assert_eq!(mock.wait_for(3).await.len(), 3);
+    assert_eq!(mock.wait_for(4).await.len(), 4);
 }
 
 #[tokio::test]
