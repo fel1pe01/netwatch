@@ -529,13 +529,9 @@ async fn old_notifications_are_pruned() {
         .unwrap();
     assert_eq!(stored(&r, 1).await.len(), 1);
     let now = chrono::Utc::now();
-    assert_eq!(snmp_traps::prune(&r.storage.pool, 7, now).await.unwrap(), 0);
-    assert_eq!(
-        snmp_traps::prune(&r.storage.pool, 7, now + chrono::Duration::days(8))
-            .await
-            .unwrap(),
-        1
-    );
+    let prune = |at| snmp_traps::prune(&r.storage.pool, at, 7);
+    assert_eq!(prune(now).await.unwrap(), 0);
+    assert_eq!(prune(now + chrono::Duration::days(8)).await.unwrap(), 1);
     r.stop.cancel();
 }
 

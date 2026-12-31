@@ -19,11 +19,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::config::SyntheticCheck;
+use crate::config::{web_url, SyntheticCheck};
 use crate::discovery::interfaces::{discover_interfaces, LocalInterface};
 use crate::discovery::routing::{discover_routes, is_link_local, RouteEntry};
 use crate::events::{EntityType, Event, EventEvidence, EventType, Severity, TopologyDiffEvidence};
 use crate::incident_report::redact_str;
+use crate::silences::ip_literal;
 use crate::topology::{
     Dependencies, NodeState, Provenance, TopologyDiff, TopologyEdge, TopologyEdgeType,
     TopologyGraph, TopologyNode, TopologyNodeType, TopologySnapshot,
@@ -575,7 +576,10 @@ fn desired_topology(
         ));
         // Explicit dependency, or else who has the address of the target, or the gateway the
         // routing table sends it to. Host names are not resolved here: no edge without evidence.
-        let address = || service.target.parse::<IpAddr>().ok();
+        let address = || match service.protocol.as_str() {
+            "http" | "https" => ip_literal(&web_url(&service.protocol, &service.target)),
+            _ => ip_literal(&service.target),
+        };
         let dependency = match &service.depends_on {
             Some(id) => Some((id.clone(), Provenance::Manual, 1.0)),
             None => address().and_then(|ip| match owners.get(&ip.to_string()) {
@@ -939,10 +943,11 @@ impl TopologyBuilder {
         let rows: Vec<(String, bool)> = sqlx::query_as(
             "SELECT c.entity_id, c.success FROM check_results c JOIN \
              (SELECT entity_id, MAX(observed_at) AS last FROM check_results \
-              WHERE observed_at >= ? GROUP BY entity_id) l \
+              WHERE observed_at >= ? AND observed_at <= ? GROUP BY entity_id) l \
              ON c.entity_id = l.entity_id AND c.observed_at = l.last",
         )
         .bind(since)
+        .bind(crate::storage::not_ahead(now))
         .fetch_all(self.store.pool())
         .await?;
         Ok(rows.into_iter().collect())

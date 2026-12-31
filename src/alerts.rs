@@ -12,13 +12,14 @@ use crate::events::{
     EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
 };
 use crate::slo::percentile_cont;
-use crate::storage::alert_announced;
+use crate::storage::{alert_announced, not_ahead};
 use crate::timeline::describe_change;
+use crate::unwatched::Checked;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// An entity whose last check is older than this is not evaluated.
@@ -30,6 +31,8 @@ pub struct AlertEngine {
     rules: Arc<[AlertRule]>,
     /// Last known state per `<rule>:<entity>:<protocol>`.
     states: HashMap<String, RuleState>,
+    /// What the server checks, if it is known.
+    checked: Option<Checked>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +68,16 @@ impl AlertEngine {
             event_bus,
             rules: rules.into(),
             states: HashMap::new(),
+            checked: None,
         }
+    }
+
+    /// What the server checks: the results of anything else are not evaluated. After a restart
+    /// the last failure of a check taken out of the configuration is still recent, and nobody
+    /// would end the alert that it opened.
+    pub fn with_checked(mut self, checked: Checked) -> Self {
+        self.checked = Some(checked);
+        self
     }
 
     /// Evaluates every enabled rule for every entity that has been checked lately.
@@ -80,12 +92,16 @@ impl AlertEngine {
                     error \
              FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY entity_id, protocol \
                                                 ORDER BY observed_at DESC) AS newest \
-                   FROM check_results WHERE observed_at >= ?) \
+                   FROM check_results WHERE observed_at >= ? AND observed_at <= ?) \
              WHERE newest = 1",
         )
         .bind((now - FRESH).to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_all(&self.pool)
         .await?;
+        if let Some(checked) = &self.checked {
+            subjects.retain(|check| checked.has(&check.entity_id, Some(&check.protocol)));
+        }
         subjects.push(LatestCheck {
             entity_id: "network".to_string(),
             entity_type: ALERT_TOPOLOGY.to_string(),
@@ -96,25 +112,31 @@ impl AlertEngine {
         });
         // One that cannot be evaluated does not stop the rest
         let mut failed = Ok(());
+        let mut evaluated = HashSet::new();
         for check in &subjects {
             for rule in rules.iter().filter(|r| applies(r, check)) {
-                if let Err(e) = self.evaluate(rule, check, now).await {
+                let key = format!("{}:{}:{}", rule.id, check.entity_id, check.protocol);
+                if let Err(e) = self.evaluate(&key, rule, check, now).await {
                     let what = format!("rule {} of {}", rule.id, check.entity_id);
                     failed = Err(e.context(what));
                 }
+                evaluated.insert(key);
             }
         }
+        // Of the rest, when there is something to look at again, the database tells whether its
+        // alert is still known: it may have ended meanwhile
+        self.states.retain(|key, _| evaluated.contains(key));
         failed
     }
 
     async fn evaluate(
         &mut self,
+        key: &str,
         rule: &AlertRule,
         check: &LatestCheck,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let key = format!("{}:{}:{}", rule.id, check.entity_id, check.protocol);
-        let state = match self.states.get(&key) {
+        let state = match self.states.get(key) {
             Some(state) => *state,
             // The first time after a start, what it had already announced says how it was
             None => RuleState {
@@ -122,7 +144,7 @@ impl AlertEngine {
                 changed_at: None,
             },
         };
-        self.states.insert(key.clone(), state);
+        self.states.insert(key.to_string(), state);
         let cooldown =
             Duration::seconds(i64::try_from(rule.cooldown_seconds).unwrap_or(i64::MAX / 1000));
         if state.changed_at.is_some_and(|at| now - at < cooldown) {
@@ -136,10 +158,10 @@ impl AlertEngine {
         }
         // With an error the state does not change: the next evaluation tries again
         self.event_bus
-            .emit(event(rule, check, &reading, &key))
+            .emit(event(rule, check, &reading, key))
             .await?;
         self.states.insert(
-            key,
+            key.to_string(),
             RuleState {
                 firing: reading.met,
                 changed_at: Some(now),
@@ -193,12 +215,13 @@ impl AlertEngine {
             } => {
                 let latencies: Vec<i64> = sqlx::query_scalar(
                     "SELECT latency_ms FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ? \
                        AND success = 1 AND latency_ms IS NOT NULL ORDER BY latency_ms",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_all(&self.pool)
                 .await?;
                 let latencies: Vec<f64> = latencies.into_iter().map(|ms| ms as f64).collect();
@@ -218,11 +241,12 @@ impl AlertEngine {
                 let (checks, failed): (i64, i64) = sqlx::query_as(
                     "SELECT COUNT(*), COUNT(CASE WHEN success = 0 THEN 1 END) \
                      FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ?",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_one(&self.pool)
                 .await?;
                 (checks > 0).then(|| {
@@ -240,12 +264,13 @@ impl AlertEngine {
             } => {
                 let results: Vec<bool> = sqlx::query_scalar(
                     "SELECT success FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? \
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ? \
                      ORDER BY observed_at DESC LIMIT ?",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .bind(i64::from(*failure_count))
                 .fetch_all(&self.pool)
                 .await?;
@@ -266,11 +291,12 @@ impl AlertEngine {
             } => {
                 let loss: Option<f64> = sqlx::query_scalar(
                     "SELECT AVG(packet_loss_pct) FROM check_results \
-                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ?",
+                     WHERE entity_id = ? AND protocol = ? AND observed_at >= ? AND observed_at <= ?",
                 )
                 .bind(&check.entity_id)
                 .bind(&check.protocol)
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_one(&self.pool)
                 .await?;
                 loss.map(|loss| {
@@ -286,12 +312,13 @@ impl AlertEngine {
                 // The first graph is not a change, nor are the neighbours that come and go
                 let changes: Vec<(String, String)> = sqlx::query_as(
                     "SELECT evidence, metadata FROM events_v2 \
-                     WHERE event_type = 'topology_changed' AND event_ts >= ? \
+                     WHERE event_type = 'topology_changed' AND event_ts >= ? AND event_ts <= ? \
                        AND json_extract(metadata, '$.initial') IS NOT 1 \
                        AND json_extract(metadata, '$.only_neighbors') IS NOT 1 \
                      ORDER BY event_ts DESC LIMIT 1000",
                 )
                 .bind(since(now, *window_seconds))
+                .bind(not_ahead(now))
                 .fetch_all(&self.pool)
                 .await?;
                 let message = match changes.first() {

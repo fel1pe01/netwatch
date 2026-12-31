@@ -635,6 +635,18 @@ test_http_placeholder_endpoints() {
         fail "HTTP ${ep}: expected { nodes, edges }, got: ${resp}"
     fi
 
+    # How everything is now: what the first page of the web and the bot start from
+    ep="/api/v1/overview"
+    assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
+    resp=$(curl -s "${BASE_URL}${ep}" 2>/dev/null)
+    if jq -e '(.health | map(.health) == ["down", "failing", "recovering", "degraded", "unknown", "up"])
+              and .entities.total == (.health | map(.count) | add)
+              and (.incidents.items | type == "array") and .storage == null' >/dev/null 2>&1 <<< "${resp}"; then
+        pass "HTTP ${ep}: the entities by how they are, and the incidents"
+    else
+        fail "HTTP ${ep}: unexpected answer: ${resp}"
+    fi
+
     # Its versions and the neighbours of this host (none in some containers)
     for ep in "/api/v1/anomalies" "/api/v1/topology/snapshots" "/api/v1/neighbors" "/api/v1/snmp/neighbors"; do
         assert_status "${BASE_URL}${ep}" "200" "HTTP GET ${ep}"
@@ -760,27 +772,22 @@ test_metrics_before_checks() {
     # They are not part of AppMetrics and may not be present immediately after startup.
 }
 
-test_metrics_after_icmp_check() {
-    # Make an ICMP check via HTTP
-    http_post "${BASE_URL}/api/v1/monitor/ping" '{"target":"127.0.0.1","timeout_ms":2000}'
-
+# Los checks que se cuentan son los del servidor. Sin ninguno configurado, un ping a este equipo.
+test_metrics_of_the_checks() {
+    local i=0 body=""
+    while [[ ${i} -lt 50 ]] && ! grep -qF 'netwatch_health_checks_total{protocol="icmp"}' <<< "${body}"; do
+        sleep 0.2
+        body=$(curl -s "${BASE_URL}/metrics" 2>/dev/null || echo "")
+        i=$((i + 1))
+    done
     assert_metrics_contains 'netwatch_health_checks_total{protocol="icmp"}' "Metrics: ICMP total counter"
     assert_metrics_contains 'netwatch_health_check_latency_seconds' "Metrics: ICMP latency histogram"
 }
 
-test_metrics_after_tcp_check() {
-    # Make a TCP check via HTTP
-    if ! start_listener; then
-        return
-    fi
-
-    http_post "${BASE_URL}/api/v1/monitor/tcp" \
-        "{\"host\":\"127.0.0.1\",\"port\":${LISTENER_PORT},\"timeout_ms\":2000}"
-
-    assert_metrics_contains 'netwatch_health_checks_total{protocol="tcp"}' "Metrics: TCP total counter"
-    assert_metrics_contains 'netwatch_health_check_latency_seconds' "Metrics: TCP latency histogram"
-
-    stop_listener
+# Los que se piden por la API, no: los puede pedir cualquiera que lea.
+test_metrics_of_an_api_check() {
+    http_post "${BASE_URL}/api/v1/monitor/tcp" '{"host":"127.0.0.1","port":1,"timeout_ms":2000}'
+    assert_metrics_not_contains 'netwatch_health_checks_total{protocol="tcp"}' "Metrics: API check not counted"
 }
 
 test_metrics_cardinality() {
@@ -928,6 +935,8 @@ EOF
     else
         fail "Incidents: no open incident for a failing check: $(curl -s "${BASE_URL}/api/v1/incidents")"
     fi
+    assert_metrics_contains 'netwatch_health_checks_total{protocol="tcp"}' "Metrics: TCP total counter"
+    assert_metrics_contains 'netwatch_health_check_failures_total{protocol="tcp"}' "Metrics: TCP failure counter"
     test_the_cause_of_the_incident
     start_listener "${port}" || return
     if wait_incident resolved 15; then
@@ -936,6 +945,33 @@ EOF
         fail "Incidents: not resolved after the recovery: $(curl -s "${BASE_URL}/api/v1/incidents")"
     fi
     stop_listener
+}
+
+# Quien acaba de arreglar algo no espera a la vuelta siguiente, que aquí es dentro de una hora.
+test_checking_something_now() {
+    start_listener || return
+    local port="${LISTENER_PORT}" config="${WORK_DIR}/checks_now.yaml"
+    stop_listener
+    sed "s/^  interval: 1$/  interval: 3600/; s/^      port: .*/      port: ${port}/" \
+        "${WORK_DIR}/checks.yaml" >"${config}"
+    stop_server
+    start_server "${config}"
+
+    check_now e2e-port 200 '.finished and .results[0].success == false' "it says that it is down"
+    start_listener "${port}" || return
+    check_now e2e-port 200 '.finished and .results[0].success' "it sees at once that it works again"
+    stop_listener
+    check_now nobody-checks-it 404 '.error == "Nothing here checks that entity"' "only what is checked here"
+}
+
+# check_now <entidad> <código> <filtro de jq> <descripción>
+check_now() {
+    http_post "${BASE_URL}/api/v1/checks/run" "{\"entity_id\": \"$1\"}"
+    if [[ "${HTTP_STATUS}" == "$2" ]] && jq -e "$3" >/dev/null 2>&1 <<< "${HTTP_BODY}"; then
+        pass "Check now: $4"
+    else
+        fail "Check now: $4: HTTP ${HTTP_STATUS}: ${HTTP_BODY:0:400}"
+    fi
 }
 
 main() {
@@ -971,13 +1007,14 @@ main() {
 
     log "=== Metrics Tests ==="
     test_metrics_before_checks
-    test_metrics_after_icmp_check
-    test_metrics_after_tcp_check
+    test_metrics_of_the_checks
+    test_metrics_of_an_api_check
     test_metrics_cardinality
     test_app_metrics_no_labels
 
     log "=== Incident Tests ==="
     test_failing_check_opens_and_resolves_an_incident
+    test_checking_something_now
 
     echo ""
     echo "========================================"

@@ -22,6 +22,25 @@ groups:
           summary: "Netwatch scheduler errors detected"
           description: "Scheduler error rate is {{ $value }} per second"
 
+      # What a job looks at is looked at less often than the configuration says. Those of every hour,
+      # or of every few minutes, never skip that many in half an hour: one in six, in a longer time
+      - alert: NetwatchRoundsSkipped
+        expr: |
+          increase(netwatch_scheduler_skipped_total[30m]) > 5
+          or
+          (
+            increase(netwatch_scheduler_skipped_total[6h]) > 2
+            and
+            increase(netwatch_scheduler_skipped_total[6h])
+              > 0.2 * increase(netwatch_scheduler_jobs_total[6h])
+          )
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.exported_job }} does not keep up with its interval"
+          description: "Its rounds begin when the one before has not ended, or wait for their turn, and are skipped: raise scheduler.concurrency or its interval, or lower its timeouts"
+
       # Health check failures
       - alert: NetwatchHighFailureRate
         expr: |

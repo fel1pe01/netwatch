@@ -8,7 +8,7 @@ use netwatch::snmp::{
     Hardware, Lldp, LldpNeighbor, SnmpCollector, SnmpCredentials, SnmpSecurityLevel, SnmpTarget,
     SnmpVersion, VlanInfo,
 };
-use netwatch::snmp_jobs::{HistoryConfig, SnmpPoller};
+use netwatch::snmp_jobs::{register_snmp_jobs, spawn_trap_directed_polls, SnmpPoller};
 use netwatch::snmp_store;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -152,7 +152,12 @@ fn device_mib(extra_interfaces: u32) -> OidTable<Value> {
         t.insert(ent(14), Value::Counter32(3));
         t.insert(ent(20), Value::Counter32(1));
         let ifx = |c: u32| column_oid(&IFX_ENTRY, c, idx);
-        t.insert(ifx(1), text(&format!("Gi0/{idx}")));
+        match idx {
+            0..100 => t.insert(ifx(1), text(&format!("Gi0/{idx}"))),
+            // Some devices leave the name empty, and others do not have it
+            _ if idx.is_multiple_of(2) => t.insert(ifx(1), text("")),
+            _ => {}
+        }
         if let Some(hc) = hc {
             t.insert(ifx(6), Value::Counter64(hc));
             t.insert(ifx(10), Value::Counter64(hc / 2));
@@ -225,7 +230,7 @@ async fn vlans_and_port_vlan_ids_come_from_q_bridge_mib() {
         vec![(oid!(1, 3, 6, 1, 2, 1), with_q_bridge(device_mib(0)))],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -319,7 +324,7 @@ async fn lldp_says_who_is_at_the_other_end_of_each_port() {
     )
     .await;
     let target = target(port, "public");
-    let poll = SnmpCollector::new(1, 100).poll(&target).await.unwrap();
+    let poll = SnmpCollector::default().poll(&target).await.unwrap();
     stop.cancel();
     let lldp = poll.lldp.clone().unwrap();
     let expected = Lldp {
@@ -393,7 +398,7 @@ async fn what_cannot_be_read_stays_as_it_was_stored() {
         let pool = &storage.pool;
         async move {
             let target = target(port, "public");
-            let poll = SnmpCollector::new(1, 100).poll(&target).await.unwrap();
+            let poll = SnmpCollector::default().poll(&target).await.unwrap();
             let interfaces: Vec<_> = poll
                 .interfaces
                 .iter()
@@ -566,7 +571,7 @@ fn with_entity_mib(mut t: OidTable<Value>) -> OidTable<Value> {
 async fn the_model_comes_from_the_first_chassis_of_entity_mib() {
     let mib = with_entity_mib(device_mib(0));
     let (port, stop) = spawn_agent("public", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
-    let collector = SnmpCollector::new(1, 100);
+    let collector = SnmpCollector::default();
     let poll = collector.poll(&target(port, "public")).await.unwrap();
     let again = collector.poll(&target(port, "public")).await.unwrap();
     stop.cancel();
@@ -593,7 +598,7 @@ async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
         ],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -612,7 +617,7 @@ async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
         ],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -629,7 +634,7 @@ async fn ucd_snmp_mib_fills_in_what_host_resources_lacks() {
         )],
     )
     .await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "public"))
         .await
         .unwrap();
@@ -693,7 +698,7 @@ fn v3_target(port: u16, priv_password: &str) -> SnmpTarget {
 #[tokio::test]
 async fn snmpv3_auth_priv_works_and_wrong_secret_fails() {
     let (port, stop) = spawn_v3_device().await;
-    let collector = SnmpCollector::new(1, 100);
+    let collector = SnmpCollector::default();
     let poll = collector
         .poll(&v3_target(port, "monitorpriv123"))
         .await
@@ -709,7 +714,7 @@ async fn snmpv3_auth_priv_works_and_wrong_secret_fails() {
 
 #[tokio::test]
 async fn v1_and_weaker_v3_security_levels_are_supported() {
-    let collector = SnmpCollector::new(1, 100);
+    let collector = SnmpCollector::default();
 
     // SNMPv1 against an agent that answers v1 and v2c on the same community
     let (port, stop) = spawn_device("v1community", 0).await;
@@ -744,7 +749,7 @@ async fn pacing_slows_a_poll_down() {
     let mut t = target(port, "public");
     t.max_requests_per_second = Some(200); // ~5 ms between operations
     let start = std::time::Instant::now();
-    SnmpCollector::new(1, 100).poll(&t).await.unwrap();
+    SnmpCollector::default().poll(&t).await.unwrap();
     // A poll performs dozens of operations; unpaced it takes only a few milliseconds
     assert!(start.elapsed() >= std::time::Duration::from_millis(150));
     stop.cancel();
@@ -777,7 +782,7 @@ fn target(port: u16, community: &str) -> SnmpTarget {
 #[tokio::test]
 async fn polls_system_and_interfaces_from_a_device() {
     let (port, stop) = spawn_device("s3cret", 0).await;
-    let poll = SnmpCollector::new(2, 100)
+    let poll = SnmpCollector::default()
         .poll(&target(port, "s3cret"))
         .await
         .unwrap();
@@ -826,9 +831,7 @@ async fn polls_system_and_interfaces_from_a_device() {
 #[tokio::test]
 async fn wrong_community_fails_instead_of_returning_data() {
     let (port, stop) = spawn_device("right", 0).await;
-    let result = SnmpCollector::new(1, 100)
-        .poll(&target(port, "wrong"))
-        .await;
+    let result = SnmpCollector::default().poll(&target(port, "wrong")).await;
     stop.cancel();
     assert!(result.is_err());
 }
@@ -836,20 +839,21 @@ async fn wrong_community_fails_instead_of_returning_data() {
 #[tokio::test]
 async fn unreachable_device_times_out() {
     // Nothing listens on this port
-    let result = SnmpCollector::new(1, 100).poll(&target(9, "public")).await;
+    let result = SnmpCollector::default().poll(&target(9, "public")).await;
     assert!(result.is_err());
 }
 
 #[tokio::test]
 async fn interface_count_is_bounded() {
     let (port, stop) = spawn_device("public", 20).await;
-    let poll = SnmpCollector::new(1, 100)
+    let poll = SnmpCollector::default()
         .with_max_interfaces(5)
         .poll(&target(port, "public"))
         .await
         .unwrap();
     stop.cancel();
-    assert_eq!(poll.interfaces.len(), 5);
+    let names: Vec<_> = poll.interfaces.iter().map(|i| i.if_name.as_str()).collect();
+    assert_eq!(names, ["Gi0/2", "Gi0/7", "Vlan100", "Vlan101", "Vlan102"]);
     assert!(poll.interfaces_truncated);
 }
 
@@ -857,10 +861,10 @@ async fn interface_count_is_bounded() {
 async fn missing_credentials_are_rejected_before_any_traffic() {
     let mut t = target(161, "x");
     t.credentials.community = None;
-    assert!(SnmpCollector::new(1, 100).poll(&t).await.is_err());
+    assert!(SnmpCollector::default().poll(&t).await.is_err());
     t.credentials.version = SnmpVersion::V3;
     t.credentials.username = Some("u".to_string());
-    assert!(SnmpCollector::new(1, 100).poll(&t).await.is_err());
+    assert!(SnmpCollector::default().poll(&t).await.is_err());
 }
 
 mod pipeline {
@@ -870,6 +874,7 @@ mod pipeline {
     use netwatch::config::Config;
     use netwatch::events::EventBus;
     use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
+    use netwatch::scheduler::{OnRequest, Scheduler};
     use netwatch::ssrf::{SsrfConfig, SsrfPolicy, SsrfState};
     use netwatch::state_tracker::StateTrackerConfig;
     use netwatch::storage::{CheckResultMessage, Storage};
@@ -907,7 +912,7 @@ mod pipeline {
             .unwrap(),
         );
         let poller = SnmpPoller::new(
-            Arc::new(SnmpCollector::new(2, 100)),
+            Arc::new(SnmpCollector::default()),
             storage.pool.clone(),
             bus,
             tx,
@@ -916,10 +921,7 @@ mod pipeline {
                 consecutive_failures_threshold: 1,
                 consecutive_successes_threshold: 1,
             },
-            HistoryConfig {
-                interval: history_interval,
-                retention_days: 14,
-            },
+            history_interval,
         );
         Harness {
             poller,
@@ -976,6 +978,22 @@ mod pipeline {
         assert!(ifs.iter().all(|i| i.in_bps == Some(0.0)));
         assert!(ifs.iter().all(|i| i.in_utilization_pct == Some(0.0)));
         stop.cancel();
+
+        // Its counters start again, and it does not say so: they have not gone all the way round
+        // in a second, which is more than its port can take
+        let mut mib = device_mib(0);
+        mib.insert(
+            column_oid(&IF_ENTRY, 10, 2),
+            async_snmp::Value::Counter32(5),
+        );
+        let (port, stop) = spawn_agent("public", vec![(oid!(1, 3, 6, 1, 2, 1), mib)]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        h.poller.poll_target(&target(port, "public")).await.unwrap();
+        stop.cancel();
+        let (ifs, _) = snmp_store::list_interfaces(&h.storage.pool, None, 50, 0)
+            .await
+            .unwrap();
+        assert_eq!((ifs[0].in_bps, ifs[1].in_bps), (None, Some(0.0)));
     }
 
     #[tokio::test]
@@ -1088,12 +1106,6 @@ mod pipeline {
         .await
         .unwrap();
         assert!(none.is_empty());
-        let removed =
-            snmp_store::prune_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
-                .await
-                .unwrap();
-        assert_eq!(removed as usize, up.len());
-
         // CPU/memory of the device follow the same interval: the first poll and those after
         // the interval (no rates are needed for them)
         let (points, total) =
@@ -1103,11 +1115,28 @@ mod pipeline {
         assert_eq!(total as usize, 1 + up.len());
         assert_eq!(points[0].cpu_load_percent, Some(30.0));
         assert_eq!(points[0].memory_total_bytes, Some(1_024_000));
-        let removed =
-            snmp_store::prune_device_history(&h.storage.pool, 14, now + chrono::Duration::days(15))
-                .await
-                .unwrap();
-        assert_eq!(removed as i64, total);
+
+        let month = chrono::Duration::days(30);
+        let prune = |at| snmp_store::prune_history(&h.storage.pool, at, 14, month);
+        let hours = || async {
+            let (interfaces, devices): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COALESCE(SUM(samples), 0) FROM snmp_interface_hours WHERE if_index = 2), \
+                 (SELECT COALESCE(SUM(cpu_samples), 0) FROM snmp_device_hours)",
+            )
+            .fetch_one(&h.storage.pool)
+            .await
+            .unwrap();
+            (interfaces, devices)
+        };
+        assert_eq!(prune(now).await.unwrap(), 0);
+        let added = (up.len() as i64, total);
+        assert_eq!(hours().await, added);
+        let removed = prune(now + chrono::Duration::days(15)).await.unwrap();
+        assert_eq!(removed as i64, total + up.len() as i64);
+        // The averages stay for longer
+        assert_eq!(hours().await, added);
+        prune(now + chrono::Duration::days(31)).await.unwrap();
+        assert_eq!(hours().await, (0, 0));
     }
 
     #[tokio::test]
@@ -1159,6 +1188,73 @@ mod pipeline {
     }
 
     #[tokio::test]
+    async fn a_device_that_answers_is_not_down_when_its_data_cannot_be_stored() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut h = harness(true).await;
+        sqlx::query("DROP TABLE snmp_devices")
+            .execute(&h.storage.pool)
+            .await
+            .unwrap();
+        let error = h.poller.poll_target(&target(port, "public")).await;
+        stop.cancel();
+        // The job fails, and it is the scheduler that tells it
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("storing the SNMP data of mock"), "{error}");
+        assert!(error.contains("snmp_devices"), "{error}");
+        assert!(written(h.rx.recv().await.unwrap()).success);
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_device_can_change() {
+        let (port, stop) = spawn_device("public", 0).await;
+        let h = harness(true).await;
+        let pool = &h.storage.pool;
+        let mut t = target(port, "public");
+        let collector = SnmpCollector::default();
+        let poll = collector.poll(&t).await.unwrap();
+        stop.cancel();
+        let inventory = || async {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT COALESCE(ip, ''), id FROM devices WHERE hostname = 'core-sw-1' ORDER BY ip",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        let row = |ip: &str, id: &str| (ip.to_string(), id.to_string());
+        sqlx::query(
+            "INSERT INTO devices (id, ip, device_type, source, confidence, observed_at, \
+             created_at, updated_at) VALUES ('other', '10.0.0.3', 'host', 'arp', 'low', '', '', '')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        for (address, expected) in [
+            ("10.0.0.1", vec![row("10.0.0.1", "snmp:mock")]),
+            ("10.0.0.2", vec![row("10.0.0.2", "snmp:mock")]),
+            // Another device had it: it is that one, and nobody has the one of before
+            (
+                "10.0.0.3",
+                vec![row("", "snmp:mock"), row("10.0.0.3", "other")],
+            ),
+            (
+                "10.0.0.1",
+                vec![row("10.0.0.1", "snmp:mock"), row("10.0.0.3", "other")],
+            ),
+        ] {
+            t.address = address.parse().unwrap();
+            let now = chrono::Utc::now();
+            snmp_store::record_success(pool, &t, address, &poll, &[], now)
+                .await
+                .unwrap();
+            assert_eq!(inventory().await, expected);
+        }
+        let stored = &snmp_store::list_devices(pool, None, None).await.unwrap()[0];
+        assert_eq!(stored.address, "10.0.0.1");
+    }
+
+    #[tokio::test]
     async fn ssrf_policy_blocks_targets_without_sending_traffic() {
         let (port, stop) = spawn_device("public", 0).await;
         let mut h = harness(false).await; // loopback not allowed
@@ -1174,40 +1270,92 @@ mod pipeline {
             .is_empty());
     }
 
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The jobs of some devices, with a single worker for all: at the start, and not again in an hour.
+    struct Jobs {
+        on_request: OnRequest,
+        rx: mpsc::Receiver<CheckResultMessage>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Jobs {
+        async fn of(targets: Vec<SnmpTarget>) -> Self {
+            let dir = tempdir().unwrap();
+            let db = dir.path().join("t.sqlite");
+            let storage = Arc::new(Storage::connect(db.to_str().unwrap()).await.unwrap());
+            let mut config = Config::default();
+            config.snmp.enabled = true;
+            config.snmp.interval = 3600;
+            config.snmp.targets = targets;
+            config.scheduler.concurrency = 1;
+            let policy = SsrfPolicy::new(SsrfConfig {
+                allow_loopback: true,
+                ..SsrfConfig::default()
+            });
+            let (tx, rx) = mpsc::channel(32);
+            let mut scheduler = Scheduler::new(config.scheduler.concurrency);
+            let polls = register_snmp_jobs(
+                &mut scheduler,
+                storage,
+                Arc::new(EventBus::new()),
+                tx,
+                &config,
+                Arc::new(policy.unwrap()),
+            );
+            assert!(polls.await.unwrap());
+            let on_request = scheduler.on_request();
+            tokio::spawn(async move { scheduler.run().await });
+            Self {
+                on_request,
+                rx,
+                _dir: dir,
+            }
+        }
+
+        async fn next(&mut self) -> netwatch::storage::CheckResult {
+            let next = tokio::time::timeout(PATIENCE, self.rx.recv());
+            written(next.await.unwrap().unwrap())
+        }
+    }
+
     #[tokio::test]
     async fn link_traps_trigger_an_immediate_debounced_poll() {
         let (port, stop) = spawn_device("public", 0).await;
-        let Harness {
-            poller,
-            mut rx,
-            _dir,
-            ..
-        } = harness(true).await;
+        let mut jobs = Jobs::of(vec![target(port, "public")]).await;
+        assert!(jobs.next().await.success);
         let (tx, links) = mpsc::channel(8);
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let task = netwatch::snmp_jobs::spawn_trap_directed_polls(
-            Arc::new(poller),
-            vec![target(port, "public")],
-            links,
-            shutdown.clone(),
-        );
+        let task = spawn_trap_directed_polls(jobs.on_request.clone(), links, shutdown.clone());
         // Unknown targets are ignored; a known one is polled right away
         tx.send("unknown".to_string()).await.unwrap();
         tx.send("mock".to_string()).await.unwrap();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(written(first).success);
+        assert!(jobs.next().await.success);
         // Another link trap right away is absorbed by the debounce
         tx.send("mock".to_string()).await.unwrap();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
-                .await
-                .is_err()
-        );
+        let another = tokio::time::timeout(std::time::Duration::from_millis(500), jobs.rx.recv());
+        assert!(another.await.is_err());
         shutdown.cancel();
         task.await.unwrap();
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_device_that_somebody_asks_for_does_not_wait_for_those_that_do_not_answer() {
+        // It takes what it is sent, and says nothing for longer than the test waits
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut hung = target(silent.local_addr().unwrap().port(), "public");
+        hung.id = "hung".to_string();
+        hung.timeout_ms = 2 * PATIENCE.as_millis() as u64;
+        let (port, stop) = spawn_device("public", 0).await;
+        let mut jobs = Jobs::of(vec![hung, target(port, "public")]).await;
+        silent.recv(&mut [0; 2000]).await.unwrap();
+
+        let asked = jobs.on_request.run("snmp_poll_mock");
+        let ended = tokio::time::timeout(PATIENCE, asked).await.unwrap();
+        assert!(!ended.unwrap().failed);
+        let result = jobs.next().await;
+        assert_eq!((result.entity_id.as_str(), result.success), ("mock", true));
         stop.cancel();
     }
 
@@ -1300,6 +1448,46 @@ mod pipeline {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// In no table with something of the devices, neither in one that is added later.
+    #[tokio::test]
+    async fn nothing_is_left_of_a_device_that_is_no_longer_in_the_configuration() {
+        let h = harness(true).await;
+        let pool = &h.storage.pool;
+        // The traps that it sent are kept as those of any other, until they are old
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT t.name FROM sqlite_master t JOIN pragma_table_info(t.name) c \
+             WHERE t.type = 'table' AND c.name = 'target_id' AND t.name <> 'snmp_traps'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert!(tables.len() >= 8, "{tables:?}");
+        for table in &tables {
+            let needed: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM pragma_table_info(?) WHERE \"notnull\" AND name <> 'target_id'",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            let columns: String = needed.iter().map(|name| format!(", {name}")).collect();
+            let values = ", 0".repeat(needed.len());
+            let sql = format!("INSERT INTO {table} (target_id{columns}) VALUES (?{values})");
+            for device in ["mock", "gone"] {
+                let insert = sqlx::query(sqlx::AssertSqlSafe(sql.clone())).bind(device);
+                insert.execute(pool).await.unwrap();
+            }
+        }
+        snmp_store::prune_unknown_targets(pool, &["mock".into()])
+            .await
+            .unwrap();
+        for table in &tables {
+            let sql = sqlx::AssertSqlSafe(format!("SELECT target_id FROM {table}"));
+            let left: Vec<String> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+            assert_eq!(left, ["mock"], "{table}");
+        }
     }
 
     #[tokio::test]

@@ -29,6 +29,9 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+#[path = "snmp_hours.rs"]
+mod snmp_hours;
+
 pub type Seconds = std::time::Duration;
 
 pub const TOKEN: &str = "123456789:TEST_TOKEN_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -562,6 +565,9 @@ pub async fn fill(lab: &Lab) {
         .await
         .unwrap();
     }
+    tx.commit().await.unwrap();
+    snmp_hours::refill(&lab.storage.pool).await;
+    let mut tx = lab.storage.pool.begin().await.unwrap();
     for n in 0..7 {
         sqlx::query(
             "INSERT INTO anomalies (id, entity_id, entity_type, protocol, kind, severity, value, \

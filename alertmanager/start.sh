@@ -1,7 +1,9 @@
 #!/bin/sh
-# Starts Alertmanager in compose.yaml. Netwatch sends every message to Telegram but one: that it is down
-# itself. With the credentials of the bot, this takes the "#telegram#" out of the lines of alertmanager.yml,
-# and Alertmanager sends that one. Without them, or with NETWATCH_DOWN_TELEGRAM=false, nothing changes.
+# Starts Alertmanager in compose.yaml, with what .env has for it, which alertmanager.yml cannot read:
+#   - the token that netwatch asks for, to take its alerts: the "#netwatch#" lines
+#   - the credentials of the bot, to tell by Telegram the only thing that netwatch cannot tell, that it
+#     is down: the "#telegram#" lines
+# Without the ones or the others, or with NETWATCH_DOWN_TELEGRAM=false, those lines stay as they are.
 set -eu
 umask 077
 
@@ -11,6 +13,25 @@ api=${TELEGRAM_API_BASE_URL:-https://api.telegram.org}
 # What goes into the configuration: one line, and all of it as expected
 is() { [ "$(printf '%s' "$1" | wc -l)" -eq 0 ] && printf '%s\n' "$1" | grep -Eq "^($2)\$"; }
 off() { echo "Telegram will not tell when netwatch is down: $1" >&2; }
+# The secrets go to files in memory (a tmpfs), so neither the volume nor the backups have them
+work=$(mktemp -d)
+# Takes the mark out of its lines, and does what the rest of the arguments say, in a copy
+fill() {
+  mark=$1
+  shift
+  sed -e "s/^\\( *\\)#$mark# /\\1/" "$@" "$config" >"$work/$mark.yml"
+  config=$work/$mark.yml
+}
+
+token=${NETWATCH_ALERTMANAGER_TOKEN:-}
+if [ -z "$token" ]; then
+  echo "NETWATCH_ALERTMANAGER_TOKEN is not set: netwatch takes the alerts only if its webhook is public" >&2
+elif ! is "$token" '[A-Za-z0-9._~+/=-]+'; then
+  echo "NETWATCH_ALERTMANAGER_TOKEN is not a token: netwatch takes the alerts only if its webhook is public" >&2
+else
+  printf '%s' "$token" >"$work/netwatch_token"
+  fill netwatch -e "s|\${NETWATCH_TOKEN_FILE}|$work/netwatch_token|"
+fi
 
 if [ "${NETWATCH_DOWN_TELEGRAM:-true}" = false ]; then
   off "NETWATCH_DOWN_TELEGRAM=false"
@@ -21,15 +42,11 @@ elif ! is "$TELEGRAM_CHAT_ID" '-?[0-9]+'; then
 elif ! is "$api" 'https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/-]*)?'; then
   off "TELEGRAM_API_BASE_URL is not an address"
 else
-  # In memory (a tmpfs): the token stays out of the disk and of the backups
-  work=$(mktemp -d)
   printf '%s' "$TELEGRAM_BOT_TOKEN" >"$work/telegram_token"
-  sed -e 's/^\( *\)#telegram# /\1/' \
+  fill telegram \
     -e "s|\${TELEGRAM_API_BASE_URL}|${api%/}|" \
     -e "s|\${TELEGRAM_CHAT_ID}|$TELEGRAM_CHAT_ID|" \
-    -e "s|\${TELEGRAM_TOKEN_FILE}|$work/telegram_token|" \
-    "$config" >"$work/alertmanager.yml"
-  config=$work/alertmanager.yml
+    -e "s|\${TELEGRAM_TOKEN_FILE}|$work/telegram_token|"
   # When Telegram does not answer, Alertmanager logs the address it asked for, and the token is in it.
   # Line by line: a filter that waits to have more of them would keep the log to itself
   mkfifo "$work/log"

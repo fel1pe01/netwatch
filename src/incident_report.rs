@@ -13,6 +13,7 @@ use regex::{Captures, Regex};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -149,10 +150,40 @@ fn host_and_port(target: &str) -> Option<(String, Option<u16>)> {
     let host = url.host_str()?.trim_matches(|c| c == '[' || c == ']');
     let valid = !host.is_empty()
         && host.len() <= 253
+        // It would be an option of the command
+        && !host.starts_with('-')
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
     valid.then(|| (host.to_string(), url.port_or_known_default()))
+}
+
+/// Asks what a DNS check asks. Its target is `name (TYPE)` and, if it is not the server of the
+/// system that answers, ` @address:port`.
+fn dig(target: &str) -> Option<String> {
+    let (asked, server) = match target.split_once(" @") {
+        Some((asked, server)) => (asked, Some(server.parse::<SocketAddr>().ok()?)),
+        None => (target, None),
+    };
+    let (name, record_type) = asked.strip_suffix(')')?.split_once(" (")?;
+    let mut command = "dig".to_string();
+    if let Some(server) = server {
+        command.push_str(&format!(" @{}", server.ip()));
+        if server.port() != 53 {
+            command.push_str(&format!(" -p {}", server.port()));
+        }
+    }
+    if let (Ok(ip), "PTR") = (name.parse::<IpAddr>(), record_type) {
+        return Some(format!("{command} -x {ip}"));
+    }
+    let of_a_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let valid = !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with('-')
+        && name.chars().all(of_a_name)
+        && !record_type.is_empty()
+        && record_type.chars().all(|c| c.is_ascii_uppercase());
+    valid.then(|| format!("{command} {name} {record_type}"))
 }
 
 fn diagnostic_commands(checks: &[CheckResult]) -> Vec<String> {
@@ -160,6 +191,10 @@ fn diagnostic_commands(checks: &[CheckResult]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     for c in checks {
         if !seen.insert((c.target.clone(), c.protocol.clone())) {
+            continue;
+        }
+        if c.protocol == "dns" {
+            commands.extend(dig(&c.target));
             continue;
         }
         let Some((host, port)) = host_and_port(&c.target) else {
@@ -175,9 +210,6 @@ fn diagnostic_commands(checks: &[CheckResult]) -> Vec<String> {
                     commands.insert(format!("netwatch monitor tcp {} {}", host, p));
                 }
                 commands.insert(format!("traceroute {}", host));
-            }
-            "dns" => {
-                commands.insert(format!("dig {}", host));
             }
             "http" | "https" | "tls" => {
                 commands.insert(format!("curl -sv -o /dev/null {}", shell_quote(&c.target)));

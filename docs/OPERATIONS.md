@@ -52,6 +52,7 @@ docker build -t netwatch .
 docker run -d \
   --name netwatch \
   -p 8085:8080 \
+  -e NETWATCH_LISTEN=0.0.0.0:8080 \
   -v $(pwd)/config.example.yaml:/data/netwatch.yaml:ro \
   -v netwatch-data:/data \
   netwatch
@@ -114,11 +115,14 @@ them. In the image they are also in `/usr/share/doc/netwatch/`.
 cargo build --release
 
 # Create config
-cp config.example.yaml netwatch.yaml
-# Edit netwatch.yaml as needed
+cp config.example.yaml config.yaml
+# Edit config.yaml as needed
+
+# Create an API token: without one, every /api/v1/* call answers 401 (AUTH.md)
+./scripts/api_token.py create admin --role administrator
 
 # Run server
-./target/release/netwatch --config netwatch.yaml
+./target/release/netwatch --config config.yaml
 
 # Test CLI
 ./target/release/netwatch monitor ping 1.2.3.4
@@ -147,8 +151,9 @@ curl http://localhost:8080/health
 # Metrics
 curl http://localhost:8080/metrics
 
-# API test
+# API test, with the token of the quick start (AUTH.md)
 curl -X POST http://localhost:8080/api/v1/monitor/ping \
+  -H "Authorization: Bearer $(grep '^NETWATCH_ADMIN_TOKEN=' .env | cut -d= -f2-)" \
   -H "Content-Type: application/json" \
   -d '{"target":"1.2.3.4"}'
 ```
@@ -172,9 +177,10 @@ sudo install -o netwatch -g netwatch -m 600 config.yaml .env /var/lib/netwatch/
 # /etc/systemd/system/netwatch.service
 [Unit]
 Description=Netwatch
-# Otherwise every check fails while the computer starts
-Wants=network-online.target
-After=network-online.target
+# Otherwise every check fails while the computer starts. In one without a clock of its own (a
+# Raspberry Pi), also: systemctl enable systemd-time-wait-sync
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
 
 [Service]
 User=netwatch
@@ -311,9 +317,8 @@ docker compose --profile core --profile observability up -d
 # Complete stack
 docker compose --profile full up -d
 
-# Custom config
-docker compose -f compose.yaml -f docker-compose.override.yaml \
-  --profile full up -d
+# Your config.yaml instead of the example (tokens: AUTH.md#docker-compose)
+NETWATCH_CONFIG_FILE=./config.yaml docker compose --profile full up -d
 ```
 
 If there is no image of netwatch on the computer, Compose downloads that of the latest release, and only builds one
@@ -475,6 +480,17 @@ curl http://localhost:8080/health
 docker exec netwatch wget -qO- http://localhost:8080/health
 ```
 
+It answers `503` when the database has taken nothing for two minutes, because the disk is full, its
+permissions have changed or another program holds it. Every check waits then, and no incident can be
+opened, so Netwatch tells it in another way: in the chat of Telegram, when it begins and when it ends,
+in the summary of the bot and in the log (`Nothing can be stored since`). An agent of a multi-site
+deployment stops giving signs of life, and its central opens the incident. What was already measured is
+stored when the database is back.
+
+Use that `503` to know, not to restart: a restart frees no disk, and loses the results that wait in
+memory. Docker and Compose only mark the container as unhealthy; in Kubernetes, use `/health` for the
+readiness probe and a TCP one for liveness.
+
 ### Metrics Endpoint
 
 ```bash
@@ -493,12 +509,12 @@ curl -s http://localhost:8080/metrics | grep -E \
 | `up{job="netwatch"}` | gauge | Service up (1) or down (0) | `== 0` for 1m |
 | `netwatch_uptime_seconds` | gauge | Uptime in seconds | N/A |
 | `netwatch_config_reloads_total` | counter | Times the configuration was read again on `SIGHUP`, by `result` (`ok`, `error`) | `error` > 0 |
-| `netwatch_health_checks_total` | counter | Total checks by protocol | N/A |
+| `netwatch_health_checks_total` | counter | Checks of the server, by protocol: those of the configuration (since 2026-12-31), the gateways, the SNMP polls and the self-check. The ones asked for with `POST /api/v1/monitor/*` do not count (they did until that day: any viewer could raise the failure rate) | N/A |
 | `netwatch_health_check_failures_total` | counter | Failed checks by protocol | Rate > 0.1 |
 | `netwatch_health_check_latency_seconds` | histogram | Check latency | p95 > 1s |
 | `netwatch_scheduler_jobs_total` | counter | Jobs started, by job name (see the note below) | N/A |
 | `netwatch_scheduler_errors_total` | counter | Job errors, by job name | Rate > 0. A job that fails `scheduler.consecutive_failures_threshold` times in a row also opens an incident (`Job failing: <job>`) |
-| `netwatch_scheduler_skipped_total` | counter | Ticks skipped because the job's previous run was still going, by job name | N/A |
+| `netwatch_scheduler_skipped_total` | counter | Ticks skipped because the job's previous run was still going, by job name | More than 5 in 30 minutes or, of the jobs with a long interval, one round in six in 6 hours (rule `NetwatchRoundsSkipped`): raise `scheduler.concurrency` |
 | `netwatch_synthetic_checks_total` | counter | Synthetic checks by `protocol` and `result` | N/A |
 | `netwatch_synthetic_check_total_duration_seconds` | histogram | Synthetic check duration by `protocol` (successful checks) | N/A |
 | `netwatch_synthetic_check_phase_duration_seconds` | histogram | Measured phases of `http`/`https`/`tcp`/`tls`/`dns` checks by `protocol` and `phase` (`dns`, `connect`, `tls`, `ttfb`), summed over redirects; a phase that did not happen is not observed | N/A |
@@ -511,7 +527,7 @@ Gauges refreshed every 30 s from the database (fixed enumeration labels only, so
 
 | Metric | Labels | Description | Used by |
 |--------|--------|-------------|---------|
-| `netwatch_incidents` | `state` | Incidents by lifecycle state | Operations dashboard |
+| `netwatch_incidents` | `state` | Incidents that are kept, by lifecycle state | Operations dashboard |
 | `netwatch_incidents_open` | `severity` | Open + acknowledged incidents | `NetwatchOpenIncidents`, `NetwatchCriticalIncident` |
 | `netwatch_silences_active` | - | Maintenance silences active now (recurring windows evaluated at refresh time) | Operations dashboard |
 | `netwatch_silences_stale` | - | One-off silences active for more than 3 days | `NetwatchStaleSilence` |
@@ -592,10 +608,10 @@ that runs all of this stops, nobody tells: for that, let another Netwatch in ano
 central of a [multi-site deployment](#multi-site-deployment) does with its agents.
 
 Webhook receiver: `http://netwatch:8080/api/v1/alerts/webhook`. Like every
-`/api/v1/*` path it needs a token when `auth.enabled: true`: put a Netwatch token
-in a file and uncomment `http_config.authorization.credentials_file` in
-`alertmanager/alertmanager.yml`, or (trusted network only) add the path to
-`auth.public_paths`. Otherwise Alertmanager gets `401` and nothing arrives.
+`/api/v1/*` path it needs a token when `auth.enabled: true`, that of an `operator`. One command
+creates it and both containers take it from `.env` ([how](AUTH.md#el-token-de-alertmanager)). Otherwise
+Alertmanager gets `401` and nothing arrives; on a trusted network, the path can also go to
+`auth.public_paths`.
 
 Kafka is not scraped: neither the broker nor kafka-ui exposes Prometheus
 metrics; that needs a JMX exporter, which is not part of the stack.
@@ -612,6 +628,8 @@ Some messages end with their data as `key=value`. There is no JSON format.
 2026-12-23T17:15:21.056427Z  INFO netwatch: Topology changed: +8 -0 ~0 nodes, +7 -0 edges
 2026-12-23T17:15:42.835303Z  INFO netwatch: Shutdown signal received; shutting down gracefully...
 ```
+
+In Compose, Docker keeps the last 50 MB of each container (`x-logging` in `compose.yaml`).
 
 ### Log Levels
 
@@ -631,7 +649,7 @@ its details are not limited.
 
 ```bash
 # Local
-./target/release/netwatch --config netwatch.yaml 2>&1 | tee netwatch.log
+./target/release/netwatch --config config.yaml 2>&1 | tee netwatch.log
 
 # Docker
 docker logs -f netwatch
@@ -667,7 +685,7 @@ sqlite3 /data/netwatch.sqlite
 .tables
 .schema devices
 SELECT * FROM devices LIMIT 10;
-SELECT * FROM observations ORDER BY observed_at DESC LIMIT 20;
+SELECT observed_at, entity_id, protocol, success, latency_ms, error FROM check_results ORDER BY observed_at DESC LIMIT 20;
 SELECT * FROM incidents WHERE state = 'open';
 ```
 
@@ -776,8 +794,8 @@ docker restart netwatch
 # Enable debug logging
 NETWATCH_LOG_LEVEL=debug ./target/release/netwatch --config config.yaml
 
-# Docker
-docker run -e NETWATCH_LOG_LEVEL=debug netwatch
+# Docker Compose
+NETWATCH_LOG_LEVEL=debug docker compose --profile core up -d netwatch
 ```
 
 In a Netwatch that is running, change `logging.level` and
@@ -853,41 +871,24 @@ The RTO grows with the data: the SQLite verification reads the whole database, a
 
 Keep a copy of the passphrase away from the backups and from this host: without it they are useless. Without the scripts, `gpg --decrypt stack-<UTC>.tar.gpg | tar -xf -` opens one. It has to ask for the passphrase: `gpg` also opens, without a word, a file that is not encrypted, which anybody who can write there could leave in its place. The scripts refuse it.
 
-### Manual SQLite backup (binary install, without the scripts)
-
-```bash
-# Online backup (SQLite supports online backup)
-sqlite3 /data/netwatch.sqlite ".backup /backup/netwatch_$(date +%F).sqlite"
-
-# Or copy files (ensure no writes)
-docker stop netwatch
-cp /data/netwatch.sqlite /backup/netwatch_$(date +%F).sqlite
-docker start netwatch
-```
-
-### Automated Backup
-
-```bash
-#!/bin/bash
-# /etc/cron.daily/netwatch-backup
-BACKUP_DIR="/backup/netwatch"
-mkdir -p "$BACKUP_DIR"
-sqlite3 /data/netwatch.sqlite ".backup $BACKUP_DIR/netwatch_$(date +%F).sqlite"
-# Keep 30 days
-find "$BACKUP_DIR" -name "netwatch_*.sqlite" -mtime +30 -delete
-```
-
 ### Recovery
 
+Do not copy the database by hand: it is in WAL mode, so `netwatch.sqlite` alone can lack what was last
+written, and a `netwatch.sqlite-wal` or `-shm` left beside a restored file belongs to the old one. The
+scripts above take care of both.
+
+Binary install: stop netwatch, restore, and start it again. Give `--db` the file of `storage.path`, and run
+the script as the user netwatch runs as: only that user can read the restored file.
+
 ```bash
-# Stop service
-docker stop netwatch
+./scripts/restore.sh backups/netwatch-<UTC>.tar.gz --db /path/to/netwatch.sqlite --force
+```
 
-# Restore
-cp /backup/netwatch_2024-01-15.sqlite /data/netwatch.sqlite
+Docker Compose: the database is in the volume `netwatch-data`, not in a path of the host. Use
+`backup_stack.sh` and `restore_stack.sh`, which stop or pause the containers themselves:
 
-# Start service
-docker start netwatch
+```bash
+./scripts/restore_stack.sh backups/stack-<UTC> --force
 ```
 
 ### Point-in-Time Recovery
@@ -964,7 +965,9 @@ sqlite3 -header -column "file:netwatch.sqlite?mode=ro" \
 The log says the reason of each one at level `debug` (`Alert check_failed:web deferred:
 gateway-10.9.0.1 is down`). If the link of the host itself goes down, its routes disappear with
 it: the last default gateway stays in the topology, and is still checked, until there is another
-default route or it has not been checked for an hour.
+default route or it has not been checked for an hour. Once another one takes its place, the
+incident of the old one is resolved with the reason `gateway-10.9.0.1 is no longer the default
+gateway`.
 
 ### Events of SNMP Notifications (2026-12-24)
 
@@ -1014,6 +1017,61 @@ an older one still sends them.
   stored. What was stored before goes away with `scheduler.check_results_retention_days` and
   `scheduler.events_retention_days`: any `viewer` could read it, so change what was a secret.
 
+### Alerts, Tokens and Indexes (2026-12-28)
+
+Before the upgrade:
+
+- **Alertmanager needs the token of an `operator`** to send its notifications to
+  `/api/v1/alerts/webhook`: that of a `viewer` gets a `403`, and nothing arrives. It is not needed if
+  the path is one of `auth.public_paths`. In Compose,
+  `./scripts/api_token.py create alertmanager --role operator` and `docker compose --profile full up -d`
+  are enough ([AUTH.md](AUTH.md#el-token-de-alertmanager)).
+- If `rate_limit.trusted_proxies` has a whole network, such as the one of Docker, leave only the
+  addresses of the proxies: whoever connects from one of them says who it is
+  ([why](CONFIGURATION.md#rate-limiting-configuration)).
+- Run `./scripts/backup.sh`: the previous version does not start with a database that the new one has
+  opened.
+- **The first start deletes the incidents that ended more than 90 days ago**, with what was decided about
+  their causes, and the silences of that time. To keep them for longer, write how many days in
+  `scheduler.incidents_retention_days` before you start it (99999 is for ever).
+- **On a central, it also deletes the oldest results of an agent that has more than 10 million, and its
+  oldest events beyond 100 000.** If you want more, set `collector.max_results_per_agent` and
+  `collector.max_events_per_agent` before.
+
+At the first start:
+
+- The migration `20261228000000` changes indexes, not rows. In a test with a million results, as many
+  from agents and 300 000 events it took between 2 and 9 seconds, and some 80 MB more of disk.
+  `20261229000000` adds an empty table, and `20261231000000` an index of the checks that failed: with
+  a million results, less than a second and less than 1 MB. `20261231000001` adds up the SNMP history
+  by hours: with a million samples, which are two weeks of a switch of 256 ports, 2 seconds and 3 MB.
+- The incidents of the checks, SNMP targets, rules and objectives that are no longer in the
+  configuration are resolved, which nothing else would have done. Each one sends its notification,
+  which says that it is no longer watched. From then on, no rule or objective judges what is no
+  longer checked, even if its last results are still stored.
+
+What is different afterwards:
+
+- `NetwatchHighFailureRate` (more than 10 % of the checks of a protocol fail for 5 minutes) and the
+  dashboards now see the checks of the configuration too. With few checks of a protocol, one that is
+  down is enough: that alert arrives as well as its incident. The new rule `NetwatchRoundsSkipped`
+  warns when a job does not keep up with its interval.
+- `/health` answers `503` while nothing can be stored ([Health Checks](#health-checks)).
+- What had not been told about an incident when Netwatch stopped is told at the next start, if it is
+  less than a day old. A message that was on its way at that moment may arrive twice.
+- `capacity report`, `incident report`, `topology export` and `inventory` only read the
+  database. They no longer create it nor bring it up to date: with one of another version they say so
+  and end.
+- The certificates, the token for the central, the ports and the folder of the captures are looked at
+  before the database, so a start that cannot go on leaves it as it was.
+- An objective of `slo.objectives` with an `entity_type` counts only the results of that type when a
+  check and an SNMP target or a gateway share its `entity_id`. Without it, all of them count, as before.
+- The capacity trends get to see a whole month, though `snmp.history_retention_days` is still 14: the
+  average of each hour is kept apart. If you raised it only for them, you can lower it again.
+- On a central, add its `site_id` to the token of each agent in `auth.tokens` (`site_id: "madrid"`, under
+  `permissions`): without it the agent can say that it is of any site, and a warning at the start tells
+  which ones can. `api_token.py create --role agent` now asks for `--site`.
+
 ### Rolling Upgrade (Zero Downtime)
 
 Not currently supported (single instance). Plan maintenance window.
@@ -1058,8 +1116,11 @@ when the central is unreachable.
 
 1. Serve HTTPS (`tls.enabled`, optionally `require_client_auth` for mTLS; or a TLS proxy in
    front, listed in `rate_limit.trusted_proxies`). Agents refuse a plain `http://` central.
+   A proxy should take bodies of 8 MiB, as the central does (in nginx, `client_max_body_size 8m;`, which
+   is 1 MB if nobody says so). With less, an agent that is behind sends smaller batches, but a topology
+   that does not fit does not arrive.
 2. Enable the collector (it needs `auth.enabled`) and create one token per agent. The token's
-   username is the agent id, and it is good for nothing but sending as that agent:
+   username is the agent id, and it is good for nothing but sending as that agent, from that site:
 
    ```yaml
    collector:
@@ -1067,7 +1128,7 @@ when the central is unreachable.
    ```
 
    ```bash
-   ./scripts/api_token.py create agent-madrid --role agent   # prints the token once
+   ./scripts/api_token.py create agent-madrid --role agent --site madrid   # prints the token once
    ```
 
 3. Restart Netwatch and check the token: `./scripts/api_token.py verify agent-madrid`. The agents
@@ -1080,7 +1141,7 @@ upstream:
   enabled: true
   url: "https://central.example:8080"
   agent_id: "agent-madrid"          # the username of the token
-  site_id: "madrid"
+  site_id: "madrid"                 # the site of the token
   # ca_file: "/etc/netwatch/ca.pem"             # private CA of the central
   # client_cert_file: "/etc/netwatch/agent.pem" # if the central requires mTLS
   # client_key_file: "/etc/netwatch/agent.key"
@@ -1106,6 +1167,15 @@ echo 'NETWATCH_UPSTREAM_TOKEN=nw_...' >> .env && chmod 600 .env   # the token of
   is shared by all agents behind the same address: raise it, or use `key_type: "token"`.
 - **Alerts**: each agent opens and notifies its own incidents. They reach the central as events
   (`GET /api/v1/agents/events`) and do not open incidents there; that an agent says nothing does.
+- **Another site**: if the agent and its token do not say the same `site_id`, the central refuses what
+  it sends (`403`) and the log of the agent says which one it expects. Nothing is lost while somebody
+  corrects it: it waits in the queue.
+- **Disk of the central**: a result takes about 420 bytes with its indexes. Of each agent the central keeps
+  the newest 10 million (`collector.max_results_per_agent`), some 4 GB, and 100 000 events
+  (`collector.max_events_per_agent`): one that sends more, by mistake or because somebody has its
+  token, loses its own history and not that of the others. Every hour the log says which ones are there
+  (`has sent more than`). Somebody with its token can also send results as long as they can be, of 4.6 KB:
+  if the disk does not have 46 GB for each agent, lower the maximum.
 
 ### Watching the agents
 

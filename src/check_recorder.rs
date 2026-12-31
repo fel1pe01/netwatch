@@ -1,5 +1,6 @@
 //! What every check result goes through, whoever ran the check (synthetic checks, gateways, the
-//! self-check and SNMP polls): hysteresis, the `check_results` table and the state change event.
+//! self-check and SNMP polls): the metrics, hysteresis, the `check_results` table and the state
+//! change event.
 //!
 //! [`StateTracker`] alone decides whether a result changes the state of an entity. The event bus
 //! used to filter its decision again by comparing the result with the previous one, and the
@@ -8,15 +9,23 @@
 
 use crate::events::{CheckEvidence, EntityType, EventBus};
 use crate::monitoring::icmp::PingQuality;
-use crate::monitoring::{CheckPhases, HealthCheckResult};
+use crate::monitoring::{
+    CheckPhases, HealthCheckResult, HEALTH_CHECK_FAILURES_TOTAL, HEALTH_CHECK_LATENCY_SECONDS,
+    HEALTH_CHECK_TOTAL,
+};
 use crate::state_tracker::{EntityState, StateTracker, StateTrackerConfig, StateTransition};
-use crate::storage::{load_last_check_state, outage_announced, CheckResult, CheckResultMessage};
+use crate::storage::{
+    alert_announced, load_last_check_state, outage_announced, CheckResult, CheckResultMessage,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
+
+/// Of an error, what is stored and told: a server can answer with as much text as it wants.
+pub const MAX_ERROR_CHARS: usize = 1024;
 
 /// A check that has just run.
 #[derive(Debug, Clone)]
@@ -55,6 +64,22 @@ impl From<HealthCheckResult> for CheckOutcome {
     }
 }
 
+/// Counts a check in the `netwatch_health_check*` metrics.
+fn count(check: &CheckEvidence) {
+    let protocol = &[check.protocol.as_str()];
+    HEALTH_CHECK_TOTAL.with_label_values(protocol).inc();
+    if !check.success {
+        HEALTH_CHECK_FAILURES_TOTAL
+            .with_label_values(protocol)
+            .inc();
+    }
+    if let Some(latency) = check.latency_ms {
+        HEALTH_CHECK_LATENCY_SECONDS
+            .with_label_values(protocol)
+            .observe(latency as f64 / 1000.0);
+    }
+}
+
 /// Keeps the state of the checked entities, stores each result and announces the changes.
 pub struct CheckRecorder {
     tracker: Mutex<StateTracker>,
@@ -85,16 +110,21 @@ impl CheckRecorder {
         entity_type: &EntityType,
     ) -> Result<()> {
         let type_name = format!("{:?}", entity_type);
-        let Some((success, failures, successes)) =
-            load_last_check_state(pool, entity_id, &type_name).await?
-        else {
-            return Ok(());
+        let last = load_last_check_state(pool, entity_id, &type_name).await?;
+        let announced = match last {
+            Some(_) => outage_announced(pool, entity_id, &type_name).await?,
+            // Its results are gone, or from when the clock was ahead. An incident that is still
+            // open has to end when it answers
+            None => alert_announced(pool, &format!("check_failed:{entity_id}")).await?,
         };
-        let announced = outage_announced(pool, entity_id, &type_name).await?;
+        if last.is_none() && !announced {
+            return Ok(());
+        }
+        let (failures, successes) = last.map_or((0, 0), |(_, down, up)| (down, up));
         self.tracker.lock().await.load_state(EntityState::from_db(
             entity_id.to_string(),
             type_name,
-            Some(success),
+            last.map(|(success, ..)| success),
             failures,
             successes,
             announced,
@@ -102,7 +132,8 @@ impl CheckRecorder {
         Ok(())
     }
 
-    /// Stores the result of a check and, if it changes the state of the entity, announces it.
+    /// Counts the result of a check, stores it and, if it changes the state of the entity,
+    /// announces it.
     pub async fn record(
         &self,
         entity_id: &str,
@@ -111,11 +142,16 @@ impl CheckRecorder {
     ) -> StateTransition {
         let type_name = format!("{:?}", entity_type);
         let CheckOutcome {
-            evidence,
+            mut evidence,
             observed_at,
             quality,
             phases,
         } = outcome;
+        // It may carry what the other end said
+        evidence.error = evidence
+            .error
+            .map(|error| error.chars().take(MAX_ERROR_CHARS).collect());
+        count(&evidence);
         let transition =
             self.tracker
                 .lock()

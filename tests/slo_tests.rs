@@ -77,6 +77,7 @@ async fn insert_past_silence(
 fn query<'a>(entity: &'a str, exclude: bool) -> SloQuery<'a> {
     SloQuery {
         entity_id: entity,
+        entity_type: None,
         protocol: Some("icmp"),
         target: 0.99,
         window: Duration::hours(24),
@@ -262,14 +263,55 @@ async fn invalid_target_is_rejected() {
     }
 }
 
+/// A device that answers SNMP, whose ping fails.
+async fn two_things_with_one_id(st: &Storage, id: &str) {
+    for i in 0..10 {
+        insert_check(st, id, "icmp", false, i).await;
+        insert_check(st, id, "snmp", true, i).await;
+    }
+    sqlx::query("UPDATE check_results SET entity_type = 'Service' WHERE protocol = 'icmp'")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_objective_is_of_one_of_the_two_things_with_the_same_id() {
+    let dir = tempdir().unwrap();
+    let st = storage(&dir).await;
+    two_things_with_one_id(&st, "router").await;
+    let of = |entity_type, protocol| SloQuery {
+        entity_type,
+        protocol,
+        ..query("router", true)
+    };
+    for (asked, counted) in [
+        (of(Some("device"), None), (10, 10)),
+        (of(Some("service"), None), (10, 0)),
+        (of(None, None), (20, 10)),
+        // It has none of a device: the type may be only that of the incident
+        (of(Some("device"), Some("icmp")), (10, 0)),
+        (of(Some("gateway"), None), (20, 10)),
+    ] {
+        let which = (asked.entity_type, asked.protocol);
+        let report = compute_slo(&st.pool, asked).await.unwrap();
+        let got = (report.total_checks, report.successful_checks);
+        assert_eq!(got, counted, "{which:?}");
+    }
+}
+
 #[tokio::test]
 async fn slo_endpoint_reports_budget_and_burn() {
     let dir = tempdir().unwrap();
     let st = storage(&dir).await;
     seed(&st).await;
+    two_things_with_one_id(&st, "router").await;
+    two_things_with_one_id(&st, "switch").await;
 
     let slo = "{fast_burn_rate: 12, slow_burn_rate: 11, objectives: [
-        {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1}]}";
+        {entity_id: device-1, protocol: icmp, target: 95, fast_burn_rate: 1.5, slow_burn_rate: 1},
+        {entity_id: router, entity_type: service, target: 90},
+        {entity_id: switch, target: 90}]}";
     let config = Config {
         slo: yaml_serde::from_str(slo).unwrap(),
         ..Config::default()
@@ -319,6 +361,16 @@ async fn slo_endpoint_reports_budget_and_burn() {
     let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
     assert_eq!(body["burn"]["fast_burn_rate"], 1.5);
     assert_eq!(body["burn"]["status"], "fast_burn");
+    // And only with the results of its own type, if it says it
+    for (asked, checks) in [
+        ("router&target=90", 10),
+        ("router&target=99", 20),
+        ("switch&target=90", 20),
+    ] {
+        let url = format!("{base}/api/v1/slo?entity_id={asked}");
+        let body: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(body["report"]["total_checks"], checks, "{asked}");
+    }
 
     for bad in [
         "entity_id=device-1&target=100",
@@ -345,7 +397,7 @@ mod burn_alerts {
     fn objective() -> SloObjective {
         SloObjective {
             entity_id: "device-1".to_string(),
-            entity_type: "device".to_string(),
+            entity_type: None,
             protocol: Some("icmp".to_string()),
             target: 99.0,
             fast_burn_rate: None,
@@ -465,6 +517,111 @@ mod burn_alerts {
     }
 
     #[tokio::test]
+    async fn what_the_other_one_with_its_id_does_not_answer_is_not_its_failure() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        two_things_with_one_id(&st, "router").await;
+        // If nobody says which one it is about, the failures of both count
+        for (entity_type, burns) in [
+            (Some("device"), false),
+            (Some("service"), true),
+            (None, true),
+        ] {
+            let bus = Arc::new(EventBus::new());
+            let mut rx = bus.subscribe();
+            let of_the_router = SloObjective {
+                entity_id: "router".to_string(),
+                entity_type: entity_type.map(str::to_string),
+                protocol: None,
+                ..objective()
+            };
+            let mut monitor = SloMonitor::new(st.pool.clone(), bus);
+            monitor
+                .evaluate(&[of_the_router], Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(rx.try_recv().is_ok(), burns, "{entity_type:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_couple_of_failures_are_not_a_trend() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone());
+        // Netwatch has just been installed: two failures of three checks are 67 times too fast
+        for (minutes_ago, success) in [(3, true), (2, false), (1, false)] {
+            insert_check(&st, "device-1", "icmp", success, minutes_ago).await;
+        }
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        insert_check(&st, "device-1", "icmp", false, 0).await;
+        monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.event_type, EventType::ThresholdBreached);
+        assert_eq!(event.severity, netwatch::events::Severity::Critical);
+    }
+
+    /// After a restart without its check, the failures of the last hours are still there.
+    #[tokio::test]
+    async fn an_objective_of_what_is_no_longer_checked_is_not_judged() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        seed_hour(&st, true).await;
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut config = Config::default();
+        config.synthetic_checks.checks = vec![netwatch::config::SyntheticCheck {
+            id: "device-1".to_string(),
+            check_type: netwatch::config::SyntheticCheckType::Icmp,
+            ..Default::default()
+        }];
+        for (jobs, events) in [(&[][..], 0), (&["synthetic_check_device-1"][..], 1)] {
+            let checked = netwatch::unwatched::Checked::new(&config, jobs, None);
+            let mut monitor = SloMonitor::new(st.pool.clone(), bus.clone()).with_checked(checked);
+            monitor.evaluate(&[objective()], Utc::now()).await.unwrap();
+            assert_eq!(rx.len(), events, "{jobs:?}");
+        }
+        assert_eq!(rx.try_recv().unwrap().dedup_key, "slo_burn:device-1:icmp");
+    }
+
+    /// Its alert ends when another one takes its place, and it is announced again if it is back.
+    #[tokio::test]
+    async fn the_objective_of_a_gateway_that_comes_back_burns_again() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        let id = "gateway-10.0.0.1";
+        for i in 0..60 {
+            insert_check(&st, id, "icmp", false, i).await;
+        }
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let (tell, gateways) = tokio::sync::watch::channel(Default::default());
+        let checked = netwatch::unwatched::Checked::new(&Config::default(), &[], Some(gateways));
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus).with_checked(checked);
+        let of_the_gateway = SloObjective {
+            entity_id: id.to_string(),
+            ..objective()
+        };
+        for (gateway, events) in [
+            ("gateway-10.0.0.1", 1),
+            ("gateway-10.0.0.1", 0),
+            ("gateway-10.0.0.2", 0),
+            ("gateway-10.0.0.1", 1),
+        ] {
+            tell.send_replace([gateway.to_string()].into());
+            monitor
+                .evaluate(std::slice::from_ref(&of_the_gateway), Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(rx.len(), events, "{gateway}");
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
+    #[tokio::test]
     async fn healthy_or_missing_data_emits_nothing() {
         let dir = tempdir().unwrap();
         let st = storage(&dir).await;
@@ -529,7 +686,7 @@ mod burn_alerts {
         o.entity_id = " ".to_string();
         assert!(o.validate().is_err());
         let mut o = objective();
-        o.entity_type = "rack".to_string();
+        o.entity_type = Some("rack".to_string());
         assert!(o.validate().is_err());
         cfg.interval = 0;
         assert!(cfg.validate().is_err());
@@ -568,7 +725,7 @@ mod burn_alerts {
         let cfg = netwatch::config::Config::from_path(&path).unwrap();
         assert_eq!(cfg.slo.interval, 30);
         assert_eq!(cfg.slo.objectives.len(), 1);
-        assert_eq!(cfg.slo.objectives[0].entity_type, "device");
+        assert_eq!(cfg.slo.objectives[0].entity_type, None);
         assert!(cfg.slo.validate().is_ok());
     }
 }
@@ -641,6 +798,9 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
     tx.send(CheckResultMessage::Shutdown).await.unwrap();
     writer_handle.await.unwrap();
     insert_past_silence(&st, now, "web", 660, 600).await;
+    for i in 0..10 {
+        insert_check(&st, "few", "icmp", i > 1, i).await;
+    }
 
     // Expected values, by hand.
     let counted: Vec<i64> = (0..1440).filter(|i| !maintenance.contains(i)).collect();
@@ -714,4 +874,10 @@ async fn a_simulated_day_produces_the_expected_slo_values() {
         "{body}"
     );
     assert_eq!(body["burn"]["status"], "fast_burn");
+
+    // The same rate with two failures says nothing yet
+    let url = format!("{base}/api/v1/slo?entity_id=few&target=99.9");
+    let body: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+    assert!(close(&body["burn"]["rate_1h"], 0.2 / 0.001), "{body}");
+    assert_eq!(body["burn"]["status"], "ok");
 }

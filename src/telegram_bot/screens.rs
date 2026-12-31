@@ -453,8 +453,25 @@ impl Screens {
         asks.then(|| explain(about)).into_iter().collect()
     }
 
+    /// That the database takes nothing, if it is so: whatever else is known is from before.
+    pub(super) fn blind(&self, overview: &Overview) -> Option<[String; 3]> {
+        let trouble = self.storage.trouble()?;
+        let since = self.clock.since(trouble.since, overview.now);
+        Some([
+            format!("🚨 <b>No puedo guardar nada</b> {since}"),
+            field(&trouble.error, 300),
+            "Lo que sigue es de antes".to_string(),
+        ])
+    }
+
     /// How everything is, what has problems and what else there is to know.
     pub(super) fn glance(&self, page: &mut Page, overview: &Overview) {
+        if let Some(lines) = self.blind(overview) {
+            for line in lines {
+                page.line(line);
+            }
+            page.blank();
+        }
         page.line(headline(overview));
         let troubled = overview.troubled().count();
         if troubled > 0 {
@@ -772,7 +789,7 @@ impl Screens {
     /// Who did something, for who reads it.
     pub(super) fn who(&self, actor: &str) -> String {
         match self.reader {
-            Reader::Model if actor != "auto" => "alguien".to_string(),
+            Reader::Model if actor != crate::incidents::ENGINE => "alguien".to_string(),
             _ => actor_name(actor),
         }
     }
@@ -1039,27 +1056,15 @@ impl Screens {
         entity: &EntityStatus,
         window: Duration,
     ) -> Result<SloReport> {
-        let protocol = overview.protocol_apart(entity);
-        // The availability does not depend on the target
-        self.judged(&entity.id, protocol, 0.999, window, overview.now)
-            .await
-    }
-
-    /// Without what was checked during a silence: planned work is not a failure.
-    pub(super) async fn judged(
-        &self,
-        entity_id: &str,
-        protocol: Option<&str>,
-        target: f64,
-        window: Duration,
-        now: DateTime<Utc>,
-    ) -> Result<SloReport> {
         let query = SloQuery {
-            entity_id,
-            protocol,
-            target,
+            entity_id: &entity.id,
+            entity_type: Some(&entity.entity_type),
+            protocol: overview.protocol_apart(entity),
+            // The availability does not depend on it
+            target: 0.999,
             window,
-            now,
+            now: overview.now,
+            // Planned work is not a failure
             exclude_maintenance: true,
             labels: Some(&self.labels),
         };

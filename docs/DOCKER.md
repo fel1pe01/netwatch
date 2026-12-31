@@ -100,10 +100,10 @@ cp .env.example .env
 
 Backup y restauración de estos volúmenes (salvo Kafka, que netwatch no usa): `scripts/backup_stack.sh` y `scripts/restore_stack.sh`, descritos en [OPERATIONS.md](OPERATIONS.md#stack-backup-and-restore-docker-compose).
 
-**Configuración netwatch**: Se monta `./config.example.yaml` → `/data/netwatch.yaml:ro` (solo lectura). Para config custom, crea `netwatch.yaml` local y monta:
-```yaml
-volumes:
-  - ./netwatch.yaml:/data/netwatch.yaml:ro
+**Configuración netwatch**: se monta `./config.example.yaml` → `/data/netwatch.yaml:ro` (solo lectura). Para usar la tuya, copia la plantilla y di a Compose cuál montar (los tokens, en [AUTH.md](AUTH.md#docker-compose)):
+```bash
+cp config.example.yaml config.yaml
+NETWATCH_CONFIG_FILE=./config.yaml docker compose --profile core up -d
 ```
 
 ### Red
@@ -129,7 +129,7 @@ volumes:
 | **Ejecutar comando ad-hoc** | `netwatch monitor ping 1.2.3.4` | `docker compose run --rm netwatch monitor ping 1.2.3.4` |
 | **Comprobar la configuración** | `netwatch config validate --config config.yaml` | `docker compose run --rm netwatch config validate --config /data/netwatch.yaml` |
 | **Shell en contenedor** | N/A | `docker compose exec netwatch sh` |
-| **Ver config renderizada** | `cat netwatch.yaml` | `docker compose --profile full config` (¡muestra secretos interpolados!) |
+| **Ver config renderizada** | `cat config.yaml` | `docker compose --profile full config` (¡muestra secretos interpolados!) |
 | **Validar sintaxis compose** | N/A | `docker compose config -q` |
 
 ### Detalles de comandos ad-hoc
@@ -165,8 +165,10 @@ funciona igual. Las capturas de paquetes (`capture`) necesitan además una image
 El `compose.yaml` usa `0.0.0.0:8080` interno + mapeo `${NETWATCH_PORT:-8085}:8080`.
 - En producción: activa `tls.enabled` (monta el certificado y la clave, p. ej. en
   `/data/certs`, ver `docs/CONFIGURATION.md`, sección TLS) o usa un reverse proxy
-  (Traefik, nginx) que termine TLS. Tras un proxy, declara su red en
-  `rate_limit.trusted_proxies`.
+  (Traefik, nginx) que termine TLS. Tras un proxy, declara **su dirección** en
+  `rate_limit.trusted_proxies` (dale una fija con `ipv4_address`), no la red de Docker entera, y no
+  publiques el puerto de netwatch: lo que entra por un puerto publicado puede llegar con la dirección de la
+  puerta de enlace de esa red, y si está declarada, quien pregunta elige quién dice que es.
 - Con `tls.enabled` el `healthcheck` de `compose.yaml` y el `HEALTHCHECK` del
   `Dockerfile`, que piden `http://localhost:8080/health`, fallan: cámbialos a
   `wget --no-verbose --tries=1 --spider --no-check-certificate https://localhost:8080/health`

@@ -45,7 +45,7 @@ configuración resultante con `docker compose --profile core config`).
   | Rol | En la web puede |
   |-----|-----------------|
   | `viewer` (por defecto) | Ver todo: resumen, topología, inventario, checks, incidentes, Grafana/Prometheus, ping y TCP |
-  | `operator` | Además reconocer, resolver y cerrar incidentes, confirmar hipótesis de causa raíz, crear y cancelar silencios y enviar mensajes a Telegram |
+  | `operator` | Además reconocer, resolver y cerrar incidentes, confirmar hipótesis de causa raíz, crear y cancelar silencios, comprobar algo sin esperar a su turno y enviar mensajes a Telegram |
   | `administrator` | Lo mismo que `operator`, y las capturas de paquetes |
 
 - Si ya existe, `create` se niega: usa `rotate web` para cambiar el valor o
@@ -159,8 +159,8 @@ de la raíz del repositorio (`--config` y `--env-file` para otros):
 
 | Subcomando | Qué hace |
 |------------|----------|
-| `create NOMBRE [--role viewer\|operator\|administrator\|agent] [--username U] [--quiet]` | Genera `nw_` + 256 bits aleatorios, lo añade al `.env` como `NETWATCH_<NOMBRE>_TOKEN` (permisos `600`) y añade la entrada `"${NETWATCH_<NOMBRE>_TOKEN}"` a `auth.tokens`. Si no existe `config.yaml`, lo crea a partir de `config.example.yaml`. Imprime el valor una vez (`--quiet` lo oculta). El rol por defecto es `viewer` |
-| `list` | Muestra variable, usuario, rol y si el valor está en el entorno o en el `.env`. Nunca muestra valores completos |
+| `create NOMBRE [--role viewer\|operator\|administrator\|agent] [--username U] [--site S] [--quiet]` | Genera `nw_` + 256 bits aleatorios, lo añade al `.env` como `NETWATCH_<NOMBRE>_TOKEN` (permisos `600`) y añade la entrada `"${NETWATCH_<NOMBRE>_TOKEN}"` a `auth.tokens`. Si no existe `config.yaml`, lo crea a partir de `config.example.yaml`. Imprime el valor una vez (`--quiet` lo oculta). El rol por defecto es `viewer`; el de un agente necesita su sitio (`--site`) |
+| `list` | Muestra variable, usuario, rol (y sitio, el de un agente) y si el valor está en el entorno o en el `.env`. Nunca muestra valores completos |
 | `rotate NOMBRE` | Genera un valor nuevo en el `.env`. La configuración no cambia |
 | `revoke NOMBRE --yes` | Quita la entrada de la configuración y la variable del `.env` |
 | `verify NOMBRE [--url URL]` | Contra un Netwatch en marcha (por defecto `http://127.0.0.1:8080` o `NETWATCH_URL`): comprueba que el token se acepta y si puede escribir (o, si es de un agente, si ese Netwatch recoge datos de agentes), sin efectos secundarios |
@@ -239,8 +239,10 @@ auth:
 
 Reglas (si no se cumplen, el servidor no arranca):
 
-- `role` en minúsculas: `administrator`, `operator` o `viewer`.
-- `permissions` es obligatorio. Usa los de la tabla de roles. El control de
+- `role` en minúsculas: `administrator`, `operator`, `viewer` o `agent` (solo para
+  [multi-sitio](#roles)).
+- `permissions` es obligatorio. Los de cada rol son los que escribe
+  `scripts/api_token.py`; para `agent`, ninguno (`[]`). El control de
   acceso de la API se basa en `role`.
 - Cada `${VAR}` sin valor por defecto debe existir en el entorno. Si falta,
   el arranque se detiene con
@@ -249,6 +251,9 @@ Reglas (si no se cumplen, el servidor no arranca):
   registrarías un token vacío.
 - `username` es el nombre que aparece como actor en los logs y en las
   transiciones de incidentes y silencios.
+- `site_id` es solo para `agent`, y dice de qué sitio es (desde el 2026-12-31): el
+  central no le acepta nada de otro. Sin él, el agente puede decir que es de
+  cualquiera, y Netwatch avisa de ello al arrancar.
 
 ### 4. Hacer que Netwatch lo lea
 
@@ -276,7 +281,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
 |---------|------|
 | `curl` / scripts | `-H "Authorization: Bearer $TOKEN"` |
 | Interfaz web | Campo **Token de API**, botón **Conectar** (ver [WEB.md](WEB.md)) |
-| Alertmanager → webhook | `http_config.authorization.credentials_file` con el token (tipo `Bearer` por defecto) en cada `webhook_configs` |
+| Alertmanager → webhook | El token de un `operator`. En Docker Compose, [así](#el-token-de-alertmanager); en otro sitio, `http_config.authorization.credentials_file` (tipo `Bearer` por defecto) en cada `webhook_configs` |
 | Prometheus | No lo necesita: `/metrics` es pública por defecto. Si la quitas de `auth.public_paths`, `authorization.credentials_file` en su `scrape_configs`, con el token de un `viewer` (hasta el 2026-12-25 seguía abierta aunque se quitara) |
 
 Con `token_header` personalizado (por ejemplo `X-Netwatch-Token`) el valor
@@ -297,6 +302,23 @@ services:
       - NETWATCH_ADMIN_TOKEN=${NETWATCH_ADMIN_TOKEN:?falta NETWATCH_ADMIN_TOKEN en .env}
 ```
 
+#### El token de Alertmanager
+
+Netwatch pide un token para recibir las alertas de Prometheus. El de Alertmanager no necesita
+`compose.override.yaml`, porque `compose.yaml` ya se lo pasa a los dos (desde el 2026-12-31). Con tu
+configuración montada (`NETWATCH_CONFIG_FILE=./config.yaml` en `.env`):
+
+```bash
+./scripts/api_token.py create alertmanager --role operator
+docker compose --profile full up -d
+docker compose logs alertmanager | grep NETWATCH_ALERTMANAGER_TOKEN   # dice algo si no lo tiene
+```
+
+`alertmanager/start.sh` lo deja en un archivo en memoria que solo lee Alertmanager, y se lo pone a cada
+`webhook_configs`. No está en `alertmanager.yml` ni en las copias de seguridad. Como todo lo que se pasa por
+`.env`, sí está en el entorno de los dos contenedores: quien puede usar Docker en ese equipo lo ve con
+`docker inspect`, y Docker lo guarda con sus datos. Después de `rotate alertmanager`, repite la segunda orden.
+
 La forma `${VAR:?mensaje}` hace que Compose falle si la variable no existe, en
 lugar de pasar un valor vacío (Netwatch tampoco arrancaría: un token vacío se
 rechaza).
@@ -310,10 +332,11 @@ Comprobado en `src/api.rs` (2026-12-23):
 | Lecturas (`GET /api/v1/*`): inventario, checks, eventos, incidentes, topología, SNMP, SLO, Telegram status, alertas recibidas | ✅ (sin MAC) | ✅ | ✅ |
 | Reconocer, resolver y cerrar incidentes; confirmar o rechazar la hipótesis de causa raíz (desde el 2026-12-23; el actor es el usuario del token) | ❌ 403 | ✅ | ✅ |
 | Crear y cancelar silencios | ❌ 403 | ✅ | ✅ |
+| Comprobar una entidad sin esperar a su turno (`POST /api/v1/checks/run`, desde el 2026-12-31) | ❌ 403 | ✅ | ✅ |
 | Tráfico por host y servicio (`GET /api/v1/flows/*`, desde el 2026-12-23): quién habla con quién es un dato personal | ❌ 403 | ✅ | ✅ |
 | Capturas de paquetes (`/api/v1/captures`, desde el 2026-12-23): iniciar, ver, detener, descargar y borrar | ❌ 403 | ❌ 403 | ✅ |
-| Enviar mensajes o alertas a Telegram | ❌ 403 | ✅ | ✅ |
-| `monitor/ping`, `monitor/tcp`, `capacity/report`, webhook de Alertmanager, vista previa de Telegram | ✅ | ✅ | ✅ |
+| Enviar mensajes o alertas a Telegram; webhook de Alertmanager, que puede reenviarlas (desde el 2026-12-28) | ❌ 403 | ✅ | ✅ |
+| `monitor/ping`, `monitor/tcp`, `capacity/report`, vista previa de Telegram | ✅ | ✅ | ✅ |
 
 - `viewer` no recibe direcciones MAC en el inventario, los vecinos ni la topología,
   tampoco dentro de un nombre o de una dirección IPv6
@@ -322,10 +345,15 @@ Comprobado en `src/api.rs` (2026-12-23):
   monitorización multi-sitio: solo puede enviar al colector
   (`POST /api/v1/agents/register`, `/heartbeat` e `/ingest`, y
   `PUT /api/v1/agents/topology`) y solo en nombre del agente que indica su
-  `username`. Cualquier otra petición, lecturas incluidas, recibe `403`, y los
-  demás roles tampoco pueden enviar como agentes. Un token por agente:
-  `./scripts/api_token.py create agent-madrid --role agent` (ver
-  `docs/OPERATIONS.md`, sección multi-sitio).
+  `username` y del sitio que indica su `site_id`. Cualquier otra petición,
+  lecturas incluidas, recibe `403`, y los demás roles tampoco pueden enviar como
+  agentes. Un token por agente:
+  `./scripts/api_token.py create agent-madrid --role agent --site madrid` (ver
+  `docs/OPERATIONS.md`, sección multi-sitio). De cada agente se guardan como
+  mucho `collector.max_results_per_agent` resultados y
+  `collector.max_events_per_agent` eventos: uno que envía de más pierde los suyos
+  más antiguos, y no los de otro. Si se filtra uno, cámbialo: lo que se haya
+  enviado con él lleva su `agent_id`.
 - Las capturas de paquetes son la única operación exclusiva de `administrator`;
   en todo lo demás equivale a `operator`. Usa un token de `operator` para el día
   a día y reserva el de `administrator`.
@@ -360,14 +388,15 @@ demás.
 
 - Fuera de localhost usa HTTPS, o el token viaja en claro. Desde el 2026-12-23
   Netwatch sirve HTTPS por sí mismo (`tls.enabled`, con mTLS opcional; ver
-  `docs/CONFIGURATION.md`, sección TLS). Tras un proxy HTTPS, declara el proxy en
-  `rate_limit.trusted_proxies` para que el límite de peticiones se aplique por
-  cliente y no al proxy entero.
+  `docs/CONFIGURATION.md`, sección TLS). Tras un proxy HTTPS, declara la dirección
+  del proxy (y ninguna que pueda tener un cliente) en `rate_limit.trusted_proxies`,
+  para que el límite de peticiones se aplique por cliente y no al proxy entero.
 - mTLS (`tls.require_client_auth`) solo autentica la conexión: el token sigue
   haciendo falta y es el que da el rol.
 - El límite de peticiones (`rate_limit`) cuenta por dirección del cliente (el
   extremo TCP). `X-Forwarded-For` solo se cree si llega de un proxy de
-  `trusted_proxies`.
+  `trusted_proxies`. Las peticiones sin un token válido llevan su propia cuenta,
+  con el mismo límite; en IPv6, una por cada red /64.
 - Los tokens se guardan en memoria tal cual (sin hash). Protege el entorno del
   proceso y los archivos `.env`/`config.yaml` (`chmod 600`). Los backups de
   `scripts/backup.sh` no los incluyen.

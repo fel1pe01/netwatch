@@ -33,7 +33,9 @@ Install Node.js 20 or later, then run `npm ci`,
 browser tests use a local mock API; see [WEB.md](WEB.md#pruebas-de-la-interfaz)
 for their scope and the separate authenticated demo. If Chromium fails with
 `libasound.so.2: cannot open shared object file`, install the browser's system
-dependencies with `npx playwright install-deps chromium` (needs root).
+dependencies with `npx playwright install-deps chromium` (needs root). Two of them pass
+`axe-core` over every page of the menu, at the width of a desk and of a phone: low contrast, a control
+without a name or a place that the keyboard does not reach make them fail.
 
 ### Script tests (Python)
 
@@ -114,7 +116,8 @@ touched. It adds a seventh service, `telegram-mock` (busybox `nc` running
 fake token. It checks that the seven services run and netwatch is healthy, that
 Prometheus scrapes netwatch and loads the rules, that Grafana provisions every
 dashboard of `grafana/dashboards/` and queries Prometheus, that an alert posted
-to Alertmanager reaches `/api/v1/alerts/webhook` and netwatch forwards it to
+to Alertmanager reaches `/api/v1/alerts/webhook` with the token of an `operator`
+(without one the answer is a `401`) and netwatch forwards it to
 the mock Bot API (`telegram.forward_alertmanager`), that Alertmanager tells the mock
 on its own that netwatch is down when it is, that SQLite, Prometheus and
 Grafana data survive `stop`/`start`, that Prometheus keeps its samples after a
@@ -128,6 +131,16 @@ The CI runs it (workflow `Stack`) in the pull requests that touch something of w
 tests, every week and before a release, and not for each change: it pulls about 1 GB of
 images. Run it after touching `compose.yaml`, `prometheus/`, `grafana/`, `alertmanager/`,
 `scripts/backup_stack.sh` or `scripts/restore_stack.sh`.
+
+Compiling netwatch inside its image takes some gigabytes of disk. To test the stack and not that, put the binary
+that there is in the place of the stage that compiles it. It runs if your glibc is not newer than that of the image:
+
+```bash
+cargo build --locked --release
+mkdir -p /tmp/netwatch-image/usr/local/bin && cp target/release/netwatch /tmp/netwatch-image/usr/local/bin/
+docker build --build-context builder=/tmp/netwatch-image -t netwatch-smoke:local .
+./scripts/compose_smoke.sh --no-build
+```
 
 ### Telegram and Alertmanager tests
 
@@ -164,6 +177,9 @@ cargo test -- --nocapture
 # Run with threads
 cargo test -- --test-threads=4
 ```
+
+Do not start them with `nohup`: what it ignores is inherited by all that they start, and the test of what closing the
+terminal does (`tests/reload_tests.rs`) fails.
 
 ### Test Categories
 
@@ -356,22 +372,26 @@ async fn test_your_endpoint() {
 
 ### Test Utilities
 
-Common helpers in `tests/http_integration_tests.rs`:
+Each file in `tests/` has its own Rust helpers. Those of the HTTP tests:
 
 ```rust
-// Spawn isolated test server
+// tests/http_integration_tests.rs (and tests/metrics_cardinality_test.rs has its own)
+async fn spawn_test_server() -> (String, tokio::task::JoinHandle<()>) { ... }
+
+// tests/inventory_endpoints_tests.rs
 async fn spawn_test_server(auth_enabled: bool) -> (String, tokio::task::JoinHandle<()>, String) { ... }
-
-// Spawn test server with roles for MAC visibility testing
-async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>) { ... }
-
-// HTTP auth headers
+async fn spawn_test_server_with_roles() -> (String, tokio::task::JoinHandle<()>) { ... } // MAC visibility
 fn make_auth_headers(token: &str) -> reqwest::header::HeaderMap { ... }
+```
 
-// Assertions
-fn assert_status(url: &str, expected: &str, desc: &str) { ... }
-fn assert_json_field(url: &str, field: &str, expected: &str, desc: &str) { ... }
-fn assert_metrics_contains(pattern: &str, desc: &str) { ... }
+The assertions of the E2E smoke test are bash functions of `scripts/e2e_smoke.sh`:
+
+```bash
+assert_status URL EXPECTED DESCRIPTION
+assert_json_field URL FIELD EXPECTED DESCRIPTION    # FIELD is a jq filter
+assert_json_field_exists URL FIELD DESCRIPTION
+assert_metrics_contains PATTERN DESCRIPTION
+assert_metrics_not_contains PATTERN DESCRIPTION
 ```
 
 ## Test Database
@@ -386,7 +406,8 @@ let db_path = dir.path().join("test.sqlite");
 let storage = Storage::connect(db_path.to_str().unwrap()).await?;
 ```
 
-Migrations run automatically via `sqlx::migrate!("./migrations")`.
+Migrations run automatically via `sqlx::migrate!("./migrations")`. `tests/persistence_tests.rs` compares each one with
+its hash in `tests/fixtures/migrations.sha384`: a file that is already there cannot change.
 
 ## Test Configuration
 
@@ -509,12 +530,20 @@ sudo apt install gcc-mingw-w64-x86-64 && rustup target add x86_64-pc-windows-gnu
 cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
 cargo test --locked --target x86_64-pc-windows-gnu --all-targets --all-features --no-run   # says where each .exe is
 
-# macOS: only the check. For the C of the dependencies, two scripts: `zig ar "$@"`, and `zig cc -target
-# aarch64-macos` without the options of Apple's (-arch, -isysroot, --target, -mmacosx-version-min, -gdwarf-*)
-rustup target add aarch64-apple-darwin
-SDKROOT=/tmp CC_aarch64_apple_darwin=/path/mac-cc AR_aarch64_apple_darwin=/path/mac-ar \
-  cargo clippy --locked --target aarch64-apple-darwin --all-targets --all-features -- -D warnings
+# macOS, or Windows without MinGW: only clippy. It links nothing, so in the place of a C compiler this is
+# enough: it says which one it is, and leaves an empty file where each object goes
+cat > /tmp/no-cc <<'EOF'
+#!/bin/bash
+for a in "$@"; do [ "$a" = -E ] && exec gcc -E "${@: -1}"; done
+for a in "$@"; do case "$last $a" in "-o "* | *.a) : > "$a" ;; esac; last=$a; done
+EOF
+chmod +x /tmp/no-cc && rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+for t in aarch64_apple_darwin x86_64_pc_windows_gnu; do export CC_$t=/tmp/no-cc CXX_$t=/tmp/no-cc AR_$t=/tmp/no-cc; done
+CARGO_TARGET_DIR=/tmp/other-systems cargo clippy --locked --target aarch64-apple-darwin \
+  --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings
 ```
+
+What that leaves in `/tmp/other-systems` (850 MB) is of no use for anything else: delete it when you finish.
 
 Under WSL, copy the `.exe` files to a folder of Windows and run them from the repository, where they look for
 `config.example.yaml` and the fixtures. `cli_tests` also needs to know where `netwatch.exe` is: set

@@ -1,9 +1,10 @@
 //! Maintenance silences (Objective 12).
 //!
 //! A silence suppresses incident creation/notifications for matching entities during a
-//! time window. Checks keep running and their results keep being persisted. Silences are
-//! never deleted: cancelling records who and when, so the history stays auditable.
+//! time window. Checks keep running and their results keep being persisted. Cancelling a
+//! silence records who and when; it stays for as long as the incidents of its time.
 
+use crate::config::{web_url, SyntheticCheckType};
 use chrono::{
     DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeZone,
     Timelike, Utc, Weekday,
@@ -265,8 +266,14 @@ impl EntityLabels {
     pub fn from_config(config: &crate::config::Config) -> Self {
         let mut labels = Self::default();
         for check in &config.synthetic_checks.checks {
-            let addresses = ip_literal(&check.target).into_iter().collect();
-            labels.insert(&check.id, addresses, check.tags.clone());
+            let address = match check.check_type {
+                // With a path, and usually without the scheme
+                SyntheticCheckType::Http | SyntheticCheckType::Https => {
+                    ip_literal(&web_url("http", &check.target))
+                }
+                _ => ip_literal(&check.target),
+            };
+            labels.insert(&check.id, address.into_iter().collect(), check.tags.clone());
         }
         for target in &config.snmp.targets {
             labels.insert(&target.id, vec![target.address], target.tags.clone());
@@ -396,6 +403,17 @@ pub struct NewSilence {
 
 fn ts(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Deletes the silences that ended, or were cancelled, `days` ago.
+pub async fn prune(pool: &SqlitePool, now: DateTime<Utc>, days: u32) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(
+        "DELETE FROM silences WHERE MIN(expires_at, COALESCE(cancelled_at, expires_at)) < ?",
+    )
+    .bind(ts(now - Duration::days(i64::from(days))))
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
 }
 
 #[derive(sqlx::FromRow)]

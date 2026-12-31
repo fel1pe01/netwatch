@@ -435,7 +435,8 @@ impl Screens {
     /// what was checked during a silence does not count.
     async fn failed_lately(&self, overview: &Overview, since: &str) -> Result<Vec<(String, f64)>> {
         let failed: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT entity_id FROM check_results WHERE observed_at >= ? AND success = 0",
+            "SELECT DISTINCT entity_id FROM check_results INDEXED BY idx_check_results_failed \
+             WHERE success = 0 AND observed_at >= ?",
         )
         .bind(since)
         .fetch_all(self.pool())

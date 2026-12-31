@@ -8,8 +8,12 @@ use netwatch::api::{router, AppState};
 use netwatch::auth::{AuthConfig, AuthState, AuthUser, Role};
 use netwatch::config::{Config, TelegramNotifierConfig};
 use netwatch::events::{CheckEvidence, EntityType, EventBus};
-use netwatch::incidents::{IncidentEngine, IncidentState, IncidentStore};
-use netwatch::notifications::{NotificationManager, TelegramNotifier};
+use netwatch::incidents::{
+    Incident, IncidentEngine, IncidentSeverity, IncidentState, IncidentStore,
+};
+use netwatch::notifications::{
+    News, NotificationManager, TelegramNotifier, NOTIFICATIONS_TOTAL, NOTIFICATION_QUEUE_CAPACITY,
+};
 use netwatch::rate_limit::{RateLimitConfig, RateLimiter};
 use netwatch::ssrf::{SsrfConfig, SsrfState};
 use netwatch::storage::Storage;
@@ -175,11 +179,13 @@ async fn server_errors_are_retried_and_bad_requests_are_not() {
 async fn a_telegram_that_cannot_be_reached_is_waited_for() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let sending = tokio::spawn(async move { notifier(&base, 0).send(&hello()).await });
+    let mut sending = tokio::spawn(async move { notifier(&base, 0).send(&hello()).await });
     // More times than what `max_retries` allows, which is for when it answers
     for _ in 0..2 {
-        let (connection, _) = listener.accept().await.unwrap();
-        drop(connection);
+        tokio::select! {
+            connection = listener.accept() => drop(connection.unwrap()),
+            sent = &mut sending => panic!("it does not wait: {sent:?}"),
+        }
     }
     let mock = Mock::default();
     let app = Router::new()
@@ -246,6 +252,100 @@ async fn a_slow_telegram_does_not_block_the_incident_engine() {
     );
     assert!(!texts[0].contains("<web>"));
     assert!(texts[1].contains("db"));
+}
+
+/// The network is down, and the computer starts again before it is back.
+#[tokio::test]
+async fn what_could_not_be_told_is_told_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+    let store = IncidentStore::new(storage.pool.clone());
+    let run = |base: &str| {
+        let mut manager = NotificationManager::new();
+        manager.set_telegram(notifier(base, 0));
+        manager.set_storage(&storage);
+        manager.start();
+        manager
+    };
+    let kept = async |count: i64| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_notices")
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+            if rows == count {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{rows} and not {count}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // Nobody listens there
+    let before = run("http://127.0.0.1:1");
+    let incident = Incident::new(
+        "check_failed:web".to_string(),
+        "web".to_string(),
+        "Service".to_string(),
+        IncidentSeverity::Critical,
+        "web does not answer".to_string(),
+        None,
+        vec![],
+        HashMap::new(),
+        None,
+    );
+    store.create(&incident).await.unwrap();
+    before.tell(News::Opened, &incident);
+    let acknowledged = store.modify(&incident.id, |i| i.acknowledge("eva".into(), None));
+    before.tell(News::Acknowledged, &acknowledged.await.unwrap().unwrap().0);
+    let resolved = store.modify(&incident.id, |i| i.resolve("ana".into(), None));
+    before.tell(News::Resolved, &resolved.await.unwrap().unwrap().0);
+    // This one is opened again before anybody knows that it was over
+    let mut again = incident.clone();
+    again.id = "opened-again".to_string();
+    again.resolve("ana".into(), None).unwrap();
+    store.create(&again).await.unwrap();
+    before.tell(News::Resolved, &again);
+    let reopened = store.modify(&again.id, |i| i.reopen("ana".into(), None));
+    reopened.await.unwrap().unwrap();
+    kept(4).await;
+    assert!(!before.is_idle());
+    sqlx::query("INSERT INTO pending_notices (incident_id, news, created_at) VALUES (?, ?, ?)")
+        .bind(&incident.id)
+        .bind(News::Acknowledged)
+        .bind((chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339())
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+
+    let (base, mock) = spawn_mock(vec![]).await;
+    let after = run(&base);
+    kept(0).await;
+    let texts = mock.texts();
+    // Neither what happened a day ago nor the end of the one that goes on
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[0].contains("<b>Incidencia nueva</b>"), "{texts:?}");
+    assert!(texts[1].contains("<b>Incidencia reconocida</b>"));
+    assert!(texts[1].contains("Por: eva"), "{texts:?}");
+    assert!(texts[2].contains("<b>Incidencia resuelta</b>"));
+    assert!(texts[2].contains("Por: ana"), "{texts:?}");
+    after.tell(News::Closed, &incident);
+    assert_eq!(mock.wait_for(4).await.len(), 4);
+}
+
+#[tokio::test]
+async fn too_many_notifications_are_dropped_and_counted() {
+    let mut manager = NotificationManager::new();
+    manager.set_telegram(notifier("http://127.0.0.1:1", 0));
+    let dropped = NOTIFICATIONS_TOTAL.with_label_values(&["telegram", "dropped"]);
+    for _ in 0..NOTIFICATION_QUEUE_CAPACITY {
+        manager.send(hello());
+    }
+    assert_eq!(dropped.get(), 0);
+    manager.send(hello());
+    assert_eq!(dropped.get(), 1);
 }
 
 #[tokio::test]
@@ -487,4 +587,58 @@ fn invalid_api_base_urls_are_rejected() {
         };
         assert!(config.validate().is_ok(), "{good}");
     }
+}
+
+/// Without its database netwatch opens no incident, so the chat has to know it in another way.
+#[tokio::test]
+async fn a_database_that_takes_nothing_is_told_and_so_is_its_return() {
+    use sqlx::{Connection, SqliteConnection};
+    let (base, mock) = spawn_mock(vec![]).await;
+    let mut manager = NotificationManager::new();
+    manager.set_telegram(notifier(&base, 0));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    let path = path.to_str().unwrap();
+    let storage = Arc::new(Storage::connect_with_options(path, 50).await.unwrap());
+    let state = AppState::new(
+        storage.clone(),
+        Arc::new(SsrfState::new(SsrfConfig::default()).unwrap()),
+        Arc::new(AuthState::new(AuthConfig::default())),
+        Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        Arc::new(Config::default()),
+    );
+    let health = || async {
+        let (status, body) = netwatch::api::health_handler(State(state.clone())).await;
+        (status.as_u16(), body.0)
+    };
+    let mut other = SqliteConnection::connect(path).await.unwrap();
+    let ask = |sql: &'static str| sqlx::query(sql);
+    ask("BEGIN IMMEDIATE").execute(&mut other).await.unwrap();
+    let patience = Duration::from_secs(2);
+    let watch = netwatch::storage_watch::watch(storage.clone(), Arc::new(manager), patience);
+    let watch = tokio::spawn(watch);
+
+    assert_eq!(health().await, (200, json!({"status": "ok"})), "too soon");
+    let told = mock.wait_for(1).await;
+    assert!(
+        told[0].starts_with("🚨 <b>Netwatch no puede guardar nada</b>\n"),
+        "{told:?}"
+    );
+    assert!(told[0].contains("database is locked"), "{told:?}");
+    let (status, answer) = health().await;
+    assert_eq!(status, 503);
+    let error = answer["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("nothing can be stored since 20"),
+        "{error}"
+    );
+
+    ask("ROLLBACK").execute(&mut other).await.unwrap();
+    let told = mock.wait_for(2).await;
+    assert!(
+        told[1].starts_with("✅ <b>Netwatch vuelve a guardar</b> · "),
+        "{told:?}"
+    );
+    assert_eq!(health().await, (200, json!({"status": "ok"})));
+    watch.abort();
 }

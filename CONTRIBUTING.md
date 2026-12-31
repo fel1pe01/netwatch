@@ -33,7 +33,8 @@ A change is not done until `cargo fmt --check`, `cargo clippy --all-targets --al
   `tests/observability_assets_tests.rs` also checks that dashboards and alert rules only use exported metrics.
 - Outbound network access goes through `SsrfPolicy`. All network, SNMP and config input is untrusted:
   validate it, bound sizes and set timeouts.
-- Migrations are append-only: never edit one that has been applied; add a new file.
+- Migrations are append-only: never edit one that has been applied; add a new file, and its hash to
+  `tests/fixtures/migrations.sha384` (a test tells you how).
 - Public API or config changes need tests and updates to `docs/API.md`, `docs/CONFIGURATION.md`,
   `config.example.yaml` and the README status.
 - Documentation must match reality: mark things "done" only when they are connected, tested and verified.

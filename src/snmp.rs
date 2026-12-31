@@ -11,9 +11,7 @@ use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 
 /// Upper bound for one complete poll of one device.
 pub const POLL_DEADLINE: Duration = Duration::from_secs(60);
@@ -229,6 +227,17 @@ pub struct InterfaceMetrics {
     pub pvid: Option<u16>,
 }
 
+impl InterfaceMetrics {
+    /// Bits per second, 0 if the device does not say. `ifHighSpeed` is in Mbit/s, and is the one
+    /// that is right above ~4 Gbit/s: `ifSpeed` does not reach further.
+    pub fn speed_bps(&self) -> u64 {
+        match self.if_high_speed {
+            Some(mbps) if mbps > 0 => mbps.saturating_mul(1_000_000),
+            _ => self.if_speed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DeviceSystemInfo {
     pub sys_descr: String,
@@ -429,9 +438,8 @@ impl<T: Clone> Remembered<T> {
     }
 }
 
-/// SNMP collector with a concurrency limit shared by all targets.
+/// Reads SNMP devices, as many at once as it is asked for.
 pub struct SnmpCollector {
-    semaphore: Arc<Semaphore>,
     max_interfaces: usize,
     hardware: Remembered<Hardware>,
     lldp: Remembered<Lldp>,
@@ -494,16 +502,17 @@ fn is_missing(v: &Value) -> bool {
     )
 }
 
-impl SnmpCollector {
-    pub fn new(max_concurrent: usize, _rate_limit_per_second: u32) -> Self {
+impl Default for SnmpCollector {
+    fn default() -> Self {
         Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             max_interfaces: DEFAULT_MAX_INTERFACES,
             hardware: Remembered::new(),
             lldp: Remembered::new(),
         }
     }
+}
 
+impl SnmpCollector {
     pub fn with_max_interfaces(mut self, max_interfaces: usize) -> Self {
         self.max_interfaces = max_interfaces.max(1);
         self
@@ -578,7 +587,6 @@ impl SnmpCollector {
 
     /// System info plus interfaces in one session, bounded by [`POLL_DEADLINE`].
     pub async fn poll(&self, target: &SnmpTarget) -> Result<SnmpPoll> {
-        let _permit = self.semaphore.acquire().await.map_err(|e| anyhow!(e))?;
         tokio::time::timeout(POLL_DEADLINE, async {
             let client = self.build_client(target).await?;
             let system = self.read_system(&client).await?;
@@ -1065,11 +1073,13 @@ impl SnmpCollector {
                     && columns.get("out64").is_some_and(|c| c.contains_key(&idx));
                 InterfaceMetrics {
                     if_index: idx,
+                    // Not every device has ifXTable, and some leave the name empty
                     if_name: columns
                         .get("name")
                         .and_then(|c| c.get(&idx))
                         .map(value_text)
-                        .unwrap_or_default(),
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| value_text(descr_value)),
                     if_descr: value_text(descr_value),
                     if_type: num("type", idx) as u32,
                     if_mtu: num("mtu", idx) as u32,
@@ -1103,9 +1113,16 @@ impl SnmpCollector {
     }
 }
 
+/// A counter as a device gives it. It starts again from 0 after 2^`bits` (32 or 64).
+#[derive(Debug, Clone, Copy)]
+pub struct Counter {
+    pub value: u64,
+    pub bits: u8,
+}
+
 /// Rate calculator for counter deltas.
 pub struct RateCalculator {
-    previous_values: HashMap<String, (u64, DateTime<Utc>)>,
+    previous_values: HashMap<String, (Counter, DateTime<Utc>)>,
 }
 
 impl RateCalculator {
@@ -1120,29 +1137,34 @@ impl RateCalculator {
         self.previous_values.retain(|k, _| !k.starts_with(prefix));
     }
 
-    /// Per-second rate of a counter that wraps at 2^`bits` (32 or 64). `None` for the first
-    /// sample of a key or when no time elapsed.
-    pub fn calculate_rate_bits(
+    /// Increase per second of a counter. `None` when it cannot be known: the first sample of a
+    /// key, no time elapsed, or a counter that is not the one of before.
+    ///
+    /// One that goes down has either reached its end or been set to 0. At 100 Gbit/s, 64 bits
+    /// last 46 years: it is the second. With 32 bits it can be either, and it is the second if
+    /// nothing could have counted that much: `fastest` is what the link can carry per second.
+    pub fn rate(
         &mut self,
         key: String,
-        current_value: u64,
+        counter: Counter,
         timestamp: DateTime<Utc>,
-        bits: u8,
+        fastest: Option<f64>,
     ) -> Option<f64> {
-        let previous = self.previous_values.insert(key, (current_value, timestamp));
-        let (prev_value, prev_time) = previous?;
+        let previous = self.previous_values.insert(key, (counter, timestamp));
+        let (previous, prev_time) = previous?;
         let elapsed = (timestamp - prev_time).num_milliseconds() as f64 / 1000.0;
-        if elapsed <= 0.0 {
+        if elapsed <= 0.0 || previous.bits != counter.bits {
             return None;
         }
-        let delta = if current_value >= prev_value {
-            current_value - prev_value
-        } else if bits >= 64 {
-            (u64::MAX - prev_value) + current_value + 1
-        } else {
-            ((1u64 << bits) - prev_value) + current_value
-        };
-        Some(delta as f64 / elapsed)
+        if let Some(delta) = counter.value.checked_sub(previous.value) {
+            return Some(delta as f64 / elapsed);
+        }
+        let end = 1u64.checked_shl(u32::from(counter.bits))?;
+        let delta = end.checked_sub(previous.value)? + counter.value;
+        let rate = delta as f64 / elapsed;
+        fastest
+            .is_none_or(|fastest| rate <= fastest)
+            .then_some(rate)
     }
 }
 
@@ -1161,28 +1183,55 @@ mod tests {
     fn rate_first_sample_is_none_then_delta_over_time() {
         let mut r = RateCalculator::new();
         let t0 = Utc::now();
-        assert_eq!(r.calculate_rate_bits("k".into(), 1000, t0, 64), None);
+        assert_eq!(r.rate("k".into(), c64(1000), t0, None), None);
         let rate = r
-            .calculate_rate_bits("k".into(), 3000, t0 + Duration::seconds(10), 64)
+            .rate("k".into(), c64(3000), t0 + Duration::seconds(10), None)
             .unwrap();
         assert!((rate - 200.0).abs() < 1e-9);
     }
 
-    #[test]
-    fn rate_handles_32_and_64_bit_wrap() {
+    fn c32(value: u64) -> Counter {
+        Counter { value, bits: 32 }
+    }
+
+    fn c64(value: u64) -> Counter {
+        Counter { value, bits: 64 }
+    }
+
+    /// The rate one second after `before`, on a link of 100 Mbit/s.
+    fn rate_after(before: Counter, now: Counter) -> Option<f64> {
         let mut r = RateCalculator::new();
         let t0 = Utc::now();
-        r.calculate_rate_bits("a".into(), u32::MAX as u64 - 99, t0, 32);
-        let rate = r
-            .calculate_rate_bits("a".into(), 100, t0 + Duration::seconds(1), 32)
-            .unwrap();
-        assert_eq!(rate, 200.0);
+        r.rate("a".into(), before, t0, None);
+        r.rate(
+            "a".into(),
+            now,
+            t0 + Duration::seconds(1),
+            Some(12_500_000.0),
+        )
+    }
 
-        r.calculate_rate_bits("b".into(), u64::MAX - 49, t0, 64);
-        let rate = r
-            .calculate_rate_bits("b".into(), 50, t0 + Duration::seconds(1), 64)
-            .unwrap();
-        assert_eq!(rate, 100.0);
+    #[test]
+    fn a_32_bit_counter_that_reaches_its_end_starts_again() {
+        let near_the_end = c32(u64::from(u32::MAX) - 99);
+        assert_eq!(rate_after(near_the_end, c32(100)), Some(200.0));
+    }
+
+    #[test]
+    fn a_counter_that_was_set_to_zero_has_no_rate() {
+        // Somebody clears the counters, or changes the module of the port
+        assert_eq!(rate_after(c32(1_000_000), c32(100)), None);
+        assert_eq!(rate_after(c64(9_000_000_000_000), c64(100)), None);
+        assert_eq!(rate_after(c64(u64::MAX - 49), c64(50)), None);
+    }
+
+    #[test]
+    fn two_different_counters_are_not_compared() {
+        // The device did not answer to the 64-bit column this time
+        assert_eq!(rate_after(c64(9_000_000_000_000), c32(100)), None);
+        assert_eq!(rate_after(c32(100), c64(9_000_000_000_000)), None);
+        // Nor has what a device invents to make sense
+        assert_eq!(rate_after(c32(u64::MAX), c32(100)), None);
     }
 
     #[test]

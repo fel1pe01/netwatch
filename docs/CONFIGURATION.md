@@ -65,6 +65,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90
   inventory_retention_days: 30
   retention_prune_interval: 3600
 
@@ -102,6 +103,9 @@ telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_I
   max_retries: 3
   retry_backoff_seconds: 5
   forward_alertmanager: false
+
+telegram_bot:
+  commands_enabled: false
 
 auth:
   enabled: true
@@ -280,8 +284,8 @@ snmp:
 | `enabled` | `true` (struct default; the example file sets `false`) | Run polling jobs (only if `targets` is not empty) |
 | `interval` | `60` | Seconds between polls of each target (must be > 0 with targets) |
 | `max_interfaces` | `256` | Interfaces read per device, 1-4096; more are dropped and flagged `interfaces_truncated` |
-| `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point; source of `GET /api/v1/capacity/devices`) |
-| `history_retention_days` | `14` | Days of history kept (1-365; pruned about once an hour) |
+| `history_interval_seconds` | `300` | Interval between history points per target; `0` disables history. Interfaces: only those that are operationally up and have a computed rate. Since 2026-12-23 the device CPU/memory is recorded at the same time (`snmp_device_history`, one row per target and point) |
+| `history_retention_days` | `14` | Days of history kept (1-365; the `retention_prune` job deletes the older one, also when SNMP is turned off). The [capacity trends](#capacity-planning-configuration) do not need more: the average of each hour is kept apart, for as long as they look back |
 | `targets[].id` | required | Unique, `[A-Za-z0-9._-]`, max 64; becomes the device `entity_id`. A check can have the same `id`: they are the same element, with one incident until both answer |
 | `targets[].address` | required | IP address (hostnames are not resolved: only listed IPs are ever polled) |
 | `targets[].port` | `161` | |
@@ -296,11 +300,11 @@ snmp:
 
 How it works (verified against an in-process SNMP agent, v2c and v3 authPriv):
 - One scheduler job per target. A poll reads the system group and walks IF-MIB/ifXTable (interfaces are discovered by walking, indices need not be contiguous; HC 64-bit counters are used when present, otherwise 32-bit with wrap handling). A whole poll is capped at 60 s; device-supplied text is stripped of control characters and truncated.
-- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll) and, every `history_interval_seconds`, in `snmp_interface_history` (volume ≈ up interfaces × 86400 / interval rows per day and target: 256 interfaces at 300 s is ~74k rows/day) and exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value.
-- Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences.
+- Results are stored in `snmp_devices` / `snmp_interfaces` (latest values + bit rates from the previous poll) and, every `history_interval_seconds`, in `snmp_interface_history` (volume ≈ up interfaces × 86400 / interval rows per day and target: 256 interfaces at 300 s is ~74k rows/day). Each point is also added to its hour (`snmp_interface_hours`, `snmp_device_hours`; 32 bytes per interface and hour), which is what the capacity trends look at. They are exposed at `GET /api/v1/snmp/devices` and `/snmp/interfaces`. A failed poll keeps the last known data and records `last_error`. After a device reboot (sysUpTime decreasing) rates restart instead of reporting a bogus value. The same goes for a counter that is cleared, or that is read with 32 bits after having been read with 64: that poll has no rate.
+- Each poll also writes a `snmp` check result (up/down) through the usual hysteresis, so state changes raise events/incidents and count for SLOs and silences. If what a device answers cannot be stored, the device is still up: it is the job `snmp_poll_<id>` that fails.
 - **SSRF**: targets must be allowed by `ssrf.*` (private/loopback ranges are blocked by default; add the network to `ssrf.allowed_cidrs`). A blocked target is reported as a failed check and a warning is logged at startup.
 - **Secrets** are never stored, serialised or logged (Debug masks them). Use `${VAR}` references; with `${VAR}` the variable must exist, with `${VAR:-}` it may be empty. Expansion also applies inside YAML comments.
-- Concurrency is limited by `scheduler.concurrency`. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes`. What HOST-RESOURCES-MIB does not provide is taken from UCD-SNMP-MIB (net-snmp agents; since 2026-12-23): CPU = `100 - ssCpuIdle`, memory = `memTotalReal` and, as used, `memTotalReal - memAvailReal - memBuffer - memCached`. With neither MIB the fields are absent (the poll does not fail). Devices that implement Q-BRIDGE-MIB also report their 802.1Q VLANs (name, egress and untagged ports) and the PVID of each port, served on `GET /api/v1/vlans` (since 2026-12-23). Devices that implement LLDP-MIB report what is plugged to their ports, read at most every 5 minutes: it is served on `GET /api/v1/snmp/neighbors` and drawn in the topology. Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: SET.
+- At most `scheduler.concurrency` devices are polled at once, apart from those that somebody, or a link trap, asks for. Each poll also reads HOST-RESOURCES-MIB when the device implements it (average `hrProcessorLoad`, RAM from the `hrStorageRam` row): `cpu_load_percent`, `memory_total_bytes`, `memory_used_bytes`. What HOST-RESOURCES-MIB does not provide is taken from UCD-SNMP-MIB (net-snmp agents; since 2026-12-23): CPU = `100 - ssCpuIdle`, memory = `memTotalReal` and, as used, `memTotalReal - memAvailReal - memBuffer - memCached`. With neither MIB the fields are absent (the poll does not fail). Devices that implement Q-BRIDGE-MIB also report their 802.1Q VLANs (name, egress and untagged ports) and the PVID of each port, served on `GET /api/v1/vlans` (since 2026-12-23). Devices that implement LLDP-MIB report what is plugged to their ports, read at most every 5 minutes: it is served on `GET /api/v1/snmp/neighbors` and drawn in the topology. Every polled device is upserted into the generic `devices` inventory (`id = snmp:<target id>`, IP is the unique key, so a device already discovered with that IP is enriched instead of duplicated). Not implemented: SET.
 
 #### SNMP traps and informs (`snmp.traps`, since 2026-12-23)
 
@@ -327,7 +331,7 @@ snmp:
 | `users` | `[]` | SNMPv3 users accepted, see below. With `enabled` there must be communities or users |
 | `allowed_sources` | `[]` | IPs or CIDRs (IPv4/IPv6) allowed to send. Empty: only the `address` of the `snmp.targets` |
 | `max_per_second` | `50` | 1-10000, all sources together (token bucket, burst of one second); the excess is dropped |
-| `retention_days` | `7` | 1-365. Stored notifications older than this are deleted (about once an hour), and at most 100 000 are kept |
+| `retention_days` | `7` | 1-365. Stored notifications older than this are deleted by the `retention_prune` job, which also leaves 100 000 at most |
 
 | `users[]` field | Default | Description |
 |-----------------|---------|-------------|
@@ -373,19 +377,21 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90
   inventory_retention_days: 30
   retention_prune_interval: 3600
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `concurrency` | usize | `10` | Maximum concurrent scheduled jobs |
+| `concurrency` | usize | `10` | Maximum concurrent scheduled jobs. Each check is one: when nothing answers, a round takes about `checks × timeout / concurrency`. If that is more than their interval, some rounds are skipped and an outage takes longer to be confirmed; the server says so when it starts, and `config validate` too |
 | `consecutive_failures_threshold` | u32 | `3` | Number of consecutive failures before emitting a down event/opening incident. It also applies to the jobs of Netwatch itself |
 | `consecutive_successes_threshold` | u32 | `1` | Number of consecutive successes before emitting an up event/resolving incident (from confirmed down) |
 | `check_results_retention_days` | u32 | `30` | Retention period for check_results in days, 1 to 1000000. The check that confirmed an outage that still lasts is kept until it ends |
 | `events_retention_days` | u32 | `90` | Retention period for events in days, 1 to 1000000 |
+| `incidents_retention_days` | u32 | `90` | For how many days an incident is kept after it is over (resolved or closed), with what was decided about its causes, and a silence after it ends. 7 to 1000000. If somebody closed the incident of a check that still fails, or of an agent that is not back, it stays until then: it says that this has been told. A silence stays for `check_results_retention_days` if that is longer, because an SLO leaves out the planned work of its whole window. Until 2026-12-31 nothing deleted them |
 | `inventory_retention_days` | u32 | `30` | Retention period for absent inventory (interfaces/routes) in days, 1 to 1000000 |
-| `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds, more than 0 |
+| `retention_prune_interval` | u64 | `3600` | Interval for retention pruning job in seconds, more than 0. It deletes 10 000 rows at a time, so that what is being measured can be stored meanwhile |
 
 ### Capacity Planning Configuration
 
@@ -406,7 +412,7 @@ capacity:
 | `enabled` | bool | `true` | Run the `capacity_planning` job, which warns about what is running out |
 | `interval` | u64 | `3600` | Seconds between two looks (must be > 0) |
 | `warn_within_days` | u32 | `14` | Days in advance (at most 365). `0`: it never warns |
-| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). No more than `snmp.history_retention_days` and `scheduler.check_results_retention_days` keep |
+| `lookback_window_seconds` | i64 | `2592000` | History that is looked at, between one day and one year (with fewer than 4 days there are hardly any warnings about what grows, and the log says so). The average of each hour of the interfaces, the CPU and the memory is kept for this long, and for 30 days at least, which the API asks for: in 30 days a switch of 256 ports takes some 6 MB, and in a year 70. The latencies of the report do not go further than `scheduler.check_results_retention_days` |
 | `saturation_threshold_pct` | f64 | `80` | Percent of the speed of an interface and, in the report, of the capacity of a latency |
 | `min_samples` | usize | `10` | Report: hours with checks to talk about a trend (at least 3) |
 | `confidence_level` | f64 | `0.95` | Report: of the interval of its dates. `0.8`, `0.9`, `0.95` or `0.99` |
@@ -419,10 +425,10 @@ Each one emits a `threshold_breached` event of the device that opens an incident
 
 - `critical` if the average of its last 24 hours with history is over the threshold.
 - `warning` if it gets there within `warn_within_days`, and it has been so for two days. It needs two
-  weeks of history (`snmp.history_retention_days` keeps them by default, and slower growths are seen
-  with 30) or, before that, three days that are almost a line, like a memory leak. The growth has to be
-  clear: the low end of its interval is at least a quarter of it. If it gets over the threshold, it is
-  told again and the incident becomes `critical`.
+  weeks of history (with the whole month slower growths are seen) or, before that, three days that are
+  almost a line, like a memory leak. The growth has to be clear: the low end of its interval is at
+  least a quarter of it. If it gets over the threshold, it is told again and the incident becomes
+  `critical`.
 
 It ends when that average is under 90 % of the threshold and, if it still grows, there are more than
 one and a half times `warn_within_days` left. A `warning` has to be so for two days, and after a jump
@@ -531,7 +537,7 @@ rules:
 | `cooldown_seconds` | u64 | Yes | Minimum time between two changes of the rule for an entity, at most 86400. Within it the rule neither clears nor fires again; `0` follows every change |
 | `labels` | map<string,string> | No | Labels of the incidents it opens |
 
-A rule opens one incident per entity and protocol, and resolves it when its condition clears. Every `interval` it looks at the entities that were checked in the last hour. Without a new result it stays as it was: a check that runs every ten minutes does not "recover" in between. After a restart it goes on from its open incidents. Where each rule is firing now is in **Reglas de alerta** of the web UI and in `GET /api/v1/alerts/rules`. A rule that could never fire (unknown `entity_type` or `protocol`, a failure rate of `10` instead of `0.1`, a repeated `id`...) makes the server refuse to start.
+A rule opens one incident per entity and protocol, and resolves it when its condition clears. Every `interval` it looks at the entities that were checked in the last hour. Without a new result it stays as it was: a check that runs every ten minutes does not "recover" in between. After a restart it goes on from its open incidents, and ends those of the rules that are no longer in the configuration. Where each rule is firing now is in **Reglas de alerta** of the web UI and in `GET /api/v1/alerts/rules`. A rule that could never fire (unknown `entity_type` or `protocol`, a failure rate of `10` instead of `0.1`, a repeated `id`...) makes the server refuse to start.
 
 #### Alert Conditions
 
@@ -582,7 +588,7 @@ synthetic_checks:
 | `id` | string | Yes | Unique check identifier (startup fails if it is empty or repeated) |
 | `name` | string | Yes | Human-readable name |
 | `check_type` | SyntheticCheckType | Yes | `http`, `https`, `dns`, `tcp`, `tls`, `icmp` |
-| `target` | string | Yes | Target hostname/IP; the URL for `http` and `https`. The results, the events, the incidents and the topology say it without its user, its password and the values of its parameters (since 2026-12-25) |
+| `target` | string | Yes | Target hostname/IP; the URL for `http` and `https`, with or without its scheme. The results, the events, the incidents and the topology say it without its user, its password and the values of its parameters (since 2026-12-25) |
 | `port` | Option<u16> | No | `tcp` (default 80) and `tls` (default 443, or the usual port of `starttls`) |
 | `expected_status` | Option<u16> | No | Required HTTP status of the final response (after redirects). Unset: any HTTP response counts as up |
 | `expected_body` | Option<string> | No | `http`/`https`: substring the body must contain (searched in its first 1 MiB). `tcp`: text that the server must send on its own when somebody connects, such as `SSH-2.0` (searched in its first 4 KiB) |
@@ -594,6 +600,7 @@ synthetic_checks:
 | `dnssec` | bool | No | `dns` (default `false`): the answer must have a signature that is valid up to the root zone |
 | `starttls` | Option<string> | No | `tls`: `smtp` (port 587), `imap` (143), `pop3` (110) or `ftp` (21), for the ports that begin in clear text: the check asks for TLS and then does the handshake |
 | `check_expiry_days` | Option<u64> | No | `tls`: fail when the certificate expires in fewer days |
+| `expiry_warning_days` | Vec<u32> | No | `tls`: an incident before the certificate expires, while the check goes on passing. Up to three numbers of days, such as `[30, 14, 7]` ([below](#before-a-certificate-expires)) |
 | `verify_hostname` | Option<bool> | No | `tls` (default `true`): the certificate must name `target` (wildcards and IP SANs are honoured). `false` still verifies the chain and the dates, and accepts a certificate issued for another name |
 | `enabled` | bool | Yes | Enable/disable this check |
 | `count` | Option<u32> | No | `icmp` only: echo requests per run, 1-20 (default 5) |
@@ -609,7 +616,8 @@ to first byte (request sent → response headers). The phases are stored with th
 `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}`, like those of the `tcp`, `tls`
 and `dns` checks. The URL is
 `<check_type>://<target>`, so `target` may carry a port and a path
-(`api.example.com:8443/health?x=1`). Requests are HTTP/1.1 `GET` with
+(`api.example.com:8443/health?x=1`). A `target` that begins with `http://` or `https://` is taken
+as it is. Requests are HTTP/1.1 `GET` with
 `Connection: close`.
 
 - **SSRF:** every hop (the URL and each redirect) must pass the `ssrf` policy: host
@@ -700,6 +708,32 @@ records, `expected_body` did nothing in a `tcp` check, a list of ports in `ssrf.
 refused every `icmp` check, and the errors of `tcp`, `dns` and `icmp` checks said `SSRF validation
 failed` whatever had happened.
 
+#### Before a certificate expires
+
+With `check_expiry_days` the check fails, as if the service were down. `expiry_warning_days` gives
+notice instead (since 2026-12-31):
+
+```yaml
+    - id: "shop_certificate"
+      name: "Certificate of the shop"
+      check_type: "tls"
+      target: "shop.example.com"
+      expiry_warning_days: [30, 14, 7]
+      enabled: true
+```
+
+With less than 30 days left there is an `info` incident, which is `warning` with less than 14 and
+`critical` with less than 7. Each step is notified. With two numbers they are `warning` and
+`critical`, and a single one is `warning`. The incident ends an hour after the certificate has been
+renewed, if meanwhile the check has not found the old one again: a name may have several servers, not
+all renewed at once.
+
+- If the certificate renews itself, the greatest number must be less than the days that it has left
+  then, or there will be an incident before each renewal. One of 90 days that is renewed 30 days
+  before its end goes with `[21, 14, 7]`.
+- Leave `check_expiry_days` out, or make it less than the greatest number. If not, the check fails
+  before it gives notice, and the startup says so.
+
 ### Telegram Configuration
 
 ```yaml
@@ -722,7 +756,7 @@ telegram:
 | `enabled` | bool | `false` | Enable Telegram: incident notifications and sending from the web UI/API (`/api/v1/telegram/*`) |
 | `parse_mode` | string | `"HTML"` | Only `HTML`: the messages are written in it, and any other value stops the start (since 2026-12-25; before, `Markdown` was accepted and the messages showed their tags or were rejected) |
 | `timeout_seconds` | u64 | `10` | Request timeout (1-120) |
-| `max_retries` | u32 | `3` | How many times a notification is sent again after a 429 or a 5xx (UI/API sends make one attempt). Without a connection to Telegram this does not count: it keeps trying for a day (since 2026-12-25) |
+| `max_retries` | u32 | `3` | How many times a notification is sent again after a 429 or a 5xx (UI/API sends make one attempt). Without a connection to Telegram, or without an answer (a 504 of a proxy is that), this does not count: it keeps trying for a day (since 2026-12-25) |
 | `retry_backoff_seconds` | u64 | `5` | Base backoff for retries |
 | `forward_alertmanager` | bool | `false` | Forward every notification received on `/api/v1/alerts/webhook` to Telegram (502 on failure so Alertmanager retries) |
 | `api_base_url` | string | `"https://api.telegram.org"` | Bot API base URL for the notifier and the command bot: a [self-hosted Bot API server](https://github.com/tdlib/telegram-bot-api) or a mock. `TELEGRAM_API_BASE_URL` overrides it when not empty. Must be `http`/`https` with a host, without credentials, query or fragment (startup fails otherwise). The bot token is appended to it (`<base>/bot<token>/sendMessage`), so use `https` unless the server is on a trusted network. Operator configuration only, so it does not go through `ssrf` (since 2026-12-23) |
@@ -795,7 +829,7 @@ slo:
   slow_burn_rate: 6
   objectives:
     - entity_id: "device-1"
-      entity_type: "device"   # device (default) | service | interface | gateway
+      entity_type: "device"   # optional: device | service | interface | gateway
       protocol: "icmp"        # optional
       target: 99.9            # percent, between 0 and 100 (exclusive)
     - entity_id: "gateway-192.0.2.1"
@@ -812,12 +846,12 @@ slo:
 | `fast_burn_rate` | `14.4` | Burn rate of a critical alert: how many times too fast the error budget is consumed |
 | `slow_burn_rate` | `6` | Burn rate of a warning; not above `fast_burn_rate` |
 | `objectives[].entity_id` | required | Entity whose `check_results` are evaluated |
-| `objectives[].entity_type` | `device` | Type used for the incident and for silence matching |
+| `objectives[].entity_type` | all | When a check and an SNMP target (or a gateway) share the `entity_id`, count only the results of this type (since 2026-12-31); if there are none, all of them count. It is also the type of the incident, which the silences look at: `device` without it |
 | `objectives[].protocol` | all | Restrict to one protocol. Two objectives with the same entity and protocol are refused (since 2026-12-24): their alert is the same one |
 | `objectives[].target` | required | Availability target in percent |
 | `objectives[].fast_burn_rate`, `objectives[].slow_burn_rate` | those of the section | For this objective only (since 2026-12-24) |
 
-The whole section is optional (older config files keep working); invalid values make the server refuse to start. When the 1h **and** 6h burn rates are both `>= fast_burn_rate` a critical `ThresholdBreached` event is emitted (`>= slow_burn_rate`: warning). The highest possible burn rate, when everything fails, is `100 / (100 - target)`: with a target below about 93 % the default critical alert can never fire, and the server warns about it when it starts. When the rates drop back, `ThresholdRecovered` resolves the incident. Dedup key: `slo_burn:<entity_id>:<protocol|any>`. Windows without observations neither fire nor recover. Active silences suppress the incident and their time is excluded from the maths.
+The whole section is optional (older config files keep working); invalid values make the server refuse to start. When the 1h **and** 6h burn rates are both `>= fast_burn_rate` a critical `ThresholdBreached` event is emitted (`>= slow_burn_rate`: warning). The highest possible burn rate, when everything fails, is `100 / (100 - target)`: with a target below about 93 % the default critical alert can never fire, and the server warns about it when it starts. When the rates drop back, `ThresholdRecovered` resolves the incident. Dedup key: `slo_burn:<entity_id>:<protocol|any>`. Windows without observations neither fire nor recover, and nothing fires with fewer than 3 failed checks in 6 h: when there are few checks, as after installing Netwatch, a single failure is already dozens of times too fast. Active silences suppress the incident and their time is excluded from the maths.
 
 ### Observability Links (Grafana / Prometheus)
 
@@ -852,6 +886,8 @@ collector:                    # on the central
   stale_after_seconds: 120
   retention_days: 30
   max_batch: 1000
+  max_results_per_agent: 10000000
+  max_events_per_agent: 100000
 
 upstream:                     # on each agent
   enabled: false
@@ -875,9 +911,11 @@ upstream:                     # on each agent
 | `collector.stale_after_seconds` | `120` | An agent that sends nothing for longer is `stale` (30-86400; at least a few of its heartbeats), and an incident says so until it is back |
 | `collector.retention_days` | `30` | Remote results and events older than this are deleted by the `retention_prune` job (1-365) |
 | `collector.max_batch` | `1000` | Results plus events per request (1-1000). Agents learn it when they register and send smaller batches |
+| `collector.max_results_per_agent` | `10000000` | The newest results of each agent that are kept (1000-1000000000), since 2026-12-31. If it sends more in `retention_days`, its oldest ones go before, and the log says so every hour. The default is 30 days of 115 checks every 30 seconds, some 4 GB: 420 bytes for each result. Whoever has the token can make them as long as they can be, 4.6 KB: 46 GB. If the disk does not have them, lower it |
+| `collector.max_events_per_agent` | `100000` | The same of its events (1000-1000000000). One usually takes 500 bytes, and at most 70 KB |
 | `upstream.enabled` | `false` | Queue every check result and event, and send them and the topology to the central |
 | `upstream.url` | `""` | Base URL of the central: `https`, no credentials, query or fragment. Operator configuration, so it does not go through `ssrf` (a central is often at a private address); redirects are not followed |
-| `upstream.agent_id`, `upstream.site_id` | `""` | 1-64 characters out of `A-Z a-z 0-9 . _ -`. `agent_id` must be the `username` of the token at the central. Several agents may share a site |
+| `upstream.agent_id`, `upstream.site_id` | `""` | 1-64 characters out of `A-Z a-z 0-9 . _ -`. At the central, `agent_id` must be the `username` of the token, and `site_id` its `site_id` if it has one. Several agents may share a site |
 | `upstream.ca_file` | `""` | PEM CA certificates to trust for the central, **instead of** the system store |
 | `upstream.client_cert_file`, `upstream.client_key_file` | `""` | Client certificate and key (PEM) for a central with `tls.require_client_auth`; both or none |
 | `upstream.allow_http` | `false` | Accept an `http://` URL. The token then travels in clear: labs only |
@@ -971,7 +1009,7 @@ inventory:
   report_unexpected: [route]
   devices:
     - { id: "printer", address: "192.0.2.20", mac: "00:00:5e:00:53:20" }
-    - { id: "core-sw-1", model: "C9300-24T", software_version: "17.9.4" }
+    - { id: "core-sw-1", model: "C9300-24T", software_version: "17.9.4" }   # one of snmp.targets
   interfaces:
     - { name: "eth0", address: "192.0.2.5", mtu: 1500, state: "up" }
     - { device: "core-sw-1", name: "Gi1/0/24", state: "up", speed_mbps: 1000, vlan: 10 }
@@ -1035,6 +1073,11 @@ auth:
       username: "admin"
       role: "administrator"
       permissions: ["Read", "Write", "Configure", "Admin"]
+    "${NETWATCH_AGENT_MADRID_TOKEN}":
+      username: "agent-madrid"
+      role: "agent"
+      permissions: []
+      site_id: "madrid"            # solo para agent: no puede decir que es de otro sitio
 ```
 
 Cómo generar, registrar, usar y rotar tokens: [AUTH.md](AUTH.md).
@@ -1117,6 +1160,8 @@ ssrf:
 | `max_redirects` | u32 | `10` | Maximum number of redirects an HTTP check follows (each hop is validated again) |
 | `dns_timeout_ms` | u64 | `5000` | Timeout for DNS resolution |
 | `validate_dns_rebinding` | bool | `true` | No effect, kept for compatibility: probes connect to the addresses they validated and never resolve the name again, so rebinding between check and connection cannot happen |
+| `allowed_ports` | Vec<u16> | `[]` | Allowed ports (empty = all ports allowed) |
+| `blocked_ports` | Vec<u16> | `[]` | Blocked ports (takes precedence over allowed) |
 
 What is blocked unless allowed (since 2026-12-23 also for the IPv6 forms):
 
@@ -1125,13 +1170,13 @@ What is blocked unless allowed (since 2026-12-23 also for the IPv6 forms):
 - private `10/8`, `172.16/12`, `192.168/16` and IPv6 unique-local `fc00::/7` and
   site-local `fec0::/10` (`allow_private_ips`);
 - link-local `169.254/16`, `fe80::/10` (`allow_link_local`), multicast and broadcast;
-- the cloud metadata address `169.254.169.254`, always (even with `allow_private_ips`).
+- the cloud metadata addresses, always (even with `allow_private_ips`): `169.254.169.254` and
+  those of the IPv6 networks of AWS (`fd00:ec2::254`) and Google Cloud (`fd20:ce::254`).
 
 An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) is judged as the IPv4 address it
-carries. Until 2026-12-23 the mapped, unspecified and IPv6 private forms were allowed,
-and `allowed_cidrs`/`blocked_cidrs` only took IPv4.
-| `allowed_ports` | Vec<u16> | `[]` | Allowed ports (empty = all ports allowed) |
-| `blocked_ports` | Vec<u16> | `[]` | Blocked ports (takes precedence over allowed) |
+carries. One that a network translates or tunnels to an IPv4 address needs both to be allowed:
+NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`) and `::a.b.c.d`. The prefix where each network puts
+its own NAT64 (`64:ff9b:1::/48`) counts as private.
 
 ### Rate Limiting Configuration
 
@@ -1158,10 +1203,22 @@ rate_limit:
 The client address is the TCP peer of the connection. `X-Forwarded-For` is used only
 when the peer is in `trusted_proxies`: the client is then the right-most address of the
 header that is not itself a trusted proxy (entries a client adds on its own are on the
-left and are skipped). Until 2026-12-23 the limiter keyed on `X-Forwarded-For` /
+left and are skipped). An address can come with its port (`203.0.113.7:50000`). An entry that is not an
+address (`unknown`) ends the search, because the client may have written what is on its left: the client
+is then the proxy itself. Until 2026-12-23 the limiter keyed on `X-Forwarded-For` /
 `X-Real-IP` from anyone, so a client could choose a new bucket on every request, and
 every client without those headers shared one bucket. `max_requests: 0`,
 `window_seconds: 0`, an unknown `key_type` or an invalid CIDR stop the startup.
+
+List the addresses of the proxies and nothing else: whoever connects from one of them says who it is, so
+no client may have one of those addresses, and each proxy has to add to the header the address of its
+own client (in nginx, `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+
+Requests without a valid token are counted apart, by client address (in IPv6, by its /64 network) and
+with the same limit, also on the excluded paths: whoever insists gets a `429`, and does not fill the log.
+Up to 100,000 clients with a token, and as many without one, are told apart at once; the next ones share a
+count until there is room. With `key_type: ip`, whoever has a token and a whole IPv6 network has a count for
+each of its addresses: with `user`, each token has one.
 
 Behind a reverse proxy on the same host:
 
@@ -1209,14 +1266,19 @@ nothing changes. Details, and what to expect in systemd and Docker:
 
 1. Copy the example:
    ```bash
-   cp config.example.yaml netwatch.yaml
+   cp config.example.yaml config.yaml
    ```
 
-2. Edit `netwatch.yaml` with your settings
+2. Edit `config.yaml` with your settings
 
 3. Run with custom config:
    ```bash
-   ./target/release/netwatch --config netwatch.yaml
+   ./target/release/netwatch --config config.yaml
+   ```
+
+   With Docker Compose, mount it instead of the example:
+   ```bash
+   NETWATCH_CONFIG_FILE=./config.yaml docker compose --profile core up -d
    ```
 
 ## Docker Configuration
@@ -1225,7 +1287,7 @@ In Docker Compose, the config is mounted as a volume:
 
 ```yaml
 volumes:
-  - ./config.example.yaml:/data/netwatch.yaml:ro
+  - ${NETWATCH_CONFIG_FILE:-./config.example.yaml}:/data/netwatch.yaml:ro
 ```
 
 The container uses `CMD ["--config", "/data/netwatch.yaml"]` to load it.
@@ -1240,6 +1302,9 @@ environment:
 ```
 
 ## Common Configuration Patterns
+
+Both files are complete. They take the API token from `NETWATCH_ADMIN_TOKEN`, which has to be set, in the
+environment or in `.env` ([AUTH.md](AUTH.md)): without it Netwatch does not start.
 
 ### Minimal Production Config
 
@@ -1277,6 +1342,7 @@ scheduler:
   consecutive_successes_threshold: 1
   check_results_retention_days: 30
   events_retention_days: 90
+  incidents_retention_days: 90
   inventory_retention_days: 30
   retention_prune_interval: 3600
 
@@ -1332,6 +1398,21 @@ telegram:                    # credentials: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_I
 
 telegram_bot:                # who may ask: TELEGRAM_ALLOWED_USER_IDS env var
   commands_enabled: true
+
+auth:
+  enabled: true
+  tokens:
+    "${NETWATCH_ADMIN_TOKEN}":
+      username: "admin"
+      role: "administrator"
+      permissions: ["Read", "Write", "Configure", "Admin"]
+
+tls:
+  enabled: false
+
+ssrf: {}          # the defaults: private and loopback targets are blocked
+
+rate_limit: {}    # the defaults: 100 requests a minute for each client
 ```
 
 ### Development/Test Config
@@ -1387,6 +1468,24 @@ synthetic_checks:
 
 telegram:
   enabled: false
+
+telegram_bot:
+  commands_enabled: false
+
+auth:
+  enabled: true
+  tokens:
+    "${NETWATCH_ADMIN_TOKEN}":
+      username: "admin"
+      role: "administrator"
+      permissions: ["Read", "Write", "Configure", "Admin"]
+
+tls:
+  enabled: false
+
+ssrf: {}          # the defaults: private and loopback targets are blocked
+
+rate_limit: {}    # the defaults: 100 requests a minute for each client
 ```
 
 ## Validation

@@ -20,6 +20,8 @@ Legend for acceptance criteria: `[x]` done and tested · `[~]` partly done (see 
 them; `tests/roadmap_test.py` fails if one of them no longer exists.
 
 ### Phase Status Summary
+All the objectives are done. What comes next is in [After the Audit](#after-the-audit-2026-12-31).
+
 - **P0**: ✅ Complete — config, storage, scheduler and monitoring persistence. The first version, [0.1.0](https://github.com/fel1pe01/netwatch/releases/tag/v0.1.0), was released on 2026-12-27
 - **P1**: ✅ **Complete** — events, incidents, alerts, correlation and auto-resolve; synthetic checks with the latency of each phase; Telegram notifications with retries and a queue (tested against a mock Bot API, not the real one); Prometheus rules unit-tested with promtool; stack validated with `scripts/compose_smoke.sh`. The detail of a device and the topology are pages of the web UI instead of Grafana dashboards (2026-12-25)
 - **P2**: ✅ **Complete** — Topology with incremental reconcile and Mermaid/DOT/JSON exports ✅; `GET /api/v1/topology`, `/subnets`, `/gateways` serve persisted data; Service nodes + DependsOn edges ✅; SNMP polling (v1/v2c/v3) with history, inventory metadata and host resources ✅; traps/informs v1/v2c/v3, VLAN model and UCD-SNMP MIB ✅ (2026-12-23)
@@ -399,7 +401,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 
 ### Acceptance Criteria
 - [x] Discovery runs record every interface/route/device with timestamp
-- [x] Diff between two discovery snapshots shows all changes
+- [x] Diff between two discovery snapshots shows all changes: of devices, interfaces, addresses, networks and the links between them (`TopologyDiff`). A route that changes is an event of its own (`route_changed`)
 - [x] Drift detection: expected inventory (from config) vs. discovered → report (`inventory`, `src/drift.rs`, `GET /api/v1/inventory/drift`, `netwatch inventory drift`; `tests/drift_tests.rs`). Until 2026-12-24 the comparison existed but nothing used it
 - [x] What differs and lasts opens an incident, and it is a possible cause of the others (`inventory_drift`, `inventory_restored`)
 - [x] Incident timeline includes "configuration change detected at T-5min" (`topology_changed`, `route_changed` and `inventory_drift` events; `timeline_includes_configuration_changes_before_the_incident`)
@@ -442,7 +444,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 **Priority:** High
 **Phase:** P1
 **Dependencies:** P0 scheduler, monitoring, storage
-**Tests:** `tests/http_probe_tests.rs::measures_dns_connect_and_time_to_first_byte`, `tests/tls_check_tests.rs::the_expiry_threshold_fails_the_check`, `tests/monitoring_tests.rs::the_greeting_of_the_server_can_be_checked`
+**Tests:** `tests/http_probe_tests.rs::measures_dns_connect_and_time_to_first_byte`, `tests/tls_check_tests.rs::the_expiry_threshold_fails_the_check`, `tests/tls_check_tests.rs::a_certificate_about_to_expire_is_told_and_its_check_passes`, `tests/monitoring_tests.rs::the_greeting_of_the_server_can_be_checked`
 
 ### Required Features
 - HTTP/HTTPS: status code, body match, cert validation, redirect chain
@@ -460,7 +462,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 - [x] TCP check reads the greeting of the server (2026-12-23, `the_greeting_of_the_server_can_be_checked`)
 - [x] STARTTLS for SMTP, IMAP, POP3 and FTP (2026-12-23, `starttls_reaches_the_certificate_of_a_mail_server`; checked with a public mail server)
 - Closed without implementing: OCSP (rustls does not evaluate it and the authorities are retiring it) and a cipher suite policy (rustls only negotiates TLS 1.2 and 1.3 with authenticated encryption)
-- [x] TLS check warns 30/14/7 days before expiry
+- [x] TLS check warns 30/14/7 days before expiry: `expiry_warning_days`, an incident that is more serious with each step while the check passes (2026-12-31, `src/certificates.rs`; until then there was only one threshold, `check_expiry_days`, which makes the check fail)
 - [x] Metrics: `netwatch_synthetic_check_total_duration_seconds` histogram and `netwatch_synthetic_checks_total` counter, labelled by `protocol` — until 2026-12-22 the histograms used `target`, which exported every configured host/URL (`tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`)
 - [x] Per-phase latency of HTTP/HTTPS checks (since 2026-12-23): the probe opens the connection itself (hyper + rustls) and measures DNS resolution, TCP connect, TLS handshake and time to first byte, summed over redirects; stored in `check_results` (`dns_ms`, `connect_ms`, `tls_ms`, `ttfb_ms`, `phases` in `GET /api/v1/checks`) and exported as `netwatch_synthetic_check_phase_duration_seconds{protocol,phase}` (`tests/http_probe_tests.rs`, `tests/metrics_cardinality_test.rs::synthetic_check_metrics_carry_no_target`). The DNS/TCP/TLS/TTFB histograms exported until 2026-12-22 were fixed fractions of the total and were removed then. DNS, TCP and TLS checks store and export their phases too
 - [x] Redirect chain: followed up to `ssrf.max_redirects`, every hop validated by the SSRF policy (host, port and each resolved address); credentials are not sent to another origin
@@ -489,7 +491,7 @@ them; `tests/roadmap_test.py` fails if one of them no longer exists.
 - Report: available headroom, projected exhaustion date
 
 ### Acceptance Criteria
-- [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23)
+- [x] Trend computed from last 30d of utilization samples — latency data in the planner; SNMP interface utilization (`/api/v1/capacity/interfaces`) and device CPU/memory (`/api/v1/capacity/devices`, since 2026-12-23). Of SNMP there are only the days that `snmp.history_retention_days` keeps: 14 by default, up to 365
 - [x] Projection includes: model type, R², assumption (linear growth) — `TrendAnalysis` in `capacity_planning.rs`
 - [x] Report generated via CLI **and API** (`/api/v1/capacity/report`), includes uncertainty disclaimer — markdown/JSON
 - [x] Unit test: synthetic linear growth → predicted date within 10% — `tests/capacity_tests.rs`
@@ -608,3 +610,63 @@ A feature is **Done** when:
 8. No secrets in code/config/examples
 9. Cardinality policy respected (metrics)
 10. Security review: no SSRF, no plaintext secrets, input validation
+
+---
+
+## After the Audit (2026-12-31)
+
+The whole repository was audited from 2026-12-28 to 2026-12-31. What was found and corrected is in section P of
+[AUDIT_FINAL_REPORT.md](../AUDIT_FINAL_REPORT.md); this is what is left.
+
+### Next, in this order
+
+1. [x] **Delete old closed incidents** (2026-12-31). They are kept for 90 days after they are over, with what was
+   decided about their causes, and the silences for 90 after their end (`scheduler.incidents_retention_days`). They
+   were the only tables that grew without anybody deleting from them; now a new one makes a test fail until somebody
+   says which it is (`src/retention.rs::no_table_grows_without_anybody_knowing`).
+2. [x] **A token between Alertmanager and netwatch in the Compose stack** (2026-12-31). The webhook asks for the token
+   of an `operator`: `./scripts/api_token.py create alertmanager --role operator` creates it, and both containers take
+   it from `.env`. `alertmanager/start.sh` keeps it in a file in memory. The smoke test passes with the authentication
+   on, and the webhook is no longer a public path in it.
+3. [x] **Limits for each agent** (2026-12-31). Of each one the central keeps its newest 10 million results and
+   100 000 events (`collector.max_results_per_agent`, `collector.max_events_per_agent`), also between two rounds of
+   the job that deletes: whoever sends too much loses its own history
+   (`tests/multisite_tests.rs::of_each_agent_the_newest_are_kept`). And its token says which site it is of
+   (`site_id`, which `api_token.py` asks for): the central refuses any other one
+   (`tests/multisite_tests.rs::an_agent_is_of_the_site_of_its_token`).
+4. [x] **30 days of SNMP history** (2026-12-31). Each sample is also added to its hour, and the hours are kept for 30
+   days, or for as long as `capacity.lookback_window_seconds` if it is more: the trends of objective 14 see a whole
+   month though the samples are deleted after 14 days
+   (`tests/capacity_tests.rs::a_month_of_history_is_seen_though_the_samples_are_gone`). A switch of 256 ports takes
+   some 6 MB in them, and the API answers with its trends in 0.4 s; with those of 50 switches of 48 ports, in 3.5 s.
+5. [x] **Check now** (2026-12-31). Whoever has just repaired something does not wait for the next round of its check:
+   the page of an entity has a button, and the API `POST /api/v1/checks/run`, that run at once what checks it. It is
+   one more run of the same jobs, so its result is stored, counts and ends the incident like any other
+   (`tests/check_now_tests.rs::whoever_has_repaired_something_sees_at_once_that_it_works`), and never overlaps
+   with the one of its turn.
+
+Smaller, whenever that code is touched:
+
+- `GET /api/v1/checks?protocol=` reads the whole table when few rows match.
+- What an agent has over its maximum is deleted by its dates, and that reads what the others have sent between them
+  with the database locked: some 0.2 s for each 1.5 million. An index by agent and date would avoid it, and each
+  result would cost more.
+- The start and the end of each flow are decoded, and nothing reads them. The tables `observations` and `vlans`
+  are left from the first version, and nothing writes in them.
+- The titles of the incidents and the errors of the server are in English, and the page is in Spanish.
+- [x] The page of an entity of SNMP made 44 requests a minute, of the 100 that `rate_limit` allows by default. Its
+  automatic query asks for all only when there is news of it, or after a minute: 17 if it is polled once a minute
+  (2026-12-31, `tests/web_ui.test.cjs`).
+
+### Left as it is on purpose
+
+- **What an operator resolves by hand is told again after a restart** if its rule, its objective or its certificate
+  still fails. The other choice is to be silent about something that goes on.
+- **A wrong token is not slowed down more than any other request.** With 256 random bits there is nothing to guess.
+- **An agent does not discard what its central refuses.** If a proxy says that a single result or the topology is too
+  large (413), the queue waits, and the log says why.
+- **The last minutes of a traffic finding can be lost** if the server stops while the database accepts nothing.
+- **A certificate that is renewed while the server is stopped and its alert is silenced** is told when the silence
+  ends, and resolved an hour later.
+- **An SLO objective without `entity_type`** takes the results of whatever has that id. If a check and an SNMP device
+  share it, say the type.

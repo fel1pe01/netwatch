@@ -28,6 +28,8 @@ enum MockReply {
     Ok,
     BadRequest,
     ServerError,
+    /// Something that is not of Telegram, with this status
+    Unreadable(u16),
 }
 
 #[derive(Clone)]
@@ -58,6 +60,10 @@ async fn mock_send(
         MockReply::ServerError => (
             axum::http::StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error_code": 502, "description": "Bad Gateway"})),
+        ),
+        MockReply::Unreadable(status) => (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(json!("<html>")),
         ),
     }
 }
@@ -336,6 +342,20 @@ async fn telegram_errors_are_mapped_without_leaking_token() {
     .await;
     assert_eq!(code, 502);
     assert!(!body.to_string().contains(BOT_TOKEN));
+
+    // It is not known whether these were sent
+    for status in [200, 504] {
+        let srv = spawn(Some((MockReply::Unreadable(status), false))).await;
+        let message = json!({"text": "hola"});
+        let path = "/api/v1/telegram/messages";
+        let (code, body) = api_post(&srv, path, Some(OPERATOR), message).await;
+        assert_eq!(code, 504, "{status}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Telegram did not answer, and the message may be there"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -412,7 +432,7 @@ async fn webhook_accepts_real_payload_and_lists_it() {
     let (code, body) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -445,7 +465,7 @@ async fn webhook_forwards_to_telegram_when_enabled() {
     let (code, body) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -462,7 +482,7 @@ async fn webhook_does_not_forward_when_disabled() {
     let (code, body) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -477,7 +497,7 @@ async fn webhook_forward_failure_returns_502_for_retry() {
     let (code, _) = api_post(
         &srv,
         "/api/v1/alerts/webhook",
-        Some(VIEWER),
+        Some(OPERATOR),
         alertmanager_payload("firing"),
     )
     .await;
@@ -487,14 +507,12 @@ async fn webhook_forward_failure_returns_502_for_retry() {
 }
 
 #[tokio::test]
-async fn webhook_requires_auth_when_enabled() {
+async fn webhook_needs_the_token_of_an_operator() {
     let srv = spawn(None).await;
-    let (code, _) = api_post(
-        &srv,
-        "/api/v1/alerts/webhook",
-        None,
-        alertmanager_payload("firing"),
-    )
-    .await;
-    assert_eq!(code, 401);
+    // What it receives can end up in Telegram, where a viewer cannot write
+    for (token, expected) in [(None, 401), (Some(VIEWER), 403), (Some(OPERATOR), 200)] {
+        let path = "/api/v1/alerts/webhook";
+        let (code, _) = api_post(&srv, path, token, alertmanager_payload("firing")).await;
+        assert_eq!(code, expected, "{token:?}");
+    }
 }

@@ -256,6 +256,20 @@ async fn redirects_are_followed_and_each_hop_is_validated() {
     assert_eq!(target.requests.load(Ordering::SeqCst), 0);
 }
 
+/// It is stored with each result, and written in the incident and in the chat.
+#[tokio::test]
+async fn an_address_that_is_none_is_told_in_a_few_words() {
+    let nowhere = format!("http://[{}", "x".repeat(5000));
+    let app = Router::new().route("/", get(|| async move { Redirect::temporary(&nowhere) }));
+    let site = site(app, false).await;
+    let url = format!("http://127.0.0.1:{}/", site.port);
+    let (res, _) = run_http_check(&loopback_policy(), &check(url)).await;
+    let error = res.error.unwrap();
+    let told = format!("redirect: invalid Location \"http://[{}…\"", "x".repeat(72));
+    assert!(error.starts_with(&told), "{error}");
+    assert!(error.len() < 200, "{error}");
+}
+
 #[tokio::test]
 async fn a_redirect_loop_stops_at_max_redirects() {
     let app = Router::new().route("/loop", get(|| async { Redirect::temporary("/loop") }));

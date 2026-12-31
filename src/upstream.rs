@@ -10,6 +10,7 @@ use crate::multisite::{
     valid_ident, AgentInfo, Batch, IngestSummary, RegisterAnswer, TopologyReport, MAX_BATCH_LIMIT,
     MAX_BODY_BYTES, SCHEMA_VERSION,
 };
+use crate::storage::try_to_write;
 use crate::topology::{TopologyEdge, TopologyNode};
 use crate::topology_store::TopologyStore;
 use once_cell::sync::Lazy;
@@ -645,7 +646,10 @@ impl Forwarder {
         Ok(())
     }
 
+    /// Tells the central that this agent is watching, which is not so if its database takes
+    /// nothing: then it says nothing, and the central misses it.
     pub async fn heartbeat(&self) -> Result<(), Failure> {
+        try_to_write(&self.pool).await.map_err(storage)?;
         self.call("heartbeat", reqwest::Method::POST, &self.info().await)
             .await?;
         Ok(())
@@ -701,16 +705,33 @@ impl Forwarder {
 
     async fn send_batches(&self) -> Result<u64, Failure> {
         let mut accepted = 0;
-        for _ in 0..MAX_BATCHES_PER_FLUSH {
+        // Less if a proxy in front of the central takes less, which is found out each time: once it
+        // is put right, sending little at once an agent that is behind would never catch up
+        let mut max_bytes = MAX_BATCH_BYTES;
+        for batch in 0..MAX_BATCHES_PER_FLUSH {
             let limit = self.batch_limit.load(Ordering::Relaxed);
             let mut queued = next_batch(&self.pool, limit).await.map_err(storage)?;
             if queued.is_empty() {
                 break;
             }
-            let fit = fitting(&queued, MAX_BATCH_BYTES);
+            if batch == 0 {
+                // What it sends is a sign of life too, and the same batch would go once and again
+                // without ever leaving the outbox
+                try_to_write(&self.pool).await.map_err(storage)?;
+            }
+            let fit = fitting(&queued, max_bytes);
             let more = queued.len() == limit || fit < queued.len();
             queued.truncate(fit);
-            accepted += self.send_batch(&queued).await?;
+            accepted += match self.send_batch(&queued).await {
+                // The same batch would be refused for ever
+                Err(Failure::Refused(413, _)) if queued.len() > 1 => {
+                    let bytes: usize = queued.iter().map(|q| q.payload.len()).sum();
+                    tracing::info!("The central does not take {bytes} bytes at once: sending half");
+                    max_bytes = bytes / 2;
+                    continue;
+                }
+                sent => sent?,
+            };
             if let Some(last) = queued.last() {
                 ack(&self.pool, last.seq).await.map_err(storage)?;
             }
@@ -942,6 +963,102 @@ mod tests {
             change(&mut c);
             assert!(c.validate().is_err());
         }
+    }
+
+    /// Its database takes nothing: the batch would go once and again without leaving the outbox,
+    /// and the central would take the agent for one that watches.
+    #[tokio::test]
+    async fn nothing_is_sent_that_could_not_be_crossed_out() {
+        use sqlx::Connection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let path = path.to_str().unwrap();
+        let storage = crate::storage::Storage::connect_with_options(path, 50);
+        let pool = storage.await.unwrap().pool;
+        let mut tx = pool.begin().await.unwrap();
+        enqueue(&mut tx, Kind::Event, &"x").await.unwrap();
+        tx.commit().await.unwrap();
+        let config = UpstreamConfig {
+            url: "http://127.0.0.1:1".into(),
+            allow_http: true,
+            ..enabled()
+        };
+        let (_tell, hash) = watch::channel(String::new());
+        let forwarder = Forwarder::new(&config, "token".into(), pool.clone(), hash).unwrap();
+        let sent = forwarder.send_batches().await;
+        assert!(
+            matches!(sent, Err(Failure::Unavailable(_))),
+            "nobody is there: {sent:?}"
+        );
+
+        let mut other = sqlx::SqliteConnection::connect(path).await.unwrap();
+        let hold = sqlx::query("BEGIN IMMEDIATE");
+        hold.execute(&mut other).await.unwrap();
+        let sent = forwarder.send_batches().await;
+        assert!(matches!(sent, Err(Failure::Storage(_))), "{sent:?}");
+        assert_eq!(pending(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_a_proxy_does_not_take_goes_in_parts() {
+        use crate::multisite::Tally;
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        static TAKES: AtomicUsize = AtomicUsize::new(500);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let central = post(|body: axum::body::Bytes| async move {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            if body.len() > TAKES.load(Ordering::Relaxed) {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let batch: Batch = serde_json::from_slice(&body).unwrap();
+            let events = Tally {
+                accepted: batch.events.len() as u64,
+                ..Tally::default()
+            };
+            Ok(Json(IngestSummary {
+                events,
+                ..IngestSummary::default()
+            }))
+        });
+        let app = Router::new().route("/api/v1/agents/ingest", central);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = crate::storage::Storage::connect(path.to_str().unwrap()).await;
+        let pool = storage.unwrap().pool;
+        let queue = async |items: Vec<String>| {
+            let mut tx = pool.begin().await.unwrap();
+            for item in items {
+                enqueue(&mut tx, Kind::Event, &item).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        };
+        queue(vec!["x".repeat(100); 10]).await;
+        let config = UpstreamConfig {
+            url,
+            allow_http: true,
+            ..enabled()
+        };
+        let (_tell, hash) = watch::channel(String::new());
+        let forwarder = Forwarder::new(&config, "token".into(), pool.clone(), hash).unwrap();
+        assert_eq!(forwarder.flush().await.unwrap(), 10);
+        assert_eq!(pending(&pool).await.unwrap(), 0);
+
+        // One that does not fit on its own waits: it is not lost, and somebody has to know
+        queue(vec!["x".repeat(1000)]).await;
+        let sent = forwarder.flush().await;
+        assert!(matches!(sent, Err(Failure::Refused(413, _))), "{sent:?}");
+        assert_eq!(pending(&pool).await.unwrap(), 1);
+
+        // Once the proxy has been put right, everything goes at once again
+        TAKES.store(usize::MAX, Ordering::Relaxed);
+        ASKED.store(0, Ordering::Relaxed);
+        queue(vec!["x".repeat(100); 9]).await;
+        assert_eq!(forwarder.flush().await.unwrap(), 10);
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     }
 
     #[test]

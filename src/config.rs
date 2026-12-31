@@ -511,6 +511,44 @@ pub struct SyntheticChecksConfig {
 }
 
 impl SyntheticChecksConfig {
+    /// What to tell the operator if a round of checks takes longer than the interval when nothing
+    /// answers: the scheduler skips the next ones, so an outage takes longer to be confirmed.
+    fn too_slow(&self, concurrency: usize) -> Option<String> {
+        if !self.enabled.unwrap_or(true) {
+            return None;
+        }
+        let checks = self.checks.iter().filter(|check| check.enabled);
+        let each: Vec<u64> = checks.map(SyntheticCheck::longest_ms).collect();
+        let total = each.iter().fold(0u64, |sum, ms| sum.saturating_add(*ms));
+        let round = (total / concurrency.max(1) as u64).max(*each.iter().max()?);
+        let interval = self.interval.unwrap_or(60);
+        (round > interval.saturating_mul(1000)).then(|| {
+            format!(
+                "synthetic_checks: when nothing answers, a round takes about {} s, more than its \
+                 interval ({interval} s), and some are skipped: raise scheduler.concurrency \
+                 ({concurrency}) or the interval, or lower timeout_ms",
+                round.div_ceil(1000)
+            )
+        })
+    }
+
+    /// What to tell the operator of the checks that fail before they warn that their certificate
+    /// expires.
+    fn late_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.checks.iter().filter_map(|check| {
+            let first = *check.expiry_warning_days.iter().max()?;
+            let fails = check.check_expiry_days?;
+            (check.enabled && fails >= u64::from(first)).then(|| {
+                format!(
+                    "synthetic check {}: with less than {fails} days left it fails \
+                     (check_expiry_days), so none of its warnings comes before \
+                     (expiry_warning_days)",
+                    check.id
+                )
+            })
+        })
+    }
+
     /// Every check has an id of its own. Tags follow the SNMP target rule: at most 16, each
     /// 1-64 printable characters. HTTP headers must be valid (and not connection headers), at
     /// most 32; `ca_file` must hold at least one certificate; the options of a DNS or TLS check
@@ -563,7 +601,12 @@ pub struct SyntheticCheck {
     pub headers: Option<Vec<(String, String)>>,
     pub timeout_ms: Option<u64>,
     pub record_type: Option<String>,
+    /// `tls` only: the check fails when the certificate has fewer days left.
     pub check_expiry_days: Option<u64>,
+    /// `tls` only: an alert when the certificate has less than these days left, more serious
+    /// with each one. The check goes on passing.
+    #[serde(default)]
+    pub expiry_warning_days: Vec<u32>,
     pub verify_hostname: Option<bool>,
     pub enabled: bool,
     /// `icmp` only: echo requests per run (1-20, default 5); loss and jitter are
@@ -604,10 +647,51 @@ impl SyntheticCheck {
         if self.starttls.is_some() && self.check_type != SyntheticCheckType::Tls {
             return Err("starttls is for tls checks".to_string());
         }
+        let warnings = &self.expiry_warning_days;
+        if !warnings.is_empty() && self.check_type != SyntheticCheckType::Tls {
+            return Err("expiry_warning_days is for tls checks".to_string());
+        }
+        let different: HashSet<&u32> = warnings.iter().filter(|days| **days > 0).collect();
+        if warnings.len() > 3 || different.len() < warnings.len() {
+            return Err("expiry_warning_days takes up to three different numbers".to_string());
+        }
         if dns {
             self.dns().map(|_| ())?;
         }
         Ok(())
+    }
+
+    /// How long it waits for an answer.
+    pub fn timeout_ms(&self) -> u64 {
+        let usual = match self.check_type {
+            SyntheticCheckType::Icmp => 2000,
+            _ => 5000,
+        };
+        self.timeout_ms.unwrap_or(usual)
+    }
+
+    /// What it takes, about, when nothing answers. The echoes of a burst go one after another.
+    fn longest_ms(&self) -> u64 {
+        let echoes = match self.check_type {
+            SyntheticCheckType::Icmp => self.count.unwrap_or(DEFAULT_ICMP_COUNT),
+            _ => 1,
+        };
+        let gaps = u64::from(echoes.saturating_sub(1)) * 200;
+        self.timeout_ms().saturating_add(gaps)
+    }
+
+    /// The protocol that its results have.
+    pub fn protocol(&self) -> &'static str {
+        match self.check_type {
+            SyntheticCheckType::Http if self.target.starts_with("https://") => "https",
+            SyntheticCheckType::Https if self.target.starts_with("http://") => "http",
+            SyntheticCheckType::Http => "http",
+            SyntheticCheckType::Https => "https",
+            SyntheticCheckType::Dns => "dns",
+            SyntheticCheckType::Tcp => "tcp",
+            SyntheticCheckType::Tls => "tls",
+            SyntheticCheckType::Icmp => "icmp",
+        }
     }
 
     /// The `dns` check it describes.
@@ -618,8 +702,16 @@ impl SyntheticCheck {
             &self.expected_answers,
             self.dns_server.as_deref(),
             self.dnssec,
-            self.timeout_ms.unwrap_or(5000),
+            self.timeout_ms(),
         )
+    }
+}
+
+/// The URL of an `http` or `https` check. Its target says the rest, and may also say the scheme.
+pub(crate) fn web_url(scheme: &str, target: &str) -> String {
+    match target.starts_with("http://") || target.starts_with("https://") {
+        true => target.to_string(),
+        false => format!("{scheme}://{target}"),
     }
 }
 
@@ -651,6 +743,8 @@ pub struct SchedulerConfig {
     pub check_results_retention_days: Option<u32>,
     /// Retention period for events in days (default: 90)
     pub events_retention_days: Option<u32>,
+    /// Retention period for incidents that are over, and for silences, in days (default: 90)
+    pub incidents_retention_days: Option<u32>,
     /// Retention period for absent inventory (interfaces/routes) in days (default: 30)
     pub inventory_retention_days: Option<u32>,
     /// Interval for retention pruning job in seconds (default: 3600)
@@ -661,14 +755,16 @@ impl SchedulerConfig {
     /// With 0 days everything is deleted each time, which is hardly what somebody means. The other
     /// limit is there for the dates: whoever wants to keep everything can write 99999.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        for (name, days) in [
-            ("check_results", self.check_results_retention_days),
-            ("events", self.events_retention_days),
-            ("inventory", self.inventory_retention_days),
+        for (name, days, least) in [
+            ("check_results", self.check_results_retention_days, 1),
+            ("events", self.events_retention_days, 1),
+            // For a week, what somebody has closed is not told again (`capacity_watch.rs`)
+            ("incidents", self.incidents_retention_days, 7),
+            ("inventory", self.inventory_retention_days, 1),
         ] {
-            if days.is_some_and(|days| !(1..=1_000_000).contains(&days)) {
+            if days.is_some_and(|days| !(least..=1_000_000).contains(&days)) {
                 return Err(format!(
-                    "scheduler.{name}_retention_days must be between 1 and 1000000"
+                    "scheduler.{name}_retention_days must be between {least} and 1000000"
                 ));
             }
         }
@@ -687,6 +783,7 @@ impl Default for SchedulerConfig {
             consecutive_successes_threshold: Some(1),
             check_results_retention_days: Some(30),
             events_retention_days: Some(90),
+            incidents_retention_days: Some(90),
             inventory_retention_days: Some(30),
             retention_prune_interval: Some(3600),
         }
@@ -743,6 +840,12 @@ impl CapacityConfig {
                  hardly any warnings about what grows, only about what is over its threshold"
             )
         })
+    }
+
+    /// For how long the trends need the averages of the SNMP history: what the job looks back, or
+    /// the month that the API and the bot ask for.
+    pub fn looks_back(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.lookback_window_seconds).max(chrono::Duration::days(30))
     }
 
     pub fn report(&self) -> crate::capacity_planning::CapacityConfig {
@@ -1507,11 +1610,16 @@ impl Config {
             warnings.extend(self.slo.unreachable());
         }
         warnings.extend(self.capacity.too_short());
+        warnings.extend(self.synthetic_checks.too_slow(self.scheduler.concurrency));
+        warnings.extend(self.synthetic_checks.late_warnings());
         if !self.api.enabled {
             warnings.push(
                 "api.enabled: false, so there is no API, web page or webhook of Alertmanager"
                     .to_string(),
             );
+        }
+        if self.collector.enabled {
+            warnings.extend(self.auth.agents_of_any_site());
         }
         let bot = &self.telegram_bot;
         if bot.bot_token.is_empty() || bot.chat_id.is_empty() {

@@ -2,13 +2,17 @@
 //! and end. For now, only to the Telegram chat (`TELEGRAM_CHAT_ID`).
 
 use crate::config::TelegramNotifierConfig;
-use crate::incidents::{Incident, IncidentState};
+use crate::incidents::{Incident, IncidentState, IncidentStore, ENGINE, RECOVERED};
+use crate::storage::{Storage, Trouble};
 use crate::telegram_api::{ApiError, BotApi, Bucket, Keyboard, Message};
 use crate::telegram_bot::buttons::{About, Action, Ask};
 use crate::telegram_config::TelegramConfig as CentralTelegramConfig;
 use crate::telegram_text::{
     actor_name, clip, escape, field, lasted, severity_icon, severity_name, type_name, Clock, Page,
 };
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use sqlx::SqlitePool;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -18,7 +22,7 @@ use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-/// Incident notifications waiting for delivery. When full (Telegram down for a long
+/// How many notifications wait for delivery at most. With more (Telegram down for a long
 /// time during an incident storm) new ones are dropped and counted, never blocking.
 pub const NOTIFICATION_QUEUE_CAPACITY: usize = 256;
 /// Longest wait honoured between attempts (429 `retry_after` or backoff).
@@ -54,7 +58,8 @@ pub static NOTIFICATION_RETRIES_TOTAL: once_cell::sync::Lazy<prometheus::IntCoun
     });
 
 /// What happened to an incident.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "snake_case")]
 pub enum News {
     Opened,
     /// Its severity has gone up
@@ -72,6 +77,16 @@ impl News {
             IncidentState::Acknowledged => Some(News::Acknowledged),
             IncidentState::Resolved => Some(News::Resolved),
             IncidentState::Closed => Some(News::Closed),
+        }
+    }
+
+    /// The state that it left the incident in, if it changed it.
+    fn state(self) -> Option<IncidentState> {
+        match self {
+            News::Opened | News::Worse => None,
+            News::Acknowledged => Some(IncidentState::Acknowledged),
+            News::Resolved => Some(IncidentState::Resolved),
+            News::Closed => Some(IncidentState::Closed),
         }
     }
 }
@@ -209,7 +224,7 @@ impl TelegramNotifier {
                 error!("Telegram rejected the message (not retrying): {}", err);
                 return Err(err);
             }
-            let (wait, hopeless) = if let ApiError::Transport(_) = &err {
+            let (wait, hopeless) = if let ApiError::Transport(_) | ApiError::Unanswered(_) = &err {
                 unanswered = unanswered.saturating_add(1);
                 let wait = backoff(unanswered).clamp(Duration::from_secs(1), MAX_BLIND_WAIT);
                 (wait, began.elapsed() + wait > GIVE_UP)
@@ -251,10 +266,33 @@ impl TelegramNotifier {
         }
     }
 
-    /// The message about an incident, with the buttons that can be of use then.
-    fn message(&self, news: News, incident: &Incident) -> Message {
-        let text = tell(news, incident, &self.clock);
+    /// The message about what happened to an incident `at` that time, with the buttons that can
+    /// be of use now.
+    fn message(&self, news: News, incident: &Incident, at: DateTime<Utc>) -> Message {
+        let text = tell(news, incident, at, &self.clock);
         Message::html(text).with_keyboard(self.keyboard(news, incident))
+    }
+
+    /// The message about the database, that takes nothing or has taken something again.
+    fn storage_message(&self, trouble: &Trouble, ended: Option<DateTime<Utc>>) -> Message {
+        let mut page = match ended {
+            None => {
+                let mut page = Page::new("🚨 <b>Netwatch no puede guardar nada</b>");
+                page.line(field(&trouble.error, 500));
+                page.line(
+                    "Mientras dure no mide, no abre incidencias ni avisa de nada más. Mira si \
+                     queda disco, los permisos de la base de datos y si otro programa la usa.",
+                );
+                page
+            }
+            Some(at) => Page::new(format!(
+                "✅ <b>Netwatch vuelve a guardar</b> · {} sin hacerlo",
+                lasted(at - trouble.since)
+            )),
+        };
+        let since = escape(&self.clock.full(trouble.since));
+        page.line(format!("<i>Desde {since}</i>"));
+        Message::html(page.finish())
     }
 
     fn keyboard(&self, news: News, incident: &Incident) -> Keyboard {
@@ -280,13 +318,20 @@ impl TelegramNotifier {
 
 /// What is said of an incident. Every value is escaped, or a `<` in a title or a reason makes
 /// Telegram reject the message.
-fn tell(news: News, incident: &Incident, clock: &Clock) -> String {
+fn tell(news: News, incident: &Incident, at: DateTime<Utc>, clock: &Clock) -> String {
     let (icon, severity) = (
         severity_icon(incident.severity),
         severity_name(incident.severity),
     );
-    let ended = incident.resolved_at.or(incident.closed_at);
-    let duration = ended.map(|end| lasted(end - incident.created_at));
+    // The change that it tells, and not the last one: what waited for the next start is told when
+    // the incident may have gone on
+    let change = news.state().and_then(|to| {
+        let changes = || incident.transitions.iter().filter(|t| t.to == to);
+        changes()
+            .rfind(|t| t.timestamp <= at)
+            .or_else(|| changes().next())
+    });
+    let duration = change.map(|change| lasted(change.timestamp - incident.created_at));
     let title = match (news, duration) {
         (News::Opened, _) => format!("{icon} <b>Incidencia nueva</b> · {severity}"),
         (News::Worse, _) => format!("⬆️ <b>Incidencia peor</b> · ahora {icon} {severity}"),
@@ -308,13 +353,14 @@ fn tell(news: News, incident: &Incident, clock: &Clock) -> String {
         let entity = escape(&clip(&incident.entity_id, 200));
         page.line(format!("Elemento: <code>{entity}</code> ({what})"));
     } else {
-        let to = &incident.state;
-        let last = incident.transitions.iter().rfind(|t| t.to == *to);
-        let actor = last.and_then(|t| t.actor.as_deref());
-        let reason = last.and_then(|t| t.reason.as_deref());
+        let actor = change.and_then(|change| change.actor.as_deref());
+        let reason = change.and_then(|change| change.reason.as_deref());
         match actor {
-            // The engine: the only reason it gives is this one
-            Some("auto") => page.line("Ha vuelto a la normalidad por sí sola"),
+            Some(ENGINE) if reason.is_none_or(|reason| reason == RECOVERED) => {
+                page.line("Ha vuelto a la normalidad por sí sola")
+            }
+            // What was failing is out of the configuration: nobody knows how it is
+            Some(ENGINE) => page.line("Se cierra porque ya no se vigila"),
             _ => {
                 let by = actor.map_or("desconocido".to_string(), actor_name);
                 page.line(format!("Por: {by}"));
@@ -326,7 +372,7 @@ fn tell(news: News, incident: &Incident, clock: &Clock) -> String {
     }
     let when = match news {
         News::Opened => incident.created_at,
-        _ => incident.updated_at,
+        _ => change.map_or(at, |change| change.timestamp),
     };
     page.line(format!("<i>{}</i>", escape(&clock.full(when))));
     page.finish()
@@ -335,8 +381,10 @@ fn tell(news: News, incident: &Incident, clock: &Clock) -> String {
 /// A message that waits for its turn.
 struct Notice {
     message: Message,
-    /// The incident it is about, if it is about one, and whether it is the first message
-    incident: Option<(String, bool)>,
+    /// The incident it is about, if it is about one, and what happened to it and when
+    about: Option<(String, News, DateTime<Utc>)>,
+    /// Its row in `pending_notices`
+    kept: Option<i64>,
 }
 
 /// Notification manager - handles multiple notification channels.
@@ -346,8 +394,10 @@ struct Notice {
 /// Telegram never stalls the incident engine or an API request.
 pub struct NotificationManager {
     telegram: Option<Arc<TelegramNotifier>>,
+    /// Where the news of the incidents are kept until they are told
+    pool: Option<SqlitePool>,
     /// Started on the first notification (needs the Tokio runtime).
-    queue: OnceLock<mpsc::Sender<Notice>>,
+    queue: OnceLock<mpsc::UnboundedSender<Notice>>,
     /// Messages that have not been delivered yet, nor given up
     waiting: Arc<AtomicUsize>,
     // Future: slack, email, webhook, etc.
@@ -357,6 +407,7 @@ impl NotificationManager {
     pub fn new() -> Self {
         Self {
             telegram: None,
+            pool: None,
             queue: OnceLock::new(),
             waiting: Arc::default(),
         }
@@ -364,6 +415,17 @@ impl NotificationManager {
 
     pub fn set_telegram(&mut self, notifier: TelegramNotifier) {
         self.telegram = Some(Arc::new(notifier));
+    }
+
+    /// Keeps here the news of the incidents until they are told: with no connection to Telegram
+    /// they can wait for a day, and the next run has to know of them.
+    pub fn set_storage(&mut self, storage: &Storage) {
+        self.pool = Some(storage.pool.clone());
+    }
+
+    /// Tells what the last run could not. Without this it waits for the next news.
+    pub fn start(&self) {
+        self.queue();
     }
 
     pub fn telegram_notifier(&self) -> Option<Arc<TelegramNotifier>> {
@@ -384,10 +446,20 @@ impl NotificationManager {
     /// Queues what happened to an incident; never waits.
     pub fn tell(&self, news: News, incident: &Incident) {
         if let Some(telegram) = &self.telegram {
+            let now = Utc::now();
             self.enqueue(Notice {
-                message: telegram.message(news, incident),
-                incident: Some((incident.id.clone(), news == News::Opened)),
+                message: telegram.message(news, incident, now),
+                about: Some((incident.id.clone(), news, now)),
+                kept: None,
             });
+        }
+    }
+
+    /// Queues what happens to the database, which no incident can say: it takes nothing or, if it
+    /// has `ended`, it does again.
+    pub fn tell_storage(&self, trouble: &Trouble, ended: Option<DateTime<Utc>>) {
+        if let Some(telegram) = &self.telegram {
+            self.send(telegram.storage_message(trouble, ended));
         }
     }
 
@@ -395,32 +467,142 @@ impl NotificationManager {
     pub fn send(&self, message: Message) {
         self.enqueue(Notice {
             message,
-            incident: None,
+            about: None,
+            kept: None,
         });
     }
 
+    /// `None` if nothing would be sent.
+    fn queue(&self) -> Option<&mpsc::UnboundedSender<Notice>> {
+        let telegram = self.telegram.as_ref().filter(|t| t.is_enabled())?;
+        Some(self.queue.get_or_init(|| {
+            let (queue, news) = mpsc::unbounded_channel();
+            let (next, turns) = mpsc::unbounded_channel();
+            let (pool, waiting) = (&self.pool, &self.waiting);
+            tokio::spawn(keep(
+                telegram.clone(),
+                pool.clone(),
+                news,
+                next,
+                waiting.clone(),
+            ));
+            tokio::spawn(deliver(
+                telegram.clone(),
+                pool.clone(),
+                turns,
+                waiting.clone(),
+            ));
+            queue
+        }))
+    }
+
     fn enqueue(&self, notice: Notice) {
-        let Some(telegram) = self.telegram.as_ref().filter(|t| t.is_enabled()) else {
+        let Some(queue) = self.queue() else {
             return;
         };
-        let queue = self.queue.get_or_init(|| {
-            let (tx, rx) = mpsc::channel(NOTIFICATION_QUEUE_CAPACITY);
-            tokio::spawn(deliver(telegram.clone(), rx, self.waiting.clone()));
-            tx
-        });
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = queue.try_send(notice) {
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
-            NOTIFICATIONS_TOTAL
-                .with_label_values(&["telegram", "dropped"])
-                .inc();
-            let why = match e {
-                mpsc::error::TrySendError::Full(_) => "queue full",
-                mpsc::error::TrySendError::Closed(_) => "worker stopped",
-            };
-            error!("Dropping a Telegram notification: {}", why);
+        let waiting = self.waiting.fetch_add(1, Ordering::Relaxed);
+        let why = if waiting >= NOTIFICATION_QUEUE_CAPACITY {
+            "queue full"
+        } else if queue.send(notice).is_err() {
+            "worker stopped"
+        } else {
+            return;
+        };
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        NOTIFICATIONS_TOTAL
+            .with_label_values(&["telegram", "dropped"])
+            .inc();
+        error!("Dropping a Telegram notification: {}", why);
+    }
+}
+
+/// Writes down the news of the incidents before they wait for their turn, which comes after that
+/// of what the last run could not tell.
+async fn keep(
+    telegram: Arc<TelegramNotifier>,
+    pool: Option<SqlitePool>,
+    mut news: mpsc::UnboundedReceiver<Notice>,
+    next: mpsc::UnboundedSender<Notice>,
+    waiting: Arc<AtomicUsize>,
+) {
+    if let Some(pool) = &pool {
+        match untold(pool, &telegram).await {
+            Ok(notices) => {
+                for notice in notices {
+                    waiting.fetch_add(1, Ordering::Relaxed);
+                    let _ = next.send(notice);
+                }
+            }
+            Err(e) => error!(
+                "What was left to tell before the start is not told: {:#}",
+                e
+            ),
         }
     }
+    while let Some(mut notice) = news.recv().await {
+        if let (Some(pool), Some((incident, news, at))) = (&pool, &notice.about) {
+            let kept = sqlx::query(
+                "INSERT INTO pending_notices (incident_id, news, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(incident)
+            .bind(news)
+            .bind(at.to_rfc3339())
+            .execute(pool)
+            .await;
+            match kept {
+                Ok(row) => notice.kept = Some(row.last_insert_rowid()),
+                Err(e) => warn!("A notification is only in memory until it is sent: {}", e),
+            }
+        }
+        if next.send(notice).is_err() {
+            return;
+        }
+    }
+}
+
+/// What the last run could not tell, in order. After a day it is no news, and neither is the end
+/// of an incident that somebody has opened again: the chat would take it for over.
+async fn untold(pool: &SqlitePool, telegram: &TelegramNotifier) -> Result<Vec<Notice>> {
+    let old = sqlx::query("DELETE FROM pending_notices WHERE created_at < ?")
+        .bind((Utc::now() - GIVE_UP).to_rfc3339())
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if old > 0 {
+        error!(
+            "{} notifications could not be sent in a day, and are not",
+            old
+        );
+        NOTIFICATIONS_TOTAL
+            .with_label_values(&["telegram", "failed"])
+            .inc_by(old);
+    }
+    let rows: Vec<(i64, String, News, String)> =
+        sqlx::query_as("SELECT id, incident_id, news, created_at FROM pending_notices ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    let incidents = IncidentStore::new(pool.clone());
+    let mut notices = Vec::with_capacity(rows.len());
+    for (row, id, news, at) in rows {
+        let incident = incidents.find_by_id(&id).await?;
+        let ended = matches!(news, News::Resolved | News::Closed);
+        let Some(incident) = incident.filter(|incident| !(ended && incident.is_active())) else {
+            forget(pool, row).await?;
+            continue;
+        };
+        let at = at.parse()?;
+        notices.push(Notice {
+            message: telegram.message(news, &incident, at),
+            about: Some((id, news, at)),
+            kept: Some(row),
+        });
+    }
+    Ok(notices)
+}
+
+async fn forget(pool: &SqlitePool, row: i64) -> sqlx::Result<()> {
+    let delete = sqlx::query("DELETE FROM pending_notices WHERE id = ?");
+    delete.bind(row).execute(pool).await.map(drop)
 }
 
 /// Incidents whose first message is remembered, to answer to it.
@@ -430,18 +612,19 @@ const REMEMBERED: usize = 500;
 /// told as an answer to its first message, which is how Telegram shows a conversation.
 async fn deliver(
     telegram: Arc<TelegramNotifier>,
-    mut queue: mpsc::Receiver<Notice>,
+    pool: Option<SqlitePool>,
+    mut queue: mpsc::UnboundedReceiver<Notice>,
     waiting: Arc<AtomicUsize>,
 ) {
     let mut first_messages: VecDeque<(String, i64)> = VecDeque::new();
     while let Some(mut notice) = queue.recv().await {
-        if let Some((incident, _)) = &notice.incident {
+        if let Some((incident, ..)) = &notice.about {
             let first = first_messages.iter().find(|(id, _)| id == incident);
             notice.message.reply_to = first.map(|(_, message)| *message);
         }
         let outcome = match telegram.send(&notice.message).await {
             Ok(sent) => {
-                if let (Some((incident, true)), Some(message)) = (notice.incident, sent) {
+                if let (Some((incident, News::Opened, _)), Some(message)) = (notice.about, sent) {
                     first_messages.push_back((incident, message));
                     if first_messages.len() > REMEMBERED {
                         first_messages.pop_front();
@@ -457,6 +640,11 @@ async fn deliver(
         NOTIFICATIONS_TOTAL
             .with_label_values(&["telegram", outcome])
             .inc();
+        if let (Some(pool), Some(row)) = (&pool, notice.kept) {
+            if let Err(e) = forget(pool, row).await {
+                warn!("A notification may be sent again after a restart: {}", e);
+            }
+        }
         waiting.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -492,8 +680,9 @@ mod tests {
     fn each_message_says_what_happened_and_to_what() {
         let madrid = Clock::new("Europe/Madrid").unwrap();
         let mut incident = incident();
+        let at = |time: &str| format!("2026-12-25T{time}Z").parse().unwrap();
         assert_eq!(
-            tell(News::Opened, &incident, &madrid),
+            tell(News::Opened, &incident, at("10:20:00"), &madrid),
             "🔴 <b>Incidencia nueva</b> · crítica\n\
              <b>Check failed: &lt;web&gt;</b>\n\
              tcp 10.0.0.5:443: refused &amp; closed\n\
@@ -502,21 +691,34 @@ mod tests {
         );
         let reason = Some("looking <now>".to_string());
         incident.acknowledge("ana".to_string(), reason).unwrap();
-        incident.updated_at = "2026-12-25T10:05:00Z".parse().unwrap();
-        assert_eq!(
-            tell(News::Acknowledged, &incident, &madrid),
-            "✋ <b>Incidencia reconocida</b>\n\
+        incident.transitions[0].timestamp = at("10:05:00");
+        let acknowledged = "✋ <b>Incidencia reconocida</b>\n\
              <b>Check failed: &lt;web&gt;</b>\n\
              Por: ana\n\
              Motivo: looking &lt;now&gt;\n\
-             <i>25/12/2026 11:05 CET</i>"
-        );
+             <i>25/12/2026 11:05 CET</i>";
+        let told = tell(News::Acknowledged, &incident, at("10:05:01"), &madrid);
+        assert_eq!(told, acknowledged);
         let reason = Some("Condition recovered".to_string());
         incident.resolve("auto".to_string(), reason).unwrap();
-        incident.resolved_at = Some("2026-12-25T10:12:00Z".parse().unwrap());
-        let told = tell(News::Resolved, &incident, &Clock::default());
+        incident.transitions[1].timestamp = at("10:12:00");
+        let resolved =
+            |incident: &Incident| tell(News::Resolved, incident, at("10:12:01"), &Clock::default());
+        let told = resolved(&incident);
         assert!(told.starts_with("✅ <b>Incidencia resuelta</b> · duró 12 min\n"));
         assert!(told.contains("Ha vuelto a la normalidad por sí sola"));
+        incident.transitions[1].reason = Some("<web> is no longer checked".to_string());
+        let told = resolved(&incident);
+        assert!(told.contains("Se cierra porque ya no se vigila"), "{told}");
+
+        // What is told late, when more has happened, is what happened then
+        let told = tell(News::Acknowledged, &incident, at("10:05:01"), &madrid);
+        assert_eq!(told, acknowledged);
+        incident.reopen("ana".to_string(), None).unwrap();
+        incident.resolve("eva".to_string(), None).unwrap();
+        assert!(resolved(&incident).contains("Se cierra porque ya no se vigila"));
+        let told = tell(News::Resolved, &incident, Utc::now(), &madrid);
+        assert!(told.contains("Por: eva"), "{told}");
     }
 
     #[test]
@@ -530,7 +732,7 @@ mod tests {
             }
         };
         let texts = |notifier: TelegramNotifier, news: News, incident: &Incident| {
-            let keyboard = notifier.message(news, incident).keyboard;
+            let keyboard = notifier.message(news, incident, Utc::now()).keyboard;
             let buttons = keyboard.into_iter().flatten();
             // All of them are answered with another message
             buttons

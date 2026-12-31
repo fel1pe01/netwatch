@@ -8,17 +8,51 @@ use sqlx::{
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// SQL migrations from `migrations/`, embedded at compile time.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 pub struct Storage {
     pub pool: SqlitePool,
+    trouble: RwLock<Option<Trouble>>,
+}
+
+/// Nothing can be stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trouble {
+    pub since: DateTime<Utc>,
+    pub error: String,
+}
+
+impl Trouble {
+    pub fn new(since: DateTime<Utc>) -> Self {
+        let error = String::new();
+        Self { since, error }
+    }
+}
+
+/// Fails if the database takes nothing. It writes in it a number of the file that nobody uses.
+pub async fn try_to_write(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let write = sqlx::query("PRAGMA user_version = 1");
+    write.execute(pool).await.map(drop)
 }
 
 impl Storage {
+    /// Why nothing can be stored, as far as `storage_watch.rs` knows. `None` while it can.
+    pub fn trouble(&self) -> Option<Trouble> {
+        let trouble = self.trouble.read();
+        trouble.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Returns what was said before.
+    pub fn set_trouble(&self, now: Option<Trouble>) -> Option<Trouble> {
+        let trouble = self.trouble.write();
+        std::mem::replace(&mut *trouble.unwrap_or_else(|e| e.into_inner()), now)
+    }
+
     /// Connect with default busy_timeout (5000ms)
     pub async fn connect(path: &str) -> Result<Self> {
         Self::connect_with_options(path, 5000).await
@@ -48,11 +82,44 @@ impl Storage {
         // a Docker volume.
         MIGRATOR.run(&pool).await.context("running migrations")?;
 
-        let storage = Storage { pool };
+        let trouble = RwLock::default();
+        let storage = Storage { pool, trouble };
         // Ensure the local device exists for legacy health check jobs
         storage.ensure_local_device().await?;
 
         Ok(storage)
+    }
+
+    /// The database of a server, for a report: nothing in it changes. It is not brought up to date
+    /// either, because its server may be running and be of the version before this one.
+    pub async fn open_to_read(path: &str) -> Result<Self> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .pragma("query_only", "ON")
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(10)
+            .connect_with(opts)
+            .await
+            .with_context(|| format!("cannot open the database {path}"))?;
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
+                .fetch_all(&pool)
+                .await
+                .with_context(|| format!("{path} is not a database of netwatch"))?;
+        let version = env!("CARGO_PKG_VERSION");
+        if applied.iter().any(|one| !MIGRATOR.version_exists(*one)) {
+            anyhow::bail!("the database {path} is of a netwatch newer than this one ({version})");
+        }
+        if MIGRATOR.iter().any(|one| !applied.contains(&one.version)) {
+            anyhow::bail!(
+                "the database {path} is of a netwatch older than this one ({version}): start the \
+                 server with this one, which brings it up to date, and try again"
+            );
+        }
+        let trouble = RwLock::default();
+        Ok(Storage { pool, trouble })
     }
 
     /// Ensure the "local" device exists for legacy health check jobs
@@ -87,28 +154,6 @@ impl Storage {
     /// Test database connectivity
     pub async fn connect_test(&self) -> Result<()> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
-        Ok(())
-    }
-
-    /// Persist a health check observation
-    pub async fn insert_observation(&self, obs: &Observation) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO observations (id, device_id, metric, value, source, confidence, observed_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&obs.id)
-        .bind(&obs.device_id)
-        .bind(&obs.metric)
-        .bind(obs.value)
-        .bind(&obs.source)
-        .bind(&obs.confidence)
-        .bind(obs.observed_at.to_rfc3339())
-        .bind(obs.created_at.to_rfc3339())
-        .bind(obs.updated_at.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 
@@ -311,6 +356,8 @@ pub enum CheckResultMessage {
     WriteEvent(EventV2),
     UpsertInterface(UpsertInterfaceMessage),
     UpsertRoute(UpsertRouteMessage),
+    /// Tells whoever waits for it that everything sent before is written.
+    Written(oneshot::Sender<()>),
     Shutdown,
 }
 
@@ -322,6 +369,7 @@ impl CheckResultMessage {
             CheckResultMessage::WriteEvent(_) => "event",
             CheckResultMessage::UpsertInterface(_) => "interface",
             CheckResultMessage::UpsertRoute(_) => "route",
+            CheckResultMessage::Written(_) => "written",
             CheckResultMessage::Shutdown => "shutdown",
         }
     }
@@ -352,7 +400,8 @@ pub static STORAGE_WRITE_FAILURES_TOTAL: once_cell::sync::Lazy<prometheus::IntCo
 
 /// SQLite failures that end once the database is usable again: busy/locked by
 /// another connection or process, read-only, I/O error, disk full, cannot open,
-/// or the connection pool timing out. Codes are SQLite primary result codes.
+/// or the connection pool timing out. Codes are SQLite primary result codes. The one that says so
+/// may be the cause of the error, as in those of the incidents and the silences.
 pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
     const BUSY: i32 = 5;
     const LOCKED: i32 = 6;
@@ -360,7 +409,8 @@ pub fn is_transient_storage_error(error: &anyhow::Error) -> bool {
     const IOERR: i32 = 10;
     const FULL: i32 = 13;
     const CANTOPEN: i32 = 14;
-    match error.downcast_ref::<sqlx::Error>() {
+    let cause = error.chain().find_map(|e| e.downcast_ref::<sqlx::Error>());
+    match cause {
         Some(sqlx::Error::PoolTimedOut) | Some(sqlx::Error::Io(_)) => true,
         Some(sqlx::Error::Database(db)) => db
             .code()
@@ -404,11 +454,15 @@ impl CheckResultWriter {
 
     pub async fn run(mut self) {
         while let Some(msg) = self.rx.recv().await {
-            if matches!(msg, CheckResultMessage::Shutdown) {
-                tracing::info!("CheckResultWriter shutting down");
-                break;
+            match msg {
+                CheckResultMessage::Shutdown => {
+                    tracing::info!("CheckResultWriter shutting down");
+                    break;
+                }
+                // Whoever asked may not be waiting any more
+                CheckResultMessage::Written(tell) => drop(tell.send(())),
+                msg => self.write_with_retry(&msg).await,
             }
-            self.write_with_retry(&msg).await;
         }
     }
 
@@ -418,7 +472,7 @@ impl CheckResultWriter {
             CheckResultMessage::WriteEvent(ev) => self.write_event(ev).await,
             CheckResultMessage::UpsertInterface(m) => self.upsert_interface(m).await,
             CheckResultMessage::UpsertRoute(m) => self.upsert_route(m).await,
-            CheckResultMessage::Shutdown => Ok(()),
+            CheckResultMessage::Written(_) | CheckResultMessage::Shutdown => Ok(()),
         }
     }
 
@@ -612,6 +666,13 @@ impl CheckResultWriter {
     }
 }
 
+/// The latest date that the last result can have. One with a later date was stored while the clock
+/// was ahead, and it would be the last one until that date comes. It is left out and not deleted:
+/// if it is the clock of now that is behind, everything is ahead.
+pub fn not_ahead(now: DateTime<Utc>) -> String {
+    (now + chrono::Duration::minutes(1)).to_rfc3339()
+}
+
 /// Load last known state for an entity from check_results
 pub async fn load_last_check_state(
     pool: &SqlitePool,
@@ -623,13 +684,14 @@ pub async fn load_last_check_state(
         r#"
         SELECT success, consecutive_failures, consecutive_successes
         FROM check_results
-        WHERE entity_id = ? AND entity_type = ?
+        WHERE entity_id = ? AND entity_type = ? AND observed_at <= ?
         ORDER BY observed_at DESC
         LIMIT 1
         "#,
     )
     .bind(entity_id)
     .bind(entity_type)
+    .bind(not_ahead(Utc::now()))
     .fetch_optional(pool)
     .await?;
 
@@ -691,9 +753,11 @@ pub async fn latest_checks(pool: &SqlitePool) -> Result<Vec<LatestCheck>> {
          SELECT c.entity_id, c.entity_type, c.protocol, c.target, c.success, c.latency_ms, \
                 c.error, c.consecutive_failures, c.observed_at \
          FROM entities JOIN check_results c ON c.rowid = \
-             (SELECT rowid FROM check_results WHERE entity_id = entities.id \
+             (SELECT rowid FROM check_results \
+              WHERE entity_id = entities.id AND observed_at <= ? \
               ORDER BY observed_at DESC LIMIT 1)",
     )
+    .bind(not_ahead(Utc::now()))
     .fetch_all(pool)
     .await?;
     rows.iter().map(LatestCheck::read).collect()
@@ -708,11 +772,12 @@ pub async fn latest_check(
     let row = sqlx::query(
         "SELECT entity_id, entity_type, protocol, target, success, latency_ms, error, \
                 consecutive_failures, observed_at \
-         FROM check_results WHERE entity_id = ? AND entity_type = ? \
+         FROM check_results WHERE entity_id = ? AND entity_type = ? AND observed_at <= ? \
          ORDER BY observed_at DESC LIMIT 1",
     )
     .bind(entity_id)
     .bind(entity_type)
+    .bind(not_ahead(Utc::now()))
     .fetch_optional(pool)
     .await?;
     row.as_ref().map(LatestCheck::read).transpose()
@@ -720,7 +785,8 @@ pub async fn latest_check(
 
 /// Whether the outage of an entity is already known to the incident engine: its incident is
 /// still active, was opened and closed by hand since the last successful check, or waits for a
-/// silence to end. It is false for an outage whose event never reached the engine.
+/// silence to end. It is false for an outage whose event never reached the engine, and for one
+/// that the engine closed because nobody looked at the entity (`unwatched.rs`).
 pub async fn outage_announced(
     pool: &SqlitePool,
     entity_id: &str,
@@ -732,15 +798,17 @@ pub async fn outage_announced(
             SELECT 1 FROM incidents
             WHERE dedup_key = ?1
               AND (state IN ('open', 'acknowledged')
-                   OR created_at > COALESCE(
+                   OR resolved_by IS NOT 'auto' AND created_at > COALESCE(
                         (SELECT MAX(observed_at) FROM check_results
-                         WHERE entity_id = ?2 AND entity_type = ?3 AND success = 1), ''))
+                         WHERE entity_id = ?2 AND entity_type = ?3 AND success = 1
+                           AND observed_at <= ?4), ''))
         ) OR EXISTS (SELECT 1 FROM deferred_alerts WHERE dedup_key = ?1)
         "#,
     )
     .bind(format!("check_failed:{}", entity_id))
     .bind(entity_id)
     .bind(entity_type)
+    .bind(not_ahead(Utc::now()))
     .fetch_one(pool)
     .await?;
     Ok(announced)
@@ -789,6 +857,34 @@ pub async fn has_passed_a_check(pool: &SqlitePool, entity_id: &str) -> Result<bo
     .await?)
 }
 
+/// Rows that one deletion takes at most. SQLite has a single writer: a month of results that goes
+/// at once makes the rest wait for longer than they do.
+pub(crate) const PRUNE_BATCH: i64 = 10_000;
+
+/// Repeats a deletion until there is nothing left to delete, and between one and the next leaves
+/// the database to the others for as long as it has had it. `sql` has two parameters: what is
+/// kept, and how many rows it takes if there are that many. Returns how many rows went.
+pub(crate) async fn prune_in_batches<T>(
+    pool: &SqlitePool,
+    sql: &'static str,
+    keep: T,
+) -> Result<u64, sqlx::Error>
+where
+    T: for<'q> sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Clone + Send,
+{
+    let mut total = 0;
+    loop {
+        let started = std::time::Instant::now();
+        let deletion = sqlx::query(sql).bind(keep.clone()).bind(PRUNE_BATCH);
+        let deleted = deletion.execute(pool).await?.rows_affected();
+        total += deleted;
+        if deleted < PRUNE_BATCH as u64 {
+            return Ok(total); // the next one would only look for what is not there
+        }
+        tokio::time::sleep(started.elapsed()).await;
+    }
+}
+
 /// Prune old check_results and events_v2 based on retention config
 pub async fn prune_old_data(
     pool: &SqlitePool,
@@ -799,27 +895,29 @@ pub async fn prune_old_data(
     let events_cutoff = Utc::now() - chrono::Duration::days(events_retention_days as i64);
 
     // When an outage that still lasts began is not forgotten, however long ago it was
-    let check_deleted = sqlx::query(
-        "DELETE FROM check_results WHERE observed_at < ?1 \
-           AND NOT (last_state_change = 1 AND success = 0 \
-                    AND EXISTS (SELECT 1 FROM check_results n \
-                                WHERE n.entity_id = check_results.entity_id \
-                                  AND n.observed_at >= ?1) \
-                    AND NOT EXISTS (SELECT 1 FROM check_results n \
-                                    WHERE n.entity_id = check_results.entity_id \
-                                      AND n.last_state_change = 1 \
-                                      AND n.observed_at > check_results.observed_at))",
+    let check_deleted = prune_in_batches(
+        pool,
+        "DELETE FROM check_results WHERE rowid IN \
+         (SELECT c.rowid FROM check_results c WHERE c.observed_at < ?1 \
+            AND NOT (c.last_state_change = 1 AND c.success = 0 \
+                     AND EXISTS (SELECT 1 FROM check_results n \
+                                 WHERE n.entity_id = c.entity_id AND n.observed_at >= ?1) \
+                     AND NOT EXISTS (SELECT 1 FROM check_results n \
+                                     WHERE n.entity_id = c.entity_id \
+                                       AND n.last_state_change = 1 \
+                                       AND n.observed_at > c.observed_at)) \
+          ORDER BY c.observed_at LIMIT ?2)",
+        check_cutoff.to_rfc3339(),
     )
-    .bind(check_cutoff.to_rfc3339())
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .await?;
 
-    let events_deleted = sqlx::query("DELETE FROM events_v2 WHERE event_ts < ?")
-        .bind(events_cutoff.to_rfc3339())
-        .execute(pool)
-        .await?
-        .rows_affected();
+    let events_deleted = prune_in_batches(
+        pool,
+        "DELETE FROM events_v2 WHERE rowid IN \
+         (SELECT rowid FROM events_v2 WHERE event_ts < ?1 ORDER BY event_ts LIMIT ?2)",
+        events_cutoff.to_rfc3339(),
+    )
+    .await?;
 
     Ok((check_deleted, events_deleted))
 }
@@ -866,49 +964,51 @@ pub struct CheckResultsFilter {
     pub offset: i64,
 }
 
+impl CheckResultsFilter {
+    /// How many there are, a page of them (its size and what goes before it are bound last), and
+    /// what to bind to both.
+    fn queries(&self) -> (String, String, Vec<String>) {
+        let mut conditions = Vec::new();
+        let mut args = Vec::new();
+        for (condition, value) in [
+            ("entity_id = ?", self.entity_id.clone()),
+            ("entity_type = ?", self.entity_type.clone()),
+            ("protocol = ?", self.protocol.clone()),
+            ("observed_at >= ?", self.since.map(|at| at.to_rfc3339())),
+            ("observed_at <= ?", self.until.map(|at| at.to_rfc3339())),
+        ] {
+            if let Some(value) = value {
+                conditions.push(condition);
+                args.push(value);
+            }
+        }
+        // Not bound: with a parameter SQLite cannot use the index of the ones that failed
+        conditions.extend(self.success.map(|passed| match passed {
+            true => "success = 1",
+            false => "success = 0",
+        }));
+        let matching = match conditions.is_empty() {
+            true => String::new(),
+            false => format!("WHERE {}", conditions.join(" AND ")),
+        };
+        (
+            format!("SELECT COUNT(*) FROM check_results {matching}"),
+            format!(
+                "SELECT * FROM check_results {matching} \
+                 ORDER BY observed_at DESC LIMIT ? OFFSET ?"
+            ),
+            args,
+        )
+    }
+}
+
 /// Get check results with pagination
 pub async fn get_check_results(
     pool: &SqlitePool,
     filter: CheckResultsFilter,
 ) -> Result<PaginatedResponse<CheckResult>> {
-    let mut where_clauses = Vec::new();
-    let mut args: Vec<String> = vec![];
-
-    if let Some(eid) = filter.entity_id {
-        where_clauses.push("entity_id = ?".to_string());
-        args.push(eid);
-    }
-    if let Some(etype) = filter.entity_type {
-        where_clauses.push("entity_type = ?".to_string());
-        args.push(etype);
-    }
-    if let Some(proto) = filter.protocol {
-        where_clauses.push("protocol = ?".to_string());
-        args.push(proto);
-    }
-    if let Some(s) = filter.success {
-        where_clauses.push("success = ?".to_string());
-        // Bound as text, and the column has integers
-        args.push(i64::from(s).to_string());
-    }
-    if let Some(s) = filter.since {
-        where_clauses.push("observed_at >= ?".to_string());
-        args.push(s.to_rfc3339());
-    }
-    if let Some(u) = filter.until {
-        where_clauses.push("observed_at <= ?".to_string());
-        args.push(u.to_rfc3339());
-    }
-
-    let where_sql = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", where_clauses.join(" AND "))
-    };
-
-    // Count total
-    let count_query = format!("SELECT COUNT(*) FROM check_results {}", where_sql);
-    // WHERE fragments are literals; filter values are bound separately.
+    let (count_query, items_query, args) = filter.queries();
+    // The conditions are literals; the values of the filter are bound separately.
     let mut count_q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_query.as_str()));
     for arg in &args {
         count_q = count_q.bind(arg);
@@ -919,10 +1019,6 @@ pub async fn get_check_results(
     let limit = filter.limit.clamp(1, 500);
     let offset = filter.offset.max(0);
 
-    let items_query = format!(
-        "SELECT * FROM check_results {} ORDER BY observed_at DESC LIMIT ? OFFSET ?",
-        where_sql
-    );
     let mut items_q = sqlx::query_as::<_, CheckResultRow>(AssertSqlSafe(items_query.as_str()));
     for arg in &args {
         items_q = items_q.bind(arg);
@@ -1527,5 +1623,30 @@ impl EventV2Row {
             metadata: self.metadata,
             created_at: self.created_at.parse()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They are few among all the results, and they are what is looked for.
+    #[tokio::test]
+    async fn the_checks_that_failed_are_not_searched_among_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = Storage::connect(path.to_str().unwrap()).await.unwrap();
+        let filter = CheckResultsFilter {
+            success: Some(false),
+            ..CheckResultsFilter::default()
+        };
+        let (count, page, _) = filter.queries();
+        for query in [count, page] {
+            let plan = AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(plan).fetch_all(&storage.pool).await.unwrap();
+            let used = |step: &(i64, i64, i64, String)| step.3.contains("idx_check_results_failed");
+            assert!(plan.iter().any(used), "{query}: {plan:?}");
+        }
     }
 }

@@ -244,6 +244,9 @@ capacidad, el inventario, los detectores de tráfico, los trabajos de Netwatch q
 y, en un central, los agentes que dejan de dar señales. Lo que cubre un silencio, o explica la caída
 de algo de lo que depende, espera ([API.md](API.md)).
 
+Al resolverse sola, el aviso dice «Ha vuelto a la normalidad por sí sola». Si lo que fallaba ya no está
+en la configuración, dice «Se cierra porque ya no se vigila»: nadie ha comprobado que funcione.
+
 ### Recordatorio de lo que nadie atiende
 
 Con `telegram.reminder_minutes: 60`, cada hora llega la lista de las incidencias que siguen sin
@@ -275,13 +278,16 @@ sin repetir lo que es igual:
 Con `telegram.forward_alertmanager: true`, cada `POST /api/v1/alerts/webhook` se formatea y se
 envía. Si Telegram falla, el webhook responde `502` para que Alertmanager reintente. No añadas
 otros `telegram_configs` a `alertmanager.yml`, o cada alerta llegará dos veces. Con
-`auth.enabled: true` el webhook necesita un token de Netwatch en
-`http_config.authorization.credentials` (o `credentials_file`).
+`auth.enabled: true` el webhook necesita [el token de un `operator`](AUTH.md#el-token-de-alertmanager).
 
 El mensaje lleva `🔥`, `⚠️` o `🔔` según la gravedad, o `✅ [RESOLVED]`; hasta 10 alertas, y cada valor
 recortado a 300 caracteres. Se admiten hasta 200 alertas por petición.
 
 ### Cuando el que falla es Netwatch
+
+Si su base de datos lleva dos minutos sin aceptar nada (el disco está lleno, por ejemplo), no puede abrir
+incidencias, y lo dice en el chat al empezar y al acabar: «🚨 Netwatch no puede guardar nada». `/estado` lo
+dice también, antes de lo demás.
 
 Si se para o se cuelga, no puede avisar ni contestar en el bot. En Docker Compose, con el perfil
 `observability` o `full`, lo cuenta Alertmanager por su cuenta, con el mismo bot y en el mismo chat: un
@@ -305,21 +311,24 @@ La página **Telegram** de la web ([WEB.md](WEB.md)) usa estas rutas ([API.md](A
 | `GET /api/v1/alerts/received` | cualquiera | Las últimas 50 notificaciones del webhook, que se pierden al reiniciar |
 
 Se intenta una sola vez, y el resultado se ve al momento: `400` si Telegram rechaza el mensaje,
-`502` si no responde y `503` si no está configurado. El log guarda quién envió y cuántos caracteres,
-no el texto.
+`502` si da un error o no hay conexión, `504` si no contesta, que no quiere decir que no haya llegado, y
+`503` si no está configurado. El log guarda quién envió y cuántos caracteres, no el texto.
 
 ## Entrega
 
 - Los avisos van a una cola de 256 mensajes que se entrega en orden y aparte: un Telegram lento o
   caído no retrasa las incidencias ni la API. Si se llena, lo nuevo se descarta y se cuenta.
-- **Sin conexión, los avisos esperan**: se intenta cada vez más despacio, hasta una vez por minuto,
-  durante un día. Cuando la red vuelve llegan en orden y con su hora. El recordatorio, el resumen y
-  las novedades esperan a que la cola se vacíe, y entonces cuentan cómo está todo en ese momento.
+- **Sin conexión, o si nadie contesta, los avisos esperan**: se intenta cada vez más despacio, hasta una
+  vez por minuto, durante un día. Un `504` es de un proxy al que Telegram no le ha contestado, y cuenta
+  como tal. Cuando la red vuelve llegan en orden y con su hora. El recordatorio, el resumen y las
+  novedades esperan a que la cola se vacíe, y entonces cuentan cómo está todo en ese momento.
 - Si Telegram contesta con un error se repite hasta `max_retries` veces: tras un `429`, cuando lo
-  pide; tras un `5xx`, a los 5, 10, 20 s… (`retry_backoff_seconds`). Nunca se esperan más de 5
+  pide; tras otro `5xx`, a los 5, 10, 20 s… (`retry_backoff_seconds`). Nunca se esperan más de 5
   minutos. Los demás `4xx` no se repiten.
-- La cola está en memoria: lo que no se haya entregado al parar se pierde. Al arrancar tampoco se
-  cuentan las novedades de antes; con el evento `started` se ve lo que quedó abierto.
+- Lo que falta por contar de las incidencias se guarda en la base de datos: si Netwatch se para sin
+  haberlo entregado, lo cuenta al arrancar, en orden, si no ha pasado un día. Un corte justo después de
+  enviar un mensaje puede repetirlo. Lo demás (el recordatorio, el resumen y las novedades) no se guarda;
+  con el evento `started` se ve lo que quedó abierto.
 - `netwatch_notifications_total{channel, outcome}` (`sent`, `failed`, `dropped`) y
   `netwatch_notification_retries_total{channel}` lo miden. Avisan las reglas
   `NetwatchNotificationsFailing` (algo no se entregó) y `NetwatchNotificationsWaiting` (no hay

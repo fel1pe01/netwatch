@@ -17,16 +17,16 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`config validate`,
 |------|---------|
 | Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `command.rs` (runs the commands of the system, and what the systems do not tell alike: the name of the host, the signals that are ignored), `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
-| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`, retention), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
-| Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
-| Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
+| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`), `retention.rs` (what is deleted because it is old, and which tables do not grow), `storage_watch.rs` (tells when the database takes nothing), `json.rs` (JSON that is the same each time), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
+| Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: metrics, hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `certificates.rs` (an incident before the certificate of a `tls` check expires), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
+| Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `unwatched.rs` (what the server checks now; ends the alerts of what it no longer checks), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
 | Alerts and notifications | `alerts.rs` (8 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `alertmanager.rs` (webhook) |
 | Telegram | `telegram_config.rs` (credentials, only from the environment), `telegram_api.rs` (client of the Bot API), `telegram_text.rs` (valid HTML that fits, local times), `overview.rs` (how everything is, at a glance), `telegram_bot/` (`mod.rs` listens and says who may; `buttons.rs`, what each button asks for; `screens.rs` and `reports.rs`, what it shows; `actions.rs`, what it does; `digest.rs`, what it tells by itself; `briefing.rs`, what the model is told), `assistant.rs` (the model that answers: one request to the Claude API, without tools, for each question) |
 | SNMP and capacity | `snmp.rs`, `snmp_jobs.rs`, `snmp_traps.rs` (trap and inform receiver), `traffic.rs`, `capacity_interfaces.rs`, `capacity_devices.rs`, `capacity_planning.rs`, `capacity_watch.rs`, `anomaly.rs` |
 | Traffic by flow records | `netflow.rs` (decoder of NetFlow v5/v9 and IPFIX), `flows.rs` (UDP collector, 5-minute buckets, ranking), `flow_rules.rs` (scan, connection and volume detectors) |
 | Packet captures | `capture.rs` (runs tcpdump, cuts the packets after their headers, limits and deletes the files) |
 | Multi-site | `upstream.rs` (agent: outbox and forwarder), `multisite.rs` (central: contract, storage and comparison of sites), `agent_watch.rs` (central: an incident for each agent that says nothing) |
-| Network | `discovery/` (interfaces, routes, neighbours and VLANs of this host: `linux/` reads `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` and netlink; `macos.rs` and `windows.rs`, what the commands of the system print), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `mac.rs` (finds the MAC addresses that viewers must not get, also inside names and IPv6 addresses), `drift.rs` |
+| Network | `discovery/` (interfaces, routes, neighbours and VLANs of this host: `linux/` reads `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` and netlink; `macos.rs` and `windows.rs`, what the commands of the system print), `topology.rs` (graph, exports, `Dependencies`), `topology_builder.rs` (the graph of this host and its reconciliation), `topology_neighbors.rs` (what others add to it: SNMP devices, LLDP links, neighbours), `topology_api.rs`, `mac.rs` (finds the MAC addresses that viewers must not get, also inside names and IPv6 addresses), `inventory.rs` (what there should be), `drift.rs` (compares it with what there is) |
 | Metrics | `metrics.rs` (`/metrics`, info/uptime, operational counters registered at startup), `monitoring/metrics.rs`, `state_metrics.rs` (gauges computed from the database) |
 
 ### Server Startup and Shutdown
@@ -35,15 +35,18 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`config validate`,
 main()
   → Config: --config <yaml> (no file is looked up without it) or the built-in
     defaults, plus .env and the NETWATCH_* / TELEGRAM_* overrides; validated
-  → The port of the API (agent.listen): if another program has it, netwatch ends here, with
-    its database untouched. Clients wait until the server below
+  → What can stop the start, before the database: the certificate of the API (tls.enabled), the
+    token and the certificates for the central (upstream.enabled), the port of the API
+    (agent.listen; clients wait until the server below), those of the UDP receivers, the folder of
+    the captures and the key of the model (assistant.enabled). If one fails, netwatch ends here
+    with its database untouched: the version that was running can still open it
   → Storage::connect → embedded migrations (migrations/, append-only)
   → CheckResultWriter task (the single SQLite writer) and event_recorder task
   → Scheduler with the jobs below; IncidentEngine task; Telegram bot task (if enabled)
-  → UDP receivers: SNMP traps (snmp.traps), flow records (flows); a port that is taken stops the start
+  → UDP receivers: SNMP traps (snmp.traps), flow records (flows)
   → Packet captures (capture.enabled): private directory, leftovers of the previous run removed
   → Forwarder task (upstream.enabled): registers with the central, sends the outbox
-  → Axum server (HTTPS with tls.enabled; a certificate that does not load stops the start)
+  → Axum server (HTTPS with tls.enabled)
   → SIGHUP (not on Windows): read the configuration again; take the log level, the tokens, the rate limit and
     the TLS certificate from it, or nothing if it is not valid
   → SIGINT/SIGTERM (Windows: Ctrl+C, Ctrl+Break, the console closes, the computer shuts down): stop the scheduler, the bot, the receivers (the flow collector stores
@@ -56,6 +59,11 @@ main()
 At most `scheduler.concurrency` runs execute at once. A job never overlaps with itself:
 while a run is queued or executing its next ticks are skipped
 (`netwatch_scheduler_skipped_total{job}`).
+
+`POST /api/v1/checks/run` asks for a run of the jobs that check an entity (`check_now.rs`,
+`scheduler::OnRequest`), and so does a link trap of an SNMP device. It begins at once, because the
+workers are all busy precisely when many checks fail; it takes the place of the run that was queued,
+and waits for the one that is executing, which may have looked before the change.
 
 A run that returns an error or panics is logged and counted
 (`netwatch_scheduler_errors_total{job}`). After `scheduler.consecutive_failures_threshold`
@@ -78,7 +86,7 @@ next run that works: the incident engine opens and resolves an incident of the j
 | `agent_watch` | `collector.enabled`, or something announced | 60 s |
 | `telegram_digest` (reminder of what nobody attends, daily summary, events) | Telegram is configured and one of the three is on | 60 s |
 | `state_metrics` | `metrics.enabled` | 30 s |
-| `retention_prune` | always | `scheduler.retention_prune_interval` (3600 s) |
+| `retention_prune` (old rows of every table that grows, in batches) | always | `scheduler.retention_prune_interval` (3600 s) |
 | `capture_expiry` (deletes old capture files) | `capture.enabled`, or its directory exists | 60 s |
 
 ### Path of a Check Result
@@ -143,6 +151,9 @@ graph LR
   transient errors such as a locked database (`netwatch_storage_write_retries_total`);
   a write that fails for good (constraint violation, malformed row) is dropped and
   counted (`netwatch_storage_write_failures_total`).
+- The incident engine waits for the database too. An alert is emitted only once, so the one
+  that cannot be stored is kept, with everything that came after it, and tried again every
+  5 seconds (`netwatch_incident_retries_total`).
 - A subscriber that falls behind the broadcast channel loses the oldest events. The
   loss is counted (`netwatch_eventbus_dropped_events_total{subscriber}`) and alerted
   (`NetwatchEventsDropped`), not prevented.
@@ -152,18 +163,27 @@ graph LR
   silence or the outage. In case of doubt the alert goes out: an entity is only blamed if
   what depends on it did not work while it was failing (`IncidentStore::can_break`).
 - Notifications never block the engine: they go through a queue; Telegram is retried
-  on 429 (honouring `retry_after`) and 5xx, not on other 4xx.
+  on 429 (honouring `retry_after`) and 5xx, not on other 4xx. What is told about an incident is in
+  `pending_notices` until it is sent: the next run tells what this one could not, for a day.
+- What opens an alert is what ends it, so nothing would end the one of a check that is no longer in
+  the configuration, or of a gateway that is no longer the default one. `unwatched.rs` ends those,
+  and `unwatched::Checked`, which knows what the server checks now, keeps the rules, the objectives
+  and the engine from judging the results that are left behind.
+- A result dated in the future, from a time when the clock was ahead, is stored but is never the
+  last one (`storage::not_ahead`): it would hide everything that came after.
+- `storage_watch.rs` writes in the database every 30 seconds. After two minutes without success it
+  tells the chat, and `/health` answers `503`: no incident could be stored to say it.
 
 ### Persistence
 
 `migrations/` holds append-only files embedded in the binary (`sqlx::migrate!`;
 `build.rs` recompiles when the folder changes). A fresh database
-has these tables (listed on 2026-12-24): `agent_topology`, `agents`, `anomalies`, `capacity_watch`, `captures`, `check_results`,
+has these tables (listed on 2026-12-31): `agent_topology`, `agents`, `anomalies`, `capacity_watch`, `captures`, `check_results`,
 `deferred_alerts`, `devices`, `events`, `events_v2`, `flow_findings`, `flow_stats`,
 `incident_causes`, `incidents`, `interfaces`, `inventory_findings`, `neighbors`, `networks`,
-`observations`, `remote_check_results`, `remote_events`, `routes`, `silences`,
-`sites`, `snmp_device_history`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`, `snmp_interfaces`,
-`snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
+`observations`, `pending_notices`, `remote_check_results`, `remote_events`, `routes`, `silences`,
+`sites`, `snmp_device_history`, `snmp_device_hours`, `snmp_devices`, `snmp_engine`, `snmp_interface_history`,
+`snmp_interface_hours`, `snmp_interfaces`, `snmp_lldp_neighbors`, `snmp_traps`, `snmp_vlans`, `topology_edges`, `topology_nodes`, `topology_snapshots`,
 `upstream_outbox`, and `services` and `vlans` (unused, from the initial
 schema), plus `_sqlx_migrations` and `sqlite_sequence`.
 `scripts/backup.sh` and `scripts/restore.sh` back it up and restore it with
@@ -180,6 +200,7 @@ verification (`docs/OPERATIONS.md`).
 | `netwatch_synthetic_check_total_duration_seconds` | histogram | `protocol` |
 | `netwatch_scheduler_jobs_total`, `netwatch_scheduler_errors_total`, `netwatch_scheduler_skipped_total` | counter | `job` (stored by Prometheus as `exported_job`: the scrape sets its own `job`) |
 | `netwatch_storage_write_retries_total`, `netwatch_storage_write_failures_total` | counter | — |
+| `netwatch_incident_retries_total` | counter | — |
 | `netwatch_eventbus_dropped_events_total` | counter | `subscriber` |
 | `netwatch_notifications_total` | counter | `channel`, `outcome` |
 | `netwatch_notification_retries_total` | counter | `channel` |

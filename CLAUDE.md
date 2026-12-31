@@ -80,7 +80,8 @@ Antes de un push, ejecuta `./scripts/check.sh` completo.
 
 ## Herramientas de Claude Code
 
-Están en `.claude/`; `.claude/README.md` explica cada una, lo que cuesta y de dónde sale.
+Están en `.claude/`; `.claude/README.md` explica cada una y lo que cuesta. Lo que se evaluó, lo que se descartó y cómo
+se reparte una auditoría entre subagentes, en `docs/CLAUDE_CODE_TOOLING.md`.
 
 - **Al terminar un cambio:** skill `verify-change`. Dice qué exige la tabla de arriba para los archivos
   tocados, lo ejecuta y prepara el informe de cierre. Antes de un push sigue haciendo falta
@@ -95,6 +96,7 @@ Están en `.claude/`; `.claude/README.md` explica cada una, lo que cuesta y de d
 | El comportamiento de `src/` | `rust-reviewer` |
 | API y roles, SSRF, decodificadores de red, multi-sitio, capturas, secretos o `web/` | `security-reviewer` |
 | `migrations/` o consultas SQL | `sqlite-reviewer` |
+| Lo que hace o enseña `web/` | `web-reviewer` |
 
 El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y gasta mucho: solo si se pide.
 
@@ -107,19 +109,26 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
 - **API:** `api.rs` tiene el router Axum, todos los `/api/v1/*` y sirve `web/` en `/` y `/ui/*`.
   Alrededor están `auth.rs` (Bearer, roles `administrator`/`operator`/`viewer` y `agent`, que solo puede
   enviar al colector multi-sitio), `rate_limit.rs` y `tls.rs`.
-- **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter`, poda de datos antiguos y
-  `MIGRATOR = sqlx::migrate!`) y los `*_store.rs`.
+- **Persistencia:** `storage.rs` (SQLite, `CheckResultWriter` y `MIGRATOR = sqlx::migrate!`) y los
+  `*_store.rs`. `retention.rs` borra lo antiguo y sabe qué tablas crecen: una nueva se apunta ahí, o falla un
+  test. `storage_watch.rs` avisa en el chat y en `/health` cuando la base no acepta nada: ninguna incidencia
+  podría decirlo.
 - **Jobs:** `scheduler.rs` los ejecuta. Un job devuelve su error (no lo registra y sigue): tras
   `scheduler.consecutive_failures_threshold` fallos seguidos se abre un incidente del job.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
   TLS; HTTP/HTTPS y TLS miden además cada fase). Todo resultado, también el de SNMP, pasa por
-  `check_recorder.rs`: guarda la fila y emite el evento cuando `state_tracker.rs` (histéresis: caído
-  tras N fallos, recuperado tras M éxitos) dice que cambia el estado. Nadie más filtra esa decisión.
+  `check_recorder.rs`: lo cuenta en las métricas, guarda la fila y emite el evento cuando `state_tracker.rs`
+  (histéresis: caído tras N fallos, recuperado tras M éxitos) dice que cambia el estado. Nadie más filtra esa
+  decisión. `certificates.rs` avisa antes de que caduque el certificado de un check `tls`
+  (`expiry_warning_days`), que sigue pasando. `check_now.rs` comprueba algo cuando lo pide un operador, con los
+  mismos jobs y sin esperar a su turno.
 - **Eventos e incidentes:** `events.rs` (EventBus broadcast) → `event_recorder.rs` (persiste los
   eventos) → `incidents.rs`, que correlaciona con las aristas de topología (`topology::Dependencies`):
   la alerta que explica una caída de la que depende la entidad se guarda en `deferred_alerts`, como
   las silenciadas, y se vuelve a mirar cada 5 s. No se descarta: `CheckFailed` solo se emite una vez
-  por caída.
+  por caída. `unwatched.rs` termina, al arrancar, las alertas de lo que ya no está en la configuración, y
+  las de una puerta de enlace que ha dejado de serlo; su `Checked` dice qué se comprueba ahora, y lo demás
+  no lo juzga nadie aunque queden sus resultados.
   `root_cause.rs` deduce las causas probables de los checks guardados y la topología (agrupa lo que
   falla a la vez por lo que tiene en común), `timeline.rs` junta lo ocurrido en una lista e
   `incident_report.rs` genera los informes de incidente; sus rutas están en `incident_api.rs`.
@@ -265,8 +274,8 @@ externo.
   vigente es `config.example.yaml`), `test-config.yaml`, `tmp_sqlx/`, `backups/` y los
   `netwatch.sqlite*` de la raíz.
 - **Documentos históricos con cifras viejas:** `AUDIT_REPORT.md`, `docs/CHANGES_MADE.md`,
-  `docs/audits/`, `docs/checkpoints/`, `docs/ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` y las secciones A a M
-  de `AUDIT_FINAL_REPORT.md`.
+  `docs/audits/`, `docs/checkpoints/`, `docs/ARCHITECTURE_AND_FUNCTIONAL_TESTS.md` y las secciones A a O
+  de `AUDIT_FINAL_REPORT.md` (la P dice cómo está ahora).
 - **Documentos vigentes:** `README.md`, `docs/COMMANDS.md`, `docs/CONFIGURATION.md`, `docs/API.md`,
   `docs/AUTH.md`, `docs/TESTING.md`, `docs/OPERATIONS.md`, `docs/ARCHITECTURE.md` y, por objetivo,
   `docs/IMPLEMENTATION_STATUS.md` y `docs/ROADMAP.md`.

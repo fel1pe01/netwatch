@@ -51,22 +51,6 @@ impl HealthCheckResult {
             evidence: evidence.to_string(),
         }
     }
-
-    /// Counts the check in the `netwatch_health_check_*` metrics.
-    pub fn count(&self) {
-        let protocol = &[self.protocol.as_str()];
-        HEALTH_CHECK_TOTAL.with_label_values(protocol).inc();
-        if !self.success {
-            HEALTH_CHECK_FAILURES_TOTAL
-                .with_label_values(protocol)
-                .inc();
-        }
-        if let Some(latency) = self.latency_ms {
-            HEALTH_CHECK_LATENCY_SECONDS
-                .with_label_values(protocol)
-                .observe(latency as f64 / 1000.0);
-        }
-    }
 }
 
 /// Measured phases of a check, in milliseconds. `None`: the phase did not happen (no

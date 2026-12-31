@@ -14,6 +14,7 @@
 use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 /// Exporter processes (address, version and observation domain) whose templates are kept. The
 /// one that has been silent for longest makes room for a new one.
@@ -22,6 +23,8 @@ pub const MAX_DOMAINS: usize = 256;
 pub const MAX_TEMPLATES: usize = 512;
 /// Fields per template.
 const MAX_FIELDS: usize = 256;
+/// Fields kept among all the templates of an exporter process. Real ones use hundreds.
+const MAX_KEPT_FIELDS: usize = 16 * 1024;
 /// Samplers remembered per exporter process.
 const MAX_SAMPLERS: usize = 64;
 
@@ -100,24 +103,19 @@ struct Field {
 
 #[derive(Debug, Clone)]
 struct Template {
-    fields: Vec<Field>,
+    /// Shared: every set of records takes them
+    fields: Arc<[Field]>,
+    /// The least bytes a record can take
+    min_len: usize,
     /// Describes the exporter (sampling, start time) instead of flows
     options: bool,
-}
-
-impl Template {
-    /// The least bytes a record can take.
-    fn min_len(&self) -> usize {
-        self.fields
-            .iter()
-            .map(|f| f.len.map_or(1, usize::from))
-            .sum()
-    }
 }
 
 #[derive(Debug, Default)]
 struct Domain {
     templates: HashMap<u16, Template>,
+    /// Fields among all of them
+    kept_fields: usize,
     /// One in how many packets is looked at, when announced for the whole exporter
     sampling: Option<u64>,
     /// The same per sampler (`FLOW_SAMPLER_ID`, `selectorId`)
@@ -516,14 +514,36 @@ fn read_fields(b: &[u8], count: usize, ipfix: bool) -> Result<(Vec<Field>, usize
 }
 
 impl Domain {
-    fn add_template(&mut self, id: u16, fields: Vec<Field>, options: bool) {
-        let template = Template { fields, options };
-        // Records of no bytes would never end
-        if id < 256 || template.min_len() == 0 {
+    /// Keeps a template if there is room for it. The one it replaces goes in any case: the
+    /// records that follow are not like it.
+    fn add_template(&mut self, id: u16, mut fields: Vec<Field>, options: bool) {
+        if id < 256 {
             return;
         }
-        if self.templates.contains_key(&id) || self.templates.len() < MAX_TEMPLATES {
-            self.templates.insert(id, template);
+        self.forget(id);
+        // A field of no bytes says nothing, and it would make a small datagram cost a lot
+        fields.retain(|f| f.len != Some(0));
+        let kept_fields = self.kept_fields + fields.len();
+        // Records of no bytes would never end
+        if fields.is_empty()
+            || self.templates.len() >= MAX_TEMPLATES
+            || kept_fields > MAX_KEPT_FIELDS
+        {
+            return;
+        }
+        self.kept_fields = kept_fields;
+        let min_len = fields.iter().map(|f| f.len.map_or(1, usize::from)).sum();
+        let template = Template {
+            fields: fields.into(),
+            min_len,
+            options,
+        };
+        self.templates.insert(id, template);
+    }
+
+    fn forget(&mut self, id: u16) {
+        if let Some(old) = self.templates.remove(&id) {
+            self.kept_fields -= old.fields.len();
         }
     }
 
@@ -584,8 +604,9 @@ impl Domain {
         }
         if id < 256 {
             self.templates.retain(|_, t| t.options != options);
+            self.kept_fields = self.templates.values().map(|t| t.fields.len()).sum();
         } else {
-            self.templates.remove(&id);
+            self.forget(id);
         }
     }
 
@@ -600,12 +621,11 @@ impl Domain {
             decoded.without_template += 1;
             return Ok(());
         };
-        let min_len = template.min_len();
         let mut rest = body;
         // What is left after the last record is padding
-        while rest.len() >= min_len {
+        while rest.len() >= template.min_len {
             let mut values = Values::default();
-            for field in &template.fields {
+            for field in template.fields.iter() {
                 let (skip, len) = match field.len {
                     Some(len) => (0, usize::from(len)),
                     None => match rest.first() {
@@ -950,6 +970,28 @@ mod tests {
     }
 
     #[test]
+    fn a_field_of_no_bytes_is_not_kept() {
+        let mut fields = vec![(8, 4), (7, 0), (12, 4)];
+        fields.extend(vec![(2, 0); MAX_FIELDS - fields.len()]);
+        let data = vec![192, 0, 2, 1, 192, 0, 2, 2];
+        let mut decoder = Decoder::new();
+        let decoded = decoder
+            .decode(
+                exporter(),
+                &ipfix(&[(2, template(300, &fields)), (300, data)]),
+                then(),
+            )
+            .unwrap();
+        assert_eq!(
+            lines(&decoded.records),
+            ["192.0.2.1:0 > 192.0.2.2:0 0 0 0 00"]
+        );
+        // Reading them would cost 256 steps for each record of 8 bytes
+        let domain = decoder.domains.values().next().unwrap();
+        assert_eq!(domain.templates[&300].fields.len(), 2);
+    }
+
+    #[test]
     fn exporters_and_templates_are_bounded() {
         let mut decoder = Decoder::new();
         for i in 0..(MAX_DOMAINS as u32 + 50) {
@@ -975,5 +1017,45 @@ mod tests {
             decoder.decode(exporter(), &ipfix(&[(2, huge)]), then()),
             Err(Malformed("a template has too many fields"))
         );
+    }
+
+    #[test]
+    fn the_fields_of_an_exporter_are_bounded() {
+        let mut decoder = Decoder::new();
+        let mut run = |sets: &[(u16, Vec<u8>)]| {
+            decoder.decode(exporter(), &ipfix(sets), then()).unwrap();
+            let domain = decoder.domains.values().next().unwrap();
+            let kept: usize = domain.templates.values().map(|t| t.fields.len()).sum();
+            assert_eq!(domain.kept_fields, kept);
+            let mut ids: Vec<u16> = domain.templates.keys().copied().collect();
+            ids.sort_unstable();
+            (kept, ids)
+        };
+        let large = |id| (2, template(id, &[(8, 4); MAX_FIELDS]));
+        let last = 256 + (MAX_KEPT_FIELDS / MAX_FIELDS) as u16;
+        for id in 256..last {
+            run(&[large(id)]);
+        }
+        let all: Vec<u16> = (256..last).collect();
+        assert_eq!(run(&[large(last)]), (MAX_KEPT_FIELDS, all.clone()));
+        // The same template again takes the room of the one it replaces
+        assert_eq!(run(&[large(256)]), (MAX_KEPT_FIELDS, all.clone()));
+        // One that does not fit any more is forgotten: its records are no longer like that
+        assert_eq!(
+            run(&[
+                (2, template(256, &[(8, 4)])),
+                (2, template(last, &[(8, 4); 9])),
+                large(256)
+            ]),
+            (MAX_KEPT_FIELDS - MAX_FIELDS + 9, {
+                let mut ids = all.clone();
+                ids.remove(0);
+                ids.push(last);
+                ids
+            })
+        );
+        // Withdrawn, they leave room
+        assert_eq!(run(&[(2, template(257, &[]))]).0, 62 * MAX_FIELDS + 9);
+        assert_eq!(run(&[(2, template(2, &[]))]), (0, vec![]));
     }
 }

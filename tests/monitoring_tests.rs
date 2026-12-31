@@ -197,6 +197,7 @@ fn the_options_of_the_checks_are_validated() {
         json!({ "record_type": "mx", "expected_answers": ["mail.example.test"] }),
         json!({ "dns_server": "192.0.2.53", "dnssec": true }),
         json!({ "check_type": "tls", "starttls": "smtp" }),
+        json!({ "check_type": "tls", "expiry_warning_days": [7, 30, 14] }),
         json!({ "check_type": "tcp", "port": 22, "expected_body": "SSH-2.0" }),
     ] {
         assert_eq!(validate(vec![good.clone()]), Ok(()), "{good}");
@@ -219,6 +220,22 @@ fn the_options_of_the_checks_are_validated() {
             "are for dns checks",
         ),
         (json!({ "starttls": "imap" }), "starttls is for tls checks"),
+        (
+            json!({ "check_type": "https", "expiry_warning_days": [30] }),
+            "expiry_warning_days is for tls checks",
+        ),
+        (
+            json!({ "check_type": "tls", "expiry_warning_days": [30, 14, 7, 1] }),
+            "up to three different numbers",
+        ),
+        (
+            json!({ "check_type": "tls", "expiry_warning_days": [30, 30] }),
+            "up to three different numbers",
+        ),
+        (
+            json!({ "check_type": "tls", "expiry_warning_days": [30, 0] }),
+            "up to three different numbers",
+        ),
         (json!({ "id": " " }), "the id is empty or repeated"),
     ] {
         let error = validate(vec![bad]).unwrap_err();

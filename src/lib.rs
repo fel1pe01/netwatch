@@ -21,6 +21,8 @@ pub mod capacity_planning;
 pub mod capacity_watch;
 #[path = "capture.rs"]
 pub mod capture;
+pub mod certificates;
+pub mod check_now;
 #[path = "check_recorder.rs"]
 pub mod check_recorder;
 mod command;
@@ -77,6 +79,7 @@ pub mod overview;
 pub mod rate_limit;
 #[path = "reload.rs"]
 pub mod reload;
+pub mod retention;
 #[path = "root_cause.rs"]
 pub mod root_cause;
 #[path = "scheduler.rs"]
@@ -103,6 +106,7 @@ pub mod state_metrics;
 pub mod state_tracker;
 #[path = "storage.rs"]
 pub mod storage;
+pub mod storage_watch;
 pub mod telegram_api;
 pub mod telegram_bot;
 #[path = "telegram_config.rs"]
@@ -124,5 +128,6 @@ pub mod topology_neighbors;
 pub mod topology_store;
 #[path = "traffic.rs"]
 pub mod traffic;
+pub mod unwatched;
 #[path = "upstream.rs"]
 pub mod upstream;

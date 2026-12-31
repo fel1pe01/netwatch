@@ -81,7 +81,8 @@ fn silent(
     };
     let message = format!(
         "The agent {} of the site {} has given no sign of life since {}: nobody watches what it \
-         watched, or it cannot reach this central",
+         watched (it also says nothing when its database takes nothing), or it cannot reach this \
+         central",
         agent.agent_id,
         agent.site_id,
         seen.format("%Y-%m-%d %H:%M UTC")
@@ -272,6 +273,31 @@ mod tests {
         central.seen("ag-1", STALE + 1).await;
         assert_eq!(central.look().await, [EventType::ThresholdBreached]);
         assert_eq!(central.incidents().await.len(), 2);
+    }
+
+    /// The incident that somebody closed is what says that the agent has been told.
+    #[tokio::test]
+    async fn an_agent_that_is_never_back_is_not_told_again_when_its_incident_is_old() {
+        let mut central = Central::new().await;
+        central.seen("ag-1", STALE + 60).await;
+        central.look().await;
+        let incident = central.store.list_active().await.unwrap().remove(0);
+        let store = &central.store;
+        let (to, by) = (IncidentState::Resolved, "ana".to_string());
+        let resolved = crate::incidents::transition(store, None, &incident.id, to, by, None);
+        resolved.await.unwrap();
+
+        let prune = |central: &Central| {
+            let (pool, now) = (central.pool.clone(), central.now);
+            async move { crate::incidents::prune(&pool, now, 90).await.unwrap() }
+        };
+        central.now += Duration::days(200);
+        assert_eq!(prune(&central).await, 0);
+        assert_eq!(central.look().await, []);
+
+        central.seen("ag-1", 0).await;
+        assert_eq!(prune(&central).await, 1);
+        assert_eq!(central.look().await, []);
     }
 
     #[tokio::test]

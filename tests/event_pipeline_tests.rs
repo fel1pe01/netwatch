@@ -278,6 +278,39 @@ async fn a_restart_during_an_outage_does_not_announce_it_twice() {
     assert!(active(&store).await.is_empty());
 }
 
+/// The clock was two hours ahead during the outage, and it is right after the restart.
+#[tokio::test]
+async fn an_outage_whose_results_are_all_from_the_future_ends_when_it_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let bus = Arc::new(EventBus::new());
+    let mut rx = bus.subscribe();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    for seconds in 0..3 {
+        let ahead = ChronoDuration::hours(2) + ChronoDuration::seconds(seconds);
+        checks.run_at("web", false, Utc::now() + ahead).await;
+    }
+    checks.stop().await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 1);
+
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    for entity in ["web", "never-checked"] {
+        checks
+            .recorder
+            .restore(&storage.pool, entity, &EntityType::Service)
+            .await
+            .unwrap();
+    }
+    checks.run("web", false, 3).await;
+    assert!(drain(&mut engine, &mut rx).await.is_empty());
+    checks.run("web", true, 1).await;
+    checks.run("never-checked", true, 1).await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 1);
+    assert!(active(&store).await.is_empty());
+}
+
 #[tokio::test]
 async fn an_outage_that_never_got_its_incident_is_announced_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -291,6 +324,62 @@ async fn an_outage_that_never_got_its_incident_is_announced_after_a_restart() {
     row.consecutive_failures = 500;
     write(&storage, vec![row]).await;
 
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    checks
+        .recorder
+        .restore(&storage.pool, "web", &EntityType::Service)
+        .await
+        .unwrap();
+    checks.run("web", false, 3).await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 1);
+    assert_eq!(active(&store).await.len(), 1);
+}
+
+#[tokio::test]
+async fn what_is_taken_out_of_the_configuration_leaves_no_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir).await;
+    let bus = Arc::new(EventBus::new());
+    let mut rx = bus.subscribe();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+    let silences = SilenceStore::new(storage.pool.clone());
+    silences
+        .create(NewSilence {
+            entity_id: Some("silenced".to_string()),
+            reason: "it goes away".to_string(),
+            created_by: "test".to_string(),
+            starts_at: Some(Utc::now() - ChronoDuration::minutes(1)),
+            expires_at: Utc::now() + ChronoDuration::hours(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
+    for entity in ["web", "silenced"] {
+        checks.run(entity, false, 3).await;
+    }
+    checks.stop().await;
+    assert_eq!(drain(&mut engine, &mut rx).await.len(), 2);
+    assert_eq!(active(&store).await.len(), 1);
+    assert_eq!(silences.deferred().await.unwrap().len(), 1);
+
+    // The server starts without either of them
+    let nothing = netwatch::config::Config::default();
+    for events in [2, 0] {
+        netwatch::unwatched::end_orphans(&storage.pool, &bus, &nothing, &[])
+            .await
+            .unwrap();
+        assert_eq!(drain(&mut engine, &mut rx).await.len(), events);
+    }
+    assert!(active(&store).await.is_empty());
+    assert!(silences.deferred().await.unwrap().is_empty());
+    let ended = store.find_by_dedup_key("check_failed:web").await;
+    let ended = ended.unwrap().unwrap();
+    let reason = ended.transitions.last().unwrap().reason.as_deref();
+    assert_eq!(reason, Some("web is no longer checked"));
+
+    // It is put back, and it goes on failing: nobody had said that it was all right
     let checks = Checks::start(&storage, &bus, StateTrackerConfig::default());
     checks
         .recorder
@@ -406,6 +495,30 @@ async fn bus_events_are_recorded_in_the_event_history() {
 }
 
 #[tokio::test]
+async fn what_a_server_answers_is_cut() {
+    let (tx, mut written) = tokio::sync::mpsc::channel(4);
+    let bus = Arc::new(EventBus::new());
+    let mut events = bus.subscribe();
+    let once = StateTrackerConfig {
+        consecutive_failures_threshold: 1,
+        consecutive_successes_threshold: 1,
+    };
+    let recorder = CheckRecorder::new(once, tx, bus);
+    let mut evidence = evidence(false);
+    evidence.error = Some("ñ".repeat(1_000_000));
+    let outcome = CheckOutcome::new(evidence, Utc::now());
+    recorder.record("web", &EntityType::Service, outcome).await;
+
+    let Some(CheckResultMessage::WriteCheckResult(result)) = written.recv().await else {
+        panic!("no result");
+    };
+    let told = events.try_recv().unwrap().evidence.check_result.unwrap();
+    for error in [result.error, told.error] {
+        assert_eq!(error.unwrap(), "ñ".repeat(1024));
+    }
+}
+
+#[tokio::test]
 async fn events_lost_by_a_slow_subscriber_are_counted() {
     let dir = tempfile::tempdir().unwrap();
     let storage = storage(&dir).await;
@@ -512,6 +625,70 @@ async fn the_writer_keeps_every_row_while_the_database_is_locked() {
         .expect("writer drains its queue")
         .unwrap();
     assert_eq!(count().await, 20);
+}
+
+#[tokio::test]
+async fn an_outage_and_a_recovery_wait_for_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("netwatch.sqlite");
+    let storage = Storage::connect_with_options(path.to_str().unwrap(), 50)
+        .await
+        .unwrap();
+    let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+    let bus = EventBus::new();
+    let engine = IncidentEngine::new(store.clone(), bus.subscribe(), 300);
+    let engine = tokio::spawn(engine.run());
+    let announce = |entity: &'static str, success| {
+        let evidence = evidence(success);
+        bus.emit_check_state_change(entity.to_string(), EntityType::Service, evidence)
+    };
+    let state = |entity: &'static str| {
+        let store = store.clone();
+        async move {
+            let key = format!("check_failed:{entity}");
+            let incident = store.find_by_dedup_key(&key).await.unwrap();
+            incident.map(|incident| incident.state)
+        }
+    };
+    let wait_for = |entity: &'static str, expected: IncidentState| async move {
+        for _ in 0..3000 {
+            if state(entity).await.as_ref() == Some(&expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{entity} is not {expected:?}: {:?}", state(entity).await);
+    };
+    announce("old", false).await.unwrap();
+    wait_for("old", IncidentState::Open).await;
+
+    // Each of these is emitted only once
+    let mut locker = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    locker.execute("BEGIN EXCLUSIVE").await.unwrap();
+    let retries = netwatch::incidents::INCIDENT_RETRIES_TOTAL.get();
+    announce("web", false).await.unwrap();
+    announce("brief", false).await.unwrap();
+    announce("old", true).await.unwrap();
+    announce("brief", true).await.unwrap();
+    for _ in 0..3000 {
+        if netwatch::incidents::INCIDENT_RETRIES_TOTAL.get() > retries {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(netwatch::incidents::INCIDENT_RETRIES_TOTAL.get() > retries);
+    assert_eq!(state("web").await, None);
+    assert_eq!(state("old").await, Some(IncidentState::Open));
+
+    locker.execute("ROLLBACK").await.unwrap();
+    drop(locker);
+    // In the order in which they happened: what came back before it could be told is over
+    wait_for("brief", IncidentState::Resolved).await;
+    assert_eq!(state("old").await, Some(IncidentState::Resolved));
+    assert_eq!(state("web").await, Some(IncidentState::Open));
+    engine.abort();
 }
 
 #[tokio::test]

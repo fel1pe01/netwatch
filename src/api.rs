@@ -1,12 +1,14 @@
 use crate::auth::{extract_bearer_token, AuthState};
 use crate::auth::{AuthUser, Role};
 use crate::capacity_planning::CapacityPlanner;
+use crate::check_now::CheckNow;
 use crate::config::Config;
 use crate::incident_api;
 use crate::incidents::IncidentStore;
 use crate::mac;
 use crate::metrics::AppMetrics;
 use crate::monitoring::{run_icmp_check, run_tcp_check, HealthCheckResult, TcpCheck};
+use crate::overview::Overview;
 use crate::rate_limit::{rate_limit_middleware, RateLimitState};
 use crate::ssrf::SsrfState;
 use crate::storage::{
@@ -14,7 +16,7 @@ use crate::storage::{
     CheckResultsFilter, DeviceRow, DevicesFilter, EventV2, EventsFilter, InterfaceRow,
     InterfacesFilter, PaginatedResponse, RouteRow, RoutesFilter, Storage,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 
 /// Uniform error response for all API errors
 #[derive(Serialize)]
@@ -115,7 +117,7 @@ use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -144,6 +146,8 @@ pub struct AppState {
     pub notifications: Option<Arc<crate::notifications::NotificationManager>>,
     /// Packet captures (`None` unless `capture.enabled`).
     pub captures: Option<crate::capture::Captures>,
+    /// To check something without waiting for its turn.
+    pub check_now: Option<Arc<CheckNow>>,
     /// What `/metrics` says of this process: since when it runs.
     pub metrics: Arc<AppMetrics>,
 }
@@ -169,6 +173,7 @@ impl AppState {
                 .ok(),
             notifications: None,
             captures: None,
+            check_now: None,
             metrics: Arc::new(AppMetrics::new()),
         }
     }
@@ -182,6 +187,12 @@ impl AppState {
     /// Attaches the packet captures.
     pub fn with_captures(mut self, captures: Option<crate::capture::Captures>) -> Self {
         self.captures = captures;
+        self
+    }
+
+    /// Attaches the checks of the scheduler.
+    pub fn with_check_now(mut self, check_now: CheckNow) -> Self {
+        self.check_now = Some(Arc::new(check_now));
         self
     }
 
@@ -201,8 +212,18 @@ impl AppState {
     }
 }
 
-pub async fn health_handler() -> Json<Value> {
-    Json(json!({"status": "ok"}))
+/// GET /health - whether netwatch does its work, which is over if it cannot store anything. Anyone
+/// can ask, so it does not say why.
+pub async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    match state.storage.trouble() {
+        None => (StatusCode::OK, Json(json!({"status": "ok"}))),
+        Some(trouble) => {
+            let since = trouble.since.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let error = format!("nothing can be stored since {since}");
+            let answer = Json(json!({"status": "error", "error": error}));
+            (StatusCode::SERVICE_UNAVAILABLE, answer)
+        }
+    }
 }
 
 // Query parameters for inventory endpoints
@@ -416,9 +437,10 @@ pub async fn gateways_handler(State(state): State<AppState>) -> Result<Json<Valu
             .collect();
         let last_check: Option<(bool, Option<i64>, Option<f64>, String)> = sqlx::query_as(
             "SELECT success, latency_ms, packet_loss_pct, observed_at FROM check_results \
-             WHERE entity_id = ? ORDER BY observed_at DESC LIMIT 1",
+             WHERE entity_id = ? AND observed_at <= ? ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(&n.id)
+        .bind(crate::storage::not_ahead(Utc::now()))
         .fetch_optional(&state.storage.pool)
         .await
         .map_err(|e| {
@@ -634,6 +656,8 @@ fn check_timeout(timeout_ms: u64) -> Result<(), ApiError> {
     ))
 }
 
+/// Its result goes nowhere else, nor does that of `tcp_handler`: whoever reads can ask for them, and
+/// the alerts of Prometheus watch the checks of the configuration.
 pub async fn ping_handler(
     State(state): State<AppState>,
     Json(req): Json<PingRequest>,
@@ -653,7 +677,6 @@ pub async fn ping_handler(
         req.timeout_ms,
     )
     .await;
-    res.count();
     let mut body = json!(res);
     if let (Some(quality), Some(_)) = (quality, req.count) {
         body["quality"] = json!(quality);
@@ -681,7 +704,6 @@ pub async fn tcp_handler(
         expected_banner: None,
     };
     let (res, _) = run_tcp_check(Some(state.ssrf_state.policy()), &check).await;
-    res.count();
     Ok(Json(res))
 }
 
@@ -739,8 +761,13 @@ pub async fn capacity_report_handler(
 /// forward answers 502 so Alertmanager retries the delivery.
 pub async fn alertmanager_webhook_handler(
     State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
     Json(mut payload): Json<AlertmanagerPayload>,
 ) -> Result<Json<Value>, ApiError> {
+    // Nobody at all when the path is one of `auth.public_paths`
+    if user.is_some_and(|user| !user.can_access(Role::Operator)) {
+        return Err(api_error(StatusCode::FORBIDDEN, "Forbidden"));
+    }
     payload.bound();
     tracing::info!(
         status = %payload.status,
@@ -878,6 +905,11 @@ fn telegram_error(e: telegram_api::ApiError) -> ApiError {
             bad_gateway(format!("Telegram API error: {description}"))
         }
         Transport(description) => bad_gateway(format!("Telegram unreachable: {description}")),
+        // Whoever sends it again may send it twice
+        Unanswered(description) => api_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            &format!("Telegram did not answer, and the message may be there: {description}"),
+        ),
     }
 }
 
@@ -981,6 +1013,48 @@ pub async fn checks_handler(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct CheckNowRequest {
+    entity_id: String,
+}
+
+/// How long a request waits for the end of the checks that it asks for: less than the web page does.
+const CHECK_NOW_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// POST /api/v1/checks/run - checks an entity without waiting for its turn (Operator)
+pub async fn check_now_handler(
+    State(state): State<AppState>,
+    user: Option<axum::Extension<AuthUser>>,
+    Json(CheckNowRequest { entity_id }): Json<CheckNowRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let actor = authorize(&state, user.as_ref().map(|e| &e.0), Role::Operator).await?;
+    let checks = state.check_now.as_ref().filter(|c| c.can(&entity_id));
+    let Some(checks) = checks else {
+        let error = "Nothing here checks that entity";
+        return Err(api_error(StatusCode::NOT_FOUND, error));
+    };
+    tracing::info!("{actor} has asked to check {entity_id} now");
+    let (status, results) =
+        match tokio::time::timeout(CHECK_NOW_PATIENCE, checks.run(&entity_id)).await {
+            Ok(results) => {
+                let failure = |e| {
+                    tracing::error!("Failed to check {entity_id} now: {e:#}");
+                    let error = "It could not be checked: the log says why";
+                    api_error(StatusCode::SERVICE_UNAVAILABLE, error)
+                };
+                (StatusCode::OK, Some(results.map_err(failure)?))
+            }
+            // They go on
+            Err(_) => (StatusCode::ACCEPTED, None),
+        };
+    let finished = results.is_some();
+    let results = results.unwrap_or_default();
+    Ok((
+        status,
+        Json(json!({ "entity_id": entity_id, "finished": finished, "results": results })),
+    ))
+}
+
 /// GET /api/v1/events - stored events, newest first (Viewer)
 pub async fn events_handler(
     State(state): State<AppState>,
@@ -1076,6 +1150,35 @@ pub struct IncidentListParams {
 #[derive(Deserialize, Default)]
 pub struct IncidentActionRequest {
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OverviewParams {
+    entity_id: Option<String>,
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/overview - how everything is now, the worst first: what the bot tells in the chat
+pub async fn overview_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<OverviewParams>,
+) -> Result<Json<Value>, ApiError> {
+    let (limit, _) = page(params.limit, None)?;
+    let entity = optional_filter("entity_id", params.entity_id, 256)?;
+    let overview = Overview::read(&state.storage.pool, &state.config, Utc::now()).await;
+    let mut overview = overview.map_err(|e| {
+        tracing::error!("Failed to read how everything is: {:#}", e);
+        api_error(StatusCode::SERVICE_UNAVAILABLE, "Internal server error")
+    })?;
+    if let Some(entity) = entity {
+        overview = overview.only(&entity, &state.config);
+    }
+    let mut view = overview.view(limit as usize);
+    view["storage"] = json!(state.storage.trouble().map(|trouble| json!({
+        "failing_since": trouble.since,
+        "error": trouble.error,
+    })));
+    Ok(Json(view))
 }
 
 pub async fn incidents_list_handler(
@@ -1383,7 +1486,7 @@ pub async fn slo_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<SloParams>,
 ) -> Result<Json<Value>, ApiError> {
-    use crate::slo::{classify_burn, compute_slo, SloQuery};
+    use crate::slo::{burn, compute_slo, SloQuery};
     if params.entity_id.trim().is_empty() || params.entity_id.len() > 200 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid entity_id"));
     }
@@ -1399,11 +1502,19 @@ pub async fn slo_handler(
     let now = Utc::now();
     let pool = &state.storage.pool;
     let labels = crate::silences::EntityLabels::from_config(&state.config);
+    // It may be one of the objectives of the configuration
+    let slo = &state.config.slo;
+    let objective = slo.objectives.iter().find(|o| {
+        o.entity_id == params.entity_id
+            && o.protocol == params.protocol
+            && o.target == params.target
+    });
     let run = |window: chrono::Duration| {
         compute_slo(
             pool,
             SloQuery {
                 entity_id: &params.entity_id,
+                entity_type: objective.and_then(|o| o.entity_type.as_deref()),
                 protocol: params.protocol.as_deref(),
                 target,
                 window,
@@ -1416,19 +1527,9 @@ pub async fn slo_handler(
     let report = run(window).await.map_err(slo_error)?;
     let short = run(chrono::Duration::hours(1)).await.map_err(slo_error)?;
     let long = run(chrono::Duration::hours(6)).await.map_err(slo_error)?;
-    // Those of its objective, if this is one
-    let slo = &state.config.slo;
-    let objective = slo.objectives.iter().find(|o| {
-        o.entity_id == params.entity_id
-            && o.protocol == params.protocol
-            && o.target == params.target
-    });
     let thresholds = objective.map_or(slo.thresholds(), |o| o.thresholds(slo.thresholds()));
     let rate = |r: &crate::slo::SloReport| r.error_budget.map(|b| b.consumed_ratio);
-    let status = match (rate(&short), rate(&long)) {
-        (Some(s), Some(l)) => Some(classify_burn(s, l, &thresholds)),
-        _ => None,
-    };
+    let status = burn(&short, &long, &thresholds).map(|burn| burn.status);
     Ok(Json(json!({
         "window": window_name,
         "report": report,
@@ -2238,11 +2339,13 @@ pub async fn capture_file_handler(
 // ---- Multi-site (Objective 9) ---------------------------------------------
 
 /// What agents send is taken only while `collector.enabled`, and only with a token of
-/// role `agent` whose username is the agent id in the body.
+/// role `agent` whose username is the agent id in the body, and whose site, if it has one,
+/// is that of the body.
 fn check_agent(
     state: &AppState,
     user: Option<axum::Extension<AuthUser>>,
     agent_id: &str,
+    site_id: &str,
 ) -> Result<(), ApiError> {
     if !state.config.collector.enabled {
         return Err(api_error(
@@ -2268,7 +2371,13 @@ fn check_agent(
             "agent_id does not match the token",
         ));
     }
-    Ok(())
+    match user.site_id {
+        Some(site) if site != site_id => Err(api_error(
+            StatusCode::FORBIDDEN,
+            &format!("site_id does not match the token, which is of {site}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The format version and the site of a batch or a topology.
@@ -2310,7 +2419,7 @@ pub async fn agent_register_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(info): Json<crate::multisite::AgentInfo>,
 ) -> Result<Json<crate::multisite::RegisterAnswer>, ApiError> {
-    check_agent(&state, user, &info.agent_id)?;
+    check_agent(&state, user, &info.agent_id, &info.site_id)?;
     info.validate()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
     let now = Utc::now();
@@ -2338,7 +2447,7 @@ pub async fn agent_heartbeat_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(info): Json<crate::multisite::AgentInfo>,
 ) -> Result<Json<Value>, ApiError> {
-    check_agent(&state, user, &info.agent_id)?;
+    check_agent(&state, user, &info.agent_id, &info.site_id)?;
     info.validate()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &e))?;
     let known = crate::multisite::heartbeat(&state.storage.pool, &info, Utc::now())
@@ -2359,9 +2468,10 @@ pub async fn agent_ingest_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(batch): Json<crate::multisite::Batch>,
 ) -> Result<Json<crate::multisite::IngestSummary>, ApiError> {
-    check_agent(&state, user, &batch.agent_id)?;
+    check_agent(&state, user, &batch.agent_id, &batch.site_id)?;
     check_envelope(batch.schema, &batch.site_id)?;
-    let max = state.config.collector.max_batch;
+    let collector = &state.config.collector;
+    let max = collector.max_batch;
     if batch.results.len() + batch.events.len() > max {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -2378,6 +2488,7 @@ pub async fn agent_ingest_handler(
         &results,
         &events,
         now,
+        collector,
     )
     .await
     .map_err(|e| collector_failure("Failed to store a batch of an agent", e))?;
@@ -2395,7 +2506,7 @@ pub async fn agent_topology_put_handler(
     user: Option<axum::Extension<AuthUser>>,
     Json(report): Json<crate::multisite::TopologyReport>,
 ) -> Result<Json<Value>, ApiError> {
-    check_agent(&state, user, &report.agent_id)?;
+    check_agent(&state, user, &report.agent_id, &report.site_id)?;
     check_envelope(report.schema, &report.site_id)?;
     report
         .validate()
@@ -2618,7 +2729,7 @@ pub fn router(app_state: AppState) -> Router {
             rate_limit_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            app_state.auth_state.clone(),
+            app_state.clone(),
             auth_middleware,
         ))
         .with_state(app_state);
@@ -2642,6 +2753,7 @@ async fn metrics_handler(State(state): State<AppState>) -> String {
 
 fn api_routes() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/overview", get(overview_handler))
         .route("/api/v1/devices", get(devices_handler))
         .route("/api/v1/hosts", get(hosts_handler))
         .route("/api/v1/vlans", get(vlans_handler))
@@ -2649,6 +2761,7 @@ fn api_routes() -> Router<AppState> {
         .route("/api/v1/gateways", get(gateways_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/api/v1/checks", get(checks_handler))
+        .route("/api/v1/checks/run", post(check_now_handler))
         .route("/api/v1/interfaces", get(interfaces_handler))
         .route("/api/v1/routes", get(routes_handler))
         .route("/api/v1/monitor/ping", post(ping_handler))
@@ -2825,46 +2938,44 @@ async fn ui_style() -> impl axum::response::IntoResponse {
 }
 
 async fn auth_middleware(
-    State(auth_state): State<Arc<AuthState>>,
+    State(state): State<AppState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    if !auth_state.is_enabled().await {
-        return Ok(next.run(request).await);
-    }
+) -> Response {
+    let auth = &state.auth_state;
     let path = request.uri().path();
-    if auth_state.is_public_path(path).await {
-        return Ok(next.run(request).await);
+    if !auth.is_enabled().await || auth.is_public_path(path).await {
+        return next.run(request).await;
     }
-    let header_name = auth_state.token_header().await;
-    let token = extract_bearer_token(request.headers(), &header_name).ok_or_else(|| {
-        warn!("Missing or invalid Authorization header for path: {}", path);
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "Unauthorized".to_string(),
-            }),
-        )
-    })?;
-    let user = auth_state.validate_token(&token).await.ok_or_else(|| {
-        warn!("Invalid token for path: {}", path);
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "Unauthorized".to_string(),
-            }),
-        )
-    })?;
+    let header = auth.token_header().await;
+    let Some(token) = extract_bearer_token(request.headers(), &header) else {
+        let why = "Missing or invalid Authorization header for path";
+        return refuse(&state, &request, why, StatusCode::UNAUTHORIZED);
+    };
+    let Some(user) = auth.validate_token(&token).await else {
+        let why = "Invalid token for path";
+        return refuse(&state, &request, why, StatusCode::UNAUTHORIZED);
+    };
     // Agent tokens (multi-site) reach the ingest endpoints and nothing else
-    if user.role == Role::Agent && !crate::multisite::agent_may_call(request.method(), path) {
-        warn!("Agent token used outside the ingest endpoints: {}", path);
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ErrorResponse {
-                error: "Forbidden: agent tokens can only send to /api/v1/agents/*".to_string(),
-            }),
-        ));
+    if user.role == Role::Agent
+        && !crate::multisite::agent_may_call(request.method(), request.uri().path())
+    {
+        let why = "Agent token used outside the ingest endpoints";
+        return refuse(&state, &request, why, StatusCode::FORBIDDEN);
     }
     request.extensions_mut().insert(user);
-    Ok(next.run(request).await)
+    next.run(request).await
+}
+
+/// The answer to a request that does not get to the rest of the server, nor to its limiter.
+fn refuse(state: &AppState, request: &Request, why: &str, status: StatusCode) -> Response {
+    if let Err(limited) = state.rate_limiter.refused(request) {
+        return limited.into_response();
+    }
+    warn!("{why}: {:.200}", request.uri().path());
+    let answer = match status {
+        StatusCode::FORBIDDEN => "Forbidden: agent tokens can only send to /api/v1/agents/*",
+        _ => "Unauthorized",
+    };
+    api_error(status, answer).into_response()
 }

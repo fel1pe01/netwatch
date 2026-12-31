@@ -8,6 +8,7 @@ use netwatch::assistant::Assistant;
 use netwatch::auth::AuthState;
 use netwatch::capacity_planning::CapacityPlanner;
 use netwatch::capacity_watch::CapacityWatch;
+use netwatch::check_now::CheckNow;
 use netwatch::config::{Config, ConfigFile};
 use netwatch::discovery::interfaces::discover_interfaces;
 use netwatch::discovery::neighbors::discover_neighbors;
@@ -22,15 +23,15 @@ use netwatch::monitoring_jobs::register_monitoring_jobs;
 use netwatch::notifications::{Buttons, NotificationManager, TelegramNotifier};
 use netwatch::rate_limit::RateLimiter;
 use netwatch::reload::{Hangups, Reloader, Running};
+use netwatch::retention::Retention;
 use netwatch::scheduler::{all_of, Scheduler};
 use netwatch::ssrf::SsrfState;
-use netwatch::storage::{
-    prune_absent_inventory, prune_old_data, CheckResultMessage, CheckResultWriter, Storage,
-};
+use netwatch::storage::{CheckResultMessage, CheckResultWriter, Storage};
 use netwatch::telegram_bot::digest::Digest;
 use netwatch::telegram_config::{get_telegram_config, init_telegram_config};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
+use netwatch::unwatched::Checked;
 use serde_json::to_string;
 use std::io::Write;
 use std::path::PathBuf;
@@ -225,14 +226,11 @@ fn show_licenses() -> Result<()> {
     }
 }
 
-/// Says what the server would refuse to start with, without starting it.
-fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
-    for warning in file.warnings() {
-        eprintln!("warning: {warning}");
-    }
-    let config = &file.config;
-    config.validate()?;
-    config
+/// What the server reads besides its configuration: the certificate of its API, if it has one, and what
+/// it shows to its central, if it is an agent. Without them it does not start: there is no fallback to
+/// plain HTTP, and an agent that cannot report must not look healthy.
+fn credentials(config: &Config) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    let tls = config
         .tls
         .load_server_config()
         .context("Failed to load TLS configuration")?;
@@ -241,17 +239,28 @@ fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
         netwatch::upstream::credentials(&config.upstream, &token)
             .context("Failed to set up the multi-site agent (upstream)")?;
     }
+    Ok(tls)
+}
+
+/// Says what the server would refuse to start with, without starting it.
+fn validate_config(path: &std::path::Path, file: &ConfigFile) -> Result<()> {
+    for warning in file.warnings() {
+        eprintln!("warning: {warning}");
+    }
+    file.config.validate()?;
+    credentials(&file.config)?;
     println!("{}: valid", path.display());
     Ok(())
 }
 
-/// The database of the server with this configuration. A report never creates an empty one.
+/// The database of the server with this configuration. A report never creates an empty one, nor
+/// changes the one there is.
 async fn existing_database(config: &Config) -> Result<Storage> {
     let path = &config.storage.path;
     if !std::path::Path::new(path).exists() {
         anyhow::bail!("database not found at {path} (use --config or NETWATCH_STORAGE_PATH)");
     }
-    Storage::connect(path).await
+    Storage::open_to_read(path).await
 }
 
 /// `netwatch capture`: prints the outcome as JSON and leaves no file when it fails.
@@ -522,9 +531,24 @@ async fn main() -> Result<()> {
     }
     config.validate()?;
     let hangups = Hangups::listen().context("failed to listen for SIGHUP")?;
-    // Before the database, which may be that of a netwatch already running: this version could change it
+    // What can stop it goes before the database: opening it brings it up to date, and the version that
+    // was running until now could not open it again. And that one may still be running
+    let tls = credentials(&config)?;
     let addr = config.agent.address()?;
     let listener = netwatch::server::bind(addr).await?;
+    let (traps, flows) = (&config.snmp.traps, &config.flows);
+    for (enabled, option, listen) in [
+        (traps.enabled, "snmp.traps.listen", &traps.listen),
+        (flows.enabled, "flows.listen", &flows.listen),
+    ] {
+        if enabled {
+            let free = netwatch::server::check_udp(listen).await;
+            free.with_context(|| format!("{option} {listen}"))?;
+        }
+    }
+    if config.capture.enabled {
+        netwatch::capture::private_directory(&config.capture.directory)?;
+    }
     if config.telegram.api_base() != netwatch::telegram_api::TELEGRAM_API_BASE {
         tracing::info!(
             "Telegram Bot API base URL: {} (telegram.api_base_url)",
@@ -532,13 +556,20 @@ async fn main() -> Result<()> {
         );
     }
 
+    // The model that answers in the chat, if there is somebody to answer to
+    let assistant = match (config.assistant.enabled, config.telegram_bot.answers()) {
+        (false, _) => None,
+        (true, true) => Assistant::from_env(&config.assistant).await?.map(Arc::new),
+        // The warnings of the configuration have told it
+        (true, false) => None,
+    };
+
     // Initialize storage
     let busy_timeout_ms = config.storage.busy_timeout_ms.unwrap_or(5000);
     let storage = Storage::connect_with_options(&config.storage.path, busy_timeout_ms).await?;
     let storage = Arc::new(storage);
 
-    // Multi-site agent (upstream.enabled). A missing token or a certificate that does not
-    // load stops the startup: an agent that cannot report must not look healthy.
+    // Multi-site agent (upstream.enabled)
     let (config_hash, hash_in_force) =
         tokio::sync::watch::channel(netwatch::upstream::config_hash(&config));
     let forwarder = if config.upstream.enabled {
@@ -573,14 +604,6 @@ async fn main() -> Result<()> {
     // Initialize event bus
     let event_bus = Arc::new(EventBus::new());
 
-    // The model that answers in the chat, if there is somebody to answer to
-    let assistant = match (config.assistant.enabled, config.telegram_bot.answers()) {
-        (false, _) => None,
-        (true, true) => Assistant::from_env(&config.assistant).await?.map(Arc::new),
-        // The warnings of the configuration have told it
-        (true, false) => None,
-    };
-
     // Initialize Telegram notifier
     let mut notification_manager = NotificationManager::new();
     // Initialize centralized Telegram config from environment variables
@@ -596,8 +619,10 @@ async fn main() -> Result<()> {
             });
         }
         notification_manager.set_telegram(notifier);
+        notification_manager.set_storage(&storage);
     }
     let notification_manager = Arc::new(notification_manager);
+    notification_manager.start();
 
     // Initialize incident store and engine
     let incident_store = Arc::new(IncidentStore::new(storage.pool.clone()));
@@ -626,13 +651,6 @@ async fn main() -> Result<()> {
         )))
         .with_notification_manager(notification_manager.clone());
 
-    // Initialize alert engine
-    let alert_engine = Arc::new(tokio::sync::Mutex::new(AlertEngine::new(
-        storage.pool.clone(),
-        event_bus.clone(),
-        config.alert.rules.clone(),
-    )));
-
     // Initialize scheduler. A job that keeps failing opens an incident of its own.
     let mut scheduler = Scheduler::new(config.scheduler.concurrency).with_failure_events(
         event_bus.clone(),
@@ -659,7 +677,7 @@ async fn main() -> Result<()> {
     ));
 
     // Register health check jobs from config
-    register_monitoring_jobs(
+    let gateways = register_monitoring_jobs(
         &mut scheduler,
         storage.clone(),
         event_bus.clone(),
@@ -669,50 +687,21 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    // Register retention pruning job
-    let check_results_retention_days = config.scheduler.check_results_retention_days.unwrap_or(30);
-    let events_retention_days = config.scheduler.events_retention_days.unwrap_or(90);
-    let prune_interval =
-        Duration::from_secs(config.scheduler.retention_prune_interval.unwrap_or(3600));
-    let prune_storage = storage.clone();
-    let collector = config.collector.clone();
-    let flows_retention_days = config.flows.retention_days;
-    let job = netwatch::scheduler::Job {
+    // What is old enough is deleted
+    let retention = Arc::new(Retention::new(&config));
+    let prune_interval = config.scheduler.retention_prune_interval.unwrap_or(3600);
+    let pool = storage.pool.clone();
+    scheduler.add_job(netwatch::scheduler::Job {
         name: "retention_prune".to_string(),
-        interval: prune_interval,
+        interval: Duration::from_secs(prune_interval),
         task: Arc::new(move || {
-            let storage = prune_storage.clone();
-            let check_results_retention_days = check_results_retention_days;
-            let events_retention_days = events_retention_days;
-            let inventory_retention_days = config.scheduler.inventory_retention_days.unwrap_or(30);
-            let keep_remote_since = collector.keep_since(Utc::now());
+            let (retention, pool) = (retention.clone(), pool.clone());
             Box::pin(async move {
                 tracing::info!("Running retention pruning...");
-                let (pool, now) = (&storage.pool, Utc::now());
-                let results =
-                    prune_old_data(pool, check_results_retention_days, events_retention_days);
-                let inventory = prune_absent_inventory(pool, inventory_retention_days);
-                let neighbors =
-                    netwatch::neighbor_store::prune(pool, now, inventory_retention_days);
-                // Results and events of remote agents (collector.retention_days)
-                let remote = netwatch::multisite::prune(pool, keep_remote_since);
-                let flows =
-                    netwatch::flows::prune(pool, now, flows_retention_days, events_retention_days);
-                let anomalies = netwatch::anomaly::prune(pool, now, events_retention_days);
-                let captures = netwatch::capture::prune(pool, now, events_retention_days);
-                all_of([
-                    results.await.map(drop).context("results and events"),
-                    inventory.await.map(drop).context("absent inventory"),
-                    neighbors.await.map(drop).context("neighbours"),
-                    remote.await.map(drop).context("remote results"),
-                    flows.await.map(drop).context("flow records"),
-                    anomalies.await.map(drop).context("anomalies"),
-                    captures.await.map(drop).context("captures"),
-                ])
+                retention.prune(&pool, Utc::now()).await
             })
         }),
-    };
-    scheduler.add_job(job);
+    });
 
     // Capture files go when their time comes, also if captures have been turned off since
     if config.capture.enabled || config.capture.directory.exists() {
@@ -818,7 +807,7 @@ async fn main() -> Result<()> {
     }
 
     // Register SNMP polling jobs (one per configured target)
-    let snmp_poller = netwatch::snmp_jobs::register_snmp_jobs(
+    let polls_devices = netwatch::snmp_jobs::register_snmp_jobs(
         &mut scheduler,
         storage.clone(),
         event_bus.clone(),
@@ -838,7 +827,7 @@ async fn main() -> Result<()> {
             &config.snmp,
             storage.pool.clone(),
             event_bus.clone(),
-            snmp_poller.is_some().then_some(link_tx),
+            polls_devices.then_some(link_tx),
         )
         .await
         .context("Failed to start the SNMP trap receiver (snmp.traps)")?;
@@ -847,10 +836,9 @@ async fn main() -> Result<()> {
             receiver.local_addr()
         );
         receiver_handles.push(tokio::spawn(receiver.run(receivers_shutdown.clone())));
-        if let Some(poller) = snmp_poller {
+        if polls_devices {
             receiver_handles.push(netwatch::snmp_jobs::spawn_trap_directed_polls(
-                poller,
-                config.snmp.targets.clone(),
+                scheduler.on_request(),
                 link_rx,
                 receivers_shutdown.clone(),
             ));
@@ -910,12 +898,17 @@ async fn main() -> Result<()> {
         scheduler.add_job(job);
     }
 
+    // Every job that checks something is already there
+    let checked = Checked::new(&config, &scheduler.job_names(), gateways);
+    let incident_engine = incident_engine.with_checked(checked.clone());
+
     // Register SLO burn-rate job
     if config.slo.enabled && !config.slo.objectives.is_empty() {
         let monitor = Arc::new(tokio::sync::Mutex::new(
             netwatch::slo::SloMonitor::new(storage.pool.clone(), event_bus.clone())
                 .with_thresholds(config.slo.thresholds())
-                .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
+                .with_labels(netwatch::silences::EntityLabels::from_config(&config))
+                .with_checked(checked.clone()),
         ));
         let objectives = Arc::new(config.slo.objectives.clone());
         let job = netwatch::scheduler::Job {
@@ -992,7 +985,10 @@ async fn main() -> Result<()> {
 
     // Register alert evaluation job
     if config.alert.enabled.unwrap_or(true) {
-        let alert_engine = alert_engine.clone();
+        let (pool, rules) = (storage.pool.clone(), config.alert.rules.clone());
+        let alert_engine = AlertEngine::new(pool, event_bus.clone(), rules);
+        let alert_engine = alert_engine.with_checked(checked.clone());
+        let alert_engine = Arc::new(tokio::sync::Mutex::new(alert_engine));
         let interval = Duration::from_secs(config.alert.interval.unwrap_or(60));
         let job = netwatch::scheduler::Job {
             name: "alert_evaluation".to_string(),
@@ -1009,12 +1005,30 @@ async fn main() -> Result<()> {
     let upstream_shutdown = CancellationToken::new();
     let upstream_handle = forwarder.map(|f| tokio::spawn(f.run(upstream_shutdown.clone())));
 
+    // What is no longer in the configuration would leave its alerts for ever
+    netwatch::unwatched::end_orphans(&storage.pool, &event_bus, &config, &scheduler.job_names())
+        .await?;
+
+    let check_now = CheckNow::new(
+        scheduler.on_request(),
+        checked,
+        check_result_tx.clone(),
+        storage.pool.clone(),
+    );
+
     // Start scheduler in background
     let scheduler_handle = tokio::spawn(async move {
         if let Err(e) = scheduler.run().await {
             tracing::error!("Scheduler error: {}", e);
         }
     });
+
+    // Tell when the database takes nothing, which no incident could
+    let storage_watch_handle = tokio::spawn(netwatch::storage_watch::watch(
+        storage.clone(),
+        notification_manager.clone(),
+        netwatch::storage_watch::PATIENCE,
+    ));
 
     // Start incident engine in background
     let incident_engine_handle = tokio::spawn(async move {
@@ -1043,18 +1057,12 @@ async fn main() -> Result<()> {
     .with_telegram(notification_manager.telegram_notifier())
     .with_notifications(Some(notification_manager.clone()))
     .with_captures(captures)
+    .with_check_now(check_now)
     .with_metrics(app_metrics);
     let app = api_router(app_state);
 
-    // TLS (tls.enabled): any problem loading the certificate or key stops the
-    // startup; there is no fallback to plain HTTP.
-    let tls = config
-        .tls
-        .load_server_config()
-        .context("Failed to load TLS configuration")?
-        .map(netwatch::server::TlsReloader::new);
-
     // SIGHUP reads the configuration again and changes these
+    let tls = tls.map(netwatch::server::TlsReloader::new);
     let running = Running {
         log,
         auth: auth_state.clone(),
@@ -1106,6 +1114,7 @@ async fn main() -> Result<()> {
     }
     // Jobs already running get a moment to hand their results to the writer.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    storage_watch_handle.abort();
     incident_engine_handle.abort();
     event_recorder_handle.abort();
     // The writer processes everything sent before Shutdown (FIFO) and exits. Bounded

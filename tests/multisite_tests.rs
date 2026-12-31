@@ -51,15 +51,15 @@ fn collecting() -> Config {
     config
 }
 
-/// Tokens: `token-<site>` for the agent of each site, `token-viewer` and `token-admin`.
+/// Tokens: `token-<site>` for the agent of each site (that of Rome does not say which),
+/// `token-viewer` and `token-admin`.
 fn tokens() -> HashMap<String, AuthUser> {
-    let mut tokens: HashMap<String, AuthUser> = ["madrid", "lisboa", "paris"]
+    let mut tokens: HashMap<String, AuthUser> = ["madrid", "lisboa", "paris", "roma"]
         .iter()
         .map(|site| {
-            (
-                format!("token-{site}"),
-                AuthUser::new(format!("agent-{site}"), Role::Agent),
-            )
+            let mut agent = AuthUser::new(format!("agent-{site}"), Role::Agent);
+            agent.site_id = (*site != "roma").then(|| site.to_string());
+            (format!("token-{site}"), agent)
         })
         .collect();
     tokens.insert(
@@ -566,6 +566,195 @@ async fn only_the_agent_a_token_names_can_send() {
     );
 }
 
+/// Whoever has the token of an agent has its site, and no other.
+#[tokio::test]
+async fn an_agent_is_of_the_site_of_its_token() {
+    use reqwest::Method;
+    let central = central(collecting()).await;
+    let calls = |site: &str| {
+        let graph = json!({
+            "schema": SCHEMA_VERSION, "agent_id": format!("agent-{site}"), "site_id": site,
+            "nodes": [], "edges": [],
+        });
+        [
+            (Method::POST, "/api/v1/agents/register", info(site)),
+            (Method::POST, "/api/v1/agents/heartbeat", info(site)),
+            (
+                Method::POST,
+                "/api/v1/agents/ingest",
+                batch(site, vec![result("r-1", Utc::now())]),
+            ),
+            (Method::PUT, "/api/v1/agents/topology", graph),
+        ]
+    };
+    let central = &central;
+    let send = |token: &'static str, call: (Method, &'static str, Value)| async move {
+        let (method, path, body) = call;
+        central.send(method, path, Some(token), Some(body)).await
+    };
+    // Registered or not
+    for _ in 0..2 {
+        for mut call in calls("madrid") {
+            call.2["site_id"] = json!("paris");
+            let (status, answer) = send("token-madrid", call).await;
+            assert_eq!(status, 403, "{answer}");
+            let why = answer["error"].as_str().unwrap();
+            assert!(why.ends_with("which is of madrid"), "{why}");
+        }
+        assert_eq!(central.stored().await, 0);
+        for call in calls("madrid").into_iter().take(1) {
+            assert_eq!(send("token-madrid", call).await.0, 200);
+        }
+    }
+    for call in calls("madrid") {
+        assert_eq!(send("token-madrid", call).await.0, 200);
+    }
+
+    // A token of before does not say it: it is the agent who does
+    for site in ["roma", "paris"] {
+        for mut call in calls("roma") {
+            call.2["site_id"] = json!(site);
+            assert_eq!(send("token-roma", call).await.0, 200, "{site}");
+        }
+    }
+    let agents = central.get("/api/v1/agents").await;
+    let sites = agents["items"].as_array().unwrap().iter();
+    let sites = sites.map(|agent| [&agent["agent_id"], &agent["site_id"]]);
+    assert_eq!(
+        sites.collect::<Vec<_>>(),
+        [["agent-madrid", "madrid"], ["agent-roma", "paris"]]
+    );
+}
+
+/// The agent says why, and what it has measured waits until somebody corrects one of them.
+#[tokio::test]
+async fn an_agent_of_another_site_keeps_what_it_has() {
+    let central = central(collecting()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = Agent::open(dir.path(), &central.url, "madrid").await;
+    agent.measure(Some(9), Utc::now()).await;
+    agent.wrote(1).await;
+    agent.config.site_id = "Madrid".into();
+    let refused = agent.forwarder().register().await.unwrap_err();
+    assert!(matches!(refused, Failure::Refused(403, _)), "{refused}");
+    assert!(refused.to_string().contains("which is of madrid"));
+    agent.forwarder().flush().await.unwrap_err();
+    assert_eq!((agent.pending().await, central.stored().await), (1, 0));
+
+    agent.config.site_id = "madrid".into();
+    let forwarder = agent.forwarder();
+    forwarder.register().await.unwrap();
+    assert_eq!(forwarder.flush().await.unwrap(), 1);
+    assert_eq!((agent.pending().await, central.stored().await), (0, 1));
+}
+
+/// An agent that sends too much loses its own history, and nobody else's.
+#[tokio::test]
+async fn of_each_agent_the_newest_are_kept() {
+    let mut config = collecting();
+    config.collector.max_results_per_agent = 1000; // looked at every 10
+    config.collector.max_events_per_agent = 3; // each time
+    let limits = config.collector.clone();
+    let central = central(config).await;
+    let now = Utc::now();
+    let ago = |seconds: i64| now - Duration::seconds(seconds);
+    let send = |site: &'static str, results: Vec<Value>, events: Vec<Value>| {
+        let mut body = batch(site, results);
+        body["events"] = json!(events);
+        let (central, token) = (&central, format!("token-{site}"));
+        async move {
+            let (_, answer) = central
+                .post("/api/v1/agents/ingest", &token, body.clone())
+                .await;
+            for kind in ["results", "events"] {
+                let sent = body[kind].as_array().unwrap().len();
+                assert_eq!(answer[kind]["accepted"], sent, "{answer}");
+            }
+        }
+    };
+    let event = |id: String, seconds: i64| {
+        json!({
+            "id": id, "schema_version": 1, "event_type": "state_changed",
+            "event_ts": ago(seconds), "entity_id": "web", "entity_type": "Service",
+            "severity": "info",
+        })
+    };
+    // The rows of an agent, and the oldest and the newest of them
+    let pool = &central.storage.pool;
+    let left = |site: &'static str| async move {
+        let of = format!("agent-{site}");
+        let results: (i64, String, String) = sqlx::query_as(
+            "SELECT COUNT(*), MIN(observed_at), MAX(observed_at) FROM remote_check_results \
+             WHERE agent_id = ?",
+        )
+        .bind(&of)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let events = sqlx::query_scalar::<_, String>(
+            "SELECT event_id FROM remote_events WHERE agent_id = ? ORDER BY event_id",
+        );
+        (results, events.bind(&of).fetch_all(pool).await.unwrap())
+    };
+    let span = |from: i64, to: i64| (ago(from).to_rfc3339(), ago(to).to_rfc3339());
+
+    for site in ["madrid", "paris"] {
+        let register = "/api/v1/agents/register";
+        central
+            .post(register, &format!("token-{site}"), info(site))
+            .await;
+    }
+    // Those of Paris are the oldest of all
+    let old = vec![result("a", ago(9000)), result("b", ago(8000))];
+    send("paris", old, vec![event("p".into(), 9000)]).await;
+
+    let results = |ids: std::ops::Range<i64>| {
+        ids.map(|i| result(&format!("r{i}"), ago(5000 - i)))
+            .collect::<Vec<_>>()
+    };
+    send("madrid", results(0..1000), vec![]).await;
+    send("madrid", results(1000..1009), vec![]).await;
+    let (from, to) = span(5000, 5000 - 1008);
+    assert_eq!(left("madrid").await.0, (1009, from, to));
+    // One more, that has waited for long in the agent: with it the oldest go, and it is the first
+    let events = (1..=5).map(|i| event(format!("e{i}"), 100 - i));
+    let late = vec![result("late", ago(6000))];
+    send("madrid", late, events.collect()).await;
+    let (from, to) = span(5000 - 9, 5000 - 1008);
+    assert_eq!(
+        left("madrid").await,
+        (
+            (1000, from.clone(), to.clone()),
+            ["e3", "e4", "e5"].map(String::from).to_vec()
+        )
+    );
+    let (paris_from, paris_to) = span(9000, 8000);
+    let paris = ((2, paris_from, paris_to), vec!["p".to_string()]);
+    assert_eq!(left("paris").await, paris);
+
+    // The job deletes the rest, as when the maximum is lower than it was. Several times 10 000, and
+    // two at the same time do not take twice as much
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000) \
+         INSERT INTO remote_check_results (agent_id, result_id, site_id, entity_id, target, \
+         protocol, success, observed_at, received_at) \
+         SELECT CASE i % 6 WHEN 0 THEN 'agent-paris' ELSE 'agent-madrid' END, 'n' || i, 's', 'e', \
+         't', 'icmp', 1, strftime('%Y-%m-%dT%H:%M:%f+00:00', ?, '-' || (30000 + i) || ' seconds'), \
+         '' FROM n",
+    )
+    .bind(now.to_rfc3339())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(left("madrid").await.0 .0, 26_000);
+    let prune = || multisite::prune(pool, &limits, now);
+    let (one, other) = tokio::try_join!(prune(), prune()).unwrap();
+    assert_eq!(one + other, 25_000 + 5002 - 1000);
+    assert_eq!(left("madrid").await.0, (1000, from, to));
+    assert_eq!(left("paris").await.0 .0, 1000);
+    assert_eq!(prune().await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn an_instance_that_is_not_a_collector_takes_nothing() {
     let central = central(Config::default()).await;
@@ -588,16 +777,16 @@ async fn untrusted_input_is_refused_or_rejected_item_by_item() {
     let ingest = "/api/v1/agents/ingest";
     let now = Utc::now();
     central
-        .post("/api/v1/agents/register", "token-madrid", info("madrid"))
+        .post("/api/v1/agents/register", "token-roma", info("roma"))
         .await;
 
     // The whole request
-    let mut other_schema = batch("madrid", vec![result("a", now)]);
+    let mut other_schema = batch("roma", vec![result("a", now)]);
     other_schema["schema"] = json!(SCHEMA_VERSION + 1);
-    let mut bad_site = batch("madrid", vec![result("a", now)]);
+    let mut bad_site = batch("roma", vec![result("a", now)]);
     bad_site["site_id"] = json!("a site");
     let too_many = batch(
-        "madrid",
+        "roma",
         (0..5).map(|i| result(&format!("r{i}"), now)).collect(),
     );
     for (body, why) in [
@@ -605,30 +794,27 @@ async fn untrusted_input_is_refused_or_rejected_item_by_item() {
         (bad_site, "site_id"),
         (too_many, "at most 4"),
     ] {
-        let (status, answer) = central.post(ingest, "token-madrid", body).await;
+        let (status, answer) = central.post(ingest, "token-roma", body).await;
         assert_eq!(status, 400, "{answer}");
         assert!(answer["error"].as_str().unwrap().contains(why), "{answer}");
     }
-    let mut bad_info = info("madrid");
+    let mut bad_info = info("roma");
     bad_info["version"] = json!("x".repeat(65));
     let (status, _) = central
-        .post("/api/v1/agents/register", "token-madrid", bad_info)
+        .post("/api/v1/agents/register", "token-roma", bad_info)
         .await;
     assert_eq!(status, 400);
 
     // Only the bad items, saying why
     let mut future = result("future", now + Duration::hours(1));
     future["error"] = json!("clock");
+    let mut good = result("good", now);
+    good["error"] = json!("€".repeat(5000));
     let body = batch(
-        "madrid",
-        vec![
-            result("good", now),
-            future,
-            json!({"id": "no-target"}),
-            json!([1, 2]),
-        ],
+        "roma",
+        vec![good, future, json!({"id": "no-target"}), json!([1, 2])],
     );
-    let (status, answer) = central.post(ingest, "token-madrid", body).await;
+    let (status, answer) = central.post(ingest, "token-roma", body).await;
     assert_eq!(status, 200);
     assert_eq!(
         answer["results"],
@@ -640,6 +826,9 @@ async fn untrusted_input_is_refused_or_rejected_item_by_item() {
         .unwrap()
         .starts_with("results[1]: observed_at"));
     assert_eq!(central.stored().await, 1);
+    // An agent can send millions of them
+    let stored = central.get("/api/v1/agents/results").await;
+    assert_eq!(stored["items"][0]["error"], "€".repeat(341));
 
     for path in [
         "/api/v1/agents/results?limit=0",
@@ -860,16 +1049,36 @@ async fn a_silent_agent_is_stale_and_old_results_are_pruned() {
     assert_eq!(agent["status"], "stale");
     assert_eq!(agent["version"], "9.9.9");
 
-    let gone = multisite::prune(
-        &central.storage.pool,
-        collecting().collector.keep_since(now),
-    )
-    .await
-    .unwrap();
+    let gone = multisite::prune(&central.storage.pool, &collecting().collector, now)
+        .await
+        .unwrap();
     assert_eq!(gone, 1);
     let left = central.get("/api/v1/agents/results").await;
     assert_eq!(left["items"][0]["result_id"], "new");
     assert_eq!(left["total"], 1);
+}
+
+/// It measures nothing, and nobody would know it if it went on saying that it is there.
+#[tokio::test]
+async fn an_agent_without_its_database_gives_no_sign_of_life() {
+    use sqlx::Connection;
+    let central = central(collecting()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = Agent::open(dir.path(), &central.url, "madrid").await;
+    let path = dir.path().join("madrid.sqlite");
+    let path = path.to_str().unwrap();
+    agent.storage = Storage::connect_with_options(path, 50).await.unwrap();
+    let forwarder = agent.forwarder();
+    forwarder.register().await.unwrap();
+    forwarder.heartbeat().await.unwrap();
+
+    let mut other = sqlx::SqliteConnection::connect(path).await.unwrap();
+    let hold = sqlx::query("BEGIN IMMEDIATE");
+    hold.execute(&mut other).await.unwrap();
+    match forwarder.heartbeat().await {
+        Err(Failure::Storage(why)) => assert!(why.contains("locked"), "{why}"),
+        answer => panic!("{answer:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1125,5 +1334,7 @@ fn a_binary_that_cannot_do_its_part_does_not_start() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "started without: {why}");
         assert!(stderr.contains(why), "{why}: {stderr}");
+        // The version of before may have to open it again
+        assert!(!dir.path().join(&config.storage.path).exists(), "{why}");
     }
 }

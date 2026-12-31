@@ -4,6 +4,7 @@
 use crate::snmp::{
     vendor_from_object_id, HostResources, InterfaceMetrics, Lldp, SnmpPoll, SnmpTarget, VlanInfo,
 };
+use crate::storage::prune_in_batches;
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -12,6 +13,11 @@ use std::collections::HashMap;
 
 fn ts(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// The hour of the averages: since 1970, in UTC.
+pub(crate) fn hour_of(dt: DateTime<Utc>) -> i64 {
+    dt.timestamp().div_euclid(3600)
 }
 
 /// SQLite integers are signed 64-bit; counters above i64::MAX are clamped.
@@ -163,6 +169,18 @@ pub async fn record_success(
     // Inventory: make the device visible in /api/v1/devices. A device already discovered with
     // the same IP is updated instead of duplicated (the IP is the unique key there).
     let ip = target.address.to_string();
+    let id = format!("snmp:{target_id}");
+    // The address of a target can be changed in the configuration, and its id is still the same.
+    // If a device was already known with the new one, it is that one, and nobody has the old one
+    sqlx::query(
+        "UPDATE devices \
+         SET ip = CASE WHEN EXISTS (SELECT 1 FROM devices WHERE ip = ?2) THEN NULL ELSE ?2 END \
+         WHERE id = ?1 AND ip IS NOT ?2",
+    )
+    .bind(&id)
+    .bind(&ip)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO devices (id, hostname, ip, device_type, source, confidence, observed_at, \
          created_at, updated_at, last_seen) VALUES (?, ?, ?, ?, 'snmp', 'high', ?, ?, ?, ?) \
@@ -172,7 +190,7 @@ pub async fn record_success(
          observed_at = excluded.observed_at, updated_at = excluded.updated_at, \
          last_seen = excluded.last_seen",
     )
-    .bind(format!("snmp:{}", target_id))
+    .bind(&id)
     .bind(system.sys_name.as_deref().or(Some(target_id)))
     .bind(&ip)
     .bind(target.device_type.as_deref().unwrap_or("network_device"))
@@ -216,11 +234,7 @@ pub async fn record_success(
         .bind(&m.if_descr)
         .bind(i64::from(m.if_type))
         .bind(i64::from(m.if_mtu))
-        // ifHighSpeed is in Mbit/s and is authoritative above ~4 Gbit/s (ifSpeed saturates)
-        .bind(match m.if_high_speed {
-            Some(mbps) if mbps > 0 => int(mbps.saturating_mul(1_000_000)),
-            _ => int(m.if_speed),
-        })
+        .bind(int(m.speed_bps()))
         .bind(i64::from(m.if_admin_status))
         .bind(i64::from(m.if_oper_status))
         .bind(int(m.if_in_octets))
@@ -493,9 +507,11 @@ pub async fn prune_unknown_targets(pool: &SqlitePool, configured: &[String]) -> 
         for delete in [
             "DELETE FROM snmp_interfaces WHERE target_id = ?",
             "DELETE FROM snmp_interface_history WHERE target_id = ?",
+            "DELETE FROM snmp_interface_hours WHERE target_id = ?",
             "DELETE FROM snmp_vlans WHERE target_id = ?",
             "DELETE FROM snmp_lldp_neighbors WHERE target_id = ?",
             "DELETE FROM snmp_device_history WHERE target_id = ?",
+            "DELETE FROM snmp_device_hours WHERE target_id = ?",
             "DELETE FROM snmp_devices WHERE target_id = ?",
         ] {
             sqlx::query(delete).bind(&id).execute(&mut *tx).await?;
@@ -516,8 +532,8 @@ pub struct InterfaceHistoryRow {
     pub out_errors: i64,
 }
 
-/// Appends one history point per interface that is operationally up and has a computed rate.
-/// Returns the number of rows written.
+/// Appends one history point per interface that is operationally up and has a computed rate, and
+/// adds it to its hour, which is what the trends look at. Returns the number of points written.
 pub async fn record_history(
     pool: &SqlitePool,
     target_id: &str,
@@ -547,6 +563,17 @@ pub async fn record_history(
         .bind(int(m.if_out_octets))
         .bind(int(m.if_in_errors))
         .bind(int(m.if_out_errors))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO snmp_interface_hours (target_id, if_index, hour, busier_bps, samples) \
+             VALUES (?, ?, ?, ?, 1) ON CONFLICT DO UPDATE SET \
+             busier_bps = busier_bps + excluded.busier_bps, samples = samples + excluded.samples",
+        )
+        .bind(target_id)
+        .bind(i64::from(m.if_index))
+        .bind(hour_of(now))
+        .bind(in_bps.max(out_bps))
         .execute(&mut *tx)
         .await?;
         written += 1;
@@ -600,7 +627,8 @@ pub struct DeviceHistoryRow {
     pub memory_total_bytes: Option<i64>,
 }
 
-/// Appends a CPU/memory point of a device; nothing when it reports neither.
+/// Appends a CPU/memory point of a device, and adds it to its hour; nothing when it reports
+/// neither.
 pub async fn record_device_history(
     pool: &SqlitePool,
     target_id: &str,
@@ -610,6 +638,7 @@ pub async fn record_device_history(
     if host.cpu_load_percent.is_none() && host.memory_total_bytes.is_none() {
         return Ok(false);
     }
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT OR REPLACE INTO snmp_device_history (target_id, observed_at, cpu_load_percent, \
          memory_used_bytes, memory_total_bytes) VALUES (?, ?, ?, ?, ?)",
@@ -619,8 +648,28 @@ pub async fn record_device_history(
     .bind(host.cpu_load_percent)
     .bind(host.memory_used_bytes.map(int))
     .bind(host.memory_total_bytes.map(int))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    let total = host.memory_total_bytes.filter(|total| *total > 0);
+    let memory = host.memory_used_bytes.zip(total);
+    let memory = memory.map(|(used, total)| 100.0 * used as f64 / total as f64);
+    sqlx::query(
+        "INSERT INTO snmp_device_hours (target_id, hour, cpu_percent, cpu_samples, \
+         memory_percent, memory_samples) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET \
+         cpu_percent = cpu_percent + excluded.cpu_percent, \
+         cpu_samples = cpu_samples + excluded.cpu_samples, \
+         memory_percent = memory_percent + excluded.memory_percent, \
+         memory_samples = memory_samples + excluded.memory_samples",
+    )
+    .bind(target_id)
+    .bind(hour_of(now))
+    .bind(host.cpu_load_percent.unwrap_or(0.0))
+    .bind(i64::from(host.cpu_load_percent.is_some()))
+    .bind(memory.unwrap_or(0.0))
+    .bind(i64::from(memory.is_some()))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(true)
 }
 
@@ -658,34 +707,37 @@ pub async fn list_device_history(
     Ok((rows, total))
 }
 
-/// Deletes device CPU/memory history older than `retention_days`.
-pub async fn prune_device_history(
-    pool: &SqlitePool,
-    retention_days: u32,
-    now: DateTime<Utc>,
-) -> Result<u64> {
-    let cutoff = now - chrono::Duration::days(i64::from(retention_days));
-    Ok(
-        sqlx::query("DELETE FROM snmp_device_history WHERE observed_at < ?")
-            .bind(ts(cutoff))
-            .execute(pool)
-            .await?
-            .rows_affected(),
-    )
-}
-
-/// Deletes interface history older than `retention_days`.
+/// Deletes the history of interfaces and of devices (CPU and memory) older than `retention_days`,
+/// and the averages of the hours that no trend looks at. Returns how many points went.
 pub async fn prune_history(
     pool: &SqlitePool,
-    retention_days: u32,
     now: DateTime<Utc>,
-) -> Result<u64> {
-    let cutoff = now - chrono::Duration::days(i64::from(retention_days));
-    Ok(
-        sqlx::query("DELETE FROM snmp_interface_history WHERE observed_at < ?")
-            .bind(ts(cutoff))
-            .execute(pool)
-            .await?
-            .rows_affected(),
+    retention_days: u32,
+    trends: chrono::Duration,
+) -> Result<u64, sqlx::Error> {
+    let before = ts(now - chrono::Duration::days(i64::from(retention_days)));
+    let interfaces = prune_in_batches(
+        pool,
+        "DELETE FROM snmp_interface_history WHERE rowid IN \
+         (SELECT rowid FROM snmp_interface_history WHERE observed_at < ?1 \
+          ORDER BY observed_at LIMIT ?2)",
+        before.clone(),
     )
+    .await?;
+    let devices = prune_in_batches(
+        pool,
+        "DELETE FROM snmp_device_history WHERE rowid IN \
+         (SELECT rowid FROM snmp_device_history WHERE observed_at < ?1 LIMIT ?2)",
+        before,
+    )
+    .await?;
+    for hours in [
+        "DELETE FROM snmp_interface_hours WHERE (target_id, if_index, hour) IN \
+         (SELECT target_id, if_index, hour FROM snmp_interface_hours WHERE hour < ?1 LIMIT ?2)",
+        "DELETE FROM snmp_device_hours WHERE (target_id, hour) IN \
+         (SELECT target_id, hour FROM snmp_device_hours WHERE hour < ?1 LIMIT ?2)",
+    ] {
+        prune_in_batches(pool, hours, hour_of(now - trends)).await?;
+    }
+    Ok(interfaces + devices)
 }

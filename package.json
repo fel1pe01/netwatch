@@ -4,6 +4,7 @@
     "test:web": "node --test tests/web_ui.test.cjs"
   },
   "devDependencies": {
+    "axe-core": "4.14.1",
     "playwright": "1.66.1"
   },
   "engines": {

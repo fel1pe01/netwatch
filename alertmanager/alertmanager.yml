@@ -34,31 +34,26 @@ route:
 receivers:
   # Netwatch stores these notifications (GET /api/v1/alerts/received) and, with
   # telegram.forward_alertmanager: true in netwatch's config, forwards them to
-  # Telegram: a telegram_configs here would send them twice. With auth.enabled in
-  # netwatch, add to each webhook_configs:
-  #   http_config:
-  #     authorization:
-  #       credentials_file: /etc/alertmanager/netwatch_token
+  # Telegram: a telegram_configs here would send them twice. With auth.enabled it asks for the
+  # token of an operator: `./scripts/api_token.py create alertmanager --role operator` leaves it
+  # in .env, and start.sh takes the "#netwatch#" out of these lines and fills them in
   - name: 'default'
     # Default receiver - can be configured for email, webhook, etc.
-    webhook_configs:
+    webhook_configs: &netwatch
       - url: 'http://netwatch:8080/api/v1/alerts/webhook'
         send_resolved: true
+        #netwatch# http_config:
+        #netwatch#   authorization:
+        #netwatch#     credentials_file: '${NETWATCH_TOKEN_FILE}'
 
   - name: 'critical-alerts'
-    webhook_configs:
-      - url: 'http://netwatch:8080/api/v1/alerts/webhook'
-        send_resolved: true
+    webhook_configs: *netwatch
 
   - name: 'warning-alerts'
-    webhook_configs:
-      - url: 'http://netwatch:8080/api/v1/alerts/webhook'
-        send_resolved: true
+    webhook_configs: *netwatch
 
   - name: 'info-alerts'
-    webhook_configs:
-      - url: 'http://netwatch:8080/api/v1/alerts/webhook'
-        send_resolved: true
+    webhook_configs: *netwatch
 
   # Only for NetwatchDown (see the route)
   #telegram# - name: 'telegram'

@@ -1,7 +1,7 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use thiserror::Error;
@@ -12,8 +12,10 @@ use crate::events::{CheckEvidence, Event, EventType, Severity};
 use crate::notifications::{News, NotificationManager};
 use crate::root_cause::{self, Hypothesis};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
+use crate::storage::{is_transient_storage_error, not_ahead, prune_in_batches};
 use crate::topology::Dependencies;
 use crate::topology_store::TopologyStore;
+use crate::unwatched::Checked;
 
 #[derive(Debug, Error)]
 pub enum IncidentError {
@@ -444,12 +446,15 @@ impl IncidentStore {
         Ok(incident.clone())
     }
 
+    /// The active incident of an alert or, without one, the last that it had. An active one can
+    /// be older than another that is over: somebody opened it again, or the clock was ahead.
     pub async fn find_by_dedup_key(
         &self,
         dedup_key: &str,
     ) -> Result<Option<Incident>, IncidentError> {
         let row = sqlx::query_as::<_, IncidentRow>(
-            "SELECT * FROM incidents WHERE dedup_key = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM incidents WHERE dedup_key = ? \
+             ORDER BY state IN ('open', 'acknowledged') DESC, created_at DESC LIMIT 1",
         )
         .bind(dedup_key)
         .fetch_optional(&self.pool)
@@ -618,8 +623,9 @@ impl IncidentStore {
         entities: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Incident>, IncidentError> {
+        // By when they changed, and not by when they opened (`+`): almost all are old
         let rows = sqlx::query_as::<_, IncidentRow>(
-            "SELECT * FROM incidents WHERE updated_at >= ?1 AND created_at <= ?2 \
+            "SELECT * FROM incidents WHERE updated_at >= ?1 AND +created_at <= ?2 \
                AND (?3 IS NULL OR entity_id IN (SELECT value FROM json_each(?3))) \
              ORDER BY MAX(created_at, COALESCE( \
                  (SELECT MAX(value ->> 'timestamp') FROM json_each(transitions) \
@@ -722,6 +728,44 @@ fn readable(causes: &[String]) -> Vec<Hypothesis> {
     causes.iter().filter_map(read).collect()
 }
 
+/// Deletes the incidents that have been over for `days`, with what was decided about their causes.
+///
+/// One stays while a decision about it is not that old, and while it is what says that something
+/// has been told that goes on: somebody closed the incident of a check that still fails
+/// ([`crate::storage::outage_announced`]) or of an agent that is not back (`agent_watch.rs`), and
+/// without it there would be another.
+pub async fn prune(
+    pool: &sqlx::SqlitePool,
+    now: DateTime<Utc>,
+    days: u32,
+) -> Result<u64, sqlx::Error> {
+    let before = (now - Duration::days(i64::from(days))).to_rfc3339();
+    let deleted = prune_in_batches(
+        pool,
+        "DELETE FROM incidents WHERE rowid IN \
+         (SELECT i.rowid FROM incidents i \
+          WHERE i.updated_at < ?1 AND +i.state IN ('resolved', 'closed') \
+            AND NOT EXISTS (SELECT 1 FROM incident_causes c \
+                            WHERE c.incident_id = i.id AND c.decided_at >= ?1) \
+            AND NOT (i.dedup_key = 'check_failed:' || i.entity_id \
+                     AND i.resolved_by IS NOT 'auto' \
+                     AND EXISTS (SELECT 1 FROM check_results c WHERE c.entity_id = i.entity_id) \
+                     AND NOT EXISTS (SELECT 1 FROM check_results c \
+                                     WHERE c.entity_id = i.entity_id AND c.success = 1 \
+                                       AND c.observed_at > i.created_at)) \
+            AND NOT (i.dedup_key = 'agent_silent:' || i.entity_id \
+                     AND EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = i.entity_id \
+                                   AND a.last_seen_at <= i.created_at)) \
+          ORDER BY i.updated_at LIMIT ?2)",
+        before,
+    )
+    .await?;
+    sqlx::query("DELETE FROM incident_causes WHERE incident_id NOT IN (SELECT id FROM incidents)")
+        .execute(pool)
+        .await?;
+    Ok(deleted)
+}
+
 /// The failure of an entity that others depend on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outage {
@@ -756,16 +800,17 @@ impl IncidentStore {
                             WHERE i.dedup_key = 'check_failed:' || e.value \
                               AND i.state IN ('open', 'acknowledged')), \
                     (SELECT MAX(observed_at) FROM check_results \
-                     WHERE entity_id = e.value AND observed_at > ?2 \
+                     WHERE entity_id = e.value AND observed_at > ?2 AND observed_at <= ?3 \
                        AND last_state_change = 1 AND success = 1) \
              FROM json_each(?1) e \
              JOIN check_results c ON c.id = (SELECT id FROM check_results \
-                                             WHERE entity_id = e.value \
+                                             WHERE entity_id = e.value AND observed_at <= ?3 \
                                              ORDER BY observed_at DESC LIMIT 1) \
              WHERE c.observed_at > ?2",
         )
         .bind(serde_json::to_string(&dependencies.needed())?)
         .bind((now - ABANDONED).to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_all(&self.pool)
         .await?;
         let mut upstreams = HashMap::new();
@@ -802,12 +847,14 @@ impl IncidentStore {
     ) -> Result<bool, IncidentError> {
         let worked: Option<String> = sqlx::query_scalar(
             "SELECT MAX((SELECT observed_at FROM check_results \
-                         WHERE entity_id = d.value AND success = 1 AND observed_at > ?2 \
+                         WHERE entity_id = d.value AND success = 1 \
+                           AND observed_at > ?2 AND observed_at <= ?3 \
                          ORDER BY observed_at DESC LIMIT 1)) \
              FROM json_each(?1) d",
         )
         .bind(serde_json::to_string(dependents)?)
         .bind((now - ABANDONED).to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_one(&self.pool)
         .await?;
         let Some(worked) = worked else {
@@ -819,10 +866,12 @@ impl IncidentStore {
                               WHERE entity_id = ?1 AND observed_at <= ?2 \
                               ORDER BY observed_at DESC LIMIT 1), 0) \
                 AND NOT EXISTS (SELECT 1 FROM check_results \
-                                WHERE entity_id = ?1 AND observed_at > ?2 AND success = 1)",
+                                WHERE entity_id = ?1 AND observed_at > ?2 AND observed_at <= ?3 \
+                                  AND success = 1)",
         )
         .bind(entity)
         .bind(before.to_rfc3339())
+        .bind(not_ahead(now))
         .fetch_one(&self.pool)
         .await?;
         Ok(!was_failing)
@@ -836,29 +885,36 @@ impl IncidentStore {
     ) -> Result<(i64, i64), IncidentError> {
         Ok(sqlx::query_as(
             "SELECT COUNT(*), COUNT(CASE WHEN success = 0 THEN 1 END) FROM check_results \
-             WHERE entity_id = ? AND observed_at > ?",
+             WHERE entity_id = ? AND observed_at > ? AND observed_at <= ?",
         )
         .bind(entity_id)
         .bind(since.to_rfc3339())
+        .bind(not_ahead(Utc::now()))
         .fetch_one(&self.pool)
         .await?)
     }
 
     /// Whether something else with the id of an entity is down: a device that answers to SNMP can
-    /// have a check with its same id, and one incident for both.
+    /// have a check with its same id, and one incident for both. Not if it is no longer checked:
+    /// nobody would ever say that it works.
     async fn another_is_down(
         &self,
         event: &Event,
         failures_threshold: u32,
+        checked: Option<&Checked>,
     ) -> Result<bool, IncidentError> {
+        let protocols = checked.map(|checked| checked.protocols(&event.entity_id));
         let last: Option<(bool, i64)> = sqlx::query_as(
             "SELECT success, consecutive_failures FROM check_results \
-             WHERE entity_id = ? AND entity_type <> ? AND observed_at > ? \
+             WHERE entity_id = ?1 AND entity_type <> ?2 AND observed_at > ?3 AND observed_at <= ?4 \
+               AND (?5 IS NULL OR protocol IN (SELECT value FROM json_each(?5))) \
              ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(&event.entity_id)
         .bind(format!("{:?}", event.entity_type))
         .bind((Utc::now() - FRESH).to_rfc3339())
+        .bind(not_ahead(Utc::now()))
+        .bind(protocols.map(|p| serde_json::to_string(&p)).transpose()?)
         .fetch_optional(&self.pool)
         .await?;
         let threshold = i64::from(failures_threshold);
@@ -869,9 +925,11 @@ impl IncidentStore {
     async fn last_failure(&self, entity_id: &str) -> Result<Option<CheckEvidence>, IncidentError> {
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT target, protocol, error FROM check_results \
-             WHERE entity_id = ? AND success = 0 ORDER BY observed_at DESC LIMIT 1",
+             WHERE entity_id = ? AND success = 0 AND observed_at <= ? \
+             ORDER BY observed_at DESC LIMIT 1",
         )
         .bind(entity_id)
+        .bind(not_ahead(Utc::now()))
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(target, protocol, error)| CheckEvidence {
@@ -984,6 +1042,24 @@ pub async fn transition(
 /// Event bus subscriber name of the engine (label of `netwatch_eventbus_dropped_events_total`).
 pub const SUBSCRIBER: &str = "incident_engine";
 
+/// Who resolves an incident when nobody does, and why, unless the event gives another reason.
+pub const ENGINE: &str = "auto";
+pub const RECOVERED: &str = "Condition recovered";
+
+/// Alerts and recoveries that wait here for the database. From there on they wait in the bus,
+/// which counts those that do not fit.
+const MAX_PENDING: usize = 10_000;
+
+/// `netwatch_incident_retries_total`: while it grows, no incident is opened nor ended.
+pub static INCIDENT_RETRIES_TOTAL: once_cell::sync::Lazy<prometheus::IntCounter> =
+    once_cell::sync::Lazy::new(|| {
+        prometheus::register_int_counter!(
+            "netwatch_incident_retries_total",
+            "Times that the incident engine tried again because SQLite was unavailable"
+        )
+        .expect("failed to create counter")
+    });
+
 /// How long an alert waits for the outage of something the entity depends on to be confirmed:
 /// that entity already fails, but not `consecutive_failures_threshold` times in a row.
 const UNCONFIRMED_WAIT: chrono::Duration = chrono::Duration::minutes(3);
@@ -1000,6 +1076,29 @@ const SYMPTOM_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
 /// Results older than this are not looked at, and the deferred failure of an entity that has
 /// not been checked for this long is dropped.
 const ABANDONED: chrono::Duration = chrono::Duration::hours(24);
+
+/// What an event does to the incidents. The rest of the bus is not for the engine.
+enum Effect {
+    Opens,
+    Ends,
+}
+
+impl Effect {
+    fn of(event_type: &EventType) -> Option<Self> {
+        match event_type {
+            EventType::CheckFailed
+            | EventType::ThresholdBreached
+            | EventType::AnomalyDetected
+            | EventType::CollectorError
+            | EventType::InventoryDrift => Some(Self::Opens),
+            EventType::CheckCompleted
+            | EventType::ThresholdRecovered
+            | EventType::CollectorRecovered
+            | EventType::InventoryRestored => Some(Self::Ends),
+            _ => None,
+        }
+    }
+}
 
 /// What decides whether an alert opens its incident now.
 struct Situation {
@@ -1027,6 +1126,12 @@ pub struct IncidentEngine {
     notification_manager: Option<Arc<NotificationManager>>,
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences.
     entity_labels: Arc<EntityLabels>,
+    /// What the server checks, if it is known.
+    checked: Option<Checked>,
+    /// What the database has not taken yet, in the order in which it happened.
+    pending: VecDeque<Event>,
+    /// Times that the first of `pending` has been tried in vain.
+    retries: u32,
 }
 
 impl IncidentEngine {
@@ -1046,6 +1151,9 @@ impl IncidentEngine {
             store,
             notification_manager: None,
             entity_labels: Arc::new(EntityLabels::default()),
+            checked: None,
+            pending: VecDeque::new(),
+            retries: 0,
         }
     }
 
@@ -1061,6 +1169,12 @@ impl IncidentEngine {
         self
     }
 
+    /// What the server checks: the last result of anything else does not keep an incident open.
+    pub fn with_checked(mut self, checked: Checked) -> Self {
+        self.checked = Some(checked);
+        self
+    }
+
     /// Set notification manager for sending Telegram notifications
     pub fn with_notification_manager(
         mut self,
@@ -1073,19 +1187,25 @@ impl IncidentEngine {
     pub async fn run(mut self) -> Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
+            let room = self.pending.len() < MAX_PENDING;
             tokio::select! {
-                events = self.next_events() => {
+                events = self.next_events(), if room => {
                     let Some(events) = events else {
                         break;
                     };
-                    let mut situation = None;
-                    for event in events {
-                        if let Err(e) = self.handle_event(event, &mut situation).await {
-                            tracing::error!("Incident engine error processing event: {}", e);
-                        }
+                    // Behind what waits: it is tried again with the next tick
+                    let waiting = !self.pending.is_empty();
+                    self.keep(events);
+                    if !waiting {
+                        self.process_pending().await;
                     }
                 }
                 _ = tick.tick() => {
+                    self.process_pending().await;
+                    // One of those that wait may be the recovery of a deferred alert
+                    if !self.pending.is_empty() {
+                        continue;
+                    }
                     if let Err(e) = self.process_deferred().await {
                         tracing::error!("Incident engine error re-evaluating deferred alerts: {}", e);
                     }
@@ -1093,6 +1213,41 @@ impl IncidentEngine {
             }
         }
         Ok(())
+    }
+
+    fn keep(&mut self, events: Vec<Event>) {
+        let concerns = |event: &Event| Effect::of(&event.event_type).is_some();
+        self.pending.extend(events.into_iter().filter(concerns));
+    }
+
+    /// An alert is emitted once, so the one that the database does not take now is kept for the
+    /// next time, with all that came after it: a recovery cannot go before its failure. Doing it
+    /// again is safe: an incident that is already open absorbs its alert.
+    async fn process_pending(&mut self) {
+        let mut situation = None;
+        while let Some(event) = self.pending.front().cloned() {
+            let key = event.dedup_key.clone();
+            match self.handle_event(event, &mut situation).await {
+                Ok(()) => {}
+                Err(e) if is_transient_storage_error(&e) => {
+                    self.retries += 1;
+                    INCIDENT_RETRIES_TOTAL.inc();
+                    if self.retries == 1 || self.retries.is_multiple_of(10) {
+                        tracing::warn!(
+                            "Storage unavailable for the incident of {} (retry {}): {}; {} events wait",
+                            key,
+                            self.retries,
+                            e,
+                            self.pending.len()
+                        );
+                    }
+                    return;
+                }
+                Err(e) => tracing::error!("Incident engine error processing {}: {}", key, e),
+            }
+            self.pending.pop_front();
+            self.retries = 0;
+        }
     }
 
     /// Everything that waits in the bus, so that a burst of alerts is judged against the same
@@ -1207,12 +1362,8 @@ impl IncidentEngine {
         situation: &mut Option<Situation>,
     ) -> Result<()> {
         let entity_id = event.entity_id.clone();
-        match event.event_type {
-            EventType::CheckFailed
-            | EventType::ThresholdBreached
-            | EventType::AnomalyDetected
-            | EventType::CollectorError
-            | EventType::InventoryDrift => {
+        match Effect::of(&event.event_type) {
+            Some(Effect::Opens) => {
                 let current = match situation.take() {
                     Some(known) => known,
                     None => self.situation().await?,
@@ -1220,13 +1371,8 @@ impl IncidentEngine {
                 self.handle_firing_event(event, situation.insert(current))
                     .await?;
             }
-            EventType::CheckCompleted
-            | EventType::ThresholdRecovered
-            | EventType::CollectorRecovered
-            | EventType::InventoryRestored => {
-                self.handle_recovery_event(event).await?;
-            }
-            _ => return Ok(()),
+            Some(Effect::Ends) => self.handle_recovery_event(event).await?,
+            None => return Ok(()),
         }
         if situation
             .as_ref()
@@ -1303,8 +1449,9 @@ impl IncidentEngine {
             }
             ended = ended.max(upstream.recovered_at.filter(|at| *at > raised_at - settle));
         }
-        // An alert from before the restart: the entity may have recovered meanwhile
-        if raised_at < self.started_at {
+        // An alert from before the restart: the entity may have recovered meanwhile. Unless the
+        // clock has been put back since then: everything would seem to be from before
+        if raised_at < self.started_at && self.started_at <= now {
             ended = ended.max(Some(self.started_at));
         }
         let Some(ended) = ended else {
@@ -1337,9 +1484,10 @@ impl IncidentEngine {
             .find_by_dedup_key(&event.dedup_key)
             .await?
             .filter(Incident::is_active);
+        let mut absorbed = false;
         if let Some(existing) = active {
             let evidence = serde_json::to_value(&event.evidence)?;
-            let absorbed = self.store.modify(&existing.id, |incident| {
+            let changed = self.store.modify(&existing.id, |incident| {
                 // Unless somebody has just closed it
                 if !incident.is_active() {
                     return Ok(None);
@@ -1357,41 +1505,40 @@ impl IncidentEngine {
                 }
                 Ok(Some(worse && !quiet))
             });
-            if let Some((incident, Some(tell))) = absorbed.await? {
+            if let Some((incident, Some(tell))) = changed.await? {
                 // First of all: nothing would tell it later
                 if let (true, Some(nm)) = (tell, &self.notification_manager) {
                     nm.tell(News::Worse, &incident);
                 }
-                return Ok(self.silences.discard_deferred(&event.dedup_key).await?);
+                absorbed = true;
+            }
+        }
+        if !absorbed {
+            let labels = event.metadata.get("labels").cloned();
+            let labels = labels
+                .and_then(|labels| serde_json::from_value(labels).ok())
+                .unwrap_or_default();
+            let mut incident = Incident::new(
+                event.dedup_key.clone(),
+                event.entity_id.clone(),
+                format!("{:?}", event.entity_type),
+                severity,
+                title,
+                Some(description),
+                vec![serde_json::to_value(&event.evidence)?],
+                labels,
+                event.correlation_id.clone(),
+            );
+            incident.set_cooldown(self.cooldown_seconds);
+            self.store.create(&incident).await?;
+            if let Some(nm) = &self.notification_manager {
+                nm.tell(News::Opened, &incident);
             }
         }
 
-        let labels = event.metadata.get("labels").cloned();
-        let labels = labels
-            .and_then(|labels| serde_json::from_value(labels).ok())
-            .unwrap_or_default();
-
-        let mut incident = Incident::new(
-            event.dedup_key.clone(),
-            event.entity_id.clone(),
-            format!("{:?}", event.entity_type),
-            severity,
-            title,
-            Some(description),
-            vec![serde_json::to_value(&event.evidence)?],
-            labels,
-            event.correlation_id.clone(),
-        );
-        incident.set_cooldown(self.cooldown_seconds);
-
-        self.store.create(&incident).await?;
-
-        if let Some(nm) = &self.notification_manager {
-            nm.tell(News::Opened, &incident);
-        }
-
+        // Also with the incident already open: when the database gives up in the middle, the event
+        // is handled again and this is what was left to do
         self.silences.discard_deferred(&event.dedup_key).await?;
-
         if event.event_type == EventType::CheckFailed {
             self.mark_symptoms(&event.entity_id, &dependents, situation.now)
                 .await?;
@@ -1403,7 +1550,7 @@ impl IncidentEngine {
         if event.event_type == EventType::CheckCompleted
             && self
                 .store
-                .another_is_down(&event, self.failures_threshold)
+                .another_is_down(&event, self.failures_threshold, self.checked.as_ref())
                 .await?
         {
             tracing::debug!(
@@ -1420,10 +1567,13 @@ impl IncidentEngine {
         let Some(existing) = self.store.find_by_dedup_key(&key).await? else {
             return Ok(());
         };
+        let reason = event.metadata.get(crate::unwatched::REASON);
+        let reason = reason.and_then(|reason| reason.as_str());
+        let reason = reason.unwrap_or(RECOVERED);
         let resolved = self.store.modify(&existing.id, |incident| {
             let was_active = incident.is_active();
             if was_active {
-                incident.resolve("auto".to_string(), Some("Condition recovered".to_string()))?;
+                incident.resolve(ENGINE.to_string(), Some(reason.to_string()))?;
             }
             Ok(was_active)
         });
@@ -1704,6 +1854,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_that_was_taken_out_does_not_keep_an_outage_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let mut config = crate::config::Config::default();
+        let device = r#"{"id": "gw", "address": "10.0.0.1", "version": "v2c", "community": "x"}"#;
+        config.snmp.targets = vec![serde_json::from_str(device).unwrap()];
+        config.synthetic_checks.checks = vec![crate::config::SyntheticCheck {
+            id: "gw".to_string(),
+            check_type: crate::config::SyntheticCheckType::Icmp,
+            ..Default::default()
+        }];
+        let mut outage = alert(EventType::CheckFailed, ago(0));
+        outage.entity_id = "gw".to_string();
+        outage.dedup_key = "check_failed:gw".to_string();
+        outage.entity_type = EntityType::Device;
+        let mut recovery = outage.clone();
+        recovery.event_type = EventType::CheckCompleted;
+        // The last ping, before the restart, had no answer either
+        check(&engine, "gw", ago(5), 3).await;
+        engine.process_event(outage).await.unwrap();
+        let gw = ["gw".to_string()];
+        let both = ["synthetic_check_gw", "snmp_poll_gw"];
+        for (jobs, open) in [(&both[..], 1), (&both[1..], 0)] {
+            engine.checked = Some(Checked::new(&config, jobs, None));
+            engine.process_event(recovery.clone()).await.unwrap();
+            let active = engine.store.active_of(&gw, ago(60)).await.unwrap();
+            assert_eq!(active.len(), open, "{jobs:?}");
+        }
+    }
+
+    /// The database gave up after the incident and before the rest: the event comes again.
+    #[tokio::test]
+    async fn an_outage_that_is_handled_again_marks_its_symptoms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(1)))
+            .await
+            .unwrap();
+        let mut outage = alert(EventType::CheckFailed, ago(0));
+        outage.entity_id = "gw".to_string();
+        outage.dedup_key = "check_failed:gw".to_string();
+        let created = Incident::new(
+            outage.dedup_key.clone(),
+            "gw".to_string(),
+            "Service".to_string(),
+            IncidentSeverity::Warning,
+            "gw".to_string(),
+            None,
+            Vec::new(),
+            HashMap::new(),
+            None,
+        );
+        engine.store.create(&created).await.unwrap();
+        engine.process_event(outage).await.unwrap();
+        assert_eq!(engine.store.list_active().await.unwrap().len(), 2);
+        let symptoms = engine.store.symptoms().await.unwrap();
+        assert_eq!(symptoms.len(), 1);
+        assert_eq!(symptoms[0].labels["root_cause_entity"], "gw");
+    }
+
+    /// Somebody opened again an incident older than the last one.
+    #[tokio::test]
+    async fn a_recovery_ends_the_incident_that_is_open_and_not_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let failed = alert(EventType::CheckFailed, ago(0));
+        let mut recovered = failed.clone();
+        recovered.event_type = EventType::CheckCompleted;
+        for _ in 0..2 {
+            engine.process_event(failed.clone()).await.unwrap();
+            engine.process_event(recovered.clone()).await.unwrap();
+        }
+        let first = engine.store.list_all(10, 0).await.unwrap().pop().unwrap();
+        let reopened = engine
+            .store
+            .modify(&first.id, |i| i.reopen("ana".to_string(), None));
+        reopened.await.unwrap().unwrap();
+        // It takes what happens to its entity
+        engine.process_event(failed).await.unwrap();
+        assert_eq!(engine.store.list_all(10, 0).await.unwrap().len(), 2);
+        engine.process_event(recovered).await.unwrap();
+        assert_eq!(active(&engine).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_what_opens_or_ends_an_incident_waits_for_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        let kinds = [
+            EventType::CheckFailed,
+            EventType::TopologyChanged,
+            EventType::SnmpTrap,
+            EventType::CheckCompleted,
+        ];
+        engine.keep(kinds.map(|kind| alert(kind, ago(0))).into());
+        let kept: Vec<&str> = engine
+            .pending
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(kept, ["check_failed", "check_completed"]);
+    }
+
+    #[tokio::test]
     async fn an_alert_that_outlives_the_outage_has_time_to_clear() {
         // Ten minutes, or the time that the condition looks back
         for (ended, window, opened) in [(5, 0, 0), (11, 0, 1), (11, 3600, 0), (61, 3600, 1)] {
@@ -1757,12 +2012,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_result_from_the_future_does_not_end_the_outage_of_a_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        for failures in 1..=3 {
+            check(&engine, "gw", ago(3 - failures), failures).await;
+        }
+        check(&engine, "gw", ago(-180), 0).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 0);
+        assert_eq!(engine.silences.deferred().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_outage_from_the_future_explains_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        // With the clock ahead the gateway failed and came back, and `web` worked
+        check(&engine, "gw", ago(-179), 3).await;
+        check(&engine, "gw", ago(-180), 0).await;
+        check(&engine, "web", ago(-180), 0).await;
+        check(&engine, "gw", ago(0), 0).await;
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_result_from_the_future_does_not_say_what_a_gateway_can_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(&dir).await;
+        let web = ["web".to_string()];
+        let can_break = async || {
+            engine
+                .store
+                .can_break("gw", &web, Utc::now())
+                .await
+                .unwrap()
+        };
+        // `web` works, with the gateway failing for longer
+        for minutes in [20, 10, 0] {
+            check(&engine, "gw", ago(minutes), 3).await;
+        }
+        check(&engine, "web", ago(1), 0).await;
+        assert!(!can_break().await);
+        check(&engine, "gw", ago(-180), 0).await;
+        assert!(!can_break().await, "the gateway has not worked since then");
+        sqlx::query("DELETE FROM check_results WHERE entity_id = 'web'")
+            .execute(&engine.store.pool)
+            .await
+            .unwrap();
+        check(&engine, "web", ago(-180), 0).await;
+        assert!(can_break().await, "nothing says that `web` works");
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_was_ahead_at_the_start_holds_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        // Two hours, until something put it right
+        engine.started_at = ago(-120);
+        engine
+            .process_event(alert(EventType::CheckFailed, ago(0)))
+            .await
+            .unwrap();
+        assert_eq!(active(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_incident_of_a_deferred_alert_tells_what_fails_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = engine(&dir).await;
+        for (minutes, error) in [(9, "at first"), (1, "now"), (-180, "with the clock ahead")] {
+            check(&engine, "web", ago(minutes), 3).await;
+            sqlx::query("UPDATE check_results SET error = ? WHERE error IS NULL")
+                .bind(error)
+                .execute(&engine.store.pool)
+                .await
+                .unwrap();
+        }
+        engine
+            .silences
+            .defer_event(&alert(EventType::CheckFailed, ago(9)), "Service")
+            .await
+            .unwrap();
+        engine.process_deferred().await.unwrap();
+        let incident = &engine.store.list_active().await.unwrap()[0];
+        assert_eq!(incident.description.as_deref(), Some("icmp x: now"));
+    }
+
+    #[tokio::test]
     async fn the_deferred_failure_of_a_check_that_no_longer_runs_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine(&dir).await;
         for failures in 1..=3 {
             check(&engine, "gw", ago(4 - failures), failures).await;
         }
+        // The clock was ahead for a while: this is not of now
+        check(&engine, "web", ago(-180), 3).await;
         engine
             .silences
             .defer_event(&alert(EventType::CheckFailed, ago(2)), "Service")

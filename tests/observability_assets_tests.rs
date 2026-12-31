@@ -89,11 +89,13 @@ async fn state_gauges_reflect_database() {
         .unwrap();
     }
 
-    // Latest check per (entity, protocol): only the newest row counts; old rows are ignored
+    // Latest check per (entity, protocol): only the newest row counts; old rows are ignored, and
+    // those from the future
     for (entity, proto, ok, secs_ago) in [
         ("d1", "icmp", false, 600),
         ("d1", "icmp", true, 60),  // latest: up
         ("d2", "icmp", false, 30), // latest: down
+        ("d2", "icmp", true, -7200),
         ("d3", "tcp", true, 7200), // older than one hour: not counted
     ] {
         let at = now_ts(-secs_ago);
@@ -223,6 +225,9 @@ fn dashboards_and_rules_only_use_exported_metrics() {
         .with_label_values(&["job"])
         .inc();
     NETWATCH_SCHEDULER_ERRORS_TOTAL
+        .with_label_values(&["job"])
+        .inc();
+    NETWATCH_SCHEDULER_SKIPPED_TOTAL
         .with_label_values(&["job"])
         .inc();
 

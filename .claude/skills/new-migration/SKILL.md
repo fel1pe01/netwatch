@@ -11,7 +11,8 @@ Un fallo aquí deja sin servicio a quien actualiza, y un borrado no avisa.
 ## Reglas
 
 1. **Archivo nuevo, siempre.** sqlx guarda el hash de cada migración aplicada: si editas una que ya está en
-   git, el servicio no arranca (`migration N was previously applied but has been modified`).
+   git, el servicio no arranca (`migration N was previously applied but has been modified`). Lo vigila un test,
+   que pide añadir la nueva a su lista: `sha384sum migrations/<archivo> >> tests/fixtures/migrations.sha384`.
 2. **Nombre:** `AAAAMMDDNNNNNN_descripcion.sql`, con un número mayor que el del último archivo de
    `migrations/`.
 3. **Comentario inicial** en inglés con el porqué, como en las demás.
@@ -63,9 +64,10 @@ PRAGMA foreign_keys = ON;
 
 ## Tablas que crecen
 
-Si se añaden filas con el tiempo, la tabla necesita un borrado periódico, normalmente en el job
-`retention_prune` de `main.rs`, y un índice por la columna de fecha que lo filtra. Las fechas se guardan como
-texto RFC 3339 en UTC y se comparan como texto: escríbelas y fíltralas con el mismo formato.
+Si se añaden filas con el tiempo, la tabla necesita un borrado periódico en `src/retention.rs` y un índice por
+la columna de fecha que lo filtra. Un test de ese archivo falla con cada tabla nueva hasta que se dice si crece o
+no. Las fechas se guardan como texto RFC 3339 en UTC y se comparan como texto: escríbelas y fíltralas con el mismo
+formato.
 
 ## Antes de darla por terminada
 

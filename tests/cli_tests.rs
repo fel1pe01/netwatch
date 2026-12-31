@@ -258,44 +258,83 @@ fn cli_serve_leaves_the_database_alone_when_its_port_is_taken() {
     }
 }
 
-/// A trap listener that cannot bind stops the startup instead of running without it.
+/// What it cannot listen on or write to stops the start, instead of running without it, and before the
+/// database: the version of before may have to open it again.
 #[test]
-fn cli_serve_refuses_to_start_when_the_trap_port_is_taken() {
+fn cli_serve_looks_at_its_ports_and_folders_before_the_database() {
     let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = taken.local_addr().unwrap().port();
+    let listen = taken.local_addr().unwrap();
     let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("file"), "").unwrap();
     let db = work.path().join("db.sqlite");
     let config = config_with_storage(work.path(), &db);
-    let yaml = std::fs::read_to_string(&config).unwrap();
-    let enabled = yaml.replacen(
-        "  traps:\n    enabled: false\n    listen: \"127.0.0.1:1162\"",
-        &format!("  traps:\n    enabled: true\n    listen: \"127.0.0.1:{port}\""),
-        1,
-    );
-    assert_ne!(
-        enabled, yaml,
-        "snmp.traps anchor not found in config.example.yaml"
-    );
-    let enabled = enabled.replacen(
-        "    communities: []",
-        "    communities: [\"${TEST_TRAP_COMMUNITY}\"]",
-        1,
-    );
-    std::fs::write(&config, enabled).unwrap();
-    let mut cmd = netwatch_bin();
-    cmd.arg("--config")
-        .arg(&config)
-        .current_dir(work.path())
-        .env("NETWATCH_LISTEN", "127.0.0.1:0")
-        .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
-        .timeout(PATIENCE)
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains(
-            "Failed to start the SNMP trap receiver",
-        ))
-        .stderr(predicates::str::contains("cli-trap-community").not());
-    drop(taken);
+    let example = std::fs::read_to_string(&config).unwrap();
+    let mut refusals = vec![
+        (
+            format!("snmp.traps.listen {listen}\n\nCaused by:\n    0: cannot listen there"),
+            [
+                (
+                    "  traps:\n    enabled: false\n    listen: \"127.0.0.1:1162\"",
+                    format!("  traps:\n    enabled: true\n    listen: \"{listen}\""),
+                ),
+                (
+                    "    communities: []",
+                    "    communities: [\"${TEST_TRAP_COMMUNITY}\"]".to_string(),
+                ),
+            ],
+        ),
+        (
+            format!("flows.listen {listen}\n\nCaused by:\n    0: cannot listen there"),
+            [
+                (
+                    "flows:\n  enabled: false\n  listen: \"127.0.0.1:2055\"",
+                    format!("flows:\n  enabled: true\n  listen: \"{listen}\""),
+                ),
+                (
+                    "  allowed_exporters: []",
+                    "  allowed_exporters: [127.0.0.1]".to_string(),
+                ),
+            ],
+        ),
+    ];
+    if cfg!(not(windows)) {
+        refusals.push((
+            "cannot create capture.directory".to_string(),
+            [
+                (
+                    "capture:\n  enabled: false\n  interfaces: []",
+                    "capture:\n  enabled: true\n  interfaces: [any]".to_string(),
+                ),
+                (
+                    "  directory: \"captures\"",
+                    "  directory: \"file/captures\"".to_string(),
+                ),
+            ],
+        ));
+    }
+    for (refusal, changes) in refusals {
+        let yaml = changes.iter().fold(example.clone(), |yaml, (old, new)| {
+            assert_eq!(
+                yaml.matches(old).count(),
+                1,
+                "in config.example.yaml: {old}"
+            );
+            yaml.replace(old, new)
+        });
+        std::fs::write(&config, yaml).unwrap();
+        netwatch_bin()
+            .arg("--config")
+            .arg(&config)
+            .current_dir(work.path())
+            .env("NETWATCH_LISTEN", "127.0.0.1:0")
+            .env("TEST_TRAP_COMMUNITY", "cli-trap-community")
+            .timeout(PATIENCE)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(&refusal))
+            .stderr(predicates::str::contains("cli-trap-community").not());
+        assert!(!db.exists(), "{refusal}");
+    }
 }
 
 /// `config.example.yaml` in a directory, with `tls` on and that certificate of the test PKI
@@ -410,6 +449,8 @@ fn cli_serve_refuses_tls_without_a_readable_certificate() {
         .stderr(predicates::str::contains(
             "Failed to load TLS configuration",
         ));
+    // The version of before may have to open it again
+    assert!(!work.path().join("db.sqlite").exists());
 }
 
 /// Regression: migrations are embedded in the binary. Before, they were read
@@ -732,6 +773,228 @@ fn cli_capacity_report_reads_the_database_of_the_config() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["trends"].as_array().unwrap().len(), 1, "{report}");
+}
+
+/// The server they belong to may be running, and be of another version: nothing in them changes.
+#[test]
+fn cli_reports_do_not_touch_the_database() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("db.sqlite");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let prepare = |sql: &'static str| {
+        rt.block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&db);
+            let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        });
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = netwatch_bin();
+        cmd.current_dir(work.path())
+            .env("NETWATCH_STORAGE_PATH", &db)
+            .args(args)
+            .timeout(PATIENCE);
+        cmd.assert()
+    };
+    rt.block_on(async {
+        let storage = netwatch::storage::Storage::connect(db.to_str().unwrap()).await;
+        storage.unwrap().pool.close().await;
+    });
+    prepare(
+        "INSERT INTO incidents (id, dedup_key, entity_id, entity_type, severity, state, title, \
+         evidence, created_at, updated_at) VALUES ('i-1', 'k', 'web', 'Service', 'critical', 'open', \
+         'Check failed: web', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    );
+    let before = std::fs::read(&db).unwrap();
+    for report in [
+        &["capacity", "report"][..],
+        &["incident", "report", "i-1"],
+        &["topology", "export"],
+        &["inventory", "drift"],
+        &["inventory", "export"],
+    ] {
+        run(report).success();
+        assert!(std::fs::read(&db).unwrap() == before, "{report:?}");
+    }
+
+    let export = ["topology", "export"];
+    prepare(
+        "DELETE FROM _sqlx_migrations WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)",
+    );
+    let before = std::fs::read(&db).unwrap();
+    run(&export)
+        .failure()
+        .stderr(predicates::str::contains("older than this one"));
+    assert!(std::fs::read(&db).unwrap() == before);
+    prepare(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (99991231000000, 'later', 1, x'00', 0)",
+    );
+    run(&export)
+        .failure()
+        .stderr(predicates::str::contains("newer than this one"));
+    std::fs::write(&db, "").unwrap();
+    run(&export)
+        .failure()
+        .stderr(predicates::str::contains("is not a database of netwatch"));
+}
+
+/// A server that ends with the test.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// With its database in `work` and a free port, for a server that watches nothing.
+fn idle_config(work: &std::path::Path) -> netwatch::config::Config {
+    let free = StdTcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let mut config = netwatch::config::Config::default();
+    config.agent.listen = free.unwrap().to_string();
+    config.storage.path = work.join("db.sqlite").display().to_string();
+    config.discovery.enabled = false;
+    config.discovery.monitor_gateways = false;
+    config
+}
+
+/// Starts a server, and waits until each of these jobs has run at least three times.
+fn serve_until_they_run(
+    work: &std::path::Path,
+    config: &netwatch::config::Config,
+    jobs: &[&str],
+) -> Server {
+    let config_path = work.join("config.yaml");
+    std::fs::write(&config_path, yaml_serde::to_string(config).unwrap()).unwrap();
+    let log = std::fs::File::create(work.join("log.txt")).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_netwatch"));
+    command
+        .arg("--config")
+        .arg(&config_path)
+        .current_dir(work)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    for name in ["NETWATCH_LISTEN", "NETWATCH_STORAGE_PATH"] {
+        command.env_remove(name);
+    }
+    let mut server = Server(command.spawn().unwrap());
+    let said = || std::fs::read_to_string(work.join("log.txt")).unwrap();
+
+    let ran = |metrics: &str, job: &str| {
+        let series = format!("netwatch_scheduler_jobs_total{{job=\"{job}\"}} ");
+        let times = metrics.lines().find_map(|line| line.strip_prefix(&series));
+        times.is_some_and(|times| times.parse::<f64>().unwrap() >= 3.0)
+    };
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let url = format!("http://{}/metrics", config.agent.listen);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5));
+    let client = client.build().unwrap();
+    loop {
+        let metrics = rt.block_on(async { client.get(&url).send().await?.text().await });
+        let metrics = metrics.unwrap_or_default();
+        if jobs.iter().all(|job| ran(&metrics, job)) {
+            return server;
+        }
+        assert!(server.0.try_wait().unwrap().is_none(), "{}", said());
+        assert!(std::time::Instant::now() < deadline, "{}", said());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// The last results of a check that has been removed are still in the windows of the rules and of the
+/// objectives. The alerts of one end when the server starts, and nobody opens them again; nor does the
+/// other one, which nobody had told yet, get any.
+#[test]
+fn cli_serve_does_not_judge_what_it_no_longer_checks() {
+    use netwatch::incidents::{Incident, IncidentSeverity, IncidentStore};
+    let work = tempfile::tempdir().unwrap();
+    let mut config = idle_config(work.path());
+    config.alert.interval = Some(1);
+    config.alert.rules = serde_json::from_value(serde_json::json!([{
+        "id": "down", "name": "Down", "enabled": true, "entity_type": "service",
+        "condition": { "type": "down" }, "severity": "critical", "cooldown_seconds": 1,
+    }]))
+    .unwrap();
+    config.slo.interval = 1;
+    config.slo.objectives = serde_json::from_value(serde_json::json!([
+        { "entity_id": "web", "entity_type": "service", "target": 99.0 },
+        { "entity_id": "mail", "entity_type": "service", "target": 99.0 },
+    ]))
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let storage = netwatch::storage::Storage::connect(&config.storage.path);
+    let pool = rt.block_on(storage).unwrap().pool;
+    rt.block_on(async {
+        for (n, entity) in (0..60i64).zip(["web", "mail"].into_iter().cycle()) {
+            let at = (chrono::Utc::now() - chrono::Duration::minutes(n / 2)).to_rfc3339();
+            sqlx::query(
+                "INSERT INTO check_results (id, entity_id, entity_type, target, protocol, \
+                 success, consecutive_failures, consecutive_successes, last_state_change, \
+                 observed_at, created_at) VALUES (?, ?, 'Service', 'x:1', 'tcp', 0, ?, 0, 0, ?, ?)",
+            )
+            .bind(format!("r-{n}"))
+            .bind(entity)
+            .bind(30 - n / 2)
+            .bind(&at)
+            .bind(&at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let store = IncidentStore::new(pool.clone());
+        for key in ["alert:down:web:tcp", "slo_burn:web:any"] {
+            let incident = Incident::new(
+                key.to_string(),
+                "web".to_string(),
+                "Service".to_string(),
+                IncidentSeverity::Critical,
+                key.to_string(),
+                None,
+                Vec::new(),
+                Default::default(),
+                None,
+            );
+            store.create(&incident).await.unwrap();
+        }
+    });
+
+    // Both have judged it several times, or have had it before them
+    let jobs = ["alert_evaluation", "slo_burn_rate"];
+    let _server = serve_until_they_run(work.path(), &config, &jobs);
+    let query = "SELECT dedup_key, state FROM incidents ORDER BY dedup_key, created_at";
+    let incidents: Vec<(String, String)> =
+        rt.block_on(sqlx::query_as(query).fetch_all(&pool)).unwrap();
+    let ended = |key: &str| (key.to_string(), "resolved".to_string());
+    let expected = [ended("alert:down:web:tcp"), ended("slo_burn:web:any")];
+    assert_eq!(incidents, expected);
+}
+
+#[test]
+fn cli_serve_deletes_what_is_old() {
+    let work = tempfile::tempdir().unwrap();
+    let mut config = idle_config(work.path());
+    config.scheduler.retention_prune_interval = Some(1);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let storage = netwatch::storage::Storage::connect(&config.storage.path);
+    let pool = rt.block_on(storage).unwrap().pool;
+    for (id, days) in [("old", 91), ("recent", 89)] {
+        let insert = sqlx::query(
+            "INSERT INTO incidents (id, dedup_key, entity_id, entity_type, severity, state, \
+             title, created_at, updated_at) VALUES (?1, 'x', 'x', 'x', 'info', 'closed', 'x', ?2, ?2)",
+        )
+        .bind(id)
+        .bind((chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339());
+        rt.block_on(insert.execute(&pool)).unwrap();
+    }
+    let _server = serve_until_they_run(work.path(), &config, &["retention_prune"]);
+    let left = sqlx::query_scalar("SELECT id FROM incidents").fetch_all(&pool);
+    let left: Vec<String> = rt.block_on(left).unwrap();
+    assert_eq!(left, ["recent"]);
 }
 
 #[test]

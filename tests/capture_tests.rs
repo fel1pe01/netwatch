@@ -17,6 +17,7 @@ use netwatch::storage::Storage;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fs::Permissions;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -583,6 +584,34 @@ async fn a_restart_tidies_up() {
 }
 
 // ---- The binary ------------------------------------------------------------
+
+/// The one it is in is like any other: it may be where the database goes.
+#[test]
+fn only_the_folder_of_the_captures_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mode = |name: &str| std::fs::metadata(path(name)).unwrap().permissions().mode() & 0o777;
+    let set = |mode| std::fs::set_permissions(path("data/captures"), Permissions::from_mode(mode));
+    std::fs::create_dir(path("another")).unwrap();
+    // It is there from the second time on
+    for _ in 0..2 {
+        capture::private_directory(&path("data/captures")).unwrap();
+        assert_eq!(mode("data/captures"), 0o700);
+        assert_eq!(mode("data"), mode("another"));
+    }
+
+    // Somebody else's, unless root asks
+    set(0o000).unwrap();
+    if std::fs::read_dir(path("data/captures")).is_err() {
+        let refused = capture::private_directory(&path("data/captures")).unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.starts_with("cannot read capture.directory"),
+            "{refused}"
+        );
+    }
+    set(0o700).unwrap();
+}
 
 fn netwatch(dir: &Path, config: &Config, args: &[&str]) -> std::process::Command {
     let path = dir.join("config.yaml");

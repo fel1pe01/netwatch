@@ -1,19 +1,20 @@
 //! How everything is, at a glance: what is checked and how it goes, the incidents that are not
-//! over, what is unusual and what is silenced. It is what the Telegram bot, its daily summary and
-//! the model that answers questions start from.
+//! over, what is unusual and what is silenced. It is what the Telegram bot, its daily summary, the
+//! model that answers questions and the first page of the web start from.
 
 use crate::anomaly::{self, Anomaly, AnomalyFilter};
 use crate::config::Config;
 use crate::incident_report::redact_str;
-use crate::incidents::{Incident, IncidentStore};
+use crate::incidents::{Incident, IncidentState, IncidentStore};
 use crate::multisite::{self, AgentView};
 use crate::silences::{EntityLabels, Silence, SilenceStore};
 use crate::state_tracker::StateTrackerConfig;
-use crate::storage::{failing_jobs, latest_check, latest_checks, LatestCheck};
+use crate::storage::{failing_jobs, latest_check, latest_checks, not_ahead, LatestCheck};
 use crate::topology_builder::ServiceSpec;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -168,8 +169,9 @@ impl Overview {
         let changes: Vec<(String, String, String, bool)> = sqlx::query_as(
             "SELECT entity_id, entity_type, MAX(observed_at), success FROM check_results \
              INDEXED BY idx_check_results_state_changes \
-             WHERE last_state_change = 1 GROUP BY entity_id, entity_type",
+             WHERE last_state_change = 1 AND observed_at <= ? GROUP BY entity_id, entity_type",
         )
+        .bind(not_ahead(self.now))
         .fetch_all(pool)
         .await?;
         let recovered: HashMap<(String, String), String> = changes
@@ -302,6 +304,76 @@ impl Overview {
         self.agents.iter().filter(|agent| agent.status != "online")
     }
 
+    /// Leaves only what is about an entity, besides what is about netwatch itself.
+    pub fn only(mut self, id: &str, config: &Config) -> Self {
+        self.entities.retain(|entity| entity.id == id);
+        self.incidents.retain(|incident| incident.entity_id == id);
+        self.anomalies.retain(|anomaly| anomaly.entity_id == id);
+        // An incident can be about something that is not checked, such as an agent
+        let types = self.entities.iter().map(|entity| &entity.entity_type);
+        let types = types.chain(self.incidents.iter().map(|incident| &incident.entity_type));
+        let labels = EntityLabels::from_config(config);
+        let mut targets: Vec<_> = types.map(|kind| labels.target(id, kind)).collect();
+        let unknown = targets.is_empty();
+        if unknown {
+            targets.push(labels.target(id, ""));
+        }
+        self.silences.retain(|silence| {
+            // Of what type it is, only its silences may say
+            unknown && silence.entity_id.as_deref() == Some(id)
+                || targets.iter().any(|target| silence.matches_target(target))
+        });
+        self
+    }
+
+    /// For the API: how many there are of everything, and the first `limit` entities and
+    /// incidents.
+    pub fn view(&self, limit: usize) -> Value {
+        use Health::*;
+        let health = [Down, Failing, Recovering, Degraded, Unknown, Up].into_iter();
+        let health: Vec<Value> = health
+            .map(|health| json!({"health": health, "count": self.count(health)}))
+            .collect();
+        let incidents = self.incidents.iter();
+        let open = incidents.clone().filter(|i| i.state == IncidentState::Open);
+        let incidents = incidents.clone().take(limit).map(|i| {
+            json!({
+                "id": i.id,
+                "title": i.title,
+                "severity": i.severity,
+                "state": i.state,
+                "entity_id": i.entity_id,
+                "entity_type": i.entity_type,
+                "created_at": i.created_at,
+                "acknowledged_by": i.acknowledged_by,
+            })
+        });
+        let silent = self.silent_agents().map(|agent| {
+            json!({
+                "agent_id": agent.agent_id,
+                "site_id": agent.site_id,
+                "last_seen_at": agent.last_seen_at,
+            })
+        });
+        json!({
+            "now": self.now,
+            "health": health,
+            "entities": {
+                "total": self.entities.len(),
+                "items": self.entities.iter().take(limit).collect::<Vec<_>>(),
+            },
+            "incidents": {
+                "total": self.incidents.len(),
+                "open": open.count(),
+                "items": incidents.collect::<Vec<_>>(),
+            },
+            "anomalies": self.anomalies.len(),
+            "silences": self.silences.len(),
+            "failing_jobs": self.failing_jobs,
+            "silent_agents": silent.collect::<Vec<_>>(),
+        })
+    }
+
     /// What is not as it should, the worst first.
     pub fn troubled(&self) -> impl Iterator<Item = &EntityStatus> {
         self.entities.iter().filter(|e| e.health != Health::Up)
@@ -314,11 +386,12 @@ async fn failing_since(pool: &SqlitePool, last: &LatestCheck) -> Result<Option<D
         "SELECT MIN(observed_at) FROM check_results \
          WHERE entity_id = ?1 AND entity_type = ?2 AND observed_at > COALESCE( \
              (SELECT observed_at FROM check_results \
-              WHERE entity_id = ?1 AND entity_type = ?2 AND success = 1 \
+              WHERE entity_id = ?1 AND entity_type = ?2 AND success = 1 AND observed_at <= ?3 \
               ORDER BY observed_at DESC LIMIT 1), '')",
     )
     .bind(&last.entity_id)
     .bind(&last.entity_type)
+    .bind(last.observed_at.to_rfc3339())
     .fetch_one(pool)
     .await?;
     Ok(first.map(|at| at.parse()).transpose()?)
@@ -398,10 +471,11 @@ mod tests {
         }
 
         async fn incident(&self, entity: &str, key: &str) {
+            let of_an_agent = key == "agent_silent";
             let incident = Incident::new(
                 format!("{key}:{entity}"),
                 entity.to_string(),
-                "Service".to_string(),
+                if of_an_agent { "System" } else { "Service" }.to_string(),
                 IncidentSeverity::Warning,
                 key.to_string(),
                 None,
@@ -425,6 +499,18 @@ mod tests {
         let entities = overview.entities.iter();
         let told = entities.map(|e| (e.id.as_str(), e.health, e.since.map(minutes)));
         told.collect()
+    }
+
+    /// Three hours ahead: the clock was wrong, and somebody has set it right.
+    #[tokio::test]
+    async fn results_from_the_future_do_not_say_how_things_are_now() {
+        let net = Net::new(&["down", "up"]).await;
+        net.checks("down", 0, ".xxx").await;
+        net.checks("down", -180, "xxx.").await;
+        net.checks("up", 0, "...").await;
+        net.checks("up", -180, ".xxx").await;
+        let expected = [("down", Health::Down, Some(2)), ("up", Health::Up, None)];
+        assert_eq!(told(&net.read().await), expected);
     }
 
     #[tokio::test]
@@ -566,6 +652,24 @@ mod tests {
             .create(silence(None, Some("core"), -1, 2))
             .await
             .unwrap();
-        assert_eq!(silenced(&net.read().await), ["db", "web"]);
+        let overview = net.read().await;
+        assert_eq!(silenced(&overview), ["db", "web"]);
+        // Of one of them, only what is about it
+        for (id, silences) in [("web", 2), ("db", 1), ("other", 0)] {
+            let of_it = overview.clone().only(id, &net.config);
+            assert_eq!(of_it.silences.len(), silences, "{id}");
+        }
+        // An agent has no check, and it can have an incident
+        let of_an_agent = NewSilence {
+            entity_type: Some("system".to_string()),
+            ..silence(Some("other"), None, -1, 2)
+        };
+        store.create(of_an_agent).await.unwrap();
+        for incidents in [0, 1] {
+            let other = net.read().await.only("other", &net.config);
+            let counted = (other.incidents.len(), other.silences.len());
+            assert_eq!(counted, (incidents, 1));
+            net.incident("other", "agent_silent").await;
+        }
     }
 }

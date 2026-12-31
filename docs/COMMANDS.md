@@ -105,6 +105,7 @@ B=http://127.0.0.1:8080
 | Diferencias con el inventario esperado | `curl -H "$H" "$B/api/v1/inventory/drift"` |
 | Equipos vistos en las redes del host (ARP y NDP) | `curl -H "$H" "$B/api/v1/neighbors?present=true"` |
 | Qué hay conectado a cada puerto de los equipos SNMP (LLDP) | `curl -H "$H" "$B/api/v1/snmp/neighbors?target_id=core-sw-1"` |
+| Cómo está todo ahora, lo peor primero | `curl -H "$H" $B/api/v1/overview` |
 | Incidentes (filtra con `?state=open`) | `curl -H "$H" "$B/api/v1/incidents?state=open"` |
 | Reconocer / resolver / cerrar incidente (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"reason":"..."}' $B/api/v1/incidents/<ID>/acknowledge` (también `resolve`, `close`) |
 | Silenciar una entidad 30 min (rol operator) | `curl -X POST -H "$H" -H "Content-Type: application/json" -d '{"entity_id":"device-1","reason":"mantenimiento","duration_minutes":30}' $B/api/v1/silences` |

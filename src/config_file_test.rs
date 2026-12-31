@@ -288,6 +288,73 @@ fn an_option_that_does_not_exist_is_told() {
     );
 }
 
+#[test]
+fn a_round_that_does_not_fit_in_its_interval_is_told() {
+    let checks = |n: usize, more: &str| {
+        let check = |i| {
+            format!(
+                "    - {{id: c{i}, name: c, check_type: tcp, target: a.example, enabled: true{more}}}\n"
+            )
+        };
+        let all: String = (0..n).map(check).collect();
+        let here = "    # Example synthetic checks:\n";
+        let file = read(&example(&[(here, &all)])).unwrap();
+        let mut warnings = file.warnings();
+        warnings.retain(|warning| warning.starts_with("synthetic_checks"));
+        warnings
+    };
+    // Ten at a time, 5 s each: 120 of them take 60 s
+    assert!(checks(0, "").is_empty());
+    assert!(checks(120, "").is_empty());
+    let told = checks(121, "");
+    let expected =
+        "synthetic_checks: when nothing answers, a round takes about 61 s, more than its \
+                    interval (60 s), and some are skipped";
+    assert!(told[0].starts_with(expected), "{told:?}");
+    assert!(checks(121, ", timeout_ms: 1000").is_empty());
+    assert_eq!(checks(1, ", timeout_ms: 61000").len(), 1);
+}
+
+#[test]
+fn a_check_that_fails_before_it_warns_is_told() {
+    let warnings = |fails: u32, enabled: bool| {
+        let check = format!(
+            "    - {{id: shop, name: shop, check_type: tls, target: a.example, enabled: {enabled}, \
+             check_expiry_days: {fails}, expiry_warning_days: [14, 30]}}\n"
+        );
+        let here = "    # Example synthetic checks:\n";
+        let mut warnings = read(&example(&[(here, &check)])).unwrap().warnings();
+        warnings.retain(|warning| warning.starts_with("synthetic check shop"));
+        warnings
+    };
+    let told = warnings(30, true);
+    assert!(told[0].contains("with less than 30 days left it fails"));
+    assert!(warnings(29, true).is_empty() && warnings(30, false).is_empty());
+}
+
+/// Whoever has the token of an agent could make it pass for any other site.
+#[test]
+fn an_agent_that_chooses_its_site_is_told() {
+    let warnings = |site: &str, collects: bool| {
+        let token =
+            format!("  tokens:\n    nw_1: {{username: a-1, role: agent, permissions: []{site}}}\n");
+        let enabled = format!("collector:\n  enabled: {collects}\n");
+        let changes = [
+            ("  tokens: {}\n", token.as_str()),
+            ("collector:\n  enabled: false\n", enabled.as_str()),
+        ];
+        let file = read(&example(&changes)).unwrap();
+        file.config.validate().unwrap();
+        assert_eq!(file.unknown, Vec::<String>::new());
+        let mut warnings = file.warnings();
+        warnings.retain(|warning| warning.contains("site"));
+        warnings
+    };
+    assert_eq!(warnings("", true).len(), 1);
+    assert!(warnings("", true)[0].contains("(a-1)"));
+    assert!(warnings("", false).is_empty() && warnings(", site_id: lab", true).is_empty());
+}
+
 /// The tokens of the API are names too, and the name of what is ignored goes to the log.
 #[test]
 fn a_secret_that_is_out_of_place_is_not_told() {
@@ -420,7 +487,7 @@ fn an_option_that_is_left_out_has_its_default() {
 fn values_that_leave_the_server_without_work_are_refused() {
     Config::default().validate().unwrap();
     type Change = fn(&mut Config);
-    let cases: [(&str, Change); 8] = [
+    let cases: [(&str, Change); 11] = [
         ("agent.listen", |c| c.agent.listen = "localhost".into()),
         ("Invalid blocked CIDR", |c| {
             c.ssrf.blocked_cidrs = vec!["10.0.0.0/99".into()]
@@ -430,6 +497,9 @@ fn values_that_leave_the_server_without_work_are_refused() {
         }),
         ("scheduler.check_results_retention_days", |c| {
             c.scheduler.check_results_retention_days = Some(u32::MAX)
+        }),
+        ("scheduler.incidents_retention_days", |c| {
+            c.scheduler.incidents_retention_days = Some(6)
         }),
         ("scheduler.inventory_retention_days", |c| {
             c.scheduler.inventory_retention_days = Some(1_000_001)
@@ -443,6 +513,12 @@ fn values_that_leave_the_server_without_work_are_refused() {
         ("requires api.enabled", |c| {
             c.collector.enabled = true;
             c.api.enabled = false;
+        }),
+        ("collector.max_results_per_agent", |c| {
+            c.collector.max_results_per_agent = 999
+        }),
+        ("collector.max_events_per_agent", |c| {
+            c.collector.max_events_per_agent = 1_000_000_001
         }),
     ];
     for (told, change) in cases {
@@ -477,4 +553,122 @@ fn an_address_with_a_password_is_refused_without_it() {
     ] {
         assert_eq!(told, format!("{option}: must not contain credentials"));
     }
+}
+
+/// What the documents tell to copy: a whole configuration as it is, and a part of one over the
+/// template.
+#[test]
+fn the_examples_of_the_documents_are_valid() {
+    fn put(under: &mut Value, over: &Value) {
+        match (under, over) {
+            (Value::Mapping(under), Value::Mapping(over)) => {
+                for (key, value) in over {
+                    match under.get_mut(key) {
+                        Some(old) => put(old, value),
+                        None => drop(under.insert(key.clone(), value.clone())),
+                    }
+                }
+            }
+            (under, over) => *under = over.clone(),
+        }
+    }
+    /// The blocks between ```yaml and ```, without the margin of a list.
+    fn blocks(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            let Some(margin) = line.strip_suffix("```yaml") else {
+                continue;
+            };
+            let inside = lines.by_ref().take_while(|l| l.trim() != "```");
+            let inside = inside.map(|l| l.strip_prefix(margin).unwrap_or(l));
+            found.push(inside.collect::<Vec<_>>().join("\n"));
+        }
+        found
+    }
+    // Compose and Prometheus
+    const OF_OTHERS: [&str; 8] = [
+        "services",
+        "volumes",
+        "environment",
+        "deploy",
+        "global",
+        "scrape_configs",
+        "scrape_interval",
+        "targets",
+    ];
+    let variable = regex::Regex::new(r"\$\{([A-Z0-9_]+)\}").unwrap();
+    // Its lists with nothing but comments would be written back as `null`. And the expected
+    // inventory of the example is that of this target.
+    let template = example(&[
+        ("  rules:\n", "  rules: []\n"),
+        ("  checks:\n", "  checks: []\n"),
+        (
+            "  targets: []\n",
+            "  targets: [{id: core-sw-1, address: 192.0.2.10, version: v2c, community: x}]\n",
+        ),
+    ]);
+    let template: Value = yaml_serde::from_str(&template).unwrap();
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let documents = fs::read_dir(root.join("docs")).unwrap();
+    let documents = documents.map(|file| file.unwrap().path());
+    let documents = documents.filter(|path| path.extension().is_some_and(|e| e == "md"));
+    let (mut whole, mut parts, mut wrong) = (0, 0, Vec::new());
+    for path in documents.chain([root.join("README.md")]) {
+        for block in blocks(&fs::read_to_string(&path).unwrap()) {
+            let place = || {
+                let first = block.lines().find(|l| !l.trim_start().starts_with('#'));
+                format!("{}: {:?}", path.display(), first.unwrap_or_default())
+            };
+            let written = variable.replace_all(&block, "a-value-for-$1");
+            let value: Value = match yaml_serde::from_str(&written) {
+                Ok(value) => value,
+                Err(e) => {
+                    wrong.push(format!("{}: {e}", place()));
+                    continue;
+                }
+            };
+            let in_section = |section: &str, value: Value| {
+                Value::Mapping(Mapping::from_iter([(section.into(), value)]))
+            };
+            let value = match value {
+                Value::Sequence(_) => in_section("synthetic_checks", in_section("checks", value)),
+                Value::Mapping(ref m) if m.contains_key("rules") => in_section("alert", value),
+                value => value,
+            };
+            let sections = value.as_mapping().unwrap();
+            if OF_OTHERS.iter().any(|name| sections.contains_key(*name)) {
+                continue;
+            }
+            // An excerpt says that there is more
+            let complete = ["agent", "storage"].map(|name| sections.contains_key(name))
+                == [true; 2]
+                && !block.contains("# ...");
+            let yaml = if complete {
+                whole += 1;
+                written.into_owned()
+            } else {
+                parts += 1;
+                let mut all = template.clone();
+                put(&mut all, &value);
+                yaml_serde::to_string(&all).unwrap()
+            };
+            match read(&yaml) {
+                Ok(file) if !file.unknown.is_empty() => {
+                    wrong.push(format!("{}: unknown {:?}", place(), file.unknown))
+                }
+                Ok(mut file) => {
+                    // Windows has no captures, and refuses the examples that turn them on
+                    file.config.capture.enabled &= !cfg!(windows);
+                    if let Err(e) = file.config.validate() {
+                        wrong.push(format!("{}: {e:#}", place()));
+                    }
+                }
+                Err(e) => wrong.push(format!("{}: {e:#}", place())),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(whole >= 3 && parts >= 30, "{whole} whole and {parts} parts");
 }

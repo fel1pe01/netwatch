@@ -4,7 +4,7 @@ const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomBytes } = require("node:crypto");
 const { createServer } = require("node:http");
-const { readFileSync } = require("node:fs");
+const { mkdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { chromium } = require("playwright");
 
@@ -68,6 +68,15 @@ const nestedFixtures = {
     ] },
     { id: "new", name: "De una versión posterior", description: null, enabled: false, entity_type: "device", protocol: null, condition: { type: "something_else" }, severity: "critical", cooldown_seconds: 0, labels: {}, firing: [] },
   ], truncated: true },
+  "/api/v1/events": { total: 2, limit: 50, offset: 0, items: [
+    { id: "e-1", event_type: "check_failed", event_ts: "2026-01-01T00:00:00Z", severity: "warning", state: "pending", entity_id: "web", entity_type: "service", source: "monitoring", correlation_id: null,
+      evidence: JSON.stringify({ check_result: { target: "<b>web</b>", success: false, latency_ms: 1234.567, error: null }, threshold: null, topology_diff: { added_nodes: ["a", "b", "c", "d", "e", "f"], removed_nodes: [] } }) },
+    { id: "e-2", event_type: "of_a_later_version", event_ts: "2026-01-01T00:00:00Z", severity: "info", state: "pending", entity_id: "web", entity_type: "service", source: "monitoring", correlation_id: null, evidence: "{" },
+  ] },
+  "/api/v1/slo": { window: "24h", report: { entity_id: "web", total_checks: 100000, successful_checks: 99999, excluded_maintenance_checks: 0, status: "ok", availability: 0.99999, error_budget: { target: 0.999, availability: 0.99999, consumed_ratio: 0.01, remaining_ratio: 0.99 }, latency_ms: { samples: 9, p50: 9, p95: 12, p99: 48.3 }, packet_loss_pct: null, jitter_ms: null }, burn: { rate_1h: 7, rate_6h: 6.5, fast_burn_rate: 14.4, slow_burn_rate: 6, status: "slow_burn" } },
+  "/api/v1/traffic/top": { window: "1h", by: "avg_bps", direction: "total", truncated: false, items: [{ target_id: "core-sw-1", device_name: "core", if_index: 7, if_name: "Gi1/0/7", if_descr: null, speed_bps: 1e9, samples: 12, first_sample_at: "2026-01-01T00:00:00Z", last_sample_at: "2026-01-01T01:00:00Z",
+    inbound: { avg_bps: 1e6, peak_bps: 2e6, p95_bps: 2e6, volume_bytes: 45e7 }, outbound: { avg_bps: 5e5, peak_bps: 6e5, p95_bps: 6e5, volume_bytes: 2e8 }, total: { avg_bps: 1.5e6, peak_bps: 2.6e6, p95_bps: 2.5e6, volume_bytes: 65e7 }, avg_utilization_pct: 0.1 }] },
+  "/api/v1/snmp/interfaces": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", if_index: 7, if_name: "Gi1/0/7", if_descr: "uplink", if_type: 6, if_mtu: 1500, speed_bps: 1e9, admin_status: 1, oper_status: 7, in_octets: 1, out_octets: 1, counter_bits: 64, in_errors: 0, out_errors: 0, in_discards: 0, out_discards: 3, in_bps: 0, out_bps: null, observed_at: "2026-01-01T00:00:00Z", pvid: 10 }] },
   "/api/v1/timeline": { since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z", limit: 100, truncated: false, items: [{ timestamp: "2026-01-01T00:00:00Z", kind: "anomaly", entity_id: "web", summary: "Anomaly: <b>latency</b> spike" }] },
   "/api/v1/topology/snapshots": { total: 1, limit: 50, offset: 0, items: [{ id: "version-1", timestamp: "2026-01-01T00:00:00Z", nodes: 7, edges: 6 }] },
   "/api/v1/snmp/neighbors": { total: 1, limit: 50, offset: 0, items: [{ target_id: "core-sw-1", local_port_num: 7, remote_index: 1, local_if_index: 7, local_port: "Gi1/0/7", chassis_id: null, port_id: "eth0", port_descr: null, sys_name: "server-1", sys_descr: null, observed_at: "2026-01-01T00:00:00Z" }] },
@@ -78,12 +87,30 @@ const nestedFixtures = {
   "/api/v1/snmp/devices/history": { total: 1, limit: 200, items: [{ observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
   "/api/v1/flows/top": { enabled: false, window: "1h", group: "src", by: "bytes", total: { bytes: 2e6, packets: 10, flows: 2 }, other: { bytes: 0, packets: 0, flows: 0 }, items: [{ src: "192.0.2.10", bytes: 1500000, packets: 9, flows: 1, share_pct: 75, avg_bps: 3333, last_seen_at: "2026-01-01T00:00:00Z" }] },
 };
+// How everything is now (GET /api/v1/overview), the worst first
+const entity = (id, health, more = {}) => ({
+  id, entity_type: "Service", name: null, protocol: "tcp", target: `${id}.example`, health, since: null, checked_at: "2026-01-01T00:06:00Z", latency_ms: 5, error: null, silenced: false, ...more,
+});
+const overviewView = (entities, more = {}) => ({
+  now: "2026-01-01T00:06:00Z", entities: { total: entities.length, items: entities },
+  health: ["down", "failing", "recovering", "degraded", "unknown", "up"].map((health) => ({ health, count: entities.filter((one) => one.health === health).length })),
+  incidents: { total: 0, open: 0, items: [] }, anomalies: 0, silences: 0, failing_jobs: [], silent_agents: [], storage: null, ...more,
+});
+// What the server says of something that has no results
+const nothingKnown = {
+  "/api/v1/overview": overviewView([]),
+  "/api/v1/slo": { window: "24h", report: { total_checks: 0, successful_checks: 0, status: "no_data", availability: null, latency_ms: null, packet_loss_pct: null, jitter_ms: null }, burn: {} },
+};
 // What is known of a switch: checks of two protocols, the last ones first, and one of each failed.
 const switchCheck = (minute, protocol, latency_ms, error = null) => ({
   id: `${protocol}-${minute}`, entity_id: "core-sw-1", entity_type: "Device", target: "192.0.2.10", protocol, success: error === null, latency_ms, error,
   packet_loss_pct: protocol === "icmp" ? 0 : null, jitter_ms: null, observed_at: `2026-01-01T00:0${minute}:00Z`,
 });
 const detailFixtures = {
+  "/api/v1/overview": overviewView([
+    entity("core-sw-1", "down", { entity_type: "Device", protocol: "icmp", since: "2026-01-01T00:03:00Z", error: "3 of 5 lost", silenced: true }),
+    entity("core-sw-1", "up", { entity_type: "Device", protocol: "snmp" }), // the same id in two ways: the worst counts
+  ], { incidents: { total: 2, open: 1, items: [] } }),
   "/api/v1/topology": {
     nodes: [
       { id: "core-sw-1", label: "core", node_type: "device", state: "degraded", properties: { vendor: "<b>Example</b>", tags: ["core", "rack4"], ports: 48 } },
@@ -107,6 +134,14 @@ const detailFixtures = {
   "/api/v1/snmp/devices/history": { total: 2, limit: 200, items: [{ observed_at: "2026-01-01T00:05:00Z", cpu_load_percent: 60, memory_used_bytes: 8e9, memory_total_bytes: 16e9 }, { observed_at: "2026-01-01T00:00:00Z", cpu_load_percent: 40, memory_used_bytes: 4e9, memory_total_bytes: 16e9 }] },
   "/api/v1/snmp/interfaces": { items: [{ target_id: "core-sw-1", if_index: 7, if_name: "Gi1/0/7", speed_bps: 1e9, in_bps: 1500000 }] },
 };
+const incident = (id, state, more = {}) => ({
+  id, title: `Check failed: ${id}`, severity: "critical", state, entity_id: id, entity_type: "service", description: "3 of 5 lost", created_at: "2026-01-01T00:04:00Z",
+  acknowledged_by: null, resolved_at: null, resolved_by: null, transitions: [], ...more,
+});
+const cause = (id, more = {}) => ({
+  id, basis: "observed", entity_id: "gw", entity_type: "gateway", entity_label: "gw", summary: `${id} is down`, confidence: 0.8, evidence: [], symptoms: [{ entity_id: "web" }],
+  started_at: "2026-01-01T00:00:00Z", ended_at: null, confirmed: false, confirmed_by: null, confirmed_at: null, ...more,
+});
 const PCAP = Buffer.from([0xd4, 0xc3, 0xb2, 0xa1, 0x02, 0x00, 0x04, 0x00, 0xff, 0x00]);
 const captureRow = (id, state, more = {}) => ({
   id, state, interface: "eth0", filter: "tcp and port 443", payload: false, duration_seconds: 30, max_bytes: 10485760, reason: `motivo ${id}`, requested_by: "root",
@@ -115,7 +150,7 @@ const captureRow = (id, state, more = {}) => ({
 const capturesView = (items, more = {}) => ({
   enabled: true, interfaces: ["eth0", "any"], max_duration_seconds: 300, max_bytes: 10485760, allow_payload: false, retention_hours: 24, items, total: items.length, limit: 50, offset: 0, ...more,
 });
-const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [] };
+const mock = { captures: null, captureCalls: [], telegramConfigured: true, failSend: false, sent: [], observability: null, agents: { total: 0, items: [] }, detail: false, broken: null, slow: null, asked: [], overview: null, checks: null, incidents: null, causes: [], done: [], refuse: null, found: null };
 
 // GET /api/v1/observability as the server returns it.
 function observabilityView({ url, status = "up", embeddable = true, detail = "Grafana responde correctamente." }) {
@@ -130,6 +165,28 @@ function observabilityView({ url, status = "up", embeddable = true, detail = "Gr
 let server;
 let browser;
 let base;
+
+// What an operator can do, with incidents, silences and anomalies above all: `mock.done` has what was asked for
+function operate(req, res, path) {
+  let raw = "";
+  req.on("data", (chunk) => { raw += chunk; });
+  req.on("end", () => {
+    const body = raw ? JSON.parse(raw) : null;
+    mock.done.push({ method: req.method, path, body });
+    if (mock.refuse) return reply(res, ...mock.refuse);
+    if (path === "/api/v1/checks/run") return reply(res, 200, { entity_id: body.entity_id, finished: true, results: [], ...mock.found });
+    const [, id, action] = /^\/api\/v1\/incidents\/([^/]+)\/(.+)$/.exec(path) || [];
+    if (!id) return reply(res, 200, { status: "ok" });
+    if (action === "hypothesis/confirm") {
+      Object.assign(mock.causes.find((one) => one.id === body.hypothesis_id), { confirmed: body.confirmed, confirmed_by: "ops" });
+    } else {
+      const one = mock.incidents.find((other) => other.id === id), to = { acknowledge: "acknowledged", resolve: "resolved", close: "closed" }[action];
+      one.transitions.push({ from: one.state, to, timestamp: "2026-01-01T00:05:00Z", actor: "ops", reason: body.reason ?? null });
+      Object.assign(one, { state: to, acknowledged_by: to === "acknowledged" ? "ops" : one.acknowledged_by });
+    }
+    return reply(res, 200, { status: "ok" });
+  });
+}
 
 function reply(res, status, data) {
   res.writeHead(status, { "content-type": "application/json" });
@@ -162,10 +219,22 @@ before(async () => {
       await until;
     }
     if (url.pathname === mock.broken) return reply(res, 503, { error: "Internal server error" });
+    if (mock.incidents && /^\/api\/v1\/(incidents|silences|anomalies)/.test(url.pathname)) {
+      if (req.method !== "GET") return operate(req, res, url.pathname);
+      const [, id, causes] = /^\/api\/v1\/incidents(?:\/([^/]+))?(\/hypotheses)?$/.exec(url.pathname) || [];
+      if (url.pathname.endsWith("/report") && url.searchParams.get("format") === "markdown") {
+        res.writeHead(200, { "content-type": "text/markdown; charset=utf-8" });
+        return res.end(`# Incident report ${url.pathname.split("/").at(-2)}`);
+      }
+      if (causes) return reply(res, 200, { incident_id: id, total: mock.causes.length, hypotheses: mock.causes });
+      if (id) return reply(res, 200, mock.incidents.find((one) => one.id === id));
+      if (url.pathname === "/api/v1/incidents") return reply(res, 200, { items: mock.incidents, total: mock.incidents.length, limit: 50, offset: 0 });
+    }
+    if (url.pathname === "/api/v1/checks/run") return operate(req, res, url.pathname);
     const about = url.searchParams.get("entity_id") || url.searchParams.get("target_id");
     if (mock.detail && (about === "core-sw-1" || url.pathname === "/api/v1/topology") && detailFixtures[url.pathname]) return reply(res, 200, detailFixtures[url.pathname]);
     if (about === "core-sw-2" && mock.second?.[url.pathname]) return reply(res, 200, mock.second[url.pathname]);
-    if (mock.detail && about) return reply(res, 200, { items: [], total: 0, limit: 50, offset: 0 });
+    if (mock.detail && about) return reply(res, 200, nothingKnown[url.pathname] || { items: [], total: 0, limit: 50, offset: 0 });
     if (url.pathname === "/api/v1/agents/results") return reply(res, 200, { total: 1, limit: 50, offset: 0, items: [{ agent_id: "agent-madrid", site_id: "madrid", entity_id: "web", success: true }] });
     if (url.pathname === "/api/v1/topology") return reply(res, 200, fixture);
     if (url.pathname === "/api/v1/agents") return reply(res, 200, mock.agents);
@@ -181,7 +250,7 @@ before(async () => {
     if (url.pathname === "/api/v1/alerts/received") return reply(res, 200, receivedFixture);
     if (nestedFixtures[url.pathname]) return reply(res, 200, nestedFixtures[url.pathname]);
     if (url.pathname.startsWith("/api/v1/captures")) {
-      if (!mock.captures) return reply(res, 403, { error: "Insufficient permissions" });
+      if (!mock.captures) return reply(res, 403, { error: "Forbidden" });
       const [, id, action] = /^\/api\/v1\/captures(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname);
       if (req.method === "GET" && !id) return reply(res, 200, mock.captures);
       let raw = "";
@@ -218,10 +287,12 @@ before(async () => {
       });
       return;
     }
-    if (url.pathname === "/api/v1/devices" && url.searchParams.get("limit") === "2") {
+    if (url.pathname === "/api/v1/interfaces" && url.searchParams.get("limit") === "2") {
       const offset = Number(url.searchParams.get("offset") || 0);
-      return reply(res, 200, { items: [{ id: `dev-${offset}`, present: true, observed_at: "2026-01-01T00:00:00Z" }, { id: `dev-${offset + 1}`, present: false }], total: 5, limit: 2, offset });
+      return reply(res, 200, { items: [{ id: `dev-${offset}`, present: true, last_seen: "2026-01-01T00:00:00Z" }, { id: `dev-${offset + 1}`, present: false }], total: 5, limit: 2, offset });
     }
+    if (url.pathname === "/api/v1/overview") return reply(res, 200, mock.overview || overviewView([entity("router", "up"), entity("db", "failing")]));
+    if (url.pathname === "/api/v1/checks" && mock.checks) return reply(res, 200, { items: mock.checks, total: mock.checks.length, limit: 50, offset: 0 });
     if (url.pathname === "/api/v1/checks") return reply(res, 200, { items: [{ entity_id: "router", latency_ms: 12, observed_at: "2026-01-01T00:00:00Z" }], total: 1 });
     if (url.pathname === "/api/v1/snmp/interfaces/history") return reply(res, 200, { items: [{ observed_at: "2026-01-01T00:00:00Z", in_bps: 42, out_bps: 24 }], total: 1 });
     if (url.pathname === "/api/v1/silences" && req.method === "POST") return reply(res, 201, { id: "silence-1", reason: "mantenimiento" });
@@ -261,7 +332,536 @@ test("login rejects a missing token and displays authenticated summary", async (
   await connect(page);
   assert.equal(await page.locator("#summary .metric").count(), 6);
   assert.equal(await page.locator("#latency-chart svg circle").count(), 1);
+  // Copied with something that is not seen
+  await page.locator("#token").fill(`${token}\u200b`);
+  await page.locator("#connect").click();
+  await page.getByText("La cabecera o el token tienen caracteres que no se pueden enviar.", { exact: true }).waitFor();
+  await connect(page);
   assert.equal(await page.locator("#notice").isHidden(), true);
+});
+
+const cards = (page, id) => page.locator(`#${id} .metric`).evaluateAll((all) => all.map((card) => [...card.children].map((part) => part.textContent).join(" | ")));
+
+test("the first page tells what is wrong now, the worst first", async (t) => {
+  const at = "2026-01-01T00:03:00Z", ongoing = { ...incident("db", "acknowledged", { acknowledged_by: "ana" }), transitions: undefined, description: undefined };
+  mock.overview = overviewView([
+    entity("db", "down", { name: "Base de datos", since: at, error: "connection <b>refused</b>" }), entity("web", "failing", { since: at, error: "HTTP 500", silenced: true }),
+    entity("mail", "degraded", { since: at }), entity("cam", "unknown", { checked_at: null }), entity("router", "up"),
+  ], { incidents: { total: 3, open: 2, items: [ongoing] } });
+  t.after(() => { mock.overview = null; mock.broken = null; });
+  const page = await openPage(t);
+  await connect(page);
+  assert.deepEqual(await cards(page, "summary"), [
+    "Caídos | 1 | No responden", "Con problemas | 2 | Han fallado, se recuperan o tienen un incidente", "Sin datos recientes | 1 | Se deberían comprobar y no hay resultados",
+    "Bien | 1 | De 5 que se comprueban", "Sin atender | 2 | De 3 incidentes en curso", "Netwatch | bien | Mide y guarda",
+  ]);
+  const since = await page.evaluate((date) => new Date(date).toLocaleString(), at), checked = await page.evaluate(() => new Date("2026-01-01T00:06:00Z").toLocaleString());
+  assert.deepEqual(await rowTexts(page, "#troubled"), [
+    ["db", "Base de datos", "caído", since, "connection <b>refused</b>", "tcp", checked, "—"], ["web", "—", "fallando", since, "HTTP 500", "tcp", checked, "sí"],
+    ["mail", "—", "con incidentes", "—", "—", "tcp", checked, "—"], // it answers: `since` is when its last outage ended
+    ["cam", "—", "sin datos", "—", "—", "tcp", "—", "—"],
+  ]);
+  assert.equal((await rowTexts(page, "#ongoing"))[0].slice(0, 4).join(" | "), "Check failed: db | crítica | atendido | db");
+  assert.equal(await page.locator("#troubled a").first().getAttribute("href"), "#detail/db");
+
+  // Netwatch itself, the worst first too
+  const own = async (more) => {
+    mock.overview = overviewView([entity("router", "up")], more);
+    await page.locator("#refresh").click();
+    await page.getByText("Conectado", { exact: true }).waitFor();
+    return (await cards(page, "summary")).at(-1);
+  };
+  const silent = { silent_agents: [{ agent_id: "a", site_id: "lisboa", last_seen_at: at }] }, jobs = { failing_jobs: ["snmp", "dns"] };
+  const noneDown = async () => [await page.locator("#summary .metric.good span").allTextContents(), await page.locator("#troubled").textContent()];
+  assert.equal(await own({ ...silent }), "Netwatch | bien | Sin noticias de otros sitios: lisboa");
+  assert.deepEqual(await noneDown(), [["Caídos"], "Todo lo que se comprueba responde (1)."]);
+  assert.equal(await page.locator("#ongoing").textContent(), "No hay ningún incidente en curso.");
+  // If it does not measure or store, that nothing fails is what was known before
+  const before = [[], "Según los últimos resultados guardados, no falla nada (1)."];
+  assert.equal(await own({ ...silent, ...jobs }), "Netwatch | con fallos | No terminan bien: snmp, dns");
+  assert.deepEqual(await noneDown(), before);
+  assert.equal(await own({ ...silent, ...jobs, storage: { failing_since: at, error: "database or disk is full" } }), `Netwatch | no puede guardar | Desde ${since}: database or disk is full. Lo demás es de antes.`);
+  assert.deepEqual(await noneDown(), before);
+  // Those that do not fit are counted, and one that nobody knows how it is spoils the good news too
+  await own({ entities: { total: 4, items: [entity("cam", "unknown")] }, health: [{ health: "unknown", count: 3 }, { health: "up", count: 1 }] });
+  assert.equal(await page.locator("#troubled-more").textContent(), "Hay 2 más: están en la lista de Detalle.");
+  assert.deepEqual(await page.locator("#summary .metric.good span").allTextContents(), ["Netwatch"]);
+
+  // Nothing to check yet, and nothing that could be read
+  await own({});
+  mock.overview = overviewView([]);
+  await page.locator("#refresh").click();
+  await page.locator("#troubled").getByText("Todavía no se comprueba nada").waitFor();
+  mock.broken = "/api/v1/overview";
+  await page.locator("#refresh").click();
+  await page.getByText(/HTTP 503/).waitFor();
+  assert.deepEqual((await cards(page, "summary")).map((card) => card.split(" | ").slice(1).join(" | ")), [...Array(5).fill("— | No se ha podido leer."), "responde | El aviso de arriba dice qué falla"]);
+  assert.equal(await page.locator("#troubled").textContent(), "No se ha podido leer.");
+  await page.route("**/api/v1/**", (route) => route.abort());
+  await page.locator("#refresh").click();
+  await page.locator("#summary").getByText("sin conexión").waitFor();
+});
+
+// A page where an operator can act on these incidents, and what the next question of the browser is answered
+async function openIncidents(t, incidents, hash = "#incidents") {
+  Object.assign(mock, { incidents, causes: [cause("gw"), cause("switch", { confirmed: true, confirmed_by: "ana" })], done: [], refuse: null });
+  t.after(() => Object.assign(mock, { incidents: null, causes: [], refuse: null }));
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.goto(`${base}/${hash}`);
+  await connect(page);
+  return page;
+}
+
+test("an incident is attended to from its row", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open"), incident("web", "resolved"), incident("old", "closed")]);
+  const labels = () => page.locator("#data-result tbody tr").evaluateAll((all) => all.map((row) => [...row.cells].at(-1).textContent));
+  assert.deepEqual(await labels(), ["ReconocerResolver", "Cerrar", ""]);
+  // It can be given up when asked for the reason
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Reconocer el incidente «Check failed: db»" }).click();
+  assert.deepEqual(mock.done, []);
+  page.once("dialog", (dialog) => { assert.match(dialog.message(), /^Reconocer el incidente «Check failed: db»/); dialog.accept(" lo miro "); });
+  await page.getByRole("button", { name: "Reconocer el incidente «Check failed: db»" }).click();
+  await page.locator("#data-result").getByText("atendido").waitFor();
+  assert.deepEqual(await labels(), ["Resolver", "Cerrar", ""]);
+  page.once("dialog", (dialog) => dialog.accept(""));
+  await page.getByRole("button", { name: "Cerrar el incidente «Check failed: web»" }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#data-result .cell-actions button").length === 1);
+  assert.deepEqual(mock.done, [
+    { method: "POST", path: "/api/v1/incidents/db/acknowledge", body: { reason: "lo miro" } }, { method: "POST", path: "/api/v1/incidents/web/close", body: {} },
+  ]);
+  // Without the permission, it says so and the row stays
+  mock.refuse = [403, { error: "Forbidden" }];
+  page.once("dialog", (dialog) => dialog.accept(""));
+  await page.getByRole("button", { name: "Resolver el incidente «Check failed: db»" }).click();
+  await page.getByText("«Resolver el incidente «Check failed: db»» no se ha podido hacer: HTTP 403: tu token no tiene permiso para esto").waitFor();
+  assert.deepEqual(await labels(), ["Resolver", "", ""]);
+  // Done, although what is on the screen does not show it
+  Object.assign(mock, { refuse: null, broken: "/api/v1/incidents" });
+  t.after(() => { mock.broken = null; });
+  page.once("dialog", (dialog) => dialog.accept(""));
+  await page.getByRole("button", { name: "Resolver el incidente «Check failed: db»" }).click();
+  await page.getByText("«Resolver el incidente «Check failed: db»» se ha hecho.", { exact: true }).waitFor();
+  assert.match(await page.locator("#stale").textContent(), /^No se pudo actualizar.*HTTP 503/);
+  assert.equal(mock.done.at(-1).path, "/api/v1/incidents/db/resolve");
+});
+
+test("how each action went is said, although another one ends meanwhile", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open"), incident("web", "open")]);
+  const attend = async (what, id) => {
+    page.once("dialog", (question) => question.accept(""));
+    await page.getByRole("button", { name: `${what} el incidente «Check failed: ${id}»` }).click();
+  };
+  const said = (...lines) => page.waitForFunction((expected) => document.getElementById("notice").textContent === expected, lines.join("\n"));
+  const failed = (what, id) => `«${what} el incidente «Check failed: ${id}»» no se ha podido hacer: HTTP 409: invalid transition`;
+  // The first one is done and waits for the page, which cannot be read. The second one cannot be done
+  const reads = slow(t, "/api/v1/incidents");
+  await attend("Reconocer", "db");
+  while (!mock.done.length) await page.waitForTimeout(5);
+  Object.assign(mock, { refuse: [409, { error: "invalid transition" }], broken: "/api/v1/incidents" });
+  t.after(() => { mock.broken = null; });
+  await attend("Reconocer", "web");
+  await said(failed("Reconocer", "web"));
+  reads.answer();
+  await said(failed("Reconocer", "web"), "«Reconocer el incidente «Check failed: db»» se ha hecho.");
+  // Or neither can
+  const { answer } = slow(t, "/api/v1/incidents/db/resolve");
+  await attend("Resolver", "db");
+  await said("");
+  await attend("Resolver", "web");
+  await said(failed("Resolver", "web"));
+  answer();
+  await said(failed("Resolver", "web"), failed("Resolver", "db"));
+});
+
+test("what has no answer may have been done", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), rows = page.locator("#data-result");
+  await page.route("**/db/resolve", async (route) => { await route.fetch(); await route.abort(); });
+  page.once("dialog", (question) => question.accept(""));
+  await rows.getByRole("button", { name: /^Resolver/ }).click();
+  await page.getByText("No se sabe si «Resolver el incidente «Check failed: db»» se ha hecho: no hay conexión con el servidor", { exact: true }).waitFor();
+  await rows.locator(".badge", { hasText: "resuelto" }).waitFor();
+  await page.evaluate(() => { AbortSignal.timeout = () => AbortSignal.abort(new DOMException("signal timed out", "TimeoutError")); });
+  page.once("dialog", (question) => question.accept(""));
+  await rows.getByRole("button", { name: /^Cerrar/ }).click();
+  await page.getByText(/^No se sabe si «Cerrar .+ se ha hecho: el servidor no ha contestado a tiempo$/).waitFor();
+  assert.match(await page.locator("#stale").textContent(), /^No se pudo actualizar.*: el servidor no ha contestado a tiempo$/);
+});
+
+test("an incident opens with its causes and what was done", async (t) => {
+  const done = [{ from: "open", to: "acknowledged", timestamp: "2026-01-01T00:05:00Z", actor: "ana", reason: "<b>voy</b>" }];
+  const page = await openIncidents(t, [incident("db", "acknowledged", { transitions: done })]);
+  const open = page.getByRole("button", { name: "Ver el incidente «Check failed: db»", exact: true }), dialog = page.getByRole("dialog", { name: "Check failed: db" });
+  await open.click();
+  await dialog.waitFor();
+  assert.match(await dialog.locator("#incident-facts").textContent(), /^críticaatendido db · desde /);
+  assert.equal(await dialog.locator("#incident-description").textContent(), "3 of 5 lost");
+  assert.equal((await rowTexts(page, "#incident-history"))[0].slice(1).join(" | "), "atendido | ana | <b>voy</b>");
+  assert.deepEqual(await rowTexts(page, "#incident-causes"), [
+    ["gw is down", "80", "sus checks", "web", "—", "ConfirmarDescartar"], ["switch is down", "80", "sus checks", "web", "confirmada por ana", "Descartar"],
+  ]);
+  await dialog.getByRole("button", { name: "Descartar la causa «gw is down»" }).click();
+  await dialog.getByText("descartada por ops").waitFor();
+  assert.deepEqual(mock.done, [{ method: "POST", path: "/api/v1/incidents/db/hypothesis/confirm", body: { hypothesis_id: "gw", confirmed: false } }]);
+  // Why something fails is said here, not under the window
+  mock.refuse = [409, { error: "invalid transition" }];
+  page.once("dialog", (question) => question.accept(""));
+  await dialog.getByRole("button", { name: /^Resolver/ }).click();
+  await dialog.getByText("HTTP 409: invalid transition").waitFor();
+  mock.refuse = null;
+  page.once("dialog", (question) => question.accept("cable"));
+  await dialog.getByRole("button", { name: /^Resolver/ }).click();
+  await dialog.locator("#incident-history").getByText("cable").waitFor();
+  assert.equal(await dialog.locator("#incident-notice").isVisible(), false);
+  assert.deepEqual(await dialog.locator("#incident-actions button").allTextContents(), ["Cerrar", "Descargar el informe"]);
+  const waiting = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: /^Descargar el informe/ }).click();
+  const report = await waiting;
+  assert.equal(report.suggestedFilename(), "incidente-db.md");
+  assert.equal(readFileSync(await report.path(), "utf8"), "# Incident report db");
+  // The focus goes back to where it was, although the row has changed meanwhile
+  await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await dialog.isVisible(), false);
+  assert.equal(await open.evaluate((button) => button === document.activeElement), true);
+  // Its entity is one click away, and another page closes it
+  await open.click();
+  await dialog.getByRole("link", { name: "db" }).click();
+  await page.locator("#detail-name").getByText("db").waitFor();
+  assert.equal(await dialog.isVisible(), false);
+  await page.goBack();
+  await open.click();
+  await dialog.waitFor();
+  await page.goBack();
+  await page.locator("#detail-incidents").waitFor({ state: "hidden" });
+  assert.equal(await dialog.isVisible(), false);
+});
+
+test("what an entity says is silenced and valued from its detail", async (t) => {
+  const page = await openIncidents(t, [], "#detail/db");
+  const silences = [{ id: "s-1", entity_id: "db", reason: "Cambio de disco", created_by: "ana", starts_at: "2026-01-01T00:00:00Z", expires_at: "2100-01-01T00:00:00Z", cancelled_at: null, recurrence: null }, { id: "s-2", entity_id: null, tag: "core", reason: "De otros", expires_at: "2100-01-01T00:00:00Z", cancelled_at: null }];
+  const anomalies = [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "db", protocol: "tcp", description: "Sudden increase", started_at: "2026-01-01T00:03:00Z", ended_at: null, false_positive: null }, { id: "a-2", severity: "warning", kind: "drift", entity_id: "db", protocol: "tcp", description: "Slower", started_at: "2026-01-01T00:03:00Z", ended_at: null, false_positive: true }];
+  const answer = (items) => (route) => route.request().method() === "GET" ? route.fulfill({ json: { items, total: items.length, limit: 50, offset: 0 } }) : route.fallback();
+  assert.equal(await page.locator("#detail-silences").textContent(), "No está silenciado.");
+  const said = [], local = (date) => page.evaluate((at) => new Date(at).toLocaleString(), date);
+  page.on("dialog", (dialog) => said.push(dialog.message()));
+  await page.route("**/api/v1/silences?**", answer(silences));
+  await page.route("**/api/v1/anomalies?**", answer(anomalies));
+  await page.locator("#silence-minutes").selectOption({ label: "4 horas" });
+  await page.locator("#silence-reason").fill(" Cambio de disco ");
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page.getByRole("button", { name: "Silenciar", exact: true }).click();
+  assert.deepEqual(mock.done, []);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Silenciar", exact: true }).click();
+  await page.locator("#detail-silences").getByText("Cambio de disco").waitFor();
+  assert.equal(await page.locator("#silence-reason").inputValue(), "");
+  assert.equal(await page.locator("#detail-silences tbody tr").count(), 1);
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Quitar el silencio «Cambio de disco»" }).click();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await page.locator("#detail-anomalies button").count(), 1, "the other one has already been valued");
+  page.once("dialog", (dialog) => dialog.accept());
+  const valued = page.waitForResponse((response) => response.url().endsWith("/anomalies/a-1/feedback"));
+  await page.getByRole("button", { name: /^Falso positivo/ }).click();
+  await valued;
+  // Each question says what is going to change
+  assert.match(said[0], /^¿Silenciar los avisos de «db» hasta \d/);
+  assert.deepEqual(said.slice(2), [
+    `¿Quitar el silencio «Cambio de disco» (db), puesto hasta ${await local("2100-01-01T00:00:00Z")}? Lo que haya fallado mientras tanto se avisará.`,
+    `¿Marcar como falso positivo «Sudden increase» de db, desde ${await local("2026-01-01T00:03:00Z")}? No se volverá a avisar de ella en 30 días.`,
+  ]);
+  assert.deepEqual(mock.done, [
+    { method: "POST", path: "/api/v1/silences", body: { entity_id: "db", reason: "Cambio de disco", duration_minutes: 240 } },
+    { method: "DELETE", path: "/api/v1/silences/s-1", body: null }, { method: "POST", path: "/api/v1/anomalies/a-1/feedback", body: { false_positive: true } },
+  ]);
+});
+
+test("silences and anomalies are dealt with from their pages too", async (t) => {
+  const recurrence = { days: ["tue", "sun"], weeks_of_month: [2, -1], start: "22:00", duration_minutes: 180, timezone: "Europe/Madrid" };
+  const silence = (id, more) => ({ id, entity_id: null, entity_type: null, subnet: null, tag: null, reason: id, created_by: "ana", starts_at: "2026-01-01T00:00:00Z", expires_at: "2100-01-01T00:00:00Z", cancelled_at: null, cancelled_by: null, recurrence: null, ...more });
+  const rows = {
+    "/api/v1/silences": [
+      silence("parches", { entity_type: "device", tag: "core", recurrence }), silence("cierre", { subnet: "192.0.2.0/24", recurrence: { days_of_month: [1, 31], start: "00:30", duration_minutes: 60 } }),
+      silence("pasado", { expires_at: "2026-01-02T00:00:00Z" }), silence("quitado", { cancelled_at: "2026-01-02T00:00:00Z", cancelled_by: "ana" }),
+    ],
+    "/api/v1/anomalies": [{ id: "a-1", severity: "warning", kind: "spike", entity_id: "db", protocol: "tcp", description: "Slow", started_at: "2026-01-01T00:03:00Z", ended_at: null, false_positive: null }],
+  };
+  const page = await openIncidents(t, []);
+  await page.route(/\/api\/v1\/(silences|anomalies)\?/, (route) => {
+    const items = rows[new URL(route.request().url()).pathname];
+    return route.fulfill({ json: { items, total: items.length, limit: 50, offset: 0 } });
+  });
+  const resource = async (label) => { await page.locator("#resource").selectOption({ label }); await page.locator("#data-result button").first().waitFor(); };
+  await resource("Silencios");
+  const when = "martes, domingo (2.º, último del mes) a las 22:00, 180 minutos (Europe/Madrid)";
+  assert.deepEqual((await rowTexts(page, "#data-result")).map((row) => [row.at(-1), row[7]]), [
+    ["Quitar", when], ["Quitar", "día 1, 31 de cada mes a las 00:30, 60 minutos (UTC)"], ["", "—"], ["", "—"],
+  ]);
+  const said = [];
+  page.on("dialog", (dialog) => { said.push(dialog.message()); return dialog.accept(); });
+  const answered = (path) => page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  const cancelled = answered("/api/v1/silences/parches");
+  await page.getByRole("button", { name: "Quitar el silencio «parches»" }).click();
+  await cancelled;
+  await resource("Anomalías");
+  const valued = answered("/api/v1/anomalies/a-1/feedback");
+  await page.getByRole("button", { name: "Falso positivo: «Slow» de db" }).click();
+  await valued;
+  // The one that comes back is taken away with all its times
+  assert.ok(said[0].startsWith("¿Quitar el silencio «parches» (tipo dispositivo, etiqueta core), puesto hasta "), said[0]);
+  assert.ok(said[0].includes(`? Se quita entero, no solo esta vez: ${when}. `), said[0]);
+  assert.deepEqual(mock.done.map(({ method, path }) => `${method} ${path}`), ["DELETE /api/v1/silences/parches", "POST /api/v1/anomalies/a-1/feedback"]);
+});
+
+test("of two incidents with the same title, only the one that is chosen changes", async (t) => {
+  const same = { title: "Check failed: web" };
+  const page = await openIncidents(t, [incident("one", "open", same), incident("two", "open", same)]);
+  const { answer } = slow(t, "/api/v1/incidents/two/acknowledge");
+  const button = (row) => page.locator("#data-result tbody tr").nth(row).getByRole("button", { name: /^Reconocer/ });
+  const said = [];
+  page.on("dialog", (dialog) => { said.push(dialog.message()); return dialog.accept(""); });
+  await button(1).press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll("#data-result button:disabled").length === 1);
+  assert.deepEqual([await button(0).isDisabled(), await button(1).isDisabled()], [false, true]);
+  // Painted again meanwhile, it is still waiting: it cannot be asked for twice
+  mock.incidents[0].severity = "warning";
+  await page.locator("#refresh").evaluate((one) => one.click());
+  await page.locator("#data-result .badge", { hasText: "aviso" }).waitFor();
+  assert.deepEqual([await button(0).isDisabled(), await button(1).isDisabled()], [false, true]);
+  await page.evaluate(() => document.activeElement.blur());
+  answer();
+  await page.locator("#data-result").getByText("atendido").waitFor();
+  assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/two/acknowledge"]);
+  assert.match(said[0], /^Reconocer el incidente «Check failed: web» de two, abierto desde .+\. Motivo \(opcional\):$/);
+  // Its button is not there any more, and the keyboard goes on from its row
+  await page.waitForFunction(() => document.activeElement.closest("tr")?.rowIndex === 2);
+});
+
+test("the window of an incident is that of the one that was asked for", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open"), incident("web", "open")]);
+  const dialog = page.getByRole("dialog"), title = page.locator("#incident-title");
+  const open = (id) => page.locator("#data-result").getByRole("button", { name: `Ver el incidente «Check failed: ${id}»`, exact: true }).click();
+  // Another page has been opened while it was read
+  let { answer } = slow(t, "/api/v1/incidents/db");
+  let read = page.waitForResponse((response) => response.url().endsWith("/incidents/db"));
+  await open("db");
+  await page.evaluate(() => { location.hash = "#monitoring"; });
+  await page.locator("#data-title").getByText("Checks", { exact: true }).waitFor();
+  answer();
+  await (await read).finished();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await dialog.isVisible(), false);
+  // Another one has been opened while the first one was changed
+  await page.goBack();
+  await open("db");
+  await dialog.waitFor();
+  ({ answer } = slow(t, "/api/v1/incidents/db/acknowledge"));
+  page.once("dialog", (question) => question.accept(""));
+  read = page.waitForResponse((response) => response.url().endsWith("/db/acknowledge"));
+  await dialog.getByRole("button", { name: /^Reconocer/ }).click();
+  await page.getByRole("button", { name: "Volver" }).click();
+  await open("web");
+  await title.getByText("Check failed: web").waitFor();
+  answer();
+  await (await read).finished();
+  await page.locator("#data-result .badge", { hasText: "atendido" }).waitFor();
+  assert.equal(await title.textContent(), "Check failed: web");
+  // Somebody else was faster: it says why it could not be done, and how it has been left
+  mock.refuse = [409, { error: "invalid transition" }];
+  mock.incidents[1].state = "resolved";
+  page.once("dialog", (question) => question.accept(""));
+  await dialog.getByRole("button", { name: /^Resolver/ }).click();
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  assert.equal(await dialog.getByText("HTTP 409: invalid transition").isVisible(), true);
+  assert.match(await dialog.locator("#incident-facts").textContent(), /^críticaresuelto web/);
+  // Both have the same causes: the buttons are those of this one
+  mock.refuse = null;
+  read = page.waitForResponse((response) => response.url().endsWith("/hypothesis/confirm"));
+  await dialog.getByRole("button", { name: "Descartar la causa «gw is down»" }).click();
+  assert.equal(new URL((await read).url()).pathname, "/api/v1/incidents/web/hypothesis/confirm");
+  await dialog.getByText("descartada por ops").waitFor();
+});
+
+test("the window of an incident is read again with the page, or says that it is old", async (t) => {
+  Object.assign(mock, { incidents: [incident("db", "open")], causes: [cause("gw")], done: [] });
+  t.after(() => Object.assign(mock, { incidents: null, causes: [], broken: null }));
+  const page = await openWithClock(t, "#incidents"), dialog = page.getByRole("dialog"), stale = dialog.locator("#incident-stale");
+  const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
+  const next = () => page.clock.runFor(15000);
+  await open.click();
+  await dialog.waitFor();
+  // Somebody else has it now, and what had the focus still has it
+  const link = dialog.getByRole("link", { name: "db" });
+  await link.focus();
+  mock.incidents[0].state = "acknowledged";
+  await next();
+  await dialog.locator("#incident-facts .badge", { hasText: "atendido" }).waitFor();
+  assert.deepEqual(await dialog.locator("#incident-actions button").allTextContents(), ["Resolver", "Descargar el informe"]);
+  assert.equal(await link.evaluate((one) => one === document.activeElement), true);
+  // The page could not be read, and its window could
+  mock.broken = "/api/v1/incidents";
+  await next();
+  await page.locator("#stale").getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.equal(await stale.isVisible(), false);
+  // The other way round: what is asked for is done, but its buttons do not know. Nothing hides that they are old
+  mock.broken = "/api/v1/incidents/db";
+  page.once("dialog", (question) => question.accept(""));
+  await dialog.getByRole("button", { name: /^Resolver/ }).click();
+  await stale.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  await dialog.getByText(/^«Resolver el incidente .+ se ha hecho\.$/).waitFor();
+  await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
+  assert.deepEqual(mock.done.map(({ path }) => path), ["/api/v1/incidents/db/resolve"]);
+  const waiting = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: /^Descargar el informe/ }).click();
+  await waiting;
+  assert.equal(await stale.isVisible(), true);
+  // Until it can be read
+  mock.broken = null;
+  await next();
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  assert.equal(await stale.isVisible(), false);
+  // Without its causes, the rest is as it is now and they are those of before
+  mock.broken = "/api/v1/incidents/db/hypotheses";
+  mock.incidents[0].state = "closed";
+  await next();
+  await stale.getByText(/^No se han podido leer las causas, que pueden ser las de antes: HTTP 503/).waitFor();
+  assert.match(await dialog.locator("#incident-facts").textContent(), /^críticacerrado db/);
+  assert.equal(await dialog.getByRole("button", { name: "Confirmar la causa «gw is down»" }).isVisible(), true);
+  const said = await saidIn(page, "#incident-stale"), again = page.waitForResponse((response) => response.url().endsWith("/hypotheses"));
+  await next();
+  await (await again).finished();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.deepEqual(await said(), []);
+  await dialog.getByRole("button", { name: /^Confirmar la causa/ }).click();
+  await dialog.getByText("«Confirmar la causa «gw is down»» se ha hecho.", { exact: true }).waitFor();
+  // Closed while it could not be, the page does not say it of its own
+  mock.broken = "/api/v1/incidents/db";
+  await next();
+  await stale.waitFor();
+  await page.getByRole("button", { name: "Volver" }).click();
+  assert.equal(await page.locator("#stale").isVisible(), false);
+});
+
+test("what somebody else does puts no other action under the focus", async (t) => {
+  Object.assign(mock, { incidents: [incident("db", "open")], causes: [cause("gw")], done: [] });
+  t.after(() => Object.assign(mock, { incidents: null, causes: [] }));
+  const page = await openWithClock(t, "#incidents"), dialog = page.getByRole("dialog");
+  await page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ }).click();
+  await dialog.waitFor();
+  // Of the cause, only "Descartar" is left
+  await dialog.getByRole("button", { name: /^Confirmar la causa/ }).focus();
+  Object.assign(mock.causes[0], { confirmed: true, confirmed_by: "ana" });
+  await page.clock.runFor(15000);
+  await dialog.getByText("confirmada por ana").waitFor();
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.tagName, document.activeElement.dataset.id]), ["TR", "gw"]);
+  await page.keyboard.press("Enter");
+  // And of the incident, "Resolver"
+  await dialog.getByRole("button", { name: /^Reconocer/ }).focus();
+  mock.incidents[0].state = "acknowledged";
+  await page.clock.runFor(15000);
+  await dialog.locator("#incident-facts .badge", { hasText: "atendido" }).waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id), "incident-title");
+  await page.keyboard.press("Enter");
+  assert.deepEqual([mock.done, await dialog.isVisible()], [[], true]);
+});
+
+test("a button waits for what it has changed to be read", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), dialog = page.getByRole("dialog");
+  await page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ }).click();
+  await dialog.waitFor();
+  const { answer } = slow(t, "/api/v1/incidents/db"), resolve = dialog.getByRole("button", { name: /^Resolver/ });
+  const made = page.waitForResponse((response) => response.url().endsWith("/db/resolve"));
+  page.once("dialog", (question) => question.accept(""));
+  await resolve.click();
+  await (await made).finished();
+  await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
+  assert.equal(await resolve.isDisabled(), true);
+  answer();
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  assert.equal(await resolve.count(), 0);
+});
+
+test("it waits too when another query takes the place of its own", async (t) => {
+  const page = await openIncidents(t, [incident("db", "open")]), resolve = page.getByRole("button", { name: /^Resolver/ });
+  const { answer, abandoned } = slow(t, "/api/v1/incidents"), made = page.waitForResponse((response) => response.url().endsWith("/db/resolve"));
+  page.once("dialog", (question) => question.accept(""));
+  await resolve.click();
+  await (await made).finished();
+  await page.locator("#refresh").click();
+  await abandoned;
+  assert.equal(await resolve.isDisabled(), true);
+  answer();
+  await page.getByRole("button", { name: /^Cerrar el incidente/ }).waitFor();
+  assert.equal(await resolve.count(), 0);
+});
+
+test("the focus stays in the row that has changed, or in the list that no longer has it", async (t) => {
+  const db = incident("db", "open"), view = (items) => overviewView([entity("db", "down")], { incidents: { total: items.length, open: items.length, items } });
+  mock.overview = view([db, incident("web", "open")]);
+  t.after(() => { mock.overview = null; });
+  const page = await openIncidents(t, [db], "#overview"), dialog = page.getByRole("dialog"), ongoing = page.locator("#ongoing");
+  const open = ongoing.getByRole("button", { name: "Ver el incidente «Check failed: db»", exact: true });
+  const focused = () => page.evaluate(() => [document.activeElement.tagName, document.activeElement.id || document.activeElement.dataset.id]);
+  const press = (place, name) => {
+    page.once("dialog", (question) => question.accept(""));
+    return place.getByRole("button", { name }).click();
+  };
+  // Its window has the same button as the row, also once closed
+  await open.click();
+  await dialog.waitFor();
+  await page.keyboard.press("Escape");
+  await press(ongoing, "Reconocer el incidente «Check failed: db»");
+  await page.waitForFunction(() => document.activeElement !== document.body);
+  assert.deepEqual(await focused(), ["TR", "db"]);
+  // From the window, what is over leaves the list
+  await open.click();
+  await dialog.waitFor();
+  mock.overview = view([incident("web", "open")]);
+  await press(dialog, /^Resolver/);
+  await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.activeElement.closest("dialog"));
+  assert.deepEqual(await focused(), ["DIV", "ongoing"]);
+  // And there it is after another query
+  mock.overview = view([]);
+  await page.evaluate(() => document.querySelector("#refresh").click());
+  await ongoing.getByText("No hay ningún incidente en curso.").waitFor();
+  await page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(resolve)); }));
+  assert.deepEqual(await focused(), ["DIV", "ongoing"]);
+});
+
+test("the focus goes back to the page that is seen, not to another that has the same", async (t) => {
+  mock.overview = overviewView([entity("db", "down")], { incidents: { total: 1, open: 1, items: [incident("db", "open")] } });
+  t.after(() => { mock.overview = null; });
+  const page = await openIncidents(t, [incident("db", "open")], "#overview");
+  await page.locator("#ongoing").getByRole("button", { name: /^Ver el incidente/ }).waitFor();
+  await page.evaluate(() => { location.hash = "#incidents"; });
+  const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
+  await open.click();
+  await page.getByRole("dialog").waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.activeElement.closest("#data-result"));
+  assert.equal(await open.evaluate((button) => button === document.activeElement), true);
+});
+
+test("in a phone, the panel of the token folds once it works", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  t.after(() => page.close());
+  await page.goto(base);
+  await page.getByText(/HTTP 401: hace falta un token válido/).waitFor();
+  assert.equal(await page.locator("#token").isVisible(), true);
+  await connect(page);
+  assert.equal(await page.locator("#token").isVisible(), false);
+  // It can be opened, and it stays open
+  await page.getByText("Acceso a la API").click();
+  await page.locator("#refresh").click();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await page.locator("#token").isVisible(), true);
+  const wide = await openPage(t);
+  await connect(wide);
+  assert.equal(await wide.locator("#token").isVisible(), true);
 });
 
 test("topology renders relationships, keyboard selection and untrusted labels safely", async (t) => {
@@ -272,11 +872,11 @@ test("topology renders relationships, keyboard selection and untrusted labels sa
   assert.equal(await page.locator("#topology-graph g.node").count(), 2);
   assert.equal(await page.locator("#topology-graph line").count(), 1);
   assert.equal(await page.locator("#topology-graph img").count(), 0);
-  await page.getByRole("button", { name: "Router (device)" }).focus();
+  await page.getByRole("button", { name: "Router (dispositivo)" }).focus();
   await page.keyboard.press("Enter");
   assert.match(await page.locator("#topology-detail").textContent(), /"id": "router"/);
   await page.getByRole("link", { name: "Ver el detalle" }).click();
-  await page.getByText("device · router").waitFor();
+  await page.getByText("dispositivo · router").waitFor();
   assert.equal(new URL(page.url()).hash, "#detail/router");
 });
 
@@ -293,10 +893,10 @@ test("the topology of a remote agent can be chosen when there is one", async (t)
   // Only agents that sent a topology
   assert.deepEqual(await page.locator("#topology-source option").allTextContents(), ["Esta instancia", "agent-madrid (madrid)"]);
   await page.locator("#topology-source").selectOption("agent-madrid");
-  await page.getByRole("button", { name: "eth-madrid (interface)" }).waitFor();
+  await page.getByRole("button", { name: "eth-madrid (interfaz)" }).waitFor();
   assert.equal(await page.locator("#topology-graph g.node").count(), 1);
   // Its ids are of its network: here they have no detail
-  await page.getByRole("button", { name: "eth-madrid (interface)" }).click();
+  await page.getByRole("button", { name: "eth-madrid (interfaz)" }).click();
   assert.match(await page.locator("#topology-detail").textContent(), /"id": "remote"/);
   assert.equal(await page.locator("#topology-open").isVisible(), false);
   await page.locator("#refresh").click();
@@ -320,11 +920,10 @@ const rowTexts = (page, table) => page.locator(`${table} tbody tr`).evaluateAll(
 test("the detail of an entity joins what is known of it", async (t) => {
   const page = await openDetail(t, "#detail/core-sw-1");
   assert.equal(await page.locator("#detail-name").textContent(), "core");
-  assert.equal(await page.locator("#detail-kind").textContent(), "device · core-sw-1");
+  assert.equal(await page.locator("#detail-kind").textContent(), "dispositivo · core-sw-1");
   assert.equal(await page.title(), "Netwatch | core-sw-1");
-  const cards = await page.locator("#detail-summary .metric").evaluateAll((all) => all.map((card) => [...card.children].map((part) => part.textContent).join(" | ")));
-  assert.deepEqual(cards, [
-    "Estado | degraded | Según la topología",
+  assert.deepEqual(await cards(page, "detail-summary"), [
+    `Estado | caído | Desde ${await page.evaluate(() => new Date("2026-01-01T00:03:00Z").toLocaleString())} · 3 of 5 lost · silenciado`,
     "Disponibilidad | 99.99 % | 99999 de 100000 checks", // one failed: it is not 100 %
     "Latencia p95 | 12 ms | p50 9 ms · p99 48.3 ms",
     "Pérdida de paquetes | 2.5 % | Jitter 0.2 ms",
@@ -332,8 +931,8 @@ test("the detail of an entity joins what is known of it", async (t) => {
     "Anomalías en curso | 0 | 1 en total",
   ]);
   assert.deepEqual(await rowTexts(page, "#detail-relations"), [
-    ["depends_on →", "gateway-192.0.2.1", "192.0.2.1", "online", "routing_table"],
-    ["depends_on ←", "web/shop", "Shop", "offline", "config"],
+    ["depende de →", "gateway-192.0.2.1", "192.0.2.1", "bien", "routing_table"],
+    ["depende de ←", "web/shop", "Shop", "caído", "config"],
   ]);
   assert.deepEqual(await rowTexts(page, "#detail-properties"), [["vendor", "<b>Example</b>"], ["tags", "core, rack4"], ["ports", "48"]]);
   assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
@@ -342,27 +941,28 @@ test("the detail of an entity joins what is known of it", async (t) => {
   assert.match((await rowTexts(page, "#detail-timeline"))[0].join(), /Incident opened \(critical\): Check failed: core$/);
   // It answers by SNMP: its resources and its ports too
   await page.locator("#detail-interfaces").getByText("1.5 Mbps").waitFor();
-  assert.deepEqual(await page.locator("#detail-resources svg text").filter({ hasText: "Máx." }).allTextContents(), ["Máx. 60.00 % · media 50.00 % · 2 muestras", "Máx. 50.00 % · media 37.50 % · 2 muestras"]);
+  assert.deepEqual(await page.locator("#detail-resources .facts").allTextContents(), ["Máx. 60.00 % · media 50.00 % · 2 muestras", "Máx. 50.00 % · media 37.50 % · 2 muestras"]);
 
   // The period counts for the availability and for what happened
   const last = (path) => mock.asked.filter((url) => url.pathname === path).at(-1).searchParams;
   assert.equal(last("/api/v1/slo").get("window"), "24h");
   mock.asked = [];
+  const ports = page.waitForResponse((response) => response.url().includes("/snmp/interfaces"));
   await page.locator("#detail-window").selectOption("7d");
-  await page.waitForResponse((response) => response.url().includes("/snmp/interfaces"));
+  await ports;
   assert.equal(last("/api/v1/slo").get("window"), "7d");
   const days = (Date.now() - new Date(last("/api/v1/timeline").get("since"))) / 86400000;
   assert.ok(Math.abs(days - 7) < 0.01, `${days}`);
-  assert.ok(mock.asked.every((url) => url.pathname === "/api/v1/topology" || ["entity_id", "target_id"].some((key) => url.searchParams.get(key) === "core-sw-1")));
+  assert.ok(mock.asked.every((url) => ["/api/v1/topology", "/api/v1/silences", "/api/v1/overview"].includes(url.pathname) || ["entity_id", "target_id"].some((key) => url.searchParams.get(key) === "core-sw-1")));
 
   // From one entity to another, and back
   await page.locator("#detail-relations a", { hasText: "web/shop" }).click();
-  await page.getByText("service · web/shop").waitFor();
+  await page.getByText("servicio · web/shop").waitFor();
   assert.equal(new URL(page.url()).hash, "#detail/web%2Fshop");
   assert.equal(await page.locator("#detail-snmp").isVisible(), false);
-  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  assert.deepEqual((await cards(page, "detail-summary")).slice(1, 4), ["Disponibilidad | — | 0 de 0 checks", "Latencia p95 | — | Sin medidas", "Pérdida de paquetes | — | De los checks ICMP"]);
   await page.goBack();
-  await page.getByText("device · core-sw-1").waitFor();
+  await page.getByText("dispositivo · core-sw-1").waitFor();
   assert.equal(await page.locator("#detail-entity").inputValue(), "core-sw-1");
 });
 
@@ -371,12 +971,12 @@ test("the checks that failed are seen in the chart, and each point explains itse
   assert.deepEqual(await page.locator("#detail-latency figcaption").allTextContents(), ["Latencia icmp", "Latencia snmp"]);
   const chart = (name) => page.getByRole("img", { name: `Latencia ${name} (ms)` });
   const icmp = page.locator("#detail-latency figure").nth(0), snmp = page.locator("#detail-latency figure").nth(1);
-  assert.match(await snmp.locator("svg text").first().textContent(), /^Máx\. 12\.00 ms · media 10\.00 ms · 5 muestras · 1 con error$/);
+  assert.match(await snmp.locator(".facts").textContent(), /^Máx\. 12\.00 ms · media 10\.00 ms · 5 muestras · 1 con error$/);
   assert.equal(await snmp.locator("path.failed").count(), 1);
   assert.equal(await snmp.locator("circle").count(), 4);
   assert.equal(await snmp.locator("polyline").count(), 2, "the failure breaks the line");
   // The latency of a check that failed is not one of the service
-  assert.match(await icmp.locator("svg text").first().textContent(), /^Máx\. 3\.00 ms · media 1\.67 ms · 4 muestras · 1 con error$/);
+  assert.match(await icmp.locator(".facts").textContent(), /^Máx\. 3\.00 ms · media 1\.67 ms · 4 muestras · 1 con error$/);
 
   const tip = snmp.locator(".tip");
   assert.equal(await tip.isVisible(), false);
@@ -407,15 +1007,17 @@ test("an entity is reached from a table or by its name, and without one there is
   assert.equal(await page.locator("#data-result a").count(), 0, "web is there one of the agent, not ours");
   await page.getByRole("button", { name: "Monitorización", exact: true }).click();
   await page.locator("#data-result a", { hasText: "router" }).click();
-  await page.getByText("device · router").waitFor();
+  await page.getByText("dispositivo · router").waitFor();
   assert.equal(await page.getByRole("button", { name: "Detalle", exact: true }).getAttribute("aria-current"), "page");
 
   await page.locator("#detail-entity").fill("");
   await page.getByRole("button", { name: "Ver", exact: true }).click();
   await page.getByText("Elige una entidad").waitFor();
   assert.equal(new URL(page.url()).hash, "#detail");
-  assert.deepEqual(await rowTexts(page, "#detail-known"), [["router", "Router", "device", "online"], ["interface", "<img src=x onerror=alert(1)>", "interface", "offline"]]);
-  assert.deepEqual(await page.locator("#detail-entities option").evaluateAll((all) => all.map((item) => item.value)), ["router", "interface"]);
+  assert.deepEqual(await rowTexts(page, "#detail-known"), [
+    ["router", "Router", "dispositivo", "bien"], ["interface", "<img src=x onerror=alert(1)>", "interfaz", "caído"], ["db", "db.example", "servicio", "fallando"],
+  ]);
+  assert.deepEqual(await page.locator("#detail-entities option").evaluateAll((all) => all.map((item) => item.value)), ["router", "interface", "db"]);
   await page.locator("#detail-entity").fill(" nobody/here ");
   await page.keyboard.press("Enter");
   await page.getByText("nobody/here", { exact: true }).waitFor();
@@ -427,9 +1029,110 @@ test("the detail shows what it could read, and says what it could not", async (t
   mock.broken = "/api/v1/slo";
   await page.locator("#refresh").click();
   await page.getByText(/No se pudo actualizar.*HTTP 503/).waitFor();
-  assert.equal(await page.locator("#detail-summary .metric").nth(1).textContent(), "Disponibilidad—");
+  assert.deepEqual((await cards(page, "detail-summary")).slice(1, 4), ["Disponibilidad | — | No se ha podido leer.", "Latencia p95 | — | No se ha podido leer.", "Pérdida de paquetes | — | No se ha podido leer."]);
   assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
   assert.equal((await rowTexts(page, "#detail-interfaces")).length, 1);
+});
+
+test("what is checked here is checked at once for whoever asks, and the page says what has come out", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  mock.done = [];
+  t.after(() => Object.assign(mock, { refuse: null, found: null }));
+  const button = page.getByRole("button", { name: "Comprobar ahora «core-sw-1»", exact: true });
+  // Whatever the time that it says
+  const says = (text) => page.waitForFunction((expected) => document.getElementById("notice").textContent.replace(/\d+:\d\d:\d\d( [AP]M)?/, "12:00:00") === expected, text);
+  const rested = () => page.waitForFunction(() => !document.getElementById("detail-check").disabled);
+  mock.found = { results: [switchCheck(7, "icmp", 12.34), switchCheck(7, "snmp", null, "timeout <i>after</i> 2 tries")] };
+  const { answer } = slow(t, "/api/v1/checks/run");
+  await button.click();
+  await says("Comprobando «core-sw-1»…");
+  assert.equal(await button.isDisabled(), true);
+  // What it finds stays there, and what the page shows is read again
+  mock.asked = [];
+  answer();
+  await rested();
+  await says("«core-sw-1», a las 12:00:00: el check icmp va bien (12.3 ms); el check snmp falla (timeout <i>after</i> 2 tries).");
+  assert.ok(mock.asked.some((url) => url.pathname === "/api/v1/checks"));
+  assert.deepEqual(mock.done, [{ method: "POST", path: "/api/v1/checks/run", body: { entity_id: "core-sw-1" } }]);
+  mock.slow = null;
+  for (const [found, text] of [
+    [{ finished: false }, "«core-sw-1» se está comprobando todavía. Lo que salga estará en sus últimos checks."],
+    [{}, "No ha salido ningún resultado de «core-sw-1»."],
+    [{ results: [switchCheck(8, "snmp", null)] }, "«core-sw-1», a las 12:00:00: el check snmp va bien."],
+  ]) {
+    mock.found = found;
+    await button.click();
+    await says(text);
+    await rested();
+  }
+  // It is known what it has found, although the page could not be read again
+  mock.broken = "/api/v1/overview";
+  await button.click();
+  await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  await rested();
+  await says("«core-sw-1», a las 12:00:00: el check snmp va bien.");
+  mock.broken = null;
+  mock.refuse = [403, { error: "Forbidden" }];
+  await button.click();
+  await says("«Comprobar ahora «core-sw-1»» no se ha podido hacer: HTTP 403: tu token no tiene permiso para esto");
+});
+
+test("whoever moves to another entity while one is checked finds its own button", async (t) => {
+  const { nodes } = detailFixtures["/api/v1/topology"];
+  nodes.push({ id: "core-sw-2", label: "second", node_type: "device", state: "online", properties: {} });
+  mock.second = { "/api/v1/overview": overviewView([entity("core-sw-2", "up")]) };
+  t.after(() => { nodes.pop(); Object.assign(mock, { second: null, refuse: null }); });
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const go = async (id) => {
+    await page.evaluate((to) => { location.hash = `#detail/${to}`; }, id);
+    await page.getByText(`dispositivo · ${id}`).waitFor();
+    return page.getByRole("button", { name: `Comprobar ahora «${id}»`, exact: true });
+  };
+  const first = page.getByRole("button", { name: "Comprobar ahora «core-sw-1»", exact: true });
+  const { answer } = slow(t, "/api/v1/checks/run");
+  mock.refuse = [503, { error: "the log says why" }];
+  await first.focus();
+  await page.keyboard.press("Enter");
+  await page.getByText("Comprobando «core-sw-1»…", { exact: true }).waitFor();
+  const second = await go("core-sw-2");
+  assert.equal(await second.isEnabled(), true);
+  assert.equal(await (await go("core-sw-1")).isDisabled(), true);
+  await go("core-sw-2");
+  // What it answers is said with its name, and the focus does not go to the button of the other one
+  answer();
+  await page.getByText("«Comprobar ahora «core-sw-1»» no se ha podido hacer: HTTP 503: the log says why", { exact: true }).waitFor();
+  assert.equal(await second.isEnabled(), true);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  assert.equal(await (await go("core-sw-1")).isEnabled(), true);
+});
+
+test("the page of an entity asks how it is before what goes with it", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const { answer } = slow(t, "/api/v1/overview");
+  mock.asked = [];
+  await page.locator("#refresh").click();
+  const asked = () => [...new Set(mock.asked.map((url) => url.pathname))];
+  while (mock.asked.length < 2) await page.waitForTimeout(5);
+  await page.waitForTimeout(200);
+  assert.deepEqual(asked(), ["/api/v1/overview"], "what was read before could be older, and stay for a minute");
+  const incidents = page.waitForResponse((response) => response.url().includes("/api/v1/incidents"));
+  answer();
+  await incidents;
+});
+
+test("only what is checked here can be checked now", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1"), button = page.locator("#detail-check");
+  assert.equal(await button.isVisible(), true);
+  await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
+  await page.getByText("gateway · gateway-192.0.2.1").waitFor();
+  assert.equal(await button.isVisible(), false);
+  await page.goBack();
+  await button.waitFor();
+  // It is not known whether this one is
+  mock.broken = "/api/v1/overview";
+  await page.evaluate(() => { location.hash = "#detail/web%2Fshop"; });
+  await page.getByText("servicio · web/shop").waitFor();
+  assert.equal(await button.isVisible(), false);
 });
 
 test("the ports of one device are never shown under the name of another", async (t) => {
@@ -442,10 +1145,55 @@ test("the ports of one device are never shown under the name of another", async 
   mock.slow = { path: "/api/v1/snmp/interfaces", until: new Promise((resolve) => { answer = resolve; }) };
   t.after(() => { answer(); nodes.pop(); mock.slow = null; mock.second = null; });
   await page.evaluate(() => { location.hash = "#detail/core-sw-2"; });
-  await page.getByText("device · core-sw-2").waitFor();
+  await page.getByText("dispositivo · core-sw-2").waitFor();
   assert.equal(await page.locator("#detail-snmp").isVisible(), true);
   assert.equal(await page.locator("#detail-interfaces").textContent(), "");
   assert.equal(await page.locator("#detail-resources").textContent(), "");
+});
+
+test("nothing of an entity stays under the name of the next one", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  await page.locator("#silence-reason").fill("Cambio de core-sw-1");
+  const { answer } = slow(t, "/api/v1/slo");
+  const asked = page.waitForRequest((request) => request.url().includes("/slo"));
+  await page.locator("#detail-relations a", { hasText: "web/shop" }).click();
+  await asked;
+  // Until it is known how the new one is, there is nothing to read nor to silence
+  assert.equal(await page.locator("#detail-body").isVisible(), false);
+  assert.equal(await page.locator("#silence-reason").inputValue(), "");
+  answer();
+  await page.getByText("servicio · web/shop").waitFor();
+  assert.equal(await page.locator("#detail-body").isVisible(), true);
+});
+
+test("what an entity is related to is shown as it is now, not as the last topology", async (t) => {
+  mock.overview = overviewView([entity("gateway-192.0.2.1", "down"), entity("core-sw-1", "down")]); // in the topology, the gateway was fine
+  t.after(() => { mock.overview = null; });
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const states = async () => (await rowTexts(page, "#detail-relations")).map((row) => `${row[1]}: ${row[3]}`);
+  assert.deepEqual(await states(), ["gateway-192.0.2.1: caído", "web/shop: caído"]); // nobody checks the shop
+  mock.overview = overviewView([entity("gateway-192.0.2.1", "recovering"), entity("web/shop", "up")]);
+  await page.locator("#refresh").click();
+  await page.locator("#detail-relations").getByText("recuperándose").waitFor();
+  assert.deepEqual(await states(), ["gateway-192.0.2.1: recuperándose", "web/shop: bien"]);
+  // If that cannot be read, nobody knows whether the topology is of now
+  mock.broken = "/api/v1/overview";
+  await page.locator("#refresh").click();
+  await page.getByText(/HTTP 503/).waitFor();
+  assert.deepEqual(await states(), ["gateway-192.0.2.1: —", "web/shop: —"]);
+  await page.evaluate(() => { location.hash = "#detail"; });
+  await page.locator("#detail-known tbody tr").first().waitFor();
+  assert.deepEqual([...new Set((await rowTexts(page, "#detail-known")).map((row) => row[3]))], ["—"]);
+  // Nothing can be stored: how it is, is how it was. And it cannot be told who else silences it
+  mock.broken = null;
+  const view = detailFixtures["/api/v1/overview"], { storage } = view;
+  t.after(() => { view.storage = storage; });
+  view.storage = { failing_since: "2026-01-01T00:05:00Z", error: "disk is full" };
+  await page.evaluate(() => { location.hash = "#detail/core-sw-1"; });
+  await page.locator("#detail-summary").getByText(/silenciado · Netwatch no puede guardar: es de antes$/).waitFor();
+  await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
+  await page.getByText("gateway · gateway-192.0.2.1").waitFor();
+  assert.match(await page.locator("#detail-silences").textContent(), /^No tiene un silencio propio\. No se sabe si lo cubre otro más amplio/);
 });
 
 // What is asked for there (the list of devices) is not answered until `answer()`
@@ -468,7 +1216,7 @@ test("what a page was asking for is given up when another takes its place", asyn
   await page.evaluate(() => { location.hash = "#topology"; });
   await abandoned;
   await page.getByText("Conectado", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Router (device)" }).waitFor();
+  await page.getByRole("button", { name: "Router (dispositivo)" }).waitFor();
   assert.equal(await page.locator("#notice").isHidden(), true);
 });
 
@@ -497,9 +1245,349 @@ test("the automatic query does not cut short the one that takes long", async (t)
   assert.equal(asked, 2);
 });
 
+// A page whose clock is moved by hand: the automatic query comes when it is told to
+async function openWithClock(t, hash = "") {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.clock.install();
+  await page.goto(`${base}/${hash}`);
+  await connect(page);
+  return page;
+}
+
+async function nextQuery(page, path) {
+  const answered = page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  await page.clock.runFor(15000);
+  const response = await answered;
+  await response.finished();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  return new URL(response.url());
+}
+
+test("the automatic query of an entity asks for all only if there is news, or a minute later", async (t) => {
+  const path = "/api/v1/overview", view = detailFixtures[path], news = (entities) => { detailFixtures[path] = { ...view, entities, now: String(Math.random()) }; };
+  Object.assign(mock, { detail: true, asked: [] });
+  t.after(() => { Object.assign(mock, { detail: false, broken: null, overview: null }); detailFixtures[path] = view; });
+  const page = await openWithClock(t, "#detail/core-sw-1");
+  assert.equal(mock.asked.length, 11);
+  const next = async () => {
+    mock.asked = [];
+    await nextQuery(page, path);
+    return mock.asked.length === 2 ? mock.asked.map((url) => url.pathname) : mock.asked.length;
+  };
+  // Only the time of the answer is another, and what it is related to has gone down
+  const little = [path, path];
+  news(view.entities);
+  mock.overview = overviewView([entity("gateway-192.0.2.1", "down")]);
+  assert.deepEqual(await next(), little);
+  assert.deepEqual((await rowTexts(page, "#detail-relations")).map((row) => row[3]), ["caído", "caído"]);
+  assert.equal((await rowTexts(page, "#detail-checks")).length, 9);
+  assert.equal(await page.locator("#detail-interfaces").getByText("Gi1/0/7").isVisible(), true);
+  // It has been checked again
+  const [first, ...others] = view.entities.items;
+  news({ ...view.entities, items: [{ ...first, checked_at: "2026-01-01T00:07:00Z" }, ...others] });
+  assert.equal(await next(), 11);
+  assert.deepEqual([await next(), await next(), await next(), await next()], [little, little, little, 11]);
+  // What could not be read is asked for again
+  mock.broken = "/api/v1/slo";
+  await page.locator("#refresh").click();
+  await page.getByText("Error de consulta", { exact: true }).waitFor();
+  mock.broken = null;
+  assert.equal(await next(), 11);
+  assert.deepEqual(await next(), little);
+});
+
+test("the automatic query takes nothing away from who is looking", async (t) => {
+  const page = await openWithClock(t, "#monitoring");
+  const path = "/api/v1/checks";
+  // What is half written is not asked for
+  await page.locator("#query").fill("limit=50&entity_id=ro");
+  assert.equal((await nextQuery(page, path)).search, "?limit=50&offset=0");
+  assert.equal(await page.locator("#query").inputValue(), "limit=50&entity_id=ro");
+  // What is the same is not painted again
+  const link = page.locator("#data-result a", { hasText: "router" });
+  await link.evaluate((node) => { node.dataset.mark = "the same one"; node.focus(); });
+  await nextQuery(page, path);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.mark), "the same one");
+  // Something new is, and what had the focus still has it
+  mock.checks = [{ entity_id: "new", latency_ms: 1, observed_at: "2026-01-01T00:01:00Z" }, { entity_id: "router", latency_ms: 12, observed_at: "2026-01-01T00:00:00Z" }];
+  t.after(() => { mock.checks = null; });
+  await nextQuery(page, path);
+  assert.equal(await page.locator("#data-result tbody tr").count(), 2);
+  assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, document.activeElement.dataset.mark]), ["router", undefined]);
+  // What is being copied stays, until it is not selected any more
+  let asked = 0;
+  page.on("request", (request) => { if (request.url().includes(path)) asked++; });
+  await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-result td")));
+  const [, last] = /^Última consulta: (.+)$/.exec(await page.locator("#updated").textContent());
+  await page.clock.runFor(16000);
+  assert.equal(asked, 0);
+  assert.equal(await page.locator("#connection").textContent(), `En pausa desde ${last}`);
+  assert.equal(await page.locator("#updated").textContent(), `Última consulta: ${last}. En pausa mientras haya texto seleccionado.`);
+  // In another page, that is not when it was read
+  mock.broken = "/api/v1/devices";
+  t.after(() => { mock.broken = null; });
+  await page.evaluate(() => { location.hash = "#inventory"; });
+  await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  assert.equal(await page.locator("#updated").textContent(), "");
+  await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-title")));
+  await page.clock.runFor(16000);
+  assert.equal(await page.locator("#connection").textContent(), "En pausa");
+  assert.equal(await page.locator("#updated").textContent(), "Última consulta: ninguna. En pausa mientras haya texto seleccionado.");
+  mock.broken = null;
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await nextQuery(page, "/api/v1/devices");
+});
+
+test("the time is that of what is on the screen", async (t) => {
+  Object.assign(mock, { captures: capturesView([captureRow("one", "completed")]), agents: agentsFixture });
+  t.after(() => Object.assign(mock, { captures: null, agents: { total: 0, items: [] }, broken: null }));
+  const page = await openPage(t), menu = (name) => page.getByRole("button", { name, exact: true }).click();
+  await connect(page);
+  const time = page.locator("#updated"), failed = page.getByText(/^No se pudo actualizar.*HTTP (503|401)/);
+  await menu("Capturas");
+  await page.locator("#cap-list").getByText("motivo one").waitFor();
+  const read = await time.textContent();
+  assert.match(read, /^Última consulta: /);
+  // Asked for again, it is still what was read then
+  mock.broken = "/api/v1/captures";
+  await menu("Capturas");
+  await failed.waitFor();
+  assert.equal(await time.textContent(), read);
+  // Of another resource nothing has been read
+  await menu("Inventario");
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.match(await time.textContent(), /^Última consulta: /);
+  mock.broken = "/api/v1/routes";
+  await page.locator("#resource").selectOption({ label: "Rutas" });
+  await failed.waitFor();
+  assert.equal(await time.textContent(), "");
+  // Nor of another entity, of another network or for another token
+  for (const [name, broken, change] of [
+    ["Detalle", "/api/v1/timeline", () => page.evaluate(() => { location.hash = "#detail/web"; })],
+    ["Topología", "/api/v1/agents/topology", () => page.locator("#topology-source").selectOption("agent-madrid")],
+    ["Capturas", null, async () => { await page.locator("#token").fill("other"); await page.locator("#connect").click(); }],
+  ]) {
+    mock.broken = null;
+    await menu(name);
+    await page.getByText("Conectado", { exact: true }).waitFor();
+    assert.match(await time.textContent(), /^Última consulta: /, name);
+    mock.broken = broken;
+    await change();
+    await failed.waitFor();
+    assert.equal(await time.textContent(), "", name);
+  }
+});
+
+test("a page that asks for nothing says neither that it is connected nor that it waits", async (t) => {
+  const page = await openWithClock(t);
+  for (const name of ["Operaciones", "Grafana"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    const says = () => page.evaluate(() => ["connection", "updated"].map((id) => [document.getElementById(id).textContent, document.getElementById(id).className]));
+    assert.deepEqual(await says(), [["Sin consultar", "status"], ["", ""]], name);
+    // Somebody copies something of it
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#page-title")));
+    await page.clock.runFor(16000);
+    assert.deepEqual(await says(), [["Sin consultar", "status"], ["", ""]], name);
+    await page.evaluate(() => getSelection().removeAllRanges());
+  }
+});
+
+test("the point of a chart that is being looked at stays with new data", async (t) => {
+  const page = await openWithClock(t);
+  const check = (minute, latency_ms) => ({ entity_id: "router", latency_ms, observed_at: `2026-01-01T00:0${minute}:00Z` });
+  mock.checks = [check(2, 20), check(1, 10)];
+  t.after(() => { mock.checks = null; });
+  await nextQuery(page, "/api/v1/checks");
+  await page.locator("#latency-chart svg").focus();
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await page.locator("#latency-chart .tip").textContent(), /^20\.00 ms/);
+  mock.checks = [check(3, 30), ...mock.checks];
+  await nextQuery(page, "/api/v1/checks");
+  assert.match(await page.locator("#latency-chart .facts").textContent(), /3 muestras$/);
+  assert.match(await page.locator("#latency-chart .tip").textContent(), /^20\.00 ms/);
+  await page.keyboard.press("ArrowRight");
+  assert.match(await page.locator("#latency-chart .tip").textContent(), /^30\.00 ms/);
+});
+
+// What is written in these places from now on, which is what a screen reader says
+async function saidIn(page, places) {
+  await page.evaluate((selector) => {
+    window.said = [];
+    const observer = new MutationObserver((changes) => { window.said.push(...new Set(changes.map(({ target }) => target.id))); });
+    document.querySelectorAll(selector).forEach((place) => observer.observe(place, { childList: true }));
+  }, places);
+  return () => page.evaluate(() => window.said);
+}
+
+test("the automatic query does not hide why an action failed", async (t) => {
+  mock.captures = capturesView([captureRow("gone", "completed", { packets: 1 })]);
+  t.after(() => { mock.captures = null; });
+  const page = await openWithClock(t, "#captures");
+  await page.getByRole("button", { name: /^Descargar/ }).click();
+  await page.getByText("HTTP 409: this capture has no file").waitFor();
+  await nextQuery(page, "/api/v1/captures");
+  assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
+  // Nor does that hide that what is on the screen is old
+  mock.captures = null;
+  await page.clock.runFor(15000);
+  await page.getByText(/^No se pudo actualizar.*HTTP 403/).waitFor();
+  assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
+  // The same, once more, is not said again
+  const said = await saidIn(page, "#stale, #notice");
+  const again = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/captures");
+  await page.clock.runFor(15000);
+  await (await again).finished();
+  await page.getByText("Error de consulta").waitFor();
+  assert.deepEqual(await said(), []);
+  // Unless somebody asks for it
+  await page.locator("#refresh").click();
+  await page.waitForFunction(() => window.said.includes("stale"));
+  assert.equal(await page.getByText(/^No se pudo actualizar.*HTTP 403/).isVisible(), true);
+  mock.captures = capturesView([]);
+  await page.locator("#refresh").click();
+  await page.locator("#notice").waitFor({ state: "hidden" });
+  await page.locator("#stale").waitFor({ state: "hidden" });
+});
+
+test("the end of a capture does not say again what could not be read", async (t) => {
+  mock.captures = capturesView([captureRow("now", "running", { started_at: new Date().toISOString(), duration_seconds: 20 })]);
+  t.after(() => Object.assign(mock, { captures: null, broken: null }));
+  const page = await openWithClock(t, "#captures"), path = "/api/v1/captures";
+  mock.broken = path;
+  await page.clock.runFor(15000);
+  await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
+  const said = await saidIn(page, "#stale");
+  // It ends before the next automatic query
+  const again = page.waitForResponse((response) => new URL(response.url()).pathname === path);
+  await page.clock.runFor(9000);
+  await (await again).finished();
+  await page.getByText("Error de consulta").waitFor();
+  assert.deepEqual(await said(), []);
+});
+
+test("back returns to what was on the screen, with its query", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Monitorización", exact: true }).click();
+  await page.locator("#resource").selectOption({ label: "Checks fallidos" });
+  await page.locator("#query").fill("limit=20&success=false");
+  await page.getByRole("button", { name: "Consultar" }).click();
+  const address = "#monitoring/Checks%20fallidos?limit=20&success=false";
+  assert.equal(new URL(page.url()).hash, address);
+  await page.locator("#data-result a", { hasText: "router" }).click();
+  await page.getByText("dispositivo · router").waitFor();
+  const seen = async () => [await page.locator("#data-title").textContent(), await page.locator("#query").inputValue()];
+  await page.goBack();
+  await page.locator("#data-result a", { hasText: "router" }).waitFor();
+  assert.deepEqual(await seen(), ["Checks fallidos", "limit=20&success=false"]);
+  await page.goBack();
+  assert.deepEqual(await seen(), ["Checks fallidos", "limit=50&offset=0&success=false"]);
+  await page.goBack();
+  assert.deepEqual(await seen(), ["Checks", "limit=50&offset=0"]);
+  await page.goBack();
+  assert.equal(await page.locator("#page-title").textContent(), "Resumen");
+  // It can also be shared
+  await page.goto(`${base}/${address}`);
+  await page.reload();
+  assert.deepEqual(await seen(), ["Checks fallidos", "limit=20&success=false"]);
+});
+
+test("an operation is sent once, and until its answer nothing else seems to be it", async (t) => {
+  const page = await openPage(t);
+  await connect(page);
+  const path = "/api/v1/incidents/i-1", { answer } = slow(t, path);
+  let sent = 0;
+  page.on("request", (request) => { if (request.url().endsWith(path)) sent++; });
+  await page.getByRole("button", { name: "Operaciones", exact: true }).click();
+  await page.locator("#action").selectOption({ label: "Detalle de incidente" });
+  const run = page.getByRole("button", { name: "Ejecutar operación" });
+  // Whoever does the same again is answered again
+  const said = await saidIn(page, "#notice");
+  await run.click();
+  await run.click();
+  assert.deepEqual(await said(), ["notice", "notice"]);
+  assert.equal(await page.locator("#notice").textContent(), "Introduce el identificador requerido.");
+  await page.locator("#action-id").fill("i-1");
+  await run.click();
+  assert.equal(await page.locator("#action-result").textContent(), "Ejecutando «Detalle de incidente»…");
+  assert.equal(await run.isDisabled(), true);
+  await page.locator("#action-id").press("Enter");
+  answer();
+  await page.locator("#action-result").getByText("items").waitFor();
+  assert.equal(await run.isDisabled(), false);
+  assert.equal(sent, 1);
+});
+
+test("a map does not mix two networks, and keeps the chosen node", async (t) => {
+  mock.agents = agentsFixture;
+  t.after(() => { mock.agents = { total: 0, items: [] }; mock.broken = null; });
+  const page = await openPage(t);
+  await connect(page);
+  await page.getByRole("button", { name: "Topología", exact: true }).click();
+  await page.getByRole("button", { name: "Router (dispositivo)" }).click();
+  await page.locator("#refresh").click();
+  await page.getByText("Conectado", { exact: true }).waitFor();
+  assert.equal(await page.locator("#topology-graph .node.selected").getAttribute("aria-label"), "Router (dispositivo)");
+  assert.match(await page.locator("#topology-detail").textContent(), /"id": "router"/);
+  mock.broken = "/api/v1/agents/topology";
+  await page.locator("#topology-source").selectOption("agent-madrid");
+  await page.getByText(/HTTP 503/).waitFor();
+  assert.equal(await page.locator("#topology-graph .node").count(), 0);
+  assert.equal(await page.locator("#topology-detail").textContent(), "Selecciona un nodo.");
+  assert.equal(await page.locator("#topology-open").isVisible(), false);
+});
+
+test("what could not be read is not shown as having nothing", async (t) => {
+  const page = await openDetail(t, "#detail/core-sw-1");
+  const unread = "No se ha podido leer.";
+  for (const [path, ids] of [["/api/v1/incidents", ["detail-incidents"]], ["/api/v1/topology", ["detail-relations", "detail-properties"]], ["/api/v1/checks", ["detail-checks", "detail-latency"]], ["/api/v1/overview", []]]) {
+    mock.broken = path;
+    await page.locator("#refresh").click();
+    await page.getByText("Error de consulta", { exact: true }).waitFor();
+    for (const id of ids) assert.equal(await page.locator(`#${id}`).textContent(), unread, id);
+  }
+  const told = await cards(page, "detail-summary");
+  assert.deepEqual([told[0], ...told.slice(4)], [`Estado | — | ${unread}`, `Incidentes en curso | — | ${unread}`, `Anomalías en curso | — | ${unread}`]);
+  mock.broken = null;
+  await page.locator("#refresh").click();
+  await page.locator("#detail-incidents").getByText("Old one").waitFor();
+  // Nobody checks an interface: only the topology says how it is
+  await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
+  await page.getByText("gateway · gateway-192.0.2.1").waitFor();
+  assert.equal(await page.locator("#detail-summary .metric").first().textContent(), "EstadobienSegún la topología");
+  assert.equal(await page.locator("#detail-incidents").textContent(), "Sin datos para esta consulta.");
+});
+
+test("another token does not see what the previous one sent or could do", async (t) => {
+  mock.captures = capturesView([captureRow("old", "completed")]);
+  t.after(() => { mock.captures = null; });
+  const page = await openTelegram(t);
+  const texts = ["tg-status", "tg-status-text", "tg-history", "tg-preview", "tg-received", "tg-received-count", "cap-status", "cap-text", "cap-count", "cap-list"];
+  const seen = () => Promise.all(texts.map((id) => page.locator(`#${id}`).textContent()));
+  const fresh = await browser.newPage();
+  await fresh.goto(base);
+  const before = await Promise.all(texts.map((id) => fresh.locator(`#${id}`).textContent()));
+  await fresh.close();
+  await page.locator("#tg-text").fill("Solo para mí");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram" }).click();
+  await page.locator("#tg-history li.ok").waitFor();
+  await page.getByRole("button", { name: "Capturas", exact: true }).click();
+  await page.getByText("Activadas", { exact: true }).waitFor();
+  assert.equal(await page.locator("#cap-form").isVisible(), true);
+  await page.getByRole("button", { name: "Resumen", exact: true }).click();
+  await page.locator("#token").fill("of-someone-else");
+  await page.locator("#connect").click();
+  await page.getByText(/HTTP 401/).waitFor();
+  assert.deepEqual(await seen(), before);
+  assert.notEqual(await page.locator("#cap-form").getAttribute("hidden"), null);
+  assert.equal(await page.locator("#tg-send").isDisabled(), true);
+});
+
 test("another token does not see what the previous one left on the screen", async (t) => {
   const page = await openDetail(t, "#topology");
-  await page.getByRole("button", { name: "core (device)" }).click();
+  await page.getByRole("button", { name: "core (dispositivo)" }).click();
   assert.match(await page.locator("#topology-detail").textContent(), /rack4/);
   await page.getByRole("link", { name: "Ver el detalle" }).click();
   await page.locator("#detail-properties").getByText("rack4").waitFor();
@@ -521,7 +1609,30 @@ test("another token does not see what the previous one left on the screen", asyn
   for (const id of ["topology-detail", "topology-graph", "detail-body", "summary"]) {
     assert.doesNotMatch(await page.locator(`#${id}`).textContent(), /rack4|Example|Gi1/, id);
   }
-  assert.equal(await page.locator("#topology-open").getAttribute("hidden"), "");
+  for (const id of ["topology-open", "detail-check"]) assert.equal(await page.locator(`#${id}`).getAttribute("hidden"), "", id);
+});
+
+test("another token finds neither the last question nor what was being written", async (t) => {
+  mock.overview = overviewView([entity("db", "down", { error: "secret error" })], { incidents: { total: 1, open: 1, items: [incident("db", "open")] } });
+  mock.captures = capturesView([]);
+  t.after(() => Object.assign(mock, { overview: null, captures: null }));
+  const page = await openIncidents(t, [incident("db", "open")], "#captures");
+  await page.locator("#cap-reason").fill("Mirar al despacho 3");
+  await page.evaluate(() => { location.hash = "#detail/db"; });
+  await page.locator("#detail-silences").getByText("No está silenciado.").waitFor();
+  await page.locator("#silence-reason").fill("Cambio secreto");
+  await page.evaluate(() => { location.hash = "#overview"; });
+  await page.locator("#troubled").getByText("secret error").waitFor();
+  await page.locator("#ongoing").getByRole("button", { name: /^Ver el incidente/ }).click();
+  mock.refuse = [409, { error: "invalid transition" }];
+  page.once("dialog", (question) => question.accept(""));
+  await page.getByRole("dialog").getByRole("button", { name: /^Resolver/ }).click();
+  await page.getByRole("dialog").getByText("HTTP 409: invalid transition").waitFor();
+  await page.evaluate(() => { document.querySelector("#token").value = "of-someone-else"; document.querySelector("#connect").click(); });
+  await page.getByText(/HTTP 401/).waitFor();
+  assert.equal(await page.getByRole("dialog").isVisible(), false);
+  const left = await page.locator("main").evaluate((main) => [main.textContent, ...[...main.querySelectorAll("input")].map((input) => input.value)].join(" "));
+  assert.doesNotMatch(left, /secret|Check failed|invalid transition|despacho/i);
 });
 
 test("an address written by hand does not break the page", async (t) => {
@@ -567,12 +1678,13 @@ test("the same target is compared across three sites", async (t) => {
   assert.match(await panels.nth(1).textContent(), /caído en todos los sitios/);
   // The same numbers are in the table
   assert.equal(await page.locator("#data-result tbody tr").count(), 5);
-  assert.equal(await page.locator("#data-result thead th").first().textContent(), "target");
+  const target = page.locator("#data-result thead th").first();
+  assert.deepEqual([await target.textContent(), await target.getAttribute("title")], ["Destino", "target"]);
 
   await page.locator("#resource").selectOption({ label: "Agentes" });
   await page.locator("#data-result").getByText("agent-paris").waitFor();
   assert.equal(await panels.count(), 0);
-  assert.equal(await page.locator("#data-result .badge.warn").textContent(), "stale");
+  assert.equal(await page.locator("#data-result .badge.warn").textContent(), "sin noticias");
 });
 
 test("resource queries display rows and SNMP history chart", async (t) => {
@@ -587,11 +1699,19 @@ test("resource queries display rows and SNMP history chart", async (t) => {
   assert.match(await page.locator("#data-result").textContent(), /24/);
   assert.deepEqual(await page.locator("#history-chart figcaption").allTextContents(), ["Tráfico de entrada", "Tráfico de salida"]);
   assert.equal(await page.locator("#history-chart svg circle").count(), 2);
-  assert.match(await page.locator("#history-chart svg text").first().textContent(), /^Máx\. 42 bps · media 42 bps · 1 muestras$/);
+  assert.match(await page.locator("#history-chart .facts").first().textContent(), /^Máx\. 42 bps · media 42 bps · 1 muestra$/);
 
+  // Without the device there is nothing to ask for yet
   await page.locator("#resource").selectOption({ label: "Histórico de CPU y memoria" });
-  await page.getByText("Memoria usada").waitFor();
-  assert.deepEqual(await page.locator("#history-chart svg text").allTextContents(), ["Máx. 40.00 % · media 40.00 % · 1 muestras", "Máx. 25.00 % · media 25.00 % · 1 muestras"]);
+  await page.getByText("Escribe arriba, en los parámetros, el valor de target_id=").waitFor();
+  // Nothing has been asked for: it does not say that the token works
+  await page.locator("#connect").click();
+  assert.equal(await page.locator("#connection").textContent(), "Sin consultar");
+  assert.equal(await page.locator("#history-chart").textContent(), "");
+  await page.locator("#query").fill("target_id=router");
+  await page.getByRole("button", { name: "Consultar" }).click();
+  await page.locator("#history-chart").getByText("Memoria usada").waitFor();
+  assert.deepEqual(await page.locator("#history-chart .facts").allTextContents(), ["Máx. 40.00 % · media 40.00 % · 1 muestra", "Máx. 25.00 % · media 25.00 % · 1 muestra"]);
   // A percentage is drawn against 100: the lower one is lower
   const heights = await page.locator("#history-chart svg circle").evaluateAll((dots) => dots.map((dot) => Number(dot.getAttribute("cy"))));
   assert.ok(heights[0] < heights[1] && heights[0] > 30, `${heights}`);
@@ -608,7 +1728,7 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   };
   const text = async (...where) => (await rows(...where)).map((row) => row.join(" | "));
   assert.match((await text("Inventario", "Subredes"))[0], /^192\.0\.2\.0\/24 \| iface-eth0, iface-eth1 \| routing_table \| 1 \| /);
-  assert.match((await text("Inventario", "Gateways"))[0], /^192\.0\.2\.1 \| eth0 \| sí \| online \| 3 \| 0 \| .+ \| device-eth0 \| — \| /);
+  assert.match((await text("Inventario", "Gateways"))[0], /^192\.0\.2\.1 \| eth0 \| sí \| bien \| 3 \| 0 \| .+ \| device-eth0 \| — \| /);
   const vlans = await text("Inventario", "VLAN");
   assert.match(vlans[0], /^10 \| users \| core-sw-1 \| 2 \| 2, 7 \| 2 \| /);
   assert.equal(vlans[1], "10 | eth0.10 | este equipo (eth0) | — | — | — | —");
@@ -616,23 +1736,32 @@ test("answers with items inside others are shown as plain rows", async (t) => {
   assert.match((await text("Inventario", "Vecinos"))[0], /^192\.0\.2\.9 \| eth0 \| — \| — \| .+ \| no \| sí \| sí \| /);
   assert.match((await text("Inventario", "Versiones de la topología"))[0], / \| 7 \| 6 \| version-1$/);
   const causes = await text("Incidentes", "Causas probables");
-  assert.match(causes[0], /^gw is down, and so are the 2 that need it \| 83 \| observed \| web, <i>db<\/i> \| .+ \| — \| confirmada por ops \| h1$/);
-  assert.match(causes[1], /^switch may be down \| 40 \| correlated \| — \| .+ \| .+ \| — \| h2$/);
+  assert.match(causes[0], /^gw is down, and so are the 2 that need it \| 83 \| sus checks \| web, <i>db<\/i> \| .+ \| — \| confirmada por ops \| h1$/);
+  assert.match(causes[1], /^switch may be down \| 40 \| coincidencia \| — \| .+ \| .+ \| — \| h2$/);
   assert.deepEqual(await text("Incidentes", "Reglas de alerta"), [
-    "<b>Lento</b> | sí | web (http), db (http, aplazada) | falla más del 12.5 % en 300 s | service | http | warning | 60 | — | slow",
-    "De una versión posterior | no | — | something_else | device | — | critical | 0 | — | new",
+    "<b>Lento</b> | sí | web (http), db (http, aplazada) | falla más del 12.5 % en 300 s | servicio | http | aviso | 60 | — | slow",
+    "De una versión posterior | no | — | something_else | dispositivo | — | crítica | 0 | — | new",
   ]);
   assert.equal(await page.locator("#data-meta").textContent(), "2 filas. Desactivado en la configuración. Hay más, que no caben aquí.");
-  assert.match((await text("Incidentes", "Cronología"))[0], / \| anomaly \| web \| Anomaly: <b>latency<\/b> spike$/);
+  assert.match((await text("Incidentes", "Cronología"))[0], / \| anomalía \| web \| Anomaly: <b>latency<\/b> spike$/);
   assert.equal(await page.locator("#data-result b").count(), 0);
   assert.match((await text("SNMP y tráfico", "Vecinos LLDP"))[0], /^core-sw-1 \| Gi1\/0\/7 \| server-1 \| — \| eth0 \| — \| — \| /);
+  const events = await text("Monitorización", "Eventos");
+  assert.match(events[0], / \| no responde \| aviso \| web \| servicio \| target: <b>web<\/b> · success: false · latency_ms: 1[.,]?234[.,]57 · added_nodes: a, b, c, d, e y 1 más \| monitoring \| — \| e-1$/);
+  assert.match(events[1], / \| of_a_later_version \| informativa \| web \| servicio \| \{ \| monitoring /);
+  assert.equal((await text("SNMP y tráfico", "Ranking de tráfico"))[0].split(" | ").slice(0, 12).join(" | "), "core-sw-1 | core | Gi1/0/7 | 7 | 1.5 Mbps | 1 Mbps | 500 kbps | 2.6 Mbps | 2.5 Mbps | 650 MB | 0.1 | 1 Gbps");
+  // As IF-MIB numbers them: 1 and 7
+  assert.match((await text("SNMP y tráfico", "Interfaces SNMP"))[0], /^core-sw-1 \| 7 \| Gi1\/0\/7 \| uplink \| sin su interfaz base \| sí \| 1 Gbps \| 0 bps \| — /);
   const devices = await text("Capacidad y SLO", "Capacidad de CPU y memoria");
-  assert.equal(devices[0], "core | core-sw-1 | cpu | 61.23 | growing | 60.5 | 80 | 18.77 | 12.51 | 11 | — | 1.5 | weekly | 0.98 | 100");
-  assert.match(devices[1], /^core \| core-sw-1 \| memory \| — \| insufficient_data \| — \| 85 /);
+  assert.equal(devices[0], "core | core-sw-1 | CPU | 61.23 | creciendo | 60.5 | 80 | 18.77 | 12.51 | 11 | — | 1.5 | semanal | 0.98 | 100");
+  assert.match(devices[1], /^core \| core-sw-1 \| memoria \| — \| faltan datos \| — \| 85 /);
+  await page.goto(`${base}/#capacity/SLO?entity_id=web&target=99.9`);
+  await page.locator("#data-result").getByText("99.99", { exact: true }).waitFor();
+  assert.equal((await page.locator("#data-result tbody td").allTextContents()).join(" | "), "web | 99.99 | 99.9 | 1 | rápido | 7 | 6.5 | 99999 | 100000 | 0 | 9 | 12 | 48.3 | — | —"); // one failed: it is not 100
   // Amounts are readable, and exact on hover
   assert.match((await text("Flujos", "Quién usa la red"))[0], /^192\.0\.2\.10 \| 1\.5 MB \| 9 \| 1 \| 75 \| 3\.3 kbps \| /);
   assert.equal(await page.locator("#data-result td").nth(1).getAttribute("title"), "1500000");
-  assert.match(await page.locator("#data-meta").textContent(), /^1 filas\. Desactivado en la configuración\.$/);
+  assert.match(await page.locator("#data-meta").textContent(), /^1 fila\. Desactivado en la configuración\.$/);
 });
 
 async function openCaptures(t, view) {
@@ -699,7 +1828,11 @@ test("captures ask before keeping the content and explain what fails", async (t)
   await page.locator("#cap-list").getByText("en marcha").waitFor();
   assert.equal(mock.captureCalls[0].body.payload, true);
   await page.getByRole("button", { name: "Descargar la captura «motivo gone»" }).click();
-  await page.getByText("HTTP 409: this capture has no file").waitFor();
+  await page.getByText("«Descargar la captura «motivo gone»» no se ha podido hacer: HTTP 409: this capture has no file", { exact: true }).waitFor();
+  // Nothing changes with a download, with or without an answer
+  await page.route("**/pcap", (route) => route.abort());
+  await page.getByRole("button", { name: "Descargar la captura «motivo gone»" }).click();
+  await page.getByText("«Descargar la captura «motivo gone»» no se ha podido hacer: no hay conexión con el servidor", { exact: true }).waitFor();
 });
 
 test("captures that are off can only be read, and need an administrator", async (t) => {
@@ -710,7 +1843,7 @@ test("captures that are off can only be read, and need an administrator", async 
   assert.equal(await page.locator("#cap-list button").count(), 0);
   mock.captures = null;
   await page.locator("#refresh").click();
-  await page.getByText(/HTTP 403: Insufficient permissions/).waitFor();
+  await page.getByText(/HTTP 403: tu token no tiene permiso para esto/).waitFor();
 });
 
 test("category navigation presents each available resource and empty results", async (t) => {
@@ -749,6 +1882,16 @@ test("maintenance actions require confirmation and show API results", async (t) 
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Ejecutar operación" }).click();
   await page.getByText(/"cancelled": true/).waitFor();
+  const result = page.locator("#action-result");
+  await page.route("**/api/v1/silences/silence-1", (route) => route.fulfill({ status: 504, contentType: "text/html", body: "<h1>Gateway Timeout</h1>" }));
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Ejecutar operación" }).click();
+  await result.getByText("No se sabe si se ha hecho: respuesta no válida (504): <h1>Gateway Timeout</h1>", { exact: true }).waitFor();
+  await page.route("**/api/v1/incidents/i-1", (route) => route.abort());
+  await page.locator("#action").selectOption({ label: "Detalle de incidente" });
+  await page.locator("#action-id").fill("i-1");
+  await page.getByRole("button", { name: "Ejecutar operación" }).click();
+  await result.getByText("Error: no hay conexión con el servidor", { exact: true }).waitFor();
   await page.locator("#action").selectOption({ label: "Crear silencio" });
   await page.locator("#action-body").fill("{");
   await page.getByRole("button", { name: "Ejecutar operación" }).click();
@@ -873,6 +2016,7 @@ test("tables format values, paginate and filter rows", async (t) => {
   const page = await openPage(t);
   await connect(page);
   await page.getByRole("button", { name: "Inventario", exact: true }).click();
+  await page.locator("#resource").selectOption({ label: "Interfaces" });
   await page.locator("#query").fill("limit=2&offset=0");
   await page.getByRole("button", { name: "Consultar" }).click();
   await page.locator("#data-result").getByText("dev-0").waitFor();
@@ -946,8 +2090,26 @@ test("received Alertmanager notifications can be resent and errors are shown", a
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Enviar NetwatchDown a Telegram" }).click();
   await page.locator("#tg-history li.bad").waitFor();
-  assert.match(await page.locator("#notice").textContent(), /Bad Gateway/);
+  assert.equal(await page.locator("#notice").textContent(), "No se ha podido enviar: HTTP 502: Telegram API error: Bad Gateway");
   assert.equal(mock.sent[0].body.groupLabels.alertname, "NetwatchDown");
+  // It may have got there: whoever sends it again has to know
+  mock.failSend = false;
+  await page.route("**/api/v1/telegram/messages", async (route) => { await route.fetch(); await route.abort(); });
+  await page.locator("#tg-text").fill("hola");
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram", exact: true }).click();
+  await page.getByText("No se sabe si se ha enviado: no hay conexión con el servidor", { exact: true }).waitFor();
+  assert.match(await page.locator("#tg-history li").first().textContent(), /^sin respuestaMensajehola/);
+  assert.deepEqual([mock.sent[1].body.text, await page.locator("#tg-text").inputValue()], ["hola", "hola"]);
+  // Neither does the server always know
+  await page.route("**/api/v1/telegram/messages", (route) => route.fulfill({ status: 504, json: { error: "Telegram did not answer" } }));
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Enviar a Telegram", exact: true }).click();
+  await page.getByText("No se sabe si se ha enviado: HTTP 504: Telegram did not answer", { exact: true }).waitFor();
+  // Nothing is sent to see how it would be
+  await page.route("**/api/v1/telegram/alertmanager?dry_run=true", (route) => route.abort());
+  await page.getByRole("button", { name: "Vista previa de NetwatchDown" }).click();
+  await page.getByText("«Vista previa de NetwatchDown» no se ha podido hacer: no hay conexión con el servidor", { exact: true }).waitFor();
 });
 
 test("telegram sending is disabled when the bot is not configured", async (t) => {
@@ -960,3 +2122,50 @@ test("telegram sending is disabled when the bot is not configured", async (t) =>
   assert.equal(await page.getByRole("button", { name: "Enviar a Telegram" }).isDisabled(), true);
   assert.equal(await page.getByRole("button", { name: "Enviar alerta" }).isDisabled(), true);
 });
+
+// What a machine can tell of whether a page can be read and used without a mouse: contrast, names,
+// headers, what the keyboard reaches. Every page of the menu, so that a new one is looked at too.
+// With SHOTS=<directory>, it also leaves there a picture of each one.
+for (const [device, viewport] of [["desk", { width: 1440, height: 900 }], ["phone", { width: 390, height: 844 }]]) {
+  test(`no page has a barrier that can be measured: ${device}`, async (t) => {
+    const axe = readFileSync(require.resolve("axe-core/axe.min.js"), "utf8");
+    const captures = [captureRow("a", "running"), captureRow("b", "completed", { packets: 9, bytes: 900 }), captureRow("c", "failed", { error: "No such device" })];
+    Object.assign(mock, { detail: true, agents: agentsFixture, captures: capturesView(captures), observability: observabilityView({ url: serviceOrigin() }) });
+    t.after(() => Object.assign(mock, { detail: false, agents: { total: 0, items: [] }, captures: null, observability: null }));
+    const page = await browser.newPage({ viewport });
+    t.after(() => page.close());
+    const found = [];
+    const look = async (name) => {
+      if (process.env.SHOTS) {
+        mkdirSync(process.env.SHOTS, { recursive: true });
+        await page.screenshot({ path: join(process.env.SHOTS, `${device}-${name}.png`), fullPage: true });
+      }
+      await page.evaluate(axe); // not a <script>: the policy of the page forbids it
+      const { violations, incomplete } = await page.evaluate(() => axe.run({ runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"] }));
+      // What it cannot decide is not a failure, but for a name that nobody would hear
+      const barriers = [...violations, ...incomplete.filter(({ id }) => id === "aria-prohibited-attr")];
+      barriers.forEach(({ id, nodes }) => nodes.forEach((node) => found.push(`${name}: ${id} in ${node.target.join(" ")}`)));
+      if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) found.push(`${name}: wider than the screen`);
+    };
+    await page.goto(base);
+    await page.getByText(/HTTP 401/).waitFor();
+    await look("without-token");
+    await connect(page);
+    const menu = await page.locator("#navigation button").evaluateAll((all) => all.map((button) => [button.dataset.id, button.textContent]));
+    assert.ok(menu.length > 10);
+    for (const [id, name] of menu) {
+      await page.goto(`${base}/#${id === "detail" ? "detail/core-sw-1" : id}`);
+      await page.locator("#page-title").getByText(name, { exact: true }).waitFor();
+      if (["grafana", "prometheus"].includes(id)) await page.locator("#external-status").getByText(/operativo|sin conexión/).waitFor();
+      else if (id !== "actions") await page.getByText("Conectado", { exact: true }).waitFor();
+      await look(id);
+    }
+    Object.assign(mock, { incidents: [incident("db", "open", { transitions: [{ to: "open", timestamp: "2026-01-01T00:04:00Z", actor: null, reason: null }] })], causes: [cause("gw")] });
+    t.after(() => Object.assign(mock, { incidents: null, causes: [] }));
+    await page.goto(`${base}/#incidents`);
+    await page.getByRole("button", { name: /^Ver el incidente/ }).click();
+    await page.getByRole("dialog").waitFor();
+    await look("incident");
+    assert.deepEqual(found, []);
+  });
+}

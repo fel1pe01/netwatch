@@ -31,12 +31,15 @@ pub enum ApiError {
         retry_after: Option<u64>,
         description: String,
     },
-    /// 5xx of Telegram or of a proxy in front of it.
+    /// 5xx of Telegram or of a proxy in front of it, except 504.
     #[error("server error: {0}")]
     Upstream(String),
-    /// Network failure, timeout or unreadable answer.
+    /// There was no connection: nothing has been asked for.
     #[error("unreachable: {0}")]
     Transport(String),
+    /// No answer, or one that cannot be read: what was asked for may have been done.
+    #[error("no answer: {0}")]
+    Unanswered(String),
 }
 
 #[derive(Deserialize, Default)]
@@ -150,7 +153,11 @@ impl Bucket {
 
 /// The token is in the URL of the requests, and the errors of `reqwest` say their URL.
 fn without_token(e: reqwest::Error) -> ApiError {
-    ApiError::Transport(e.without_url().to_string())
+    let told = match e.is_connect() {
+        true => ApiError::Transport,
+        false => ApiError::Unanswered,
+    };
+    told(e.without_url().to_string())
 }
 
 #[derive(Clone)]
@@ -164,7 +171,10 @@ pub struct BotApi {
 
 impl BotApi {
     pub fn new(base: &str, token: &str, timeout: Duration) -> Self {
-        let client = Client::builder().build();
+        // The connection has less time than the whole: with the network down, what fails is the
+        // connection, and it is known that nothing was sent
+        let connect_timeout = timeout.mul_f32(0.8);
+        let client = Client::builder().connect_timeout(connect_timeout).build();
         let client = client.inspect_err(|e| tracing::error!("Telegram: no HTTP client: {e}"));
         Self {
             client: client.ok(),
@@ -198,7 +208,7 @@ impl BotApi {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(without_token)? {
             if bytes.len() + chunk.len() > MAX_ANSWER_BYTES {
-                return Err(ApiError::Transport("the answer is too long".to_string()));
+                return Err(ApiError::Unanswered("it is too long".to_string()));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -210,7 +220,7 @@ impl BotApi {
             return Ok(answer.result);
         }
         if unreadable && (200..300).contains(&status) {
-            return Err(ApiError::Transport(format!(
+            return Err(ApiError::Unanswered(format!(
                 "unreadable response (HTTP {status})"
             )));
         }
@@ -228,6 +238,8 @@ impl BotApi {
                 description,
             },
             400..=499 => ApiError::Rejected { code, description },
+            // A proxy that has asked Telegram, and got no answer
+            504 => ApiError::Unanswered(description),
             _ => ApiError::Upstream(description),
         })
     }
@@ -310,6 +322,9 @@ impl BotApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpStream;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpSocket};
 
     fn button(text: &str) -> Button {
         Button {
@@ -375,5 +390,37 @@ mod tests {
         assert!(matches!(error, ApiError::Transport(_)), "{error}");
         let told = format!("{error} {error:?}");
         assert!(!told.contains("secret"), "{told}");
+    }
+
+    /// Whoever sends it again has to know that it may have got there.
+    #[tokio::test]
+    async fn a_connection_that_is_cut_is_not_one_that_was_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 1024]).await;
+            }
+        });
+        let api = BotApi::new(&base, "123:secret", Duration::from_secs(60));
+        let error = api.call("sendMessage", &json!({})).await.unwrap_err();
+        assert!(matches!(error, ApiError::Unanswered(_)), "{error}");
+        assert!(!format!("{error} {error:?}").contains("secret"));
+    }
+
+    /// Its clock moves on its own to the first limit that there is, that of the connection.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_through_a_connection_that_is_never_made() {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        // Nobody accepts them, and there is a moment when no more of them fit
+        let connect = || TcpStream::connect_timeout(&address, Duration::from_secs(1));
+        let _waiting: Vec<_> = std::iter::from_fn(|| connect().ok()).collect();
+        let base = format!("http://{address}");
+        let api = BotApi::new(&base, "123:secret", Duration::from_secs(10));
+        let error = api.call("sendMessage", &json!({})).await.unwrap_err();
+        assert!(matches!(error, ApiError::Transport(_)), "{error}");
     }
 }

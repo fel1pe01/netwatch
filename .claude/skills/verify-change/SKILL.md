@@ -20,6 +20,9 @@ Esto es lo que exige el cambio actual, según la tabla «Cuándo está terminado
 3. Si los tests web fallan con `libasound.so.2`, le falta esa librería a Chromium en esta máquina: no es el
    código.
 4. Prueba a mano lo que salga como «sin comprobación automática».
+5. El paso `compose` compila netwatch dentro de su imagen: varios gigas de disco. Si no los hay, déjalo fuera con
+   `--skip compose "no hay disco"` y prueba el stack con el binario ya compilado (`docs/TESTING.md`, «Docker
+   Compose stack»).
 
 ## Después del commit
 

@@ -1,5 +1,6 @@
+use crate::certificates::ExpiryWatch;
 use crate::check_recorder::{CheckOutcome, CheckRecorder};
-use crate::config::{Config, SyntheticCheck, SyntheticCheckType};
+use crate::config::{web_url, Config, SyntheticCheck, SyntheticCheckType};
 use crate::discovery::routing::RouteEntry;
 use crate::discovery::source::{DiscoverySource, SystemDiscoverySource};
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
@@ -17,15 +18,17 @@ use crate::storage::{
     has_passed_a_check, CheckResultMessage, Storage, UpsertInterfaceMessage, UpsertRouteMessage,
 };
 use crate::topology_builder::{gateway_node_id, watched_routes};
+use crate::unwatched::{alerting_gateways, Gateways};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures::future::{join_all, BoxFuture};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Mutex};
 
-/// Register monitoring jobs from configuration
+/// Register monitoring jobs from configuration. Returns the default gateways that are pinged, if
+/// they are, as their job finds them.
 pub async fn register_monitoring_jobs(
     scheduler: &mut Scheduler,
     storage: Arc<Storage>,
@@ -33,7 +36,7 @@ pub async fn register_monitoring_jobs(
     check_result_tx: mpsc::Sender<CheckResultMessage>,
     config: &Config,
     ssrf_policy: Arc<SsrfPolicy>,
-) -> Result<()> {
+) -> Result<Option<Gateways>> {
     let recorder = Arc::new(CheckRecorder::new(
         (&config.scheduler).into(),
         check_result_tx.clone(),
@@ -60,6 +63,8 @@ pub async fn register_monitoring_jobs(
             recorder
                 .restore(&storage.pool, &entity_id, &EntityType::Service)
                 .await?;
+            let expiry = ExpiryWatch::new(check, &storage.pool, event_bus.clone()).await?;
+            let expiry = Arc::new(expiry.map(Mutex::new));
 
             let job = Job {
                 name: job_name.clone(),
@@ -69,8 +74,14 @@ pub async fn register_monitoring_jobs(
                     let probe = probe.clone();
                     let policy = policy.clone();
                     let entity_id = entity_id.clone();
+                    let expiry = expiry.clone();
                     Box::pin(async move {
-                        let (res, phases, quality) = probe.run(&policy).await;
+                        let Found {
+                            result: res,
+                            phases,
+                            quality,
+                            valid_until,
+                        } = probe.run(&policy).await;
                         let proto = &res.protocol;
 
                         // Record synthetic check metrics
@@ -98,6 +109,9 @@ pub async fn register_monitoring_jobs(
                             .record(&entity_id, &EntityType::Service, outcome)
                             .await;
 
+                        if let (Some(watch), Some(valid_until)) = (&*expiry, valid_until) {
+                            watch.lock().await.look(valid_until, Utc::now()).await?;
+                        }
                         Ok(())
                     })
                 }),
@@ -109,54 +123,28 @@ pub async fn register_monitoring_jobs(
     // Gateways of the default routes (entity type Gateway, id gateway-<ip>, the
     // topology node of the gateway): their incidents suppress those of what depends on
     // them (topology GatewayOf / DependsOn edges).
+    let mut gateways = None;
     if config.discovery.enabled && config.discovery.monitor_gateways {
         let interval = Duration::from_secs(config.discovery.gateway_check_interval.max(5));
-        let storage = storage.clone();
-        let recorder = recorder.clone();
-        let known = Arc::new(tokio::sync::Mutex::new(KnownGateways::default()));
+        let (tell, now) = watch::channel(BTreeSet::new());
+        gateways = Some(now);
+        let checks = Arc::new(GatewayChecks {
+            storage: storage.clone(),
+            recorder: recorder.clone(),
+            bus: event_bus.clone(),
+            known: Mutex::default(),
+            tell,
+        });
         scheduler.add_job(Job {
             name: "gateway_checks".to_string(),
             interval,
             task: Arc::new(move || {
-                let storage = storage.clone();
-                let recorder = recorder.clone();
-                let known = known.clone();
+                let checks = checks.clone();
                 Box::pin(async move {
                     let routes = crate::discovery::routing::discover_routes()
                         .await
                         .context("the routing table is unreadable")?;
-                    let routes = watched_routes(&storage.pool, routes).await?;
-                    let mut known = known.lock().await;
-                    let gateways = known.update(&routes);
-                    for entity_id in known.never_seen() {
-                        recorder
-                            .restore(&storage.pool, &entity_id, &EntityType::Gateway)
-                            .await?;
-                        let answered = has_passed_a_check(&storage.pool, &entity_id).await?;
-                        known.answered.insert(entity_id, answered);
-                    }
-                    // At once: the silence of one must not delay the others. No SSRF policy:
-                    // the address is the kernel's next hop for the default route, not user
-                    // input (the policy refuses private addresses, which gateways usually are).
-                    let pings = gateways.iter().map(|ip| run_icmp_check(None, ip, 3, 1000));
-                    let results = join_all(pings).await;
-                    for (gateway, (res, quality)) in gateways.iter().zip(results) {
-                        let entity_id = gateway_node_id(gateway);
-                        if !known.says_something(&entity_id, res.success) {
-                            tracing::debug!(
-                                "{} has never answered a ping: its silence is no outage",
-                                entity_id
-                            );
-                            continue;
-                        }
-                        res.count();
-                        let mut outcome = CheckOutcome::from(res);
-                        outcome.quality = quality;
-                        recorder
-                            .record(&entity_id, &EntityType::Gateway, outcome)
-                            .await;
-                    }
-                    Ok(())
+                    checks.run(routes).await
                 })
             }),
         });
@@ -194,7 +182,6 @@ pub async fn register_monitoring_jobs(
                 let entity_id = entity_id.clone();
                 Box::pin(async move {
                     let (res, _) = run_icmp_check(Some(&policy), "127.0.0.1", 1, 2000).await;
-                    res.count();
                     recorder
                         .record(&entity_id, &EntityType::Device, res.into())
                         .await;
@@ -224,7 +211,63 @@ pub async fn register_monitoring_jobs(
         scheduler.add_job(job);
     }
 
-    Ok(())
+    Ok(gateways)
+}
+
+/// The job that pings the default gateways.
+struct GatewayChecks {
+    storage: Arc<Storage>,
+    recorder: Arc<CheckRecorder>,
+    bus: Arc<EventBus>,
+    known: Mutex<KnownGateways>,
+    /// Which ones they are now
+    tell: watch::Sender<BTreeSet<String>>,
+}
+
+impl GatewayChecks {
+    async fn run(&self, routes: Vec<RouteEntry>) -> Result<()> {
+        let pool = &self.storage.pool;
+        let routes = watched_routes(pool, routes).await?;
+        let mut known = self.known.lock().await;
+        if known.left.is_none() {
+            known.left = Some(alerting_gateways(pool).await?);
+        }
+        let gateways = known.update(&routes);
+        // Before their alerts end, or a rule could open one more
+        self.tell.send_replace(known.ids().into_iter().collect());
+        for gateway in known.replaced() {
+            crate::unwatched::end_of_gateway(pool, &self.bus, &gateway).await?;
+            known.left.get_or_insert_default().remove(&gateway);
+        }
+        for entity_id in known.never_seen() {
+            self.recorder
+                .restore(pool, &entity_id, &EntityType::Gateway)
+                .await?;
+            let answered = has_passed_a_check(pool, &entity_id).await?;
+            known.answered.insert(entity_id, answered);
+        }
+        // At once: the silence of one must not delay the others. No SSRF policy: the address is
+        // the kernel's next hop for the default route, not user input (the policy refuses
+        // private addresses, which gateways usually are).
+        let pings = gateways.iter().map(|ip| run_icmp_check(None, ip, 3, 1000));
+        let results = join_all(pings).await;
+        for (gateway, (res, quality)) in gateways.iter().zip(results) {
+            let entity_id = gateway_node_id(gateway);
+            if !known.says_something(&entity_id, res.success) {
+                tracing::debug!(
+                    "{} has never answered a ping: its silence is no outage",
+                    entity_id
+                );
+                continue;
+            }
+            let mut outcome = CheckOutcome::from(res);
+            outcome.quality = quality;
+            self.recorder
+                .record(&entity_id, &EntityType::Gateway, outcome)
+                .await;
+        }
+        Ok(())
+    }
 }
 
 /// What the gateway job remembers between runs.
@@ -234,6 +277,9 @@ struct KnownGateways {
     current: BTreeSet<String>,
     /// Entity id -> whether it has ever answered a ping.
     answered: HashMap<String, bool>,
+    /// Those that were one before: nothing looks at them any more, and their alerts have to end.
+    /// `None` until the ones that a previous run of the process announced are read.
+    left: Option<BTreeSet<String>>,
 }
 
 impl KnownGateways {
@@ -250,13 +296,30 @@ impl KnownGateways {
                 .filter(of_family)
                 .peekable();
             if found.peek().is_some() {
-                self.current.retain(|gateway| !of_family(gateway));
+                let (before, others) = std::mem::take(&mut self.current)
+                    .into_iter()
+                    .partition(of_family);
+                self.current = others;
                 self.current.extend(found);
+                self.left
+                    .get_or_insert_default()
+                    .extend::<BTreeSet<_>>(before);
             }
         }
         let ids = self.ids();
         self.answered.retain(|id, _| ids.contains(id));
         self.current.iter().cloned().collect()
+    }
+
+    /// Those whose place another one of their family has taken. The rest may be back when their
+    /// link is.
+    fn replaced(&self) -> Vec<String> {
+        let taken = |gateway: &&String| {
+            let ipv6 = gateway.contains(':');
+            !self.current.contains(*gateway) && self.current.iter().any(|g| g.contains(':') == ipv6)
+        };
+        let left = self.left.iter().flatten();
+        left.filter(taken).cloned().collect()
     }
 
     fn ids(&self) -> Vec<String> {
@@ -588,13 +651,23 @@ enum Probe {
     },
 }
 
+/// What a run of a probe finds out.
+struct Found {
+    result: HealthCheckResult,
+    phases: CheckPhases,
+    /// `icmp` only
+    quality: Option<PingQuality>,
+    /// `tls` only: when the certificate expires
+    valid_until: Option<DateTime<Utc>>,
+}
+
 impl Probe {
     fn new(check: &SyntheticCheck) -> std::result::Result<Self, String> {
         let host = check.target.clone();
-        let timeout_ms = check.timeout_ms.unwrap_or(5000);
+        let timeout_ms = check.timeout_ms();
         let http = |scheme: &str| {
             Self::Http(HttpCheck {
-                url: format!("{scheme}://{host}"),
+                url: web_url(scheme, &host),
                 timeout_ms,
                 expected_status: check.expected_status,
                 expected_body: check.expected_body.clone(),
@@ -626,40 +699,50 @@ impl Probe {
             SyntheticCheckType::Icmp => Self::Icmp {
                 target: host,
                 count: check.count.unwrap_or(crate::config::DEFAULT_ICMP_COUNT),
-                timeout_ms: check.timeout_ms.unwrap_or(2000),
+                timeout_ms,
             },
         })
     }
 
-    async fn run(
-        &self,
-        policy: &SsrfPolicy,
-    ) -> (HealthCheckResult, CheckPhases, Option<PingQuality>) {
-        let (res, phases) = match self {
+    async fn run(&self, policy: &SsrfPolicy) -> Found {
+        let (mut quality, mut valid_until) = (None, None);
+        let (result, phases) = match self {
             Self::Http(check) => {
                 let (res, timings) = run_http_check(policy, check).await;
                 (res, timings.phases)
             }
             Self::Dns(check) => run_dns_check(policy, check).await,
             Self::Tcp(check) => run_tcp_check(Some(policy), check).await,
-            Self::Tls(check) => run_tls_check(policy, check).await,
+            Self::Tls(check) => {
+                let (res, phases, date) = run_tls_check(policy, check).await;
+                valid_until = date;
+                (res, phases)
+            }
             Self::Icmp {
                 target,
                 count,
                 timeout_ms,
             } => {
-                let (res, quality) =
+                let (res, of_the_burst) =
                     run_icmp_check(Some(policy), target, *count, *timeout_ms).await;
-                return (res, CheckPhases::default(), quality);
+                quality = of_the_burst;
+                (res, CheckPhases::default())
             }
         };
-        (res, phases, None)
+        Found {
+            result,
+            phases,
+            quality,
+            valid_until,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incidents::{Incident, IncidentEngine, IncidentSeverity, IncidentStore};
+    use crate::state_tracker::StateTrackerConfig;
 
     fn route(destination: &str, gateway: Option<&str>, mask: Option<&str>) -> RouteEntry {
         RouteEntry {
@@ -670,6 +753,99 @@ mod tests {
             mask: mask.map(str::to_string),
             evidence: "routing_table",
         }
+    }
+
+    /// The router changes twice, and the first time netwatch was not running.
+    #[tokio::test]
+    async fn the_alerts_of_a_gateway_end_when_another_one_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite");
+        let storage = Arc::new(Storage::connect(path.to_str().unwrap()).await.unwrap());
+        let store = Arc::new(IncidentStore::new(storage.pool.clone()));
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let mut engine = IncidentEngine::new(store.clone(), bus.subscribe(), 0);
+        let (tx, _results) = mpsc::channel(100);
+        let (tell, now) = watch::channel(BTreeSet::new());
+        let checks = GatewayChecks {
+            storage: storage.clone(),
+            recorder: Arc::new(CheckRecorder::new(
+                StateTrackerConfig::default(),
+                tx,
+                bus.clone(),
+            )),
+            bus: bus.clone(),
+            known: Mutex::default(),
+            tell,
+        };
+        // A rule fires for a gateway, and an objective of it is not met. As long as it does not
+        // say its type, it is of a device
+        let alerts = async |id: &str, kind: &str| {
+            for (key, kind) in [
+                (format!("alert:down:{id}:icmp"), kind),
+                (format!("slo_burn:{id}:any"), "Device"),
+            ] {
+                let incident = Incident::new(
+                    key,
+                    id.to_string(),
+                    kind.to_string(),
+                    IncidentSeverity::Warning,
+                    id.to_string(),
+                    None,
+                    Vec::new(),
+                    HashMap::new(),
+                    None,
+                );
+                store.create(&incident).await.unwrap();
+            }
+        };
+        let mut then = async || {
+            while let Ok(event) = rx.try_recv() {
+                engine.process_event(event).await.unwrap();
+            }
+            let active = store.list_active().await.unwrap();
+            active.into_iter().map(|i| i.entity_id).collect::<Vec<_>>()
+        };
+        let by = |gateway| vec![route("0.0.0.0", Some(gateway), None)];
+        alerts("gateway-127.0.0.9", "Gateway").await;
+        // Two checks of the configuration, which can have any id
+        alerts("gateway-home", "Service").await;
+        store
+            .create(&Incident::new(
+                "check_failed:gateway-127.0.0.8".to_string(),
+                "gateway-127.0.0.8".to_string(),
+                "Service".to_string(),
+                IncidentSeverity::Warning,
+                "the router of before".to_string(),
+                None,
+                Vec::new(),
+                HashMap::new(),
+                None,
+            ))
+            .await
+            .unwrap();
+        checks.run(by("127.0.0.1")).await.unwrap();
+        let mut others = then().await;
+        others.sort();
+        assert_eq!(
+            others,
+            ["gateway-127.0.0.8", "gateway-home", "gateway-home"]
+        );
+        sqlx::query("DELETE FROM incidents")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(*now.borrow(), ["gateway-127.0.0.1".to_string()].into());
+
+        alerts("gateway-127.0.0.1", "Gateway").await;
+        checks.run(by("127.0.0.1")).await.unwrap();
+        // Its link is down
+        checks.run(Vec::new()).await.unwrap();
+        assert_eq!(then().await.len(), 2);
+        assert_eq!(*now.borrow(), ["gateway-127.0.0.1".to_string()].into());
+        checks.run(by("127.0.0.2")).await.unwrap();
+        assert_eq!(then().await, Vec::<String>::new());
+        assert_eq!(*now.borrow(), ["gateway-127.0.0.2".to_string()].into());
     }
 
     #[test]
@@ -695,6 +871,25 @@ mod tests {
         known.update(&[]);
         assert_eq!(known.never_seen(), ["gateway-fe80::2%eth0"]);
         assert_eq!(known.answered.len(), 1);
+    }
+
+    #[test]
+    fn a_gateway_is_replaced_when_there_is_another_one() {
+        let mut known = KnownGateways {
+            // What the previous run of the process left announced
+            left: Some(["10.0.0.9", "fe80::9%eth0"].map(String::from).into()),
+            ..KnownGateways::default()
+        };
+        let by = |gateway| route("0.0.0.0", Some(gateway), None);
+        known.update(&[]);
+        assert!(known.replaced().is_empty(), "the link may be down");
+        known.update(&[by("10.0.0.1")]);
+        assert_eq!(known.replaced(), ["10.0.0.9"]);
+        known.update(&[by("10.0.0.2")]);
+        assert_eq!(known.replaced(), ["10.0.0.1", "10.0.0.9"]);
+        // It is one again
+        known.update(&[by("10.0.0.1"), by("10.0.0.2")]);
+        assert_eq!(known.replaced(), ["10.0.0.9"]);
     }
 
     #[test]

@@ -13,6 +13,7 @@
 use crate::events::{EntityType, Event, EventBus, EventEvidence, EventType, Severity};
 use crate::silences::SilenceStore;
 use crate::storage::alert_announced;
+use crate::unwatched::Checked;
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,34 @@ pub fn classify_burn(short: f64, long: f64, thresholds: &BurnThresholds) -> Burn
     }
 }
 
+/// Failed checks that make a trend. When there are few in a window, as after installing netwatch,
+/// a single one that fails is already dozens of times too fast.
+const MIN_FAILURES: u64 = 3;
+
+/// How fast the error budget is being consumed, seen in an hour and in six.
+#[derive(Debug, Clone, Copy)]
+pub struct Burn {
+    pub status: BurnStatus,
+    pub short: f64,
+    pub long: f64,
+}
+
+/// `None` if one of the two windows has no checks.
+pub fn burn(short: &SloReport, long: &SloReport, thresholds: &BurnThresholds) -> Option<Burn> {
+    let failed = long.total_checks.saturating_sub(long.successful_checks);
+    let short = short.error_budget?.consumed_ratio;
+    let long = long.error_budget?.consumed_ratio;
+    let status = match failed < MIN_FAILURES {
+        true => BurnStatus::Ok,
+        false => classify_burn(short, long, thresholds),
+    };
+    Some(Burn {
+        status,
+        short,
+        long,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SloReport {
     pub entity_id: String,
@@ -187,6 +216,10 @@ fn mean(values: &[f64]) -> Option<f64> {
 /// Parameters for [`compute_slo`].
 pub struct SloQuery<'a> {
     pub entity_id: &'a str,
+    /// Of two things with the same id, such as a check and an SNMP target, which one. If it has
+    /// no results, both count: until 2026-12-31 the type of an objective was only that of its
+    /// incident, and it may not be the one of its results.
+    pub entity_type: Option<&'a str>,
     pub protocol: Option<&'a str>,
     pub target: f64,
     pub window: Duration,
@@ -194,6 +227,17 @@ pub struct SloQuery<'a> {
     pub exclude_maintenance: bool,
     /// Addresses and tags of configured entities, for `subnet`/`tag` silences
     pub labels: Option<&'a crate::silences::EntityLabels>,
+}
+
+/// What the results counted so far say.
+#[derive(Default)]
+struct Tally {
+    total: u64,
+    ok: u64,
+    excluded: u64,
+    latencies: Vec<f64>,
+    losses: Vec<f64>,
+    jitters: Vec<f64>,
 }
 
 pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport, SloError> {
@@ -229,8 +273,7 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
     .bind(&first)
     .fetch(pool);
 
-    let (mut total, mut ok, mut excluded) = (0u64, 0u64, 0u64);
-    let (mut latencies, mut losses, mut jitters) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut asked, mut others) = (Tally::default(), Tally::default());
     while let Some(row) = rows.try_next().await? {
         let (entity_type, observed_at, success, protocol, latency_ms, loss, jitter) = row;
         if q.protocol.is_some_and(|p| p != protocol) {
@@ -242,6 +285,10 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
         if at < start || at > q.now {
             continue;
         }
+        let is_asked = q
+            .entity_type
+            .is_none_or(|asked| asked.eq_ignore_ascii_case(&entity_type));
+        let tally = if is_asked { &mut asked } else { &mut others };
         if q.exclude_maintenance && !windows.is_empty() && {
             let target = q.labels.map_or_else(
                 || crate::silences::SilenceTarget::new(q.entity_id, &entity_type),
@@ -252,35 +299,39 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
                 .filter(|s| s.matches_target(&target))
                 .any(|s| s.covers(at))
         } {
-            excluded += 1;
+            tally.excluded += 1;
             continue;
         }
-        total += 1;
+        tally.total += 1;
         if success {
-            ok += 1;
+            tally.ok += 1;
             if let Some(ms) = latency_ms {
-                latencies.push(ms as f64);
+                tally.latencies.push(ms as f64);
             }
         }
-        losses.extend(loss);
-        jitters.extend(jitter);
+        tally.losses.extend(loss);
+        tally.jitters.extend(jitter);
     }
+    let tally = match asked.total + asked.excluded {
+        0 => others,
+        _ => asked,
+    };
 
-    let avail = availability(ok, total);
+    let avail = availability(tally.ok, tally.total);
     let budget = avail.map(|a| error_budget(q.target, a)).transpose()?;
     Ok(SloReport {
         entity_id: q.entity_id.to_string(),
         window_start: start,
         window_end: q.now,
-        total_checks: total,
-        successful_checks: ok,
-        excluded_maintenance_checks: excluded,
-        status: if total == 0 { "no_data" } else { "ok" },
+        total_checks: tally.total,
+        successful_checks: tally.ok,
+        excluded_maintenance_checks: tally.excluded,
+        status: if tally.total == 0 { "no_data" } else { "ok" },
         availability: avail,
         error_budget: budget,
-        latency_ms: latency_percentiles(latencies),
-        packet_loss_pct: mean(&losses),
-        jitter_ms: mean(&jitters),
+        latency_ms: latency_percentiles(tally.latencies),
+        packet_loss_pct: mean(&tally.losses),
+        jitter_ms: mean(&tally.jitters),
     })
 }
 
@@ -288,9 +339,10 @@ pub async fn compute_slo(pool: &SqlitePool, q: SloQuery<'_>) -> Result<SloReport
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SloObjective {
     pub entity_id: String,
-    /// `device` (default), `service`, `interface` or `gateway`
-    #[serde(default = "default_entity_type")]
-    pub entity_type: String,
+    /// `device`, `service`, `interface` or `gateway`. Without it, everything with its id counts,
+    /// and its incident is of a `device`.
+    #[serde(default)]
+    pub entity_type: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
     /// Target availability as a percentage, e.g. 99.9
@@ -302,18 +354,15 @@ pub struct SloObjective {
     pub slow_burn_rate: Option<f64>,
 }
 
-fn default_entity_type() -> String {
-    "device".to_string()
-}
-
 impl SloObjective {
     pub fn validate(&self) -> Result<(), SloError> {
         if self.entity_id.trim().is_empty() {
             return Err(SloError::Invalid("slo objective needs an entity_id".into()));
         }
+        let entity_type = self.entity_type.as_deref();
         if !matches!(
-            self.entity_type.as_str(),
-            "device" | "service" | "interface" | "gateway"
+            entity_type,
+            None | Some("device" | "service" | "interface" | "gateway")
         ) {
             return Err(SloError::Invalid(format!(
                 "slo objective {}: entity_type must be device, service, interface or gateway",
@@ -338,12 +387,31 @@ impl SloObjective {
         }
     }
 
+    /// What to ask the results of a window, to judge it. Planned work is not a failure.
+    pub fn query<'a>(
+        &'a self,
+        window: Duration,
+        now: DateTime<Utc>,
+        labels: &'a crate::silences::EntityLabels,
+    ) -> SloQuery<'a> {
+        SloQuery {
+            entity_id: &self.entity_id,
+            entity_type: self.entity_type.as_deref(),
+            protocol: self.protocol.as_deref(),
+            target: self.target / 100.0,
+            window,
+            now,
+            exclude_maintenance: true,
+            labels: Some(labels),
+        }
+    }
+
     /// The burn rate when everything fails: it cannot be higher.
     pub fn highest_burn_rate(&self) -> f64 {
         100.0 / (100.0 - self.target)
     }
 
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         format!(
             "slo_burn:{}:{}",
             self.entity_id,
@@ -352,10 +420,10 @@ impl SloObjective {
     }
 
     fn entity(&self) -> EntityType {
-        match self.entity_type.as_str() {
-            "service" => EntityType::Service,
-            "interface" => EntityType::Interface,
-            "gateway" => EntityType::Gateway,
+        match self.entity_type.as_deref() {
+            Some("service") => EntityType::Service,
+            Some("interface") => EntityType::Interface,
+            Some("gateway") => EntityType::Gateway,
             _ => EntityType::Device,
         }
     }
@@ -369,6 +437,8 @@ pub struct SloMonitor {
     last: HashMap<String, BurnStatus>,
     labels: crate::silences::EntityLabels,
     thresholds: BurnThresholds,
+    /// What the server checks, if it is known.
+    checked: Option<Checked>,
 }
 
 impl SloMonitor {
@@ -379,6 +449,7 @@ impl SloMonitor {
             last: HashMap::new(),
             labels: crate::silences::EntityLabels::default(),
             thresholds: BurnThresholds::default(),
+            checked: None,
         }
     }
 
@@ -394,6 +465,13 @@ impl SloMonitor {
         self
     }
 
+    /// What the server checks: an objective of anything else is not evaluated. The results of
+    /// before could still announce it, and there would be no more to end it.
+    pub fn with_checked(mut self, checked: Checked) -> Self {
+        self.checked = Some(checked);
+        self
+    }
+
     pub async fn evaluate(
         &mut self,
         objectives: &[SloObjective],
@@ -401,31 +479,24 @@ impl SloMonitor {
     ) -> Result<(), SloError> {
         let mut tally: HashMap<&'static str, i64> = HashMap::new();
         for obj in objectives {
-            let run = |window| {
-                compute_slo(
-                    &self.pool,
-                    SloQuery {
-                        entity_id: &obj.entity_id,
-                        protocol: obj.protocol.as_deref(),
-                        target: obj.target / 100.0,
-                        window,
-                        now,
-                        exclude_maintenance: true,
-                        labels: Some(&self.labels),
-                    },
-                )
-            };
+            let key = obj.key();
+            let has = |checked: &Checked| checked.has(&obj.entity_id, obj.protocol.as_deref());
+            if !self.checked.as_ref().is_none_or(has) {
+                *tally.entry("no_data").or_default() += 1;
+                // Its alert has been ended (`unwatched`), and it could come back
+                self.last.remove(&key);
+                continue;
+            }
+            let run = |window| compute_slo(&self.pool, obj.query(window, now, &self.labels));
             let short = run(Duration::hours(1)).await?;
             let long = run(Duration::hours(6)).await?;
-            let (Some(sb), Some(lb)) = (short.error_budget, long.error_budget) else {
+            let Some(burn) = burn(&short, &long, &obj.thresholds(self.thresholds)) else {
                 // No data in a window: neither fire nor recover on silence of the collector.
                 *tally.entry("no_data").or_default() += 1;
                 continue;
             };
-            let thresholds = obj.thresholds(self.thresholds);
-            let status = classify_burn(sb.consumed_ratio, lb.consumed_ratio, &thresholds);
+            let status = burn.status;
             *tally.entry(status.as_str()).or_default() += 1;
-            let key = obj.key();
             let previous = match self.last.get(&key) {
                 Some(p) => *p,
                 // After a restart, recover only what had been announced before it.
@@ -439,7 +510,7 @@ impl SloMonitor {
                 None => BurnStatus::Ok,
             };
             if status != previous {
-                let event = self.build_event(obj, status, sb.consumed_ratio, lb.consumed_ratio);
+                let event = self.build_event(obj, burn);
                 if let Err(e) = self.bus.emit(event).await {
                     tracing::error!("Failed to emit SLO burn event: {}", e);
                     continue;
@@ -453,7 +524,12 @@ impl SloMonitor {
         Ok(())
     }
 
-    fn build_event(&self, obj: &SloObjective, status: BurnStatus, short: f64, long: f64) -> Event {
+    fn build_event(&self, obj: &SloObjective, burn: Burn) -> Event {
+        let Burn {
+            status,
+            short,
+            long,
+        } = burn;
         let thresholds = obj.thresholds(self.thresholds);
         let (event_type, severity, threshold) = match status {
             BurnStatus::FastBurn => (

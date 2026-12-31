@@ -13,10 +13,8 @@ Default: `http://127.0.0.1:8080` (secure by default - binds to loopback only). W
 `tls.enabled` the API, the web UI and `/metrics` are served over HTTPS (TLS 1.2/1.3,
 HTTP/2 and HTTP/1.1, optional mTLS); see CONFIGURATION.md, section TLS.
 
-**Rate limiting:** `429 Too Many Requests` (empty body) once a client exceeds
-`rate_limit.max_requests` per `rate_limit.window_seconds`. A client is its TCP address;
-`X-Forwarded-For` counts only from `rate_limit.trusted_proxies`. `/health` and `/metrics`
-are excluded by default.
+**Rate limiting:** `429 Too Many Requests` once a client exceeds `rate_limit.max_requests` per
+`rate_limit.window_seconds` ([Rate Limiting](#rate-limiting)).
 
 ## Authentication
 
@@ -24,8 +22,8 @@ Token-based authentication is enabled by default (Bearer token). The `/health` a
 
 **Roles:**
 - **Administrator**: everything Operator can do, and [packet captures](#packet-captures)
-- **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages)
-- **Viewer**: reads; without MAC addresses ([what is hidden](#mac-addresses)). Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, post to the Alertmanager webhook and preview Telegram messages
+- **Operator**: reads plus the write operations (incident transitions, hypothesis confirmation, silences, Telegram messages, the Alertmanager webhook)
+- **Viewer**: reads; without MAC addresses ([what is hidden](#mac-addresses)). Any valid token, Viewer included, can also run `monitor/ping`, `monitor/tcp` and `capacity/report`, and preview Telegram messages
 - **Agent** (since 2026-12-23): a remote agent. It can only send to the [multi-site collector](#multi-site-agents-and-collector); everything else, reads included, answers `403`
 
 **Request header:** `Authorization: Bearer <token>`
@@ -66,6 +64,8 @@ Health check endpoint for liveness/readiness probes. **Public endpoint - no auth
 
 **Status Codes:**
 - `200 OK` - Service is healthy
+- `503 Service Unavailable` - Its database has taken nothing for two minutes (since 2026-12-28). Nothing is
+  measured nor announced until it does: `{"status": "error", "error": "nothing can be stored since 2026-12-28T14:05:00Z"}`
 
 ---
 
@@ -102,6 +102,60 @@ netwatch_health_check_latency_seconds_bucket{protocol="icmp",le="0.05"} 10
 
 ---
 
+### Overview
+
+#### GET /api/v1/overview
+
+How everything is now, the worst first. It is what the first page of the web and the Telegram bot
+start from. Requires authentication (Viewer role minimum).
+
+**Query parameters:** `entity_id` (exact, 256 characters at most: only what is about that entity),
+`limit` (1-500, default 50: the most entities and incidents that are listed; the totals count all).
+
+**Response:**
+
+```json
+{
+  "now": "2026-12-28T10:00:00Z",
+  "health": [
+    { "health": "down", "count": 1 }, { "health": "failing", "count": 0 },
+    { "health": "recovering", "count": 0 }, { "health": "degraded", "count": 0 },
+    { "health": "unknown", "count": 1 }, { "health": "up", "count": 12 }
+  ],
+  "entities": { "total": 14, "items": [
+    { "id": "web", "entity_type": "Service", "name": "Shop", "protocol": "https",
+      "target": "https://shop.example", "health": "down", "since": "2026-12-28T09:41:00Z",
+      "checked_at": "2026-12-28T09:59:30Z", "latency_ms": null, "error": "connection refused",
+      "silenced": false }
+  ] },
+  "incidents": { "total": 1, "open": 1, "items": [
+    { "id": "…", "title": "Check failed: web", "severity": "critical", "state": "open",
+      "entity_id": "web", "entity_type": "Service", "created_at": "2026-12-28T09:43:00Z",
+      "acknowledged_by": null }
+  ] },
+  "anomalies": 0,
+  "silences": 0,
+  "failing_jobs": [],
+  "silent_agents": [],
+  "storage": null
+}
+```
+
+- `entities` are the checks and SNMP targets of the configuration, and the gateways while they are
+  checked. A device that answers to SNMP can have a check with its same id: then there are two.
+- `health` is `down` (as many failures in a row as `scheduler.consecutive_failures_threshold`),
+  `failing` (not that many yet), `recovering` (it answers, not enough times to say that it is over),
+  `degraded` (it answers, and has an incident that is not over), `unknown` (it should be checked, and
+  has no recent result) or `up`.
+- `since` is when it began to fail or, if it answers, when its last outage ended.
+- `incidents` are those that are open or acknowledged, the most serious first; `open` counts the ones
+  that nobody has acknowledged.
+- `silent_agents` are the agents that this instance collects from and that say nothing.
+- `storage` is `{"failing_since", "error"}` while the database takes nothing: the rest is then from
+  before (see [`/health`](#get-health)).
+
+---
+
 ### Network Discovery
 
 #### GET /api/v1/interfaces
@@ -120,7 +174,7 @@ List persisted network interfaces. Requires authentication (Viewer role minimum)
       "state": "up",
       "source": "discovery",
       "confidence": "high",
-      "observed_at": "up",
+      "observed_at": "2026-11-22T20:21:57.163262192+00:00",
       "created_at": "2026-11-22T20:21:57.163262192+00:00",
       "updated_at": "2026-11-22T20:21:57.163262192+00:00",
       "last_seen": "2026-11-22T20:21:57.163262192+00:00",
@@ -154,7 +208,7 @@ List persisted network interfaces. Requires authentication (Viewer role minimum)
 **Query Parameters:**
 - `limit` (1-500, default 50) — Page size
 - `offset` (≥0, default 0) — Page offset
-- `device_id` — Filter by device ID
+- `id` — Filter by device ID (the `device_id` field)
 - `name` — Filter by interface name
 - `present` (`true`|`false`) — Filter by presence status
 - `order_by` — Sort field (`id`, `device_id`, `name`, `mac`, `mtu`, `state`, `created_at`, `updated_at`)
@@ -295,6 +349,7 @@ Alias for `GET /api/v1/devices` (maintained for compatibility).
 #### POST /api/v1/monitor/ping
 
 Perform an ICMP ping check. Requires a valid token (any role, Viewer included; the probe goes through the SSRF policy).
+Its result is only in the answer: it is not stored, it opens no incident and, since 2026-12-31, the metrics do not count it.
 
 **Request:**
 ```json
@@ -314,7 +369,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
   "protocol": "icmp",
   "timestamp": "2024-01-15T10:30:00Z",
   "success": true,
-  "latency_ms": 1.23,
+  "latency_ms": 1,
   "error": null,
   "observed_at": "2024-01-15T10:30:00Z",
   "timeout_ms": 2000,
@@ -329,7 +384,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 | `protocol` | string | Always `"icmp"` |
 | `timestamp` | string | Check timestamp (RFC3339) |
 | `success` | boolean | Check result |
-| `latency_ms` | number | Round-trip time in milliseconds |
+| `latency_ms` | integer/null | Round-trip time in whole milliseconds; `null` if it failed |
 | `error` | string/null | Error message if failed |
 | `observed_at` | string | Observation timestamp |
 | `timeout_ms` | integer | Configured timeout |
@@ -337,9 +392,11 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 
 **Status Codes:**
 - `200 OK` - Check completed (success or failure)
-- `400 Bad Request` - Invalid request body
+- `400 Bad Request` - The body is not valid JSON, or `count` or `timeout_ms` is out of range
 - `401 Unauthorized` - Missing or invalid token
-- `415 Unsupported Media Type` - Invalid Content-Type
+- `415 Unsupported Media Type` - `Content-Type` is not `application/json`
+- `422 Unprocessable Entity` - A field is missing or of another type
+- `429 Too Many Requests` - [Rate limit](#rate-limiting)
 - `503 Service Unavailable` - Internal error (DB unavailable)
 
 ---
@@ -347,6 +404,7 @@ Perform an ICMP ping check. Requires a valid token (any role, Viewer included; t
 #### POST /api/v1/monitor/tcp
 
 Perform a TCP connection check. Requires a valid token (any role, Viewer included; the probe goes through the SSRF policy).
+Its result is only in the answer, like that of `monitor/ping`.
 
 **Request:**
 ```json
@@ -366,7 +424,7 @@ Perform a TCP connection check. Requires a valid token (any role, Viewer include
   "protocol": "tcp",
   "timestamp": "2024-01-15T10:30:00Z",
   "success": true,
-  "latency_ms": 2.45,
+  "latency_ms": 2,
   "error": null,
   "observed_at": "2024-01-15T10:30:00Z",
   "timeout_ms": 2000,
@@ -381,17 +439,19 @@ Perform a TCP connection check. Requires a valid token (any role, Viewer include
 | `protocol` | string | Always `"tcp"` |
 | `timestamp` | string | Check timestamp |
 | `success` | boolean | Connection result |
-| `latency_ms` | number | Connection time in milliseconds |
+| `latency_ms` | integer/null | Connection time in whole milliseconds; `null` if it failed |
 | `error` | string/null | Error message if failed |
 | `observed_at` | string | Observation timestamp |
 | `timeout_ms` | integer | Configured timeout |
 | `evidence` | string | Always `"tcp_probe"` |
 
 **Status Codes:**
-- `200 OK` - Check completed
-- `400 Bad Request` - Invalid request body
+- `200 OK` - Check completed (success or failure)
+- `400 Bad Request` - The body is not valid JSON, or `timeout_ms` is out of range
 - `401 Unauthorized` - Missing or invalid token
-- `415 Unsupported Media Type` - Invalid Content-Type
+- `415 Unsupported Media Type` - `Content-Type` is not `application/json`
+- `422 Unprocessable Entity` - A field is missing or of another type
+- `429 Too Many Requests` - [Rate limit](#rate-limiting)
 - `503 Service Unavailable` - Internal error (DB unavailable)
 
 ---
@@ -413,7 +473,7 @@ List check results with pagination. Requires authentication (Viewer role minimum
       "protocol": "icmp",
       "target": "192.168.1.1",
       "success": true,
-      "latency_ms": 1.23,
+      "latency_ms": 1,
       "error": null,
       "packet_loss_pct": 0.0,
       "jitter_ms": 0.04,
@@ -462,6 +522,35 @@ an IP literal, `tls_ms` for `http`), as is a phase the check did not reach. `lat
 body included) is only set when the check succeeded. Rows written before 2026-12-23
 have `phases: null`.
 
+#### POST /api/v1/checks/run
+
+Checks an entity now, without waiting for its turn: for whoever has just repaired it. Operator or
+Administrator (since 2026-12-31). It runs what already checks it, so the result is stored, counts for the
+SLO and opens or ends its incident like any other.
+
+**Request:** `{ "entity_id": "web_frontend" }`: the `id` of a synthetic check or of an SNMP target, or
+that of a default gateway (`gateway-192.168.1.1`).
+
+**Response:** `200` when it has ended and the result is stored.
+
+```json
+{
+  "entity_id": "web_frontend",
+  "finished": true,
+  "results": [ { "protocol": "https", "success": true, "latency_ms": 182, "error": null } ]
+}
+```
+
+- `results` has the last one of each check, with all the fields of `GET /api/v1/checks`: two if an SNMP
+  target has the id of a synthetic check, and none of a gateway that has never answered a ping, whose
+  silence is not taken for an outage.
+- If it is being checked at that moment, another run begins when that one ends, which may have looked
+  before the repair. Those who ask meanwhile share it.
+- It waits for 10 seconds. After them it answers `202` with `"finished": false` and no results, and the
+  check goes on: what it finds will be in `GET /api/v1/checks`.
+- `403` for a Viewer. `404` if nothing here checks that entity: what a remote agent checks is asked to
+  the agent. `503` if a check could not even look, or what it found cannot be read: the log says why.
+
 ---
 
 #### GET /api/v1/events
@@ -501,7 +590,7 @@ List events with pagination. Requires authentication (Viewer role minimum).
 | `event_type` | When |
 |--------------|------|
 | `check_failed`, `check_completed` | What is checked went down (after `scheduler.consecutive_failures_threshold` failures) or came back |
-| `threshold_breached`, `threshold_recovered` | An alert rule, an SLO objective, a resource that runs out or, on a central, an agent that says nothing; also `threshold_recovered` when a finding of `flows` ends |
+| `threshold_breached`, `threshold_recovered` | An alert rule, an SLO objective, a resource that runs out or, on a central, an agent that says nothing; also `threshold_recovered` when a finding of `flows` ends, or when [nobody looks any more](#get-apiv1incidents) at what an alert is about (`metadata.reason` says why) |
 | `anomaly_detected` | A detector of `anomaly` or of `flows` |
 | `topology_changed` | The structure of the graph changed (see [`/api/v1/topology`](#get-apiv1topology)) |
 | `route_changed` | Routes of this host appeared or disappeared: `evidence.raw` lists them as `ip route` writes them, in `added` and `removed` (50 of each at most; `metadata.summary` has the total) |
@@ -544,6 +633,10 @@ A job of Netwatch that keeps failing also has its incident, `Job failing: <job>`
 
 An incident that opened up to 15 minutes before the outage of what it depends on was confirmed stays open and is marked as its symptom while the outage lasts: `labels.suppressed` is `"true"`, `labels.root_cause_entity` is the entity to blame and `correlation_id` is `suppressed_by:<entity>`.
 
+**An incident ends when what opened it does.** Netwatch resolves it (`resolved_by` is `auto`) as soon as the check passes or the rule clears, and the reason in `transitions` is `Condition recovered`. If a check, an SNMP target, a rule or an objective is taken out of the configuration (or turned off), nothing would ever end its alerts: since 2026-12-28 the next start of the server ends them, and the reason says so (`web is no longer checked`). The same goes for a default gateway once another one takes its place. That is not a recovery: if the check is put back and still fails, a new incident opens.
+
+**And it is deleted later.** An incident that is over is kept for `scheduler.incidents_retention_days` (90) after the last thing that happened to it, with what was decided about its causes. Until 2026-12-31 all of them were kept.
+
 #### GET /api/v1/incidents/:incident_id
 
 One incident, or `404 {"error":"incident not found"}`.
@@ -565,7 +658,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ### Silences (maintenance windows)
 
-A silence suppresses incident creation and notifications for matching entities. A silenced entity that is down still explains the alerts of what depends on it, so silencing a router during its maintenance also covers what is behind it. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. Silences are never deleted: the history records who created and who cancelled them.
+A silence suppresses incident creation and notifications for matching entities. A silenced entity that is down still explains the alerts of what depends on it, so silencing a router during its maintenance also covers what is behind it. Checks keep running and their results keep being persisted. When a silence ends (or is cancelled) and the failing condition is still present, the incident is created within ~5 seconds without needing a new event; if the condition recovered meanwhile, nothing fires. Deferred alerts are persisted (`deferred_alerts` table), so they survive a restart. The history records who created and who cancelled them, and keeps a silence for `scheduler.incidents_retention_days` after its end.
 
 #### POST /api/v1/silences
 
@@ -651,7 +744,7 @@ Viewer role. Computed on demand from persisted `check_results`.
 
 * `availability = successful / total`; with no observations `status` is `no_data` and availability/budget are `null` (not treated as an outage).
 * `consumed_ratio = (1 - availability) / (1 - target)`; `>= 1` means the budget is exhausted. This is also the burn rate of that window.
-* `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= fast_burn_rate`; `slow_burn` when both are `>= slow_burn_rate`; otherwise `ok` (`null` without data). They are those of the objective of `slo.objectives` with this entity, protocol and target or, if there is none, those of the `slo` section.
+* `burn.status`: `fast_burn` when the 1h **and** 6h burn rates are `>= fast_burn_rate`; `slow_burn` when both are `>= slow_burn_rate`; otherwise, or with fewer than 3 failed checks in 6 h, `ok` (`null` without data). They are those of the objective of `slo.objectives` with this entity, protocol and target or, if there is none, those of the `slo` section. If that objective says its `entity_type`, only the results of that type count when a check and an SNMP target share the `entity_id`; otherwise all of them do.
 * `latency_ms`: p50/p95/p99 of the raw latency of the successful checks counted in the window, by linear interpolation between closest ranks (`percentile_cont`), `null` without samples. `packet_loss_pct` / `jitter_ms`: mean over the counted checks that measured them (`icmp` checks), `null` otherwise.
 * Burn-rate alerts are configured separately (`slo.objectives`, see CONFIGURATION.md).
 * It is computed from the checks of the window on each call, without aggregates to keep up to date: 0.3 s for the 43,194 of 30 days with one check a minute, and 1.2 s with one every 15 s (172,777), in a database of 353 MB with 20 entities (i7-9750H, WSL2, 2026-12-25).
@@ -886,7 +979,7 @@ grows in the SNMP history, and when the threshold will be reached.
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d` (no more than `snmp.history_retention_days` keeps) |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`. The average of each hour is kept for 30 days since 2026-12-31, also when `snmp.history_retention_days` has already deleted its samples |
 | `threshold` | `capacity.saturation_threshold_pct` (`80`) | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
 
@@ -912,11 +1005,11 @@ most constrained first. Interfaces with unknown speed are skipped.
 
 #### GET /api/v1/capacity/devices
 
-Viewer role (since 2026-12-23). The same model applied to the CPU load and the memory used (percent of total) of every SNMP device, from `snmp_device_history` (one point per `snmp.history_interval_seconds`, kept `snmp.history_retention_days`; CPU and memory come from HOST-RESOURCES-MIB or UCD-SNMP-MIB).
+Viewer role (since 2026-12-23). The same model applied to the CPU load and the memory used (percent of total) of every SNMP device, from the average of each hour of its history (one point per `snmp.history_interval_seconds`; CPU and memory come from HOST-RESOURCES-MIB or UCD-SNMP-MIB).
 
 | Query | Default | Values |
 |-------|---------|--------|
-| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d` |
+| `window` | `30d` (`7d` until 2026-12-24) | `24h`, `7d`, `30d`, as in the interfaces |
 | `cpu_threshold` | `80` | 1-100 (percent) |
 | `memory_threshold` | `85` | 1-100 (percent) |
 | `target_id` | all | one SNMP target |
@@ -994,7 +1087,7 @@ still down: `ended_at` is then its last failure.
 #### GET /api/v1/incidents/hypotheses/{hypothesis_id}
 
 One hypothesis of that list (it accepts `window` too), or one that an operator confirmed or
-rejected, whenever that was. Viewer role. `404` for any other, `400` for an id longer than 128
+rejected, while the incident where they did is kept. Viewer role. `404` for any other, `400` for an id longer than 128
 characters.
 
 #### GET /api/v1/incidents/{incident_id}/hypotheses
@@ -1243,7 +1336,7 @@ Since 2026-12-23. Agents (Netwatch instances with `upstream.enabled`) forward wh
 
 #### What agents send
 
-Only for tokens with role **agent**, and only for the agent the token names: the `agent_id` in the body must be the token's `username`. `401` without a token, `403` for any other role or agent, `404` while `collector.enabled` is `false`. Netwatch agents make these calls by themselves; they are described here for other clients.
+Only for tokens with role **agent**, and only for the agent the token names: the `agent_id` in the body must be the token's `username`, and the `site_id` that of the token if it has one (since 2026-12-31). `401` without a token, `403` for any other role, agent or site, `404` while `collector.enabled` is `false`. Netwatch agents make these calls by themselves; they are described here for other clients.
 
 | Endpoint | Body | Answer |
 |----------|------|--------|
@@ -1278,7 +1371,7 @@ Viewer role. `{ total, stale_after_seconds, items }`, one item per registered ag
 
 #### GET /api/v1/agents/results and /api/v1/agents/events
 
-Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events). An agent that goes `stale` does.
+Viewer role. What the agents sent, newest first, as `{ items, total, limit, offset }`. Query: `agent_id`, `site_id`, `since` (RFC 3339), `limit` (1-500, default 50), `offset`; for results also `target` and `protocol`, for events `event_type` and `entity_id`. Kept for `collector.retention_days`, and only the newest `collector.max_results_per_agent` and `collector.max_events_per_agent` of each agent. They are separate from `/api/v1/checks` and `/api/v1/events`, which hold what this instance measured: remote results do not open incidents here (each agent runs its own rules; its incidents and state changes arrive as events). An agent that goes `stale` does.
 
 #### GET /api/v1/agents/topology?agent_id=ID
 
@@ -1352,7 +1445,8 @@ At most 200 alerts per payload are kept (the rest is counted in
 
 **Authentication:** like any `/api/v1/*` path. With `auth.enabled: true`
 configure Alertmanager with `http_config.authorization.credentials` (or
-`credentials_file`) holding a Netwatch token, or add the path to
+`credentials_file`) holding the token of an `operator`, because what it sends can end up in
+Telegram (until 2026-12-28 that of a `viewer` was enough), or add the path to
 `auth.public_paths` on a trusted network.
 
 The notification is stored in memory (last 50, lost on restart). With
@@ -1424,7 +1518,9 @@ its response forbids framing. Used by the web UI ([WEB.md](WEB.md)).
 Sending requires `telegram.enabled: true` plus `TELEGRAM_BOT_TOKEN` and
 `TELEGRAM_CHAT_ID`; otherwise send endpoints return **503**. Sends are a single
 attempt (no retry). Errors: **400** Telegram rejected the message (e.g. invalid
-HTML; Telegram's description is included), **502** Telegram/network failure.
+HTML; Telegram's description is included), **502** Telegram answered with an
+error or could not be reached, **504** it did not answer (since 2026-12-31; until
+then, 502): the message may be there, so look at the chat before sending it again.
 Error bodies never contain the bot token. See [TELEGRAM.md](TELEGRAM.md).
 
 #### GET /api/v1/telegram/status
@@ -1463,61 +1559,55 @@ works without Telegram configured.
 
 ### Error Responses
 
-All endpoints may return standard error responses:
+What netwatch refuses is answered with JSON, `{"error": "..."}`:
 
-**400 Bad Request**
-```json
-{
-  "error": "Invalid request: missing required field 'target'"
-}
-```
+| Status | Example of `error` |
+|--------|--------------------|
+| `400 Bad Request` | `timeout_ms must be between 1 and 60000` |
+| `401 Unauthorized` | `Unauthorized` |
+| `403 Forbidden` | `Forbidden` (the role is not enough); for an agent token, `Forbidden: agent tokens can only send to /api/v1/agents/*` |
+| `404 Not Found` | `incident not found` (nothing has that id) |
+| `429 Too Many Requests` | `Too many requests: try again in 42 s` |
+| `503 Service Unavailable` | `Internal server error` (the database failed) |
 
-**401 Unauthorized**
-```json
-{
-  "error": "Unauthorized"
-}
-```
+A request that cannot be read is answered in **plain text**, not JSON:
 
-**403 Forbidden**
-```json
-{
-  "error": "Forbidden: insufficient role"
-}
-```
+| Status | When | Body |
+|--------|------|------|
+| `400 Bad Request` | The body is not valid JSON | `Failed to parse the request body as JSON: …` |
+| `400 Bad Request` | A query parameter of another type, such as `limit=abc` | `Failed to deserialize query string: …` |
+| `413 Payload Too Large` | The body is too large | `Failed to buffer the request body: length limit exceeded` |
+| `415 Unsupported Media Type` | `Content-Type` is not `application/json` | ``Expected request with `Content-Type: application/json` `` |
+| `422 Unprocessable Entity` | A field is missing or of another type | ``Failed to deserialize the JSON body into the target type: missing field `target` at line 1 column 2`` |
 
-**415 Unsupported Media Type**
-```json
-{
-  "error": "Content-Type must be application/json"
-}
-```
-
-**503 Service Unavailable**
-```json
-{
-  "error": "Internal server error"
-}
-```
-
-All error responses use uniform JSON format: `{"error": "..."}`
+A path that does not exist (`404`) and a method that a path does not take (`405`) have an empty body.
 
 ---
 
 ## Rate Limiting
 
-IP-based rate limiting is enabled by default (100 requests per 60 seconds). The `/health` and `/metrics` endpoints are excluded from rate limiting.
+By default each client may make 100 requests every 60 seconds (`rate_limit`). A client is its TCP
+address, and `X-Forwarded-For` counts only from `rate_limit.trusted_proxies`; with `key_type: user`
+it is the user of the token. `/health` and `/metrics` are excluded by default.
 
-**Response headers:**
-- `X-RateLimit-Limit`: Maximum requests per window
-- `X-RateLimit-Remaining`: Remaining requests in current window
-- `X-RateLimit-Reset`: Unix timestamp when the window resets
+One request more gets a `429`, with the seconds left until the next window in the `Retry-After`
+header:
+
+```json
+{ "error": "Too many requests: try again in 42 s" }
+```
+
+Requests without a valid token have a count of their own, with the same limit: over it they get a
+`429` instead of a `401`, whatever their path. In IPv6 it is one for each /64 network, because whoever has
+an address usually has the rest. The log has one line for each request that is refused within the limit,
+and one for each client that goes over it in a window.
 
 ---
 
 ## CORS
 
-No CORS headers are currently set. All origins are allowed by default.
+Netwatch sends no CORS headers: a browser does not let a page of another origin (another host or port)
+read the API. The web UI is served by netwatch itself, and programs such as `curl` are not affected.
 
 ---
 

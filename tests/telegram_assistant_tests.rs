@@ -8,6 +8,7 @@ use anthropic::transport::mock::{MockHttpClient, RecordedRequest};
 use anthropic::types::beta::messages::{BetaMessage, BetaStopReason};
 use anthropic::ErrorType;
 use netwatch::incidents::{Incident, IncidentSeverity, IncidentStore};
+use netwatch::storage::Trouble;
 use serde_json::json;
 use std::sync::Arc;
 use telegram::{a_bit_of_everything, fill, two_services, Lab, Seconds, Shown, ANA, TOKEN};
@@ -114,6 +115,34 @@ async fn a_question_is_answered_with_what_netwatch_knows() {
             .any(|word| word == private);
         assert!(!found, "{private:?} is in {whole}");
     }
+    lab.close().await;
+}
+
+/// What it knows is from before, and before everything was fine.
+#[tokio::test]
+async fn the_model_and_who_asks_it_know_when_nothing_is_stored() {
+    let claude = MockHttpClient::new();
+    let lab = Lab::with_model(&claude, two_services).await.ready().await;
+    for (id, protocol) in [("web", "http"), ("db", "tcp")] {
+        lab.checks(id, "Service", protocol, 0, &["", ""]).await;
+    }
+    let ask = async || {
+        claude.push_message(says("Todo va bien."));
+        let answer = lab.ask("¿cómo va todo por ahí?").await.text;
+        (answer, asked(&claude.last_request()))
+    };
+    let (answer, told) = ask().await;
+    assert!(answer.contains("Netwatch dice: 🟢 <b>Todo bien</b>\n"));
+    assert!(!told.contains("No puedo guardar nada"), "{told}");
+
+    let mut trouble = Trouble::new(chrono::Utc::now());
+    trouble.error = "disk full".to_string();
+    lab.storage.set_trouble(Some(trouble));
+    let (answer, told) = ask().await;
+    let blind = "Netwatch dice: 🚨 <b>No puedo guardar nada</b> desde ";
+    assert!(answer.contains(blind), "{answer}");
+    assert!(told.contains("🚨 No puedo guardar nada desde "), "{told}");
+    assert!(told.contains("\ndisk full\nLo que sigue es de antes\n"));
     lab.close().await;
 }
 

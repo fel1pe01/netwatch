@@ -108,16 +108,20 @@ use one_by_one::burst as measured;
 
 #[cfg(target_os = "linux")]
 async fn measured(address: &str, count: u32, wait: Duration) -> Result<PingQuality, Failure> {
-    let wait = wait.as_millis().div_ceil(1000).max(1);
-    // The burst itself plus the wait for the last reply
+    let wait = wait.as_millis().div_ceil(1000).max(1) as u64;
+    // Without -w, which would go on sending until `count` replies arrive: those on their way
+    // would count as lost
     let output = command("ping")
         .args(["-c", &count.to_string()])
         .args(["-i", &GAP.as_secs_f64().to_string()])
         .args(["-W", &wait.to_string()])
-        .args(["-w", &(u128::from(count) + wait).to_string()])
         .arg(address)
-        .output()
+        .output();
+    // It ends on its own: after the last echo it waits `wait`, or two round trips
+    let limit = Duration::from_secs(u64::from(count) + 2 * wait + 5);
+    let output = tokio::time::timeout(limit, output)
         .await
+        .map_err(|_| Failure::Phase("ping", format!("did not end in {} s", limit.as_secs())))?
         .map_err(|e| Failure::Phase("ping", e.to_string()))?;
     parse_ping_summary(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -385,6 +389,17 @@ mod one_by_one {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address of the ones that are only for the documentation: nobody answers.
+    #[tokio::test]
+    async fn a_burst_is_as_long_as_asked_while_nobody_answers() {
+        let (result, quality) = run_icmp_check(None, "192.0.2.1", 3, 1000).await;
+        match quality {
+            Some(quality) => assert_eq!((quality.sent, quality.received), (3, 0), "{quality:?}"),
+            // A computer without a way out sends nothing
+            None => assert!(!result.success, "{result:?}"),
+        }
+    }
 
     #[test]
     fn parses_iputils_summary() {

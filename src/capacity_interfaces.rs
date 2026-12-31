@@ -1,9 +1,10 @@
-//! Capacity trend per interface from SNMP history (Objective 14): how much the hourly utilization
-//! grows, and the time to reach a threshold with a confidence interval. With two weeks of history
+//! Capacity trend per interface from the hours of the SNMP history (Objective 14): how much their
+//! utilization grows, and the time to reach a threshold with a confidence interval. With two weeks
 //! each day is compared with the same one of the week before, so that the rhythms of the day and
 //! of the week are not a growth; with less, it is a least-squares line. If the level jumped, only
-//! what came after counts.
+//! what came after counts. The hours are kept for longer than the samples that they come from.
 
+use crate::snmp_store::hour_of;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -373,15 +374,14 @@ pub struct InterfaceCapacity {
     pub trend: Assessment,
 }
 
+/// An interface whose speed is known: without it, nobody can say how full it is.
 #[derive(sqlx::FromRow)]
-struct Bucket {
+struct Port {
     target_id: String,
+    device_name: Option<String>,
     if_index: i64,
-    hour: i64,
-    peak_bps: f64,
     if_name: Option<String>,
-    speed_bps: Option<i64>,
-    sys_name: Option<String>,
+    speed_bps: i64,
 }
 
 pub async fn interface_capacity(
@@ -391,50 +391,49 @@ pub async fn interface_capacity(
     threshold_pct: f64,
     target_id: Option<&str>,
 ) -> Result<Vec<InterfaceCapacity>> {
-    let since = (now - window).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    // Hourly average of the busier direction; interfaces with an unknown speed cannot be judged
-    let rows = sqlx::query_as::<_, Bucket>(
-        "SELECT h.target_id, h.if_index, CAST(strftime('%s', h.observed_at) AS INTEGER) / 3600 AS hour, \
-                AVG(MAX(h.in_bps, h.out_bps)) AS peak_bps, i.if_name, i.speed_bps, d.sys_name \
-         FROM snmp_interface_history h \
-         JOIN snmp_interfaces i ON i.target_id = h.target_id AND i.if_index = h.if_index \
-         LEFT JOIN snmp_devices d ON d.target_id = h.target_id \
-         WHERE h.observed_at >= ?1 AND i.speed_bps > 0 AND (?2 IS NULL OR h.target_id = ?2) \
-         GROUP BY h.target_id, h.if_index, hour ORDER BY h.target_id, h.if_index, hour",
+    let ports = sqlx::query_as::<_, Port>(
+        "SELECT i.target_id, d.sys_name AS device_name, i.if_index, i.if_name, i.speed_bps \
+         FROM snmp_interfaces i LEFT JOIN snmp_devices d ON d.target_id = i.target_id \
+         WHERE i.speed_bps > 0 AND (?1 IS NULL OR i.target_id = ?1) \
+         ORDER BY i.target_id, i.if_index",
     )
-    .bind(&since)
     .bind(target_id)
     .fetch_all(pool)
     .await?;
 
-    type Group = (Vec<(f64, f64)>, Option<String>, i64, Option<String>);
-    let mut groups: BTreeMap<(String, i64), Group> = BTreeMap::new();
     let origin = now.timestamp() as f64;
-    for b in rows {
-        let speed = b.speed_bps.unwrap_or(0);
-        if speed <= 0 {
+    let mut out: Vec<(f64, InterfaceCapacity)> = Vec::new();
+    for port in ports {
+        // Hourly average of the busier direction. Those of all the interfaces can be millions, so
+        // each one is read apart
+        let hours: Vec<(i64, f64)> = sqlx::query_as(
+            "SELECT hour, busier_bps / samples FROM snmp_interface_hours \
+             WHERE target_id = ? AND if_index = ? AND hour >= ? ORDER BY hour",
+        )
+        .bind(&port.target_id)
+        .bind(port.if_index)
+        .bind(hour_of(now - window))
+        .fetch_all(pool)
+        .await?;
+        if hours.is_empty() {
             continue;
         }
-        let day = (b.hour as f64 * 3600.0 - origin) / SECS_PER_DAY; // <= 0: days before now
-        let pct = b.peak_bps / speed as f64 * 100.0;
-        groups
-            .entry((b.target_id, b.if_index))
-            .or_insert_with(|| (Vec::new(), b.if_name.clone(), speed, b.sys_name.clone()))
-            .0
-            .push((day, pct));
-    }
-
-    let mut out: Vec<(f64, InterfaceCapacity)> = Vec::new();
-    for ((target_id, if_index), (points, if_name, speed, device_name)) in groups {
+        let points: Vec<(f64, f64)> = hours
+            .into_iter()
+            .map(|(hour, busier_bps)| {
+                let day = (hour as f64 * 3600.0 - origin) / SECS_PER_DAY; // <= 0: days before now
+                (day, busier_bps / port.speed_bps as f64 * 100.0)
+            })
+            .collect();
         let a = assess(&points, threshold_pct);
         out.push((
             a.urgency(),
             InterfaceCapacity {
-                target_id,
-                device_name,
-                if_index,
-                if_name,
-                speed_bps: speed,
+                target_id: port.target_id,
+                device_name: port.device_name,
+                if_index: port.if_index,
+                if_name: port.if_name,
+                speed_bps: port.speed_bps,
                 status: a.status,
                 buckets: a.buckets,
                 current_utilization_pct: a.current_pct,

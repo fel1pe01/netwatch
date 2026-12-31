@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -10,7 +10,19 @@ use tracing::{debug, warn};
 
 // Networks blocked unless the configuration allows them. `new_assert` in a const
 // item is checked at compile time, so these cannot fail at run time.
-const METADATA_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 169, 254), 32);
+/// Where a cloud gives the credentials of the machine to whoever asks: never allowed.
+const METADATA: [IpNet; 3] = [
+    IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 169, 254), 32)),
+    // AWS and Google Cloud, in their IPv6 networks
+    IpNet::V6(Ipv6Net::new_assert(
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254),
+        128,
+    )),
+    IpNet::V6(Ipv6Net::new_assert(
+        Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+        128,
+    )),
+];
 const LOOPBACK_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(127, 0, 0, 0), 8);
 const LINK_LOCAL_V4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(169, 254, 0, 0), 16);
 
@@ -127,17 +139,7 @@ impl SsrfPolicy {
             blocked_networks.push(network);
         }
 
-        // Always block cloud metadata endpoints by default
-        // AWS: 169.254.169.254
-        // GCP: 169.254.169.254
-        // Azure: 169.254.169.254
-        // DigitalOcean: 169.254.169.254
-        if !blocked_networks
-            .iter()
-            .any(|n| n.contains(&IpAddr::V4(METADATA_V4.addr())))
-        {
-            blocked_networks.push(IpNet::V4(METADATA_V4));
-        }
+        blocked_networks.extend(METADATA);
 
         // Always block loopback by default unless explicitly allowed
         if !config.allow_loopback
@@ -186,9 +188,11 @@ impl SsrfPolicy {
     }
 
     /// Check if an IP address is allowed. An IPv4-mapped IPv6 address
-    /// (`::ffff:a.b.c.d`) is judged as the IPv4 address it carries; the unspecified
+    /// (`::ffff:a.b.c.d`) is judged as the IPv4 address it carries, and one that a network
+    /// translates or tunnels to an IPv4 address (NAT64, 6to4), as both; the unspecified
     /// addresses (`0.0.0.0/8`, `::`), which reach the local host, count as loopback;
-    /// IPv6 unique-local (`fc00::/7`) and site-local (`fec0::/10`) count as private.
+    /// IPv6 unique-local (`fc00::/7`), site-local (`fec0::/10`) and the NAT64 prefix for local
+    /// use (`64:ff9b:1::/48`) count as private.
     pub fn is_ip_allowed(&self, ip: IpAddr) -> bool {
         if !self.config.enabled {
             return true;
@@ -197,18 +201,33 @@ impl SsrfPolicy {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
             v4 => v4,
         };
+        let inside = match ip {
+            IpAddr::V6(v6) => carried_v4(&v6).map(IpAddr::V4),
+            IpAddr::V4(_) => None,
+        };
+        let is_in = |networks: &[IpNet]| {
+            networks
+                .iter()
+                .find(|n| n.contains(&ip) || inside.is_some_and(|v4| n.contains(&v4)))
+                .copied()
+        };
 
         // Check blocked networks first (highest priority)
-        if let Some(network) = self.blocked_networks.iter().find(|n| n.contains(&ip)) {
+        if let Some(network) = is_in(&self.blocked_networks) {
             debug!("IP {} blocked by CIDR {}", ip, network);
             return false;
         }
 
         // Check if explicitly allowed
-        if self.allowed_networks.iter().any(|n| n.contains(&ip)) {
+        if is_in(&self.allowed_networks).is_some() {
             return true;
         }
 
+        self.is_kind_allowed(ip) && inside.is_none_or(|v4| self.is_kind_allowed(v4))
+    }
+
+    /// The rules about kinds of addresses: private, loopback, link-local...
+    fn is_kind_allowed(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(ipv4) => {
                 if ipv4.is_private() && !self.config.allow_private_ips {
@@ -242,7 +261,7 @@ impl SsrfPolicy {
                     return false;
                 }
                 if is_private_v6(&ipv6) && !self.config.allow_private_ips {
-                    debug!("IPv6 unique/site-local {} blocked", ipv6);
+                    debug!("IPv6 private {} blocked", ipv6);
                     return false;
                 }
                 if ipv6.is_multicast() && !self.config.allow_multicast {
@@ -368,10 +387,27 @@ pub(crate) fn parse_net(s: &str) -> Result<IpNet> {
         .map_err(|_| anyhow::anyhow!("not a CIDR or IP address"))
 }
 
-/// Unique-local `fc00::/7` and the deprecated site-local `fec0::/10`.
+/// Unique-local `fc00::/7`, the deprecated site-local `fec0::/10` and `64:ff9b:1::/48`, where
+/// each network puts its own NAT64 (RFC 8215): what IPv4 address it leads to is up to it.
 fn is_private_v6(ip: &Ipv6Addr) -> bool {
-    let first = ip.segments()[0];
-    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfec0
+    let [first, second, third, ..] = ip.segments();
+    (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfec0
+        || (first, second, third) == (0x64, 0xff9b, 1)
+}
+
+/// The IPv4 address that a network may reach when it is given this IPv6 one.
+fn carried_v4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
+    let v4 = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    match ip.segments() {
+        // `::` and `::1` are not IPv4 addresses
+        [0, 0, 0, 0, 0, 0, 0, 0 | 1] => None,
+        // NAT64 (RFC 6052), and the old `::a.b.c.d`
+        [0x64, 0xff9b, 0, 0, 0, 0, a, b] | [0, 0, 0, 0, 0, 0, a, b] => Some(v4(a, b)),
+        // 6to4 (RFC 3056)
+        [0x2002, a, b, ..] => Some(v4(a, b)),
+        _ => None,
+    }
 }
 
 /// Shared SSRF policy state
@@ -545,8 +581,58 @@ mod tests {
         .unwrap();
         assert!(private.is_ip_allowed("fd00::1".parse().unwrap()));
         assert!(private.is_ip_allowed("::ffff:192.168.1.1".parse().unwrap()));
-        // The metadata address stays blocked even with private ranges allowed
-        assert!(!private.is_ip_allowed("::ffff:169.254.169.254".parse().unwrap()));
+        // The metadata addresses stay blocked even with private ranges allowed
+        for metadata in [
+            "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+        ] {
+            assert!(
+                !private.is_ip_allowed(metadata.parse().unwrap()),
+                "{metadata}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ipv6_address_that_leads_to_an_ipv4_one_needs_both_allowed() {
+        let allowed = |policy: &SsrfPolicy, ip: &str| policy.is_ip_allowed(ip.parse().unwrap());
+        let policy = SsrfPolicy::new(SsrfConfig::default()).unwrap();
+        for blocked in [
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1.1.1.1",
+            "2002:c0a8:101::1",
+            "2002:7f00:1::",
+            "::10.0.0.1",
+            "::127.0.0.1",
+        ] {
+            assert!(!allowed(&policy, blocked), "{blocked} must be blocked");
+        }
+        // What a network with only IPv6 uses to reach the rest of the Internet
+        for through in ["64:ff9b::1.1.1.1", "2002:101:101::1", "::1.1.1.1"] {
+            assert!(allowed(&policy, through), "{through} must be allowed");
+        }
+
+        let internal = SsrfPolicy::new(SsrfConfig {
+            allowed_cidrs: vec!["10.0.0.0/8".to_string()],
+            blocked_cidrs: vec!["10.9.0.0/16".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(allowed(&internal, "64:ff9b::10.0.0.1"));
+        assert!(!allowed(&internal, "64:ff9b::10.9.0.1"));
+        assert!(!allowed(&internal, "64:ff9b::192.168.1.1"));
+        // `::1` is not the IPv4 address 0.0.0.1
+        let loopback = SsrfPolicy::new(SsrfConfig {
+            allowed_cidrs: vec!["::1".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(allowed(&loopback, "::1"));
+        assert!(!allowed(&loopback, "::"));
     }
 
     #[test]
