@@ -114,7 +114,7 @@ async fn ranks_by_average_peak_percentile_and_volume() {
     let wide = top_interfaces(
         &st.pool,
         Utc::now(),
-        Duration::hours(6),
+        Duration::days(7),
         None,
         SortBy::Avg,
         Direction::Total,

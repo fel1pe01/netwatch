@@ -5,7 +5,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{AssertSqlSafe, SqlitePool};
 use std::collections::BTreeMap;
 
 /// Rows read per query; beyond this the result is flagged as truncated.
@@ -151,15 +151,21 @@ pub async fn top_interfaces(
     limit: usize,
 ) -> Result<(Vec<InterfaceTraffic>, bool)> {
     let since = (now - window).to_rfc3339_opts(SecondsFormat::Millis, true);
-    let rows = sqlx::query_as::<_, Row>(
+    // On its own, SQLite reads the whole history, which is in this order. To look for the rows of
+    // the last hour and sort them takes a tenth of the time, but twice as long for those of a week
+    let newest = match window <= Duration::days(1) {
+        true => "INDEXED BY idx_snmp_history_observed",
+        false => "",
+    };
+    let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
         "SELECT h.target_id, h.if_index, h.observed_at, h.in_bps, h.out_bps, \
                 i.if_name, i.if_descr, i.speed_bps, d.sys_name \
-         FROM snmp_interface_history h \
+         FROM snmp_interface_history h {newest} \
          LEFT JOIN snmp_interfaces i ON i.target_id = h.target_id AND i.if_index = h.if_index \
          LEFT JOIN snmp_devices d ON d.target_id = h.target_id \
          WHERE h.observed_at >= ?1 AND (?2 IS NULL OR h.target_id = ?2) \
-         ORDER BY h.target_id, h.if_index, h.observed_at LIMIT ?3",
-    )
+         ORDER BY h.target_id, h.if_index, h.observed_at LIMIT ?3"
+    )))
     .bind(&since)
     .bind(target_id)
     .bind(MAX_ROWS + 1)
