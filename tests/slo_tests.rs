@@ -576,6 +576,40 @@ mod burn_alerts {
         assert_eq!(rx.try_recv().unwrap().dedup_key, "slo_burn:device-1:icmp");
     }
 
+    /// Its alert ends when another one takes its place, and it is announced again if it is back.
+    #[tokio::test]
+    async fn the_objective_of_a_gateway_that_comes_back_burns_again() {
+        let dir = tempdir().unwrap();
+        let st = storage(&dir).await;
+        let id = "gateway-10.0.0.1";
+        for i in 0..60 {
+            insert_check(&st, id, "icmp", false, i).await;
+        }
+        let bus = Arc::new(EventBus::new());
+        let mut rx = bus.subscribe();
+        let (tell, gateways) = tokio::sync::watch::channel(Default::default());
+        let checked = netwatch::unwatched::Checked::new(&Config::default(), &[], Some(gateways));
+        let mut monitor = SloMonitor::new(st.pool.clone(), bus).with_checked(checked);
+        let of_the_gateway = SloObjective {
+            entity_id: id.to_string(),
+            ..objective()
+        };
+        for (gateway, events) in [
+            ("gateway-10.0.0.1", 1),
+            ("gateway-10.0.0.1", 0),
+            ("gateway-10.0.0.2", 0),
+            ("gateway-10.0.0.1", 1),
+        ] {
+            tell.send_replace([gateway.to_string()].into());
+            monitor
+                .evaluate(std::slice::from_ref(&of_the_gateway), Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(rx.len(), events, "{gateway}");
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
     #[tokio::test]
     async fn healthy_or_missing_data_emits_nothing() {
         let dir = tempdir().unwrap();

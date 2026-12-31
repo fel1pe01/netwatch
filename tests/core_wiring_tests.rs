@@ -1034,7 +1034,8 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         .is_some_and(|j| j >= 0.0));
 }
 
-async fn scheduled_jobs(config: &Config) -> Vec<String> {
+/// The jobs of a configuration, and whether they say which ones the default gateways are.
+async fn scheduled_jobs(config: &Config) -> (Vec<String>, bool) {
     let dir = tempdir().unwrap();
     let storage = Arc::new(
         Storage::connect(dir.path().join("test.sqlite").to_str().unwrap())
@@ -1045,7 +1046,7 @@ async fn scheduled_jobs(config: &Config) -> Vec<String> {
         netwatch::storage::CheckResultWriter::new(storage.pool.clone(), 10);
     let mut scheduler = netwatch::scheduler::Scheduler::new(2);
     let policy = Arc::new(netwatch::ssrf::SsrfPolicy::new(config.ssrf.clone()).unwrap());
-    netwatch::monitoring_jobs::register_monitoring_jobs(
+    let gateways = netwatch::monitoring_jobs::register_monitoring_jobs(
         &mut scheduler,
         storage,
         Arc::new(netwatch::events::EventBus::new()),
@@ -1055,11 +1056,20 @@ async fn scheduled_jobs(config: &Config) -> Vec<String> {
     )
     .await
     .unwrap();
-    scheduler
-        .job_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect()
+    let jobs = scheduler.job_names().into_iter().map(str::to_string);
+    (jobs.collect(), gateways.is_some())
+}
+
+/// The rules and the objectives of a gateway are only judged while it is known to be one.
+#[tokio::test]
+async fn whoever_pings_the_gateways_says_which_ones_they_are() {
+    for pinged in [true, false] {
+        let mut config = Config::default();
+        config.discovery.monitor_gateways = pinged;
+        let (jobs, told) = scheduled_jobs(&config).await;
+        assert_eq!(jobs.iter().any(|job| job == "gateway_checks"), pinged);
+        assert_eq!(told, pinged);
+    }
 }
 
 #[tokio::test]
@@ -1068,11 +1078,11 @@ async fn the_loopback_self_check_runs_only_where_ssrf_allows_loopback() {
     // could only fail there and opened a false "local is down" incident.
     let config = Config::default();
     assert!(!config.ssrf.allow_loopback);
-    let jobs = scheduled_jobs(&config).await;
+    let (jobs, _) = scheduled_jobs(&config).await;
     assert!(!jobs.iter().any(|j| j == "health_check_icmp"), "{jobs:?}");
 
     let mut relaxed = Config::default();
     relaxed.ssrf.allow_loopback = true;
-    let jobs = scheduled_jobs(&relaxed).await;
+    let (jobs, _) = scheduled_jobs(&relaxed).await;
     assert!(jobs.iter().any(|j| j == "health_check_icmp"), "{jobs:?}");
 }

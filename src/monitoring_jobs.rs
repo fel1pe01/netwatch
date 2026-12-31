@@ -224,9 +224,7 @@ impl GatewayChecks {
         // Before their alerts end, or a rule could open one more
         self.tell.send_replace(known.ids().into_iter().collect());
         for gateway in known.replaced() {
-            let id = gateway_node_id(&gateway);
-            let why = "is no longer the default gateway";
-            crate::unwatched::end_of(pool, &self.bus, &id, why).await?;
+            crate::unwatched::end_of_gateway(pool, &self.bus, &gateway).await?;
             known.left.get_or_insert_default().remove(&gateway);
         }
         for entity_id in known.never_seen() {
@@ -750,18 +748,19 @@ mod tests {
             known: Mutex::default(),
             tell,
         };
-        // A rule fires for a gateway, and an objective of it is not met
-        let alerts = async |gateway: &str| {
-            for key in [
-                format!("alert:down:{gateway}:icmp"),
-                format!("slo_burn:{gateway}:any"),
+        // A rule fires for a gateway, and an objective of it is not met. As long as it does not
+        // say its type, it is of a device
+        let alerts = async |id: &str, kind: &str| {
+            for (key, kind) in [
+                (format!("alert:down:{id}:icmp"), kind),
+                (format!("slo_burn:{id}:any"), "Device"),
             ] {
                 let incident = Incident::new(
                     key,
-                    gateway.to_string(),
-                    "Gateway".to_string(),
+                    id.to_string(),
+                    kind.to_string(),
                     IncidentSeverity::Warning,
-                    gateway.to_string(),
+                    id.to_string(),
                     None,
                     Vec::new(),
                     HashMap::new(),
@@ -778,12 +777,37 @@ mod tests {
             active.into_iter().map(|i| i.entity_id).collect::<Vec<_>>()
         };
         let by = |gateway| vec![route("0.0.0.0", Some(gateway), None)];
-        alerts("gateway-127.0.0.9").await;
+        alerts("gateway-127.0.0.9", "Gateway").await;
+        // Two checks of the configuration, which can have any id
+        alerts("gateway-home", "Service").await;
+        store
+            .create(&Incident::new(
+                "check_failed:gateway-127.0.0.8".to_string(),
+                "gateway-127.0.0.8".to_string(),
+                "Service".to_string(),
+                IncidentSeverity::Warning,
+                "the router of before".to_string(),
+                None,
+                Vec::new(),
+                HashMap::new(),
+                None,
+            ))
+            .await
+            .unwrap();
         checks.run(by("127.0.0.1")).await.unwrap();
-        assert_eq!(then().await, Vec::<String>::new());
+        let mut others = then().await;
+        others.sort();
+        assert_eq!(
+            others,
+            ["gateway-127.0.0.8", "gateway-home", "gateway-home"]
+        );
+        sqlx::query("DELETE FROM incidents")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
         assert_eq!(*now.borrow(), ["gateway-127.0.0.1".to_string()].into());
 
-        alerts("gateway-127.0.0.1").await;
+        alerts("gateway-127.0.0.1", "Gateway").await;
         checks.run(by("127.0.0.1")).await.unwrap();
         // Its link is down
         checks.run(Vec::new()).await.unwrap();

@@ -12,7 +12,7 @@ use netwatch::silences::SilenceStore;
 use netwatch::storage::{CheckResultMessage, CheckResultWriter, Storage};
 use netwatch::topology_builder::TopologyBuilder;
 use netwatch::topology_store::TopologyStore;
-use netwatch::unwatched::{end_of, Checked};
+use netwatch::unwatched::{end_of_gateway, Checked};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -442,8 +442,9 @@ async fn the_rule_of_a_gateway_that_comes_back_fires_again() {
     tell.send_replace(["gateway-10.0.0.2".to_string()].into());
     let bus = EventBus::new();
     let mut ended = bus.subscribe();
-    let why = "is no longer the default gateway";
-    end_of(&rules.storage.pool, &bus, first, why).await.unwrap();
+    end_of_gateway(&rules.storage.pool, &bus, "10.0.0.1")
+        .await
+        .unwrap();
     let ended = ended.try_recv().unwrap();
     rules.incidents.process_event(ended).await.unwrap();
     assert!(rules.active().await.is_empty());

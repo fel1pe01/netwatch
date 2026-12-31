@@ -11,6 +11,7 @@ use anyhow::Result;
 use chrono::{SecondsFormat, Utc};
 use sqlx::SqlitePool;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use tokio::sync::watch;
 
 /// Metadata of an event that ends an alert which has not cleared: why it ends.
@@ -119,17 +120,25 @@ pub async fn end_orphans(
     Ok(())
 }
 
-/// Whether an alert comes from the checks of its entity.
-fn of_checks(alert: &Announced) -> bool {
+/// The address of the default gateway, of now or of before, whose checks an alert is about. What
+/// the configuration checks can have any id, such as `gateway-home`.
+fn gateway_of(alert: &Announced) -> Option<&str> {
+    let address = alert.entity_id.strip_prefix(&gateway_node_id(""))?;
+    let ip = address.split('%').next()?; // `fe80::1%eth0`
     let key = &alert.dedup_key;
-    [CHECK, RULE, OBJECTIVE].iter().any(|k| key.starts_with(k))
+    // An objective that does not say its type is of a `device`
+    let of_its_checks = key.starts_with(OBJECTIVE)
+        || alert.entity_type.eq_ignore_ascii_case("gateway")
+            && [CHECK, RULE].iter().any(|kind| key.starts_with(kind));
+    (of_its_checks && ip.parse::<IpAddr>().is_ok()).then_some(address)
 }
 
-/// Ends the alerts about the checks of an entity that has just stopped being watched.
-pub async fn end_of(pool: &SqlitePool, bus: &EventBus, entity_id: &str, why: &str) -> Result<()> {
+/// Ends the alerts about the checks of a gateway (its address) that is not the default one now.
+pub async fn end_of_gateway(pool: &SqlitePool, bus: &EventBus, gateway: &str) -> Result<()> {
     for alert in announced(pool).await? {
-        if alert.entity_id == entity_id && of_checks(&alert) {
-            end(bus, &alert, &format!("{entity_id} {why}")).await?;
+        if gateway_of(&alert) == Some(gateway) {
+            let why = format!("{} is no longer the default gateway", alert.entity_id);
+            end(bus, &alert, &why).await?;
         }
     }
     Ok(())
@@ -137,12 +146,9 @@ pub async fn end_of(pool: &SqlitePool, bus: &EventBus, entity_id: &str, why: &st
 
 /// The default gateways of now or of before (their addresses) whose checks have an alert.
 pub async fn alerting_gateways(pool: &SqlitePool) -> Result<BTreeSet<String>> {
-    let alerts = announced(pool).await?.into_iter().filter(of_checks);
-    let address = |alert: Announced| {
-        let id = alert.entity_id;
-        id.strip_prefix(&gateway_node_id("")).map(str::to_string)
-    };
-    Ok(alerts.filter_map(address).collect())
+    let alerts = announced(pool).await?;
+    let gateways = alerts.iter().filter_map(gateway_of);
+    Ok(gateways.map(str::to_string).collect())
 }
 
 async fn end(bus: &EventBus, alert: &Announced, why: &str) -> Result<()> {
@@ -200,7 +206,8 @@ impl<'a> Watched<'a> {
     fn gone(&self, alert: &Announced) -> Option<String> {
         let (key, id) = (alert.dedup_key.as_str(), alert.entity_id.as_str());
         let unchecked = |protocol: Option<&str>| {
-            (!self.checks(id, protocol)).then(|| match protocol {
+            let its_job_knows = self.gateways && gateway_of(alert).is_some();
+            (!its_job_knows && !self.checked.has(id, protocol)).then(|| match protocol {
                 Some(protocol) => format!("{id} is no longer checked with {protocol}"),
                 None => format!("{id} is no longer checked"),
             })
@@ -235,10 +242,6 @@ impl<'a> Watched<'a> {
             };
         }
         (key.starts_with(FLOW) && !self.flows).then(|| "flow records are turned off".to_string())
-    }
-
-    fn checks(&self, id: &str, protocol: Option<&str>) -> bool {
-        self.checked.has(id, protocol) || self.gateways && id.starts_with(&gateway_node_id(""))
     }
 }
 
@@ -296,6 +299,7 @@ slo:
     - {entity_id: web, protocol: https, target: 99}
     - {entity_id: web, protocol: tcp, target: 99}
     - {entity_id: past, target: 99}
+    - {entity_id: gateway-fe80::1%eth0, target: 99}
 flows: {enabled: true}
 "#;
     const JOBS: [&str; 5] = [
@@ -334,6 +338,11 @@ flows: {enabled: true}
                 "gateway-10.0.0.1",
                 "Gateway",
             ),
+            (
+                "slo_burn:gateway-fe80::1%eth0:any",
+                "gateway-fe80::1%eth0",
+                "Device",
+            ),
             ("alert:slow:1:web:https", "web", "Service"),
             ("alert:net:network:discovery", "network", "System"),
             ("slo_burn:web:any", "web", "Device"),
@@ -352,6 +361,13 @@ flows: {enabled: true}
         let alerts = [
             ("check_failed:off", "off", "Service"),
             ("check_failed:local", "local", "Device"),
+            // Checks of the configuration, whatever their ids say
+            ("check_failed:gateway-home", "gateway-home", "Service"),
+            (
+                "check_failed:gateway-10.0.0.1",
+                "gateway-10.0.0.1",
+                "Service",
+            ),
             ("alert:gone:web:https", "web", "Service"),
             ("alert:unused:web:https", "web", "Service"),
             ("alert:only_tcp:web:https", "web", "Service"),
@@ -366,6 +382,8 @@ flows: {enabled: true}
             [
                 "off is no longer checked",
                 "local is no longer checked",
+                "gateway-home is no longer checked",
+                "gateway-10.0.0.1 is no longer checked",
                 "its alert rule is no longer in use",
                 "its alert rule is no longer in use",
                 "the rule only_tcp no longer applies to web",
