@@ -721,14 +721,15 @@ notice instead (since 2026-12-31):
 
 With less than 30 days left there is an `info` incident, which is `warning` with less than 14 and
 `critical` with less than 7. Each step is notified. With two numbers they are `warning` and
-`critical`, and a single one is `warning`. The incident ends when the runs of the check have found
-only a renewed certificate for 15 minutes: a name may have several servers, not all renewed at once.
+`critical`, and a single one is `warning`. The incident ends an hour after the certificate has been
+renewed, if meanwhile the check has not found the old one again: a name may have several servers, not
+all renewed at once.
 
-- If the certificate renews itself, the first number must be less than the days that it has left
+- If the certificate renews itself, the greatest number must be less than the days that it has left
   then, or there will be an incident before each renewal. One of 90 days that is renewed 30 days
   before its end goes with `[21, 14, 7]`.
-- Leave `check_expiry_days` out, or make it less than the first number. If not, the check fails before
-  it gives notice, and the startup says so.
+- Leave `check_expiry_days` out, or make it less than the greatest number. If not, the check fails
+  before it gives notice, and the startup says so.
 
 ### Telegram Configuration
 

@@ -7,7 +7,6 @@ use crate::config::SyntheticCheck;
 use crate::events::{
     EntityType, Event, EventBus, EventEvidence, EventType, Severity, ThresholdEvidence,
 };
-use crate::storage::alert_announced;
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
@@ -17,7 +16,7 @@ use std::sync::Arc;
 pub(crate) const PREFIX: &str = "cert_expiry:";
 /// What was told ends when nothing as bad has been seen in this time. A name may have several
 /// servers, that are not all renewed at once, and each run of the check reaches one of them.
-const SETTLES: Duration = Duration::minutes(15);
+const SETTLES: Duration = Duration::hours(1);
 
 /// Looks at the certificate of a check.
 pub struct ExpiryWatch {
@@ -47,14 +46,12 @@ impl ExpiryWatch {
         let mut days = check.expiry_warning_days.clone();
         days.sort_unstable();
         let days = days.into_iter().map(i64::from);
-        let announced = alert_announced(pool, &key(&check.id)).await?;
         Ok(Some(Self {
             check_id: check.id.clone(),
             target: check.target.clone(),
             steps: days.zip(severities.iter().cloned()).collect(),
             bus,
-            // The least that it can be: of what is told again, the incident takes what is worse
-            told: announced.then_some(Severity::Info),
+            told: announced(pool, &key(&check.id)).await?,
             better_since: None,
         }))
     }
@@ -84,6 +81,16 @@ impl ExpiryWatch {
                 threshold: days as f64,
                 operator: "<".to_string(),
             });
+            let title = format!(
+                "Certificate {} on {}: {}",
+                match left < Duration::zero() {
+                    true => "expired",
+                    false => "expires",
+                },
+                valid_until.format("%Y-%m-%d"),
+                self.check_id
+            );
+            let expires = expires.with_metadata("title".to_string(), title.into());
             self.bus.emit(expires).await?;
             self.told = Some(severity);
         }
@@ -91,29 +98,42 @@ impl ExpiryWatch {
     }
 
     fn event(&self, kind: EventType, severity: Severity, valid_until: DateTime<Utc>) -> Event {
-        let id = &self.check_id;
-        let title = format!(
-            "Certificate expires on {}: {id}",
-            valid_until.format("%Y-%m-%d")
-        );
         let message = format!(
-            "The certificate of {} is valid until {}",
+            "{}: certificate valid until {}",
             self.target,
             valid_until.format("%Y-%m-%d %H:%M UTC")
         );
         let mut event = Event::new(
             kind,
-            id.clone(),
+            self.check_id.clone(),
             EntityType::Service,
             severity,
             "monitoring".to_string(),
             EventEvidence::default(),
         )
-        .with_metadata("title".to_string(), title.into())
         .with_metadata("message".to_string(), message.into());
-        event.dedup_key = key(id);
+        event.dedup_key = key(&self.check_id);
         event
     }
+}
+
+/// How serious what was told before the start is, if it has not ended. A silence may be holding back
+/// something worse than what the incident says.
+async fn announced(pool: &SqlitePool, key: &str) -> Result<Option<Severity>> {
+    let severities: Vec<String> = sqlx::query_scalar(
+        "SELECT severity FROM incidents \
+         WHERE dedup_key = ?1 AND state IN ('open', 'acknowledged') \
+         UNION SELECT json_extract(event_json, '$.severity') FROM deferred_alerts \
+         WHERE dedup_key = ?1",
+    )
+    .bind(key)
+    .fetch_all(pool)
+    .await?;
+    let severities = severities.into_iter();
+    let severities: Vec<Severity> = severities
+        .map(|severity| serde_json::from_value(severity.into()))
+        .collect::<Result<_, _>>()?;
+    Ok(severities.into_iter().max())
 }
 
 fn key(check_id: &str) -> String {
@@ -124,6 +144,7 @@ fn key(check_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::incidents::{Incident, IncidentEngine, IncidentSeverity, IncidentStore};
+    use crate::silences::{NewSilence, SilenceStore};
     use crate::storage::Storage;
 
     struct Shop {
@@ -193,7 +214,7 @@ mod tests {
         assert_eq!(shop.read(&mut watch, 14).await, []);
         assert_eq!(shop.read(&mut watch, 13).await, [Warning]);
         assert_eq!(shop.read(&mut watch, 6).await, [Critical]);
-        assert_eq!(shop.read(&mut watch, 0).await, []);
+        assert_eq!(shop.read(&mut watch, -1).await, []);
 
         // It is the same incident, and it says until when
         let active = shop.active().await;
@@ -202,12 +223,11 @@ mod tests {
         let until = shop.now + Duration::days(6) + Duration::hours(1);
         let title = until.format("Certificate expires on %Y-%m-%d: shop");
         assert_eq!(active[0].title, title.to_string());
-        let about =
-            until.format("The certificate of shop.example is valid until %Y-%m-%d %H:%M UTC");
+        let about = until.format("shop.example: certificate valid until %Y-%m-%d %H:%M UTC");
         assert_eq!(active[0].description, Some(about.to_string()));
 
         // One of its servers has another one, and the next run of the check may reach the others
-        for (minutes, days_left) in [(0, 89), (14, 89), (1, 0), (1, 89), (14, 89)] {
+        for (minutes, days_left) in [(0, 89), (59, 89), (1, -1), (1, 89), (59, 89)] {
             shop.now += Duration::minutes(minutes);
             assert_eq!(shop.read(&mut watch, days_left).await, [], "{minutes}");
         }
@@ -216,9 +236,11 @@ mod tests {
         assert!(shop.active().await.is_empty());
         assert_eq!(shop.read(&mut watch, 89).await, []);
 
-        // And the next one
-        assert_eq!(shop.read(&mut watch, 13).await, [Warning]);
-        assert_eq!(shop.active().await.len(), 1);
+        // And another one, that nobody looked at in time
+        assert_eq!(shop.read(&mut watch, -2).await, [Critical]);
+        let active = shop.active().await;
+        assert_eq!(active.len(), 1);
+        assert!(active[0].title.starts_with("Certificate expired on "));
     }
 
     #[tokio::test]
@@ -241,23 +263,52 @@ mod tests {
         assert_eq!(shop.read(&mut watch, 5).await, [Warning]);
         let before = shop.active().await;
 
-        // The incident knows that it is not worse
         let mut watch = shop.watch(&[30]).await;
-        shop.read(&mut watch, 4).await;
-        let after = shop.active().await;
-        assert_eq!(after.len(), 1);
-        assert_eq!(
-            (&after[0].id, &after[0].title),
-            (&before[0].id, &before[0].title)
-        );
+        assert_eq!(shop.read(&mut watch, 4).await, []);
 
-        // It has been renewed while the server was stopped
-        let mut watch = shop.watch(&[30]).await;
+        // While the server was stopped it has been renewed for a few days
+        let mut watch = shop.watch(&[60, 30, 2]).await;
+        assert_eq!(shop.read(&mut watch, 45).await, []);
+        shop.now += SETTLES;
+        assert_eq!(shop.read(&mut watch, 45).await, [Info, Info]);
+        let after = shop.active().await;
+        assert_eq!((before.len(), after.len()), (1, 1));
+        assert_ne!(after[0].id, before[0].id);
+        assert_eq!(after[0].severity, IncidentSeverity::Info);
+
+        // And then for longer
+        let mut watch = shop.watch(&[60, 30, 2]).await;
         shop.read(&mut watch, 89).await;
         shop.now += SETTLES;
-        shop.read(&mut watch, 89).await;
+        assert_eq!(shop.read(&mut watch, 89).await, [Info]);
         assert!(shop.active().await.is_empty());
         let mut watch = shop.watch(&[30]).await;
         assert_eq!(shop.read(&mut watch, 89).await, []);
+    }
+
+    /// Of the incident and of what a silence holds back since then, the worst.
+    #[tokio::test]
+    async fn what_a_silence_holds_back_has_been_told_too() {
+        let mut shop = Shop::new().await;
+        let mut watch = shop.watch(&[30, 14, 7]).await;
+        assert_eq!(shop.read(&mut watch, 20).await, [Info]);
+        let silences = SilenceStore::new(shop.pool.clone());
+        let silence = NewSilence {
+            entity_id: Some("shop".to_string()),
+            entity_type: None,
+            subnet: None,
+            tag: None,
+            reason: "moving".to_string(),
+            created_by: "ana".to_string(),
+            starts_at: None,
+            expires_at: Utc::now() + Duration::hours(1),
+            recurrence: None,
+        };
+        silences.create(silence).await.unwrap();
+        assert_eq!(shop.read(&mut watch, 10).await, [Warning]);
+        assert_eq!(shop.active().await[0].severity, IncidentSeverity::Info);
+        let mut watch = shop.watch(&[30, 14, 7]).await;
+        assert_eq!(shop.read(&mut watch, 9).await, []);
+        assert_eq!(shop.read(&mut watch, 6).await, [Critical]);
     }
 }

@@ -33,11 +33,16 @@ fn loopback_policy() -> SsrfPolicy {
 
 /// TLS server with the fixture certificate (`localhost`, `127.0.0.1`) on `bind`.
 async fn tls_server(bind: &str) -> Option<(u16, DropGuard)> {
+    tls_server_with("server.pem", bind).await
+}
+
+/// `cert` has the key of `server.pem`.
+async fn tls_server_with(cert: &str, bind: &str) -> Option<(u16, DropGuard)> {
     let listener = TcpListener::bind(bind).await.ok()?;
     let port = listener.local_addr().unwrap().port();
     let config = TlsConfig {
         enabled: true,
-        cert_file: Some(fixture("server.pem")),
+        cert_file: Some(fixture(cert)),
         key_file: Some(fixture("server.key")),
         ..TlsConfig::default()
     };
@@ -85,7 +90,7 @@ async fn ip_and_name_targets_pass_and_report_their_phases() {
 #[tokio::test]
 async fn an_unknown_issuer_is_a_tls_failure_not_an_ssrf_refusal() {
     let (port, _server) = tls_server("127.0.0.1:0").await.unwrap();
-    let (res, phases, _) = run_tls_check(
+    let (res, phases, valid_until) = run_tls_check(
         &loopback_policy(),
         &TlsCheck {
             ca_file: None,
@@ -101,6 +106,7 @@ async fn an_unknown_issuer_is_a_tls_failure_not_an_ssrf_refusal() {
         "{error}"
     );
     assert!(phases.tls_ms.is_some());
+    assert_eq!(valid_until, None);
 }
 
 #[tokio::test]
@@ -122,6 +128,22 @@ async fn the_expiry_threshold_fails_the_check() {
     // The date is known also when it is the reason
     let valid_until = valid_until.unwrap().to_rfc3339();
     assert!(valid_until.starts_with("2126-11-29T"), "{valid_until}");
+}
+
+/// Its handshake fails, and the date is known too: a name may have one server with a new
+/// certificate and another one with this.
+#[tokio::test]
+async fn it_is_known_when_an_expired_certificate_ended() {
+    let bind = "127.0.0.1:0";
+    let (port, _server) = tls_server_with("expired.pem", bind).await.unwrap();
+    let (res, _, valid_until) = run_tls_check(&loopback_policy(), &check("localhost", port)).await;
+    let error = res.error.unwrap();
+    assert!(
+        error.starts_with("tls: invalid peer certificate: certificate expired"),
+        "{error}"
+    );
+    let valid_until = valid_until.unwrap().to_rfc3339();
+    assert_eq!(valid_until, "2026-02-01T00:00:00+00:00");
 }
 
 #[tokio::test]

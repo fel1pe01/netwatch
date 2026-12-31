@@ -113,7 +113,7 @@ fn client_config(check: &TlsCheck) -> anyhow::Result<Arc<rustls::ClientConfig>> 
 
 /// Runs one check. Never fails: problems end up in the result; SSRF refusals carry the
 /// evidence `ssrf_validation`, every other failure `tls_probe`. The date is when the certificate
-/// expires, if the handshake got that far.
+/// expires, or when it did, if the check got to know it.
 pub async fn run_tls_check(
     policy: &SsrfPolicy,
     check: &TlsCheck,
@@ -156,7 +156,11 @@ async fn probe(
     if let Some(protocol) = check.starttls {
         protocol.negotiate(&mut stream, deadline).await?;
     }
-    let tls = connect::handshake(stream, config, &host, deadline, phases).await?;
+    let tls = connect::handshake(stream, config, &host, deadline, phases).await;
+    if let Err(Failure::Expired(at, _)) = &tls {
+        *valid_until = Some(*at);
+    }
+    let tls = tls?;
     let (_, connection) = tls.get_ref();
     let cert = connection
         .peer_certificates()

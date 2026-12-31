@@ -8,8 +8,10 @@
 
 use crate::monitoring::CheckPhases;
 use crate::ssrf::SsrfPolicy;
+use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rustls::pki_types::ServerName;
+use rustls::CertificateError;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +32,8 @@ pub(crate) enum Failure {
     Timeout(&'static str),
     /// The target answered, but not what the check wants.
     Unexpected(String),
+    /// The certificate of the target, or one that signs it, ended then.
+    Expired(DateTime<Utc>, String),
 }
 
 impl Failure {
@@ -46,6 +50,7 @@ impl Failure {
                 (format!("timeout after {timeout_ms} ms ({phase})"), evidence)
             }
             Failure::Unexpected(e) => (e.clone(), evidence),
+            Failure::Expired(_, e) => (format!("tls: {e}"), evidence),
         }
     }
 }
@@ -236,8 +241,21 @@ pub(crate) async fn handshake(
     add(&mut phases.tls_ms, started.elapsed());
     match result {
         Err(_) => Err(Failure::Timeout("tls handshake")),
-        Ok(Err(e)) => Err(Failure::Phase("tls", e.to_string())),
+        Ok(Err(e)) => Err(match expired_at(&e) {
+            Some(at) => Failure::Expired(at, e.to_string()),
+            None => Failure::Phase("tls", e.to_string()),
+        }),
         Ok(Ok(stream)) => Ok(stream),
+    }
+}
+
+/// When the certificate that a handshake refused ended, if that is why.
+fn expired_at(error: &std::io::Error) -> Option<DateTime<Utc>> {
+    match error.get_ref()?.downcast_ref()? {
+        rustls::Error::InvalidCertificate(CertificateError::ExpiredContext {
+            not_after, ..
+        }) => DateTime::from_timestamp(not_after.as_secs().try_into().ok()?, 0),
+        _ => None,
     }
 }
 
