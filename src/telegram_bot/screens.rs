@@ -453,13 +453,23 @@ impl Screens {
         asks.then(|| explain(about)).into_iter().collect()
     }
 
+    /// That the database takes nothing, if it is so: whatever else is known is from before.
+    pub(super) fn blind(&self, overview: &Overview) -> Option<[String; 3]> {
+        let trouble = self.storage.trouble()?;
+        let since = self.clock.since(trouble.since, overview.now);
+        Some([
+            format!("🚨 <b>No puedo guardar nada</b> {since}"),
+            field(&trouble.error, 300),
+            "Lo que sigue es de antes".to_string(),
+        ])
+    }
+
     /// How everything is, what has problems and what else there is to know.
     pub(super) fn glance(&self, page: &mut Page, overview: &Overview) {
-        if let Some(trouble) = self.storage.trouble() {
-            let since = self.clock.since(trouble.since, overview.now);
-            page.line(format!("🚨 <b>No puedo guardar nada</b> {since}"));
-            page.line(field(&trouble.error, 300));
-            page.line("Lo que sigue es de antes");
+        if let Some(lines) = self.blind(overview) {
+            for line in lines {
+                page.line(line);
+            }
             page.blank();
         }
         page.line(headline(overview));

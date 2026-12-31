@@ -154,7 +154,11 @@ impl Screens {
             let link = Ask::Element(Key::of(&subject.id));
             links.push(link.button_apart(format!("{icon} {}", clip(subject.called(), 28))));
         }
-        let headline = headline(&scene.overview);
+        // With nothing stored, that all was well is from before
+        let headline = match self.blind(&scene.overview) {
+            Some([blind, ..]) => blind,
+            None => headline(&scene.overview),
+        };
         Ok(Some(Brief {
             question,
             known: without_macs(&plain(&parts.join("\n\n")), HIDDEN),
@@ -167,6 +171,9 @@ impl Screens {
     fn everything(&self, scene: &Scene) -> String {
         let overview = &scene.overview;
         let mut page = part("Cómo está todo", ROOM_FOR_ALL);
+        for line in self.blind(overview).into_iter().flatten() {
+            page.line(line);
+        }
         page.line(headline(overview));
         for fact in self.facts(overview) {
             page.line(fact);
