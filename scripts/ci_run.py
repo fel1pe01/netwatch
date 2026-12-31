@@ -2,8 +2,8 @@
 """Runs a command of the CI and, if it fails, says why in the page of the run.
 
 The log of a run has thousands of lines, and only who signs in can read it. This writes an annotation
-of GitHub Actions for each test of `cargo test` that failed, with what it said; of any other command,
-its last lines. The output and the exit code are those of the command.
+of GitHub Actions for each test of `cargo test` or of `node --test` that failed, with what it said; of any
+other command, its last lines. The output and the exit code are those of the command.
 
     scripts/ci_run.py cargo test --locked --no-fail-fast
 """
@@ -22,6 +22,8 @@ COLOURS = re.compile(r"\x1b\[[0-9;]*m")
 FAILED_TEST = re.compile(
     r"^---- (\S.*?) stdout ----\n(.*?)(?=^---- \S.*? stdout ----\n|^failures:\n|\Z)", re.MULTILINE | re.DOTALL
 )
+# `node --test` tells it only where each one failed. This is how it writes when nobody is looking: TAP
+FAILED_NODE_TEST = re.compile(r"^not ok \d+ - ([^\n]*)\n  ---\n(.*?)^  \.\.\.$", re.MULTILINE | re.DOTALL)
 # Of one that ends before that, `cargo` says how: a signal, for example
 ENDED = re.compile(r"^ *process didn't exit successfully: (.*)$", re.MULTILINE)
 
@@ -38,7 +40,8 @@ def shortened(text):
 def failures(command, log):
     """A title and a message for each thing to tell of a command that failed."""
     log = COLOURS.sub("", log)
-    found = [*FAILED_TEST.findall(log), *(("It did not get to the end", how) for how in ENDED.findall(log))]
+    found = [*FAILED_TEST.findall(log), *FAILED_NODE_TEST.findall(log)]
+    found += (("It did not get to the end", how) for how in ENDED.findall(log))
     if not found:
         return [(command, "\n".join(log.splitlines()[-LAST_LINES:]))]
     if len(found) > MOST:

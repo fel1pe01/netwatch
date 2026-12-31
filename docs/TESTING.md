@@ -499,7 +499,7 @@ all that fails there.
 
 `scripts/ci_run.py` goes before the commands that fail for a reason that has to be read. It leaves their output as
 it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
-test of `cargo test` that failed with what it said, or the last lines of anything else.
+test of `cargo test` or of `node --test` that failed with what it said, or the last lines of anything else.
 
 A cancelled macOS job may have nothing to do with the code. Since November 2026, GitHub is often [short of Macs with
 Apple silicon](https://github.com/actions/runner-images/issues/15291): if it has none in 15 minutes, it cancels the job
