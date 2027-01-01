@@ -43,6 +43,39 @@ failures:
     third
 """
 
+NODE_TEST = """\
+TAP version 13
+# Subtest: goes well
+ok 1 - goes well
+  ---
+  duration_ms: 0.48
+  ...
+# Subtest: the first one: with, commas
+not ok 2 - the first one: with, commas
+  ---
+  duration_ms: 1635.4337
+  error: |-
+    Expected values to be strictly equal:
+
+    false !== true
+
+  stack: |-
+    TestContext.<anonymous> (/tests/web_ui.test.cjs:1106:10)
+  ...
+# Subtest: the second one
+not ok 3 - the second one
+  ---
+  error: 'locator.click: Timeout 30000ms exceeded.'
+  ...
+# Subtest: the last one
+ok 4 - the last one
+  ---
+  duration_ms: 2.11
+  ...
+1..4
+# fail 2
+"""
+
 
 class CiRun(unittest.TestCase):
     def run_it(self, says, code):
@@ -73,6 +106,19 @@ class CiRun(unittest.TestCase):
                 "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
                 "::error title=second::no",
                 "::error title=third::nor this",
+            ],
+        )
+
+    def test_so_is_each_one_of_the_page(self):
+        code, told = self.run_it(NODE_TEST, 1)
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            told,
+            [
+                "::error title=the first one%3A with%2C commas::duration_ms: 1635.4337%0A  error: |-%0A"
+                "    Expected values to be strictly equal:%0A%0A    false !== true%0A%0A  stack: |-%0A"
+                "    TestContext.<anonymous> (/tests/web_ui.test.cjs:1106:10)",
+                "::error title=the second one::error: 'locator.click: Timeout 30000ms exceeded.'",
             ],
         )
 

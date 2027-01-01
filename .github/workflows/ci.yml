@@ -71,13 +71,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # ci_run.py: si falla, qué tests y por qué, en la página de la ejecución
       - name: Run web component tests
-        run: npm run test:web
+        run: python3 scripts/ci_run.py npm run test:web
 
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      # ci_run.py: si falla, qué tests y por qué, en la página de la ejecución
       - name: Run tests
         run: python3 scripts/ci_run.py cargo test --locked --all-targets --all-features --no-fail-fast
 

@@ -115,6 +115,9 @@ class Workflows(unittest.TestCase):
         made, deleted = steps(job)[-2:]
         self.assertIn("          tag_name: ${{ env.TAG }}\n", made)
         self.assertIn("          draft: ${{ !(" + A_TAG + ") }}\n", made)
+        # Whoever upgrades is sent to what the version changes, which is there
+        self.assertIn("/blob/${{ env.TAG }}/docs/OPERATIONS.md#upgrading)", made)
+        self.assertIn("\n## Upgrading\n", read("docs/OPERATIONS.md"))
         # Also when an upload fails halfway
         self.assertIn(f"        if: always() && !({A_TAG})\n", deleted)
         self.assertIn('        run: gh release delete "$TAG" --yes\n', deleted)

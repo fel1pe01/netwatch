@@ -1,6 +1,6 @@
 "use strict";
 
-const { test, before, after } = require("node:test");
+const { test, before, beforeEach, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { randomBytes } = require("node:crypto");
 const { createServer } = require("node:http");
@@ -193,8 +193,13 @@ function reply(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+// With LATE=<milliseconds>, each answer takes up to that: a test that does not wait for what it looks at fails then
+const late = Number(process.env.LATE || 0);
+
 before(async () => {
   server = createServer(async (req, res) => {
+    if (late) await new Promise((resolve) => setTimeout(resolve, Math.random() * late));
+    if (res.destroyed) return; // given up meanwhile
     const url = new URL(req.url, "http://localhost");
     if (assets[url.pathname]) {
       const [type, name] = assets[url.pathname];
@@ -214,8 +219,9 @@ before(async () => {
     if (req.headers.authorization !== `Bearer ${token}`) return reply(res, 401, { error: "Unauthorized" });
     if (mock.detail) mock.asked.push(url);
     if (mock.slow && url.pathname === mock.slow.path) {
-      const { givenUp, until } = mock.slow;
+      const { arrived, givenUp, until } = mock.slow;
       res.on("close", () => { if (!res.writableEnded) givenUp?.(); });
+      arrived?.();
       await until;
     }
     if (url.pathname === mock.broken) return reply(res, 503, { error: "Internal server error" });
@@ -305,6 +311,13 @@ before(async () => {
   browser = await chromium.launch({ headless: true });
 });
 
+// A test may end when its page has just asked for something, which would get here with the next one, that counts
+// what it is asked for: it waits until the connections of that page are over
+beforeEach(async () => {
+  const open = () => new Promise((resolve) => server.getConnections((_, count) => resolve(count)));
+  while (await open()) await new Promise((resolve) => setTimeout(resolve, 2));
+});
+
 after(async () => {
   if (browser) await browser.close();
   if (server) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -321,6 +334,17 @@ async function connect(page) {
   await page.locator("#token").fill(token);
   await page.locator("#connect").click();
   await page.getByText("Conectado", { exact: true }).waitFor();
+}
+
+// What the page was asking for has been answered, and what its buttons were doing has ended: after an action it is
+// all read again, and that goes on when what the action says is already there
+const settled = (page) => page.waitForFunction(() => !refreshing && !working.size);
+
+// Moves the clock of the page, as if nobody touched it meanwhile. With a query on its way it would be another
+// thing: that is the time that it has, and the automatic one is not made
+async function later(page, ms) {
+  await settled(page);
+  await page.clock.runFor(ms);
 }
 
 test("login rejects a missing token and displays authenticated summary", async (t) => {
@@ -560,7 +584,7 @@ test("what an entity says is silenced and valued from its detail", async (t) => 
   assert.equal(await page.locator("#detail-silences tbody tr").count(), 1);
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Quitar el silencio «Cambio de disco»" }).click();
-  await page.getByText("Conectado", { exact: true }).waitFor();
+  await settled(page);
   assert.equal(await page.locator("#detail-anomalies button").count(), 1, "the other one has already been valued");
   page.once("dialog", (dialog) => dialog.accept());
   const valued = page.waitForResponse((response) => response.url().endsWith("/anomalies/a-1/feedback"));
@@ -669,6 +693,7 @@ test("the window of an incident is that of the one that was asked for", async (t
   await page.locator("#data-result .badge", { hasText: "atendido" }).waitFor();
   assert.equal(await title.textContent(), "Check failed: web");
   // Somebody else was faster: it says why it could not be done, and how it has been left
+  await settled(page);
   mock.refuse = [409, { error: "invalid transition" }];
   mock.incidents[1].state = "resolved";
   page.once("dialog", (question) => question.accept(""));
@@ -689,7 +714,7 @@ test("the window of an incident is read again with the page, or says that it is 
   t.after(() => Object.assign(mock, { incidents: null, causes: [], broken: null }));
   const page = await openWithClock(t, "#incidents"), dialog = page.getByRole("dialog"), stale = dialog.locator("#incident-stale");
   const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
-  const next = () => page.clock.runFor(15000);
+  const next = () => later(page, 15000);
   await open.click();
   await dialog.waitFor();
   // Somebody else has it now, and what had the focus still has it
@@ -753,14 +778,14 @@ test("what somebody else does puts no other action under the focus", async (t) =
   // Of the cause, only "Descartar" is left
   await dialog.getByRole("button", { name: /^Confirmar la causa/ }).focus();
   Object.assign(mock.causes[0], { confirmed: true, confirmed_by: "ana" });
-  await page.clock.runFor(15000);
+  await later(page, 15000);
   await dialog.getByText("confirmada por ana").waitFor();
   assert.deepEqual(await page.evaluate(() => [document.activeElement.tagName, document.activeElement.dataset.id]), ["TR", "gw"]);
   await page.keyboard.press("Enter");
   // And of the incident, "Resolver"
   await dialog.getByRole("button", { name: /^Reconocer/ }).focus();
   mock.incidents[0].state = "acknowledged";
-  await page.clock.runFor(15000);
+  await later(page, 15000);
   await dialog.locator("#incident-facts .badge", { hasText: "atendido" }).waitFor();
   assert.equal(await page.evaluate(() => document.activeElement.id), "incident-title");
   await page.keyboard.press("Enter");
@@ -785,10 +810,10 @@ test("a button waits for what it has changed to be read", async (t) => {
 
 test("it waits too when another query takes the place of its own", async (t) => {
   const page = await openIncidents(t, [incident("db", "open")]), resolve = page.getByRole("button", { name: /^Resolver/ });
-  const { answer, abandoned } = slow(t, "/api/v1/incidents"), made = page.waitForResponse((response) => response.url().endsWith("/db/resolve"));
+  const { answer, asked, abandoned } = slow(t, "/api/v1/incidents");
   page.once("dialog", (question) => question.accept(""));
   await resolve.click();
-  await (await made).finished();
+  await asked; // it has been done
   await page.locator("#refresh").click();
   await abandoned;
   assert.equal(await resolve.isDisabled(), true);
@@ -823,6 +848,7 @@ test("the focus stays in the row that has changed, or in the list that no longer
   await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.activeElement.closest("dialog"));
+  await settled(page); // the list may still have it when the window is closed
   assert.deepEqual(await focused(), ["DIV", "ongoing"]);
   // And there it is after another query
   mock.overview = view([]);
@@ -1101,6 +1127,7 @@ test("whoever moves to another entity while one is checked finds its own button"
   // What it answers is said with its name, and the focus does not go to the button of the other one
   answer();
   await page.getByText("«Comprobar ahora «core-sw-1»» no se ha podido hacer: HTTP 503: the log says why", { exact: true }).waitFor();
+  await settled(page);
   assert.equal(await second.isEnabled(), true);
   assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
   assert.equal(await (await go("core-sw-1")).isEnabled(), true);
@@ -1196,21 +1223,22 @@ test("what an entity is related to is shown as it is now, not as the last topolo
   assert.match(await page.locator("#detail-silences").textContent(), /^No tiene un silencio propio\. No se sabe si lo cubre otro más amplio/);
 });
 
-// What is asked for there (the list of devices) is not answered until `answer()`
+// What is asked for there (the list of devices) is not answered until `answer()`. `asked` is when it gets to the
+// server: what the page gives up before that, the server never knows of
 function slow(t, path = "/api/v1/devices") {
-  let answer, givenUp;
+  let answer, givenUp, arrived;
   const until = new Promise((resolve) => { answer = resolve; });
   const abandoned = new Promise((resolve) => { givenUp = resolve; });
-  mock.slow = { path, until, givenUp };
+  const asked = new Promise((resolve) => { arrived = resolve; });
+  mock.slow = { path, until, givenUp, arrived };
   t.after(() => { answer(); mock.slow = null; });
-  return { answer, abandoned };
+  return { answer, asked, abandoned };
 }
 
 test("what a page was asking for is given up when another takes its place", async (t) => {
   const page = await openPage(t);
   await connect(page);
-  const { abandoned } = slow(t);
-  const asked = page.waitForRequest(/\/api\/v1\/devices/);
+  const { asked, abandoned } = slow(t);
   await page.evaluate(() => { location.hash = "#inventory"; });
   await asked;
   await page.evaluate(() => { location.hash = "#topology"; });
@@ -1240,7 +1268,7 @@ test("the automatic query does not cut short the one that takes long", async (t)
   answer();
   await page.getByText("Conectado", { exact: true }).waitFor();
   const next = page.waitForRequest(/\/api\/v1\/devices/);
-  await page.clock.runFor(16000);
+  await later(page, 16000);
   await next;
   assert.equal(asked, 2);
 });
@@ -1257,7 +1285,7 @@ async function openWithClock(t, hash = "") {
 
 async function nextQuery(page, path) {
   const answered = page.waitForResponse((response) => new URL(response.url()).pathname === path);
-  await page.clock.runFor(15000);
+  await later(page, 15000);
   const response = await answered;
   await response.finished();
   await page.getByText("Conectado", { exact: true }).waitFor();
@@ -1320,7 +1348,7 @@ test("the automatic query takes nothing away from who is looking", async (t) => 
   page.on("request", (request) => { if (request.url().includes(path)) asked++; });
   await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-result td")));
   const [, last] = /^Última consulta: (.+)$/.exec(await page.locator("#updated").textContent());
-  await page.clock.runFor(16000);
+  await later(page, 16000);
   assert.equal(asked, 0);
   assert.equal(await page.locator("#connection").textContent(), `En pausa desde ${last}`);
   assert.equal(await page.locator("#updated").textContent(), `Última consulta: ${last}. En pausa mientras haya texto seleccionado.`);
@@ -1331,7 +1359,7 @@ test("the automatic query takes nothing away from who is looking", async (t) => 
   await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
   assert.equal(await page.locator("#updated").textContent(), "");
   await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#data-title")));
-  await page.clock.runFor(16000);
+  await later(page, 16000);
   assert.equal(await page.locator("#connection").textContent(), "En pausa");
   assert.equal(await page.locator("#updated").textContent(), "Última consulta: ninguna. En pausa mientras haya texto seleccionado.");
   mock.broken = null;
@@ -1387,7 +1415,7 @@ test("a page that asks for nothing says neither that it is connected nor that it
     assert.deepEqual(await says(), [["Sin consultar", "status"], ["", ""]], name);
     // Somebody copies something of it
     await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#page-title")));
-    await page.clock.runFor(16000);
+    await later(page, 16000);
     assert.deepEqual(await says(), [["Sin consultar", "status"], ["", ""]], name);
     await page.evaluate(() => getSelection().removeAllRanges());
   }
@@ -1430,13 +1458,13 @@ test("the automatic query does not hide why an action failed", async (t) => {
   assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
   // Nor does that hide that what is on the screen is old
   mock.captures = null;
-  await page.clock.runFor(15000);
+  await later(page, 15000);
   await page.getByText(/^No se pudo actualizar.*HTTP 403/).waitFor();
   assert.equal(await page.getByText("HTTP 409: this capture has no file").isVisible(), true);
   // The same, once more, is not said again
   const said = await saidIn(page, "#stale, #notice");
   const again = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/captures");
-  await page.clock.runFor(15000);
+  await later(page, 15000);
   await (await again).finished();
   await page.getByText("Error de consulta").waitFor();
   assert.deepEqual(await said(), []);
@@ -1455,12 +1483,12 @@ test("the end of a capture does not say again what could not be read", async (t)
   t.after(() => Object.assign(mock, { captures: null, broken: null }));
   const page = await openWithClock(t, "#captures"), path = "/api/v1/captures";
   mock.broken = path;
-  await page.clock.runFor(15000);
+  await later(page, 15000);
   await page.getByText(/^No se pudo actualizar.*HTTP 503/).waitFor();
   const said = await saidIn(page, "#stale");
   // It ends before the next automatic query
   const again = page.waitForResponse((response) => new URL(response.url()).pathname === path);
-  await page.clock.runFor(9000);
+  await later(page, 9000);
   await (await again).finished();
   await page.getByText("Error de consulta").waitFor();
   assert.deepEqual(await said(), []);

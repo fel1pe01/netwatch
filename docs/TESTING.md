@@ -499,7 +499,7 @@ all that fails there.
 
 `scripts/ci_run.py` goes before the commands that fail for a reason that has to be read. It leaves their output as
 it is and, if they fail, repeats the reason in the page of the run, which anybody can read without signing in: each
-test of `cargo test` that failed with what it said, or the last lines of anything else.
+test of `cargo test` or of `node --test` that failed with what it said, or the last lines of anything else.
 
 A cancelled macOS job may have nothing to do with the code. Since November 2026, GitHub is often [short of Macs with
 Apple silicon](https://github.com/actions/runner-images/issues/15291): if it has none in 15 minutes, it cancels the job
@@ -578,6 +578,14 @@ It may also be a limit that a busy computer exceeds now and then. What the tests
   do. It does not mix with SQLite or with the network, whose time is real.
 - A timeout of zero does not mean "at once": tokio looks first at whether the work is done, and its clock counts
   whole milliseconds.
+
+The tests of the page fail now and then if they look before it has ended. After each action it is all read again: what
+the action says is on the screen, and its button still waits. `settled(page)` waits for that, and `later(page, ms)`
+moves the clock when nothing is on its way. To find the ones that do not wait, make the answers late, several times:
+
+```bash
+for ms in 10 60 200; do LATE=$ms npm run test:web; done
+```
 
 ### Local CI Replica
 

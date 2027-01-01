@@ -68,7 +68,9 @@ same rule before its first release: on GitHub, Settings → Rules → Rulesets �
 must have the role "Repository admin", with "Always allow": if it is empty, nobody can make a tag.
 
 1. Change `version` in `Cargo.toml` and `Cargo.lock` (`cargo check` updates the second), and merge it
-   to `main`.
+   to `main`. What those who upgrade have to know goes in
+   [OPERATIONS.md](docs/OPERATIONS.md#upgrading), under the name of the version: the text of the release sends
+   them there, and the rest of it is only the titles of the pull requests.
 2. Try it without publishing: push a branch `rehearsal/<whatever>`, or Actions → Release → Run
    workflow. It passes every check of the CI and the stack of Compose, and builds the image for amd64
    and arm64, and the binaries of Linux, Windows and macOS. With them it makes the GitHub release as a

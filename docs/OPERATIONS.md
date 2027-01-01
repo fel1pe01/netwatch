@@ -897,6 +897,9 @@ Not supported with SQLite (no WAL archiving). Use frequent backups.
 
 ## Upgrading
 
+Make a backup first, and read what changes. From 0.1.0 or 0.1.1 that is [0.2.0](#020-old-incidents-tokens-and-indexes)
+and, with Compose, also [Docker](#docker): the sections with a date are for copies of the code older than 0.1.0.
+
 ### From Source
 
 ```bash
@@ -1017,7 +1020,7 @@ an older one still sends them.
   stored. What was stored before goes away with `scheduler.check_results_retention_days` and
   `scheduler.events_retention_days`: any `viewer` could read it, so change what was a secret.
 
-### Alerts, Tokens and Indexes (2026-12-28)
+### 0.2.0: Old Incidents, Tokens and Indexes
 
 Before the upgrade:
 
