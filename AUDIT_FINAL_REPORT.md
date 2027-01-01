@@ -755,6 +755,27 @@ un test: exigía que valieran allí los ejemplos que activan las capturas (`e499
 
 Lo que sigue sin verificar es lo de P.3.
 
+### P.5 La versión 0.2.0 (2027-01-01)
+
+Lleva todo lo de esta sección. La rama de P.4 se fusionó en el PR 11 (`a5ef74c`) y la de la versión en el PR 12
+(`f7606ee`, que es el commit de la etiqueta).
+
+| Comprobación | Resultado |
+|---|---|
+| `./scripts/check.sh --skip-docker` sobre `4fba819`, que tiene el mismo contenido que `f7606ee` | apto para push: pasan 898 tests de Rust, 70 de la página y 73 de los scripts, y 97 comprobaciones del E2E; ninguno falla |
+| [Ensayo](https://github.com/fel1pe01/netwatch/actions/runs/53079569929) sobre `f7606ee`, sin publicar | correcto: la CI en Linux, Windows y macOS, el stack, los binarios, la imagen y el E2E en Apple silicon |
+| [Publicación](https://github.com/fel1pe01/netwatch/actions/runs/53090604934) | correcta a la segunda. La primera se paró antes de publicar nada, por el test de OPS-011 |
+| Lo publicado, desde fuera | las sumas y las firmas son correctas, y `cosign` rechaza un fichero cambiado y otra procedencia. Las etiquetas `0.2.0`, `0.2`, `latest` y `sha-f7606ee` son la misma imagen, que cualquiera puede descargar, no se ejecuta como root y lleva los mismos binarios de Linux. El de Apple silicon es el mismo fichero que pasó el E2E en el ensayo |
+| El binario de Linux publicado | pasa el E2E (97) y el simulacro de backup. Con una base de la 0.1.1 que tiene 200.000 resultados no pierde ninguno, y borra solo los incidentes y los silencios terminados hace más de 90 días. La 0.1.1 no abre la base nueva, y vuelve a arrancar con la copia de antes |
+| El binario de Windows publicado, en un Windows 10 | arranca sobre la base que acaba de dejar la 0.1.1, conserva sus resultados y sigue con los checks. La página, la API y los comandos responden |
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| OPS-011 | Diez tests de la página miraban antes de que hubiera terminado lo que comprueban, y fallaban de vez en cuando: la CI de `main` al fusionar el PR 11, y la primera publicación de la 0.2.0. La página estaba bien. En la CI solo se veía «exit code 1» | `08a6926` y `df886e1`: esperan a que la página haya terminado y a que el navegador le haya dicho lo que pasa. Con `LATE`, todo eso llega tarde a propósito, que es como se encuentran ([cómo](docs/TESTING.md#a-test-that-fails-only-in-the-ci)). Desde `29bacf3`, la CI dice qué test ha fallado |
+
+Sin verificar: actualizar a la 0.2.0 un stack de Compose que tenga datos. El `Dockerfile` y las imágenes de los demás
+servicios son los de la 0.1.1.
+
 ---
 
 **Fin del Informe**  
