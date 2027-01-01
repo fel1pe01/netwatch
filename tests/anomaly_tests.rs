@@ -309,6 +309,21 @@ async fn with_a_spike() -> Lab {
     lab
 }
 
+/// When the computer starts, or all the containers of a stack, everything takes longer.
+#[tokio::test]
+async fn what_is_measured_while_it_starts_is_not_an_anomaly() {
+    let mut lab = Lab::new().await;
+    lab.checks(&around(50.0, 5.0, 60)).await;
+    assert!(lab.run().await.is_empty());
+    let start = lab.now + Duration::minutes(1);
+    let detector = AnomalyDetector::new(lab.storage.clone(), AnomalyConfig::default());
+    lab.detector = detector.with_start(start);
+    assert!(lab.after(1, &[300.0]).await.is_empty());
+    assert!(lab.after(1, &[50.0]).await.is_empty(), "nor later");
+    // After the first minute it is one
+    assert_eq!(lab.after(1, &[300.0]).await, [EventType::AnomalyDetected]);
+}
+
 #[tokio::test]
 async fn an_anomaly_is_announced_once_and_its_incident_ends_with_it() {
     let mut lab = with_a_spike().await;

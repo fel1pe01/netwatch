@@ -23,6 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -37,6 +38,9 @@ const DRIFT_SHARE: f64 = 0.8;
 const DRIFT_SHARE_TO_GO_ON: f64 = 0.5;
 /// After this long, or two windows if they are longer, it is the usual.
 const ACCEPTED: Duration = Duration::hours(24);
+/// What is measured during this time after the start does not count: the computer may be starting
+/// too, or the other containers, and everything takes longer whatever the network does.
+const WARM_UP: Duration = Duration::minutes(1);
 /// Of the `dedup_key` of the events.
 const PREFIX: &str = "anomaly:";
 
@@ -525,6 +529,8 @@ pub struct AnomalyDetector {
     storage: Arc<Storage>,
     config: AnomalyConfig,
     labels: EntityLabels,
+    /// What was measured in this time is not looked at
+    warm_up: Option<Range<DateTime<Utc>>>,
 }
 
 impl AnomalyDetector {
@@ -533,7 +539,14 @@ impl AnomalyDetector {
             storage,
             config,
             labels: EntityLabels::default(),
+            warm_up: None,
         }
+    }
+
+    /// When the process started: the latencies of the first minute ([`WARM_UP`]) do not count.
+    pub fn with_start(mut self, start: DateTime<Utc>) -> Self {
+        self.warm_up = Some(start..start + WARM_UP);
+        self
     }
 
     /// Tags of the entities, for the rules.
@@ -618,7 +631,12 @@ impl AnomalyDetector {
             .storage
             .get_latency_observations_with_timestamps(entity, protocol, since, Some(now))
             .await?;
-        let series: Vec<Point> = observed.iter().map(|o| (o.observed_at, o.value)).collect();
+        let counts = |at| !self.warm_up.as_ref().is_some_and(|time| time.contains(at));
+        let series: Vec<Point> = observed
+            .iter()
+            .filter(|o| counts(&o.observed_at))
+            .map(|o| (o.observed_at, o.value))
+            .collect();
         for kind in &settings.detectors {
             let known = lasting.get(kind);
             let baseline = known.map(Anomaly::baseline).transpose()?;
