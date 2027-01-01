@@ -549,7 +549,7 @@ Provisioned from `grafana/dashboards/` (folder "Netwatch"):
 | Netwatch Overview (`netwatch-overview`) | Service status, uptime, check rate/failure rate, latency percentiles by protocol, active alerts |
 | Netwatch Operations (`netwatch-operations`) | Open/critical incidents, silences, monitored checks up/down, SLO burn status, SNMP targets and interfaces, synthetic check durations (total and per phase), scheduler runs and errors |
 
-`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export. `scripts/compose_smoke.sh` loads both into a real Grafana and a real Prometheus.
+`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export, or if a panel does not say of what is up that it is up. `scripts/compose_smoke.sh` loads both into a real Grafana and a real Prometheus.
 
 ### Prometheus Integration
 
@@ -576,7 +576,7 @@ Panels:
 - **Failure Rate**: `rate(failures)/rate(total)`
 - **Latency Percentiles**: p50/p95/p99 by protocol
 - **Rate by Protocol**: Total and failures per protocol
-- **Active Alerts**: Firing Alertmanager alerts
+- **Active Alerts**: how many alerts of the rules of Prometheus are firing, «OK» if there are none
 - **Scheduler Jobs**: `netwatch_scheduler_jobs_total`
 
 ### Alertmanager

@@ -42,19 +42,14 @@
             {
               "options": {
                 "0": {
-                  "color": "green",
-                  "index": 0,
-                  "text": "Up"
-                }
-              },
-              "type": "value"
-            },
-            {
-              "options": {
-                "1": {
                   "color": "red",
-                  "index": 1,
+                  "index": 0,
                   "text": "Down"
+                },
+                "1": {
+                  "color": "green",
+                  "index": 1,
+                  "text": "Up"
                 }
               },
               "type": "value"
@@ -64,11 +59,11 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "red",
                 "value": null
               },
               {
-                "color": "red",
+                "color": "green",
                 "value": 1
               }
             ]
@@ -511,7 +506,7 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "count(ALERTS{alertname=~\"Netwatch.*\", alertstate=\"firing\"})",
+          "expr": "count(ALERTS{alertname=~\"Netwatch.*\", alertstate=\"firing\"}) or vector(0)",
           "legendFormat": "Firing Alerts",
           "refId": "A"
         }

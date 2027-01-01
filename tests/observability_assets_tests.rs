@@ -344,6 +344,63 @@ fn dashboards_and_rules_only_use_exported_metrics() {
     }
 }
 
+/// What a panel of Grafana shows for a value: the text and the colour of its mapping, and the colour
+/// of its thresholds.
+fn shown(panel: &Value, value: i64) -> (String, String, String) {
+    let defaults = &panel["fieldConfig"]["defaults"];
+    let mapped = defaults["mappings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|mapping| mapping["options"].get(value.to_string()))
+        .unwrap_or_else(|| panic!("{}: no text for {value}", panel["title"]));
+    let steps = defaults["thresholds"]["steps"].as_array().unwrap();
+    let step = steps
+        .iter()
+        .rfind(|step| {
+            step["value"]
+                .as_f64()
+                .is_none_or(|from| value as f64 >= from)
+        })
+        .unwrap();
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    (
+        text(&mapped["text"]),
+        text(&mapped["color"]),
+        text(&step["color"]),
+    )
+}
+
+/// Before 0.2.1 the overview said "Down", in red, of a netwatch that was running, and "No data" when
+/// there were no alerts.
+#[test]
+fn dashboards_say_what_happens() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let (mut services, mut alerts) = (0, 0);
+    for entry in std::fs::read_dir(format!("{root}/grafana/dashboards")).unwrap() {
+        let dash = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let dash: Value = serde_json::from_str(&dash).unwrap();
+        for panel in dash["panels"].as_array().unwrap() {
+            for target in panel["targets"].as_array().into_iter().flatten() {
+                let expr = target["expr"].as_str().unwrap();
+                if expr.starts_with("up{") {
+                    services += 1;
+                    let as_text = |(text, mapping, threshold): (String, String, String)| {
+                        format!("{text} {mapping} {threshold}")
+                    };
+                    assert_eq!(as_text(shown(panel, 1)), "Up green green");
+                    assert_eq!(as_text(shown(panel, 0)), "Down red red");
+                }
+                if expr.contains("ALERTS{") {
+                    alerts += 1;
+                    assert!(expr.ends_with(" or vector(0)"), "no alerts is 0: {expr}");
+                }
+            }
+        }
+    }
+    assert!(services > 0 && alerts > 1, "{services} and {alerts} panels");
+}
+
 /// Prometheus replaces `$X` with a variable of its container, which gets none from compose.yaml, and
 /// knows no default values: `${X:-production}` is an empty label.
 #[test]
