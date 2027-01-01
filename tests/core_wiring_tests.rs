@@ -590,6 +590,37 @@ async fn test_sqlite_busy_timeout_configured() {
     assert_eq!(busy_timeout, 3000);
 }
 
+/// If each write waited for the disk, on a hard drive the other writers would give up meanwhile with
+/// "database is locked".
+#[tokio::test]
+async fn no_connection_waits_for_the_disk_after_each_write() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.sqlite");
+    let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
+
+    // At once: each one is a different connection
+    let mut connections = Vec::new();
+    for _ in 0..3 {
+        connections.push(storage.pool.acquire().await.unwrap());
+    }
+    for connection in &mut connections {
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        let in_order: i64 = sqlx::query_scalar("PRAGMA checkpoint_fullfsync")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        // 1 is NORMAL: only with WAL a power cut cannot break the database
+        assert_eq!((journal.as_str(), synchronous, in_order), ("wal", 1, 1));
+    }
+}
+
 #[tokio::test]
 async fn test_default_config_ssrf_blocks_loopback() {
     let dir = tempdir().unwrap();

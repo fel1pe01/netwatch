@@ -278,8 +278,8 @@ Start-ScheduledTask -TaskName Netwatch
 
 - Other services of Windows run as Local Service, and could read the `.env` too. To keep it from them, use a
   local account without administrator rights that is only for Netwatch.
-- `Stop-ScheduledTask -TaskName Netwatch` ends it at once, like a power cut: the database holds, and the
-  checks of that moment are lost. When the computer shuts down, Windows asks it to end, and it does so in
+- `Stop-ScheduledTask -TaskName Netwatch` ends it at once, without letting it finish: the database holds, and
+  the checks of that moment are lost. When the computer shuts down, Windows asks it to end, and it does so in
   order.
 - After a change in `config.yaml` or `.env`, stop it and start it: Windows has no `SIGHUP`.
 - `netwatch.log` grows for ever: with `logging.level: warn` much less. Delete it while Netwatch is stopped.
@@ -708,6 +708,17 @@ The database uses WAL (Write-Ahead Logging) mode for better concurrency:
 - `-wal` and `-shm` files created alongside database
 - Do not delete these files while running
 
+Writes do not wait for the disk (`synchronous = NORMAL`). If netwatch or its container is killed, nothing that
+was stored is lost. After a power cut, or if the computer or its virtual machine (WSL, Docker Desktop) stops at
+once, the database is whole but the last seconds may be missing: on Linux, usually less than a minute. Of that time:
+
+- the chat may be told something again, or never told that it is over;
+- a central no longer has what it had already confirmed to its agents, which do not send it again: some results,
+  and the last change of a topology until the next one.
+
+Before 0.2.1 each write waited for the disk, and on a hard drive the others gave up meanwhile with
+`database is locked`.
+
 ## Troubleshooting
 
 ### Common Issues
@@ -777,6 +788,8 @@ curl http://prometheus:9090/api/v1/targets
 1. Multiple processes accessing same SQLite file
 2. WAL files not cleaned up
 3. Long-running transaction
+4. A disk that takes seconds to answer, usually a hard drive that other programs use too: the log says
+   `slow statement` as well ([Database](#database))
 
 **Fix:**
 ```bash
@@ -830,7 +843,7 @@ Cron example (hourly, 48 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup.
 
 | File | Component | How |
 |---|---|---|
-| `netwatch-<UTC>.tar.gz` | netwatch SQLite | the database and its WAL are copied out of the `netwatch-data` volume with the container paused (`docker pause`, the time of the copy); that copy is what a power cut would leave, which SQLite recovers. `scripts/backup.sh` then makes the usual verified archive (sha256, `integrity_check`, rows per table) |
+| `netwatch-<UTC>.tar.gz` | netwatch SQLite | the database and its WAL are copied out of the `netwatch-data` volume with the container paused (`docker pause`, the time of the copy); that copy is what killing netwatch would leave, which SQLite recovers. `scripts/backup.sh` then makes the usual verified archive (sha256, `integrity_check`, rows per table) |
 | `prometheus.tar.gz` | Prometheus TSDB | snapshot through the admin API (`--web.enable-admin-api`, on in `compose.yaml`), head included; Prometheus keeps running. The snapshot hard-links the persisted blocks and writes the head as a block, so it needs free space for the head only; it is deleted from the volume once copied |
 | `grafana.tar.gz` | Grafana | `/var/lib/grafana` with the container paused: `grafana.db` (users, folders, preferences, dashboards made in the UI) and plugins. The provisioned dashboards come from `grafana/` |
 | `alertmanager-silences.json` | Alertmanager | active and pending silences (API v2). The notification log is not kept: after a restore Alertmanager may repeat a notification |
@@ -854,7 +867,7 @@ Cron (hourly, 24 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup_stack.sh
 
 | Component | RPO | RTO |
 |---|---|---|
-| netwatch SQLite | the interval between backups (hourly cron: ≤ 1 h); a crash loses no committed transaction | whole stack: 9.2, 9.5 and 11.8 s (the last with a cargo build beside it) from the start of `restore_stack.sh` until every check passed. SQLite alone, 342 MB: 9.9 s (above) |
+| netwatch SQLite | the interval between backups (hourly cron: ≤ 1 h). If netwatch is killed, none; after a power cut, the last seconds ([why](#wal-mode)) | whole stack: 9.2, 9.5 and 11.8 s (the last with a cargo build beside it) from the start of `restore_stack.sh` until every check passed. SQLite alone, 342 MB: 9.9 s (above) |
 | Prometheus | after a crash, what the WAL holds: the newest sample kept was 14 and 16 s older than the `kill -9` (two runs), one scrape. After losing the volume, the interval between backups plus the age of the newest snapshot sample (21-23 s when the backup ended). A ≤ 15 min RPO for that case needs `backup_stack.sh` every 15 min, which pauses netwatch and Grafana for the copy each time | same restore |
 | Grafana | the interval between backups; provisioned dashboards are never lost (they are in `grafana/`) | same restore |
 | Alertmanager | the interval between backups (silences); the notification log is not kept | same restore |

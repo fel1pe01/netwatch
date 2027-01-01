@@ -181,6 +181,8 @@ storage:
 
 **Environment override**: `NETWATCH_STORAGE_PATH`
 
+After a power cut the database is whole, but the last seconds may be missing ([why](OPERATIONS.md#wal-mode)).
+
 > **Note**: In Docker the database must live under `/data/` (persistent volume). `compose.yaml` sets `NETWATCH_STORAGE_PATH=/data/netwatch.sqlite`, and the image's working directory is `/data`, so the relative default of `config.example.yaml` also lands there. Outside a container, prefer a relative path or one your user can write to: a root-owned `/data` gives `attempt to write a readonly database`.
 
 ### Metrics Configuration

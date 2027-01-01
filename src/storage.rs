@@ -70,6 +70,13 @@ impl Storage {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            // With WAL a power cut leaves the database whole either way. FULL, the default, also
+            // keeps the last seconds, and for that each write waits for the disk with the lock
+            // taken: on a hard drive, so long that the others gave up with "database is locked"
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            // Whole also on macOS, where the disk may write in another order unless it is asked not
+            // to. The other systems ignore it
+            .pragma("checkpoint_fullfsync", "ON")
             .foreign_keys(true)
             .busy_timeout(Duration::from_millis(busy_timeout_ms as u64));
         let pool = SqlitePoolOptions::new()
