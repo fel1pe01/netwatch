@@ -85,7 +85,8 @@ must have the role "Repository admin", with "Always allow": if it is empty, nobo
 GitHub is often short of those Macs, and then it cancels that job of the rehearsal
 ([why](docs/TESTING.md#continuous-integration)): "Re-run failed jobs", in the page of the run, asks for another. A
 release needs none of them, but it does need Intel ones, and now and then there is none either: it happened to 0.1.0.
-The same button goes on from there: nothing is published before every binary is built.
+The same button goes on from there: nothing is published before every binary is built. It also repeats a test that fails
+now and then, as it did with 0.2.0; correct the test too.
 
 What only a tag runs is the login and the push to GHCR, the signature, and making the GitHub release public. It ran for
 the first time with 0.1.0, on 2026-12-27. If one of them fails, fix it and release the next version: the tag of a

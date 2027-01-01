@@ -1,6 +1,6 @@
 # Docker & Docker Compose — Direct Commands
 
-> **Estado**: comprobado con Docker el 2026-12-25 ([resumen](#resumen-de-verificaciones)), con la imagen de amd64 que construye el `Dockerfile`. La primera versión publicada es `ghcr.io/fel1pe01/netwatch:0.1.0`, del 2026-12-27, para amd64 y arm64 ([cómo comprobar su firma](OPERATIONS.md#releases)); la de arm64 no se ha arrancado en un equipo de ese tipo. Si no tienes ninguna imagen, `docker compose up` descarga la de la última versión; para arrancar tu copia del código, `docker compose build netwatch` antes.
+> **Estado**: comprobado con Docker el 2026-12-25 ([resumen](#resumen-de-verificaciones)), con la imagen de amd64 que construye el `Dockerfile`. La imagen de cada versión está en `ghcr.io/fel1pe01/netwatch`, para amd64 y arm64 ([cómo comprobar su firma](OPERATIONS.md#releases)); la de arm64 no se ha arrancado en un equipo de ese tipo. Si no tienes ninguna imagen, `docker compose up` descarga la de la última versión; para arrancar tu copia del código, `docker compose build netwatch` antes.
 
 ---
 
