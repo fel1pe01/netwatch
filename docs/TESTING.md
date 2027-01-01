@@ -581,7 +581,9 @@ It may also be a limit that a busy computer exceeds now and then. What the tests
 
 The tests of the page fail now and then if they look before it has ended. After each action it is all read again: what
 the action says is on the screen, and its button still waits. `settled(page)` waits for that, and `later(page, ms)`
-moves the clock when nothing is on its way. To find the ones that do not wait, make the answers late, several times:
+moves the clock when nothing is on its way. The browser takes a moment too, up to its next frame, to tell the page that
+a window has closed or that the address is another one: `leaveWindow(page)` and `goBack(page)` wait until the page
+knows. To find the ones that do not wait, make the answers and those events late, several times:
 
 ```bash
 for ms in 10 60 200; do LATE=$ms npm run test:web; done

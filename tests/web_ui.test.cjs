@@ -193,8 +193,17 @@ function reply(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-// With LATE=<milliseconds>, each answer takes up to that: a test that does not wait for what it looks at fails then
+// With LATE=<milliseconds>, each answer takes up to that: a test that does not wait for what it looks at fails then.
+// So does what the browser itself tells the page a moment later: that a window has closed, or another address
 const late = Number(process.env.LATE || 0);
+
+function tellLate(ms) {
+  const wait = window.setTimeout.bind(window), listen = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, listener, ...how) {
+    const told = ["close", "hashchange"].includes(type) ? function (event) { wait(() => listener.call(this, event), ms); } : listener;
+    return listen.call(this, type, told, ...how);
+  };
+}
 
 before(async () => {
   server = createServer(async (req, res) => {
@@ -309,6 +318,13 @@ before(async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch({ headless: true });
+  if (!late) return;
+  const newPage = browser.newPage.bind(browser);
+  browser.newPage = async (options) => {
+    const page = await newPage(options);
+    await page.addInitScript(tellLate, late);
+    return page;
+  };
 });
 
 // A test may end when its page has just asked for something, which would get here with the next one, that counts
@@ -346,6 +362,19 @@ async function later(page, ms) {
   await settled(page);
   await page.clock.runFor(ms);
 }
+
+// The browser closes a window, or goes back, and tells the page a moment later: what the page does then is not there
+// yet. This waits until it has been told. The window is the one of an incident
+async function told(page, event, action) {
+  await page.evaluate((type) => {
+    window.told = false;
+    (type === "close" ? document.querySelector("#incident") : window).addEventListener(type, () => { window.told = true; }, { once: true });
+  }, event);
+  await action();
+  await page.waitForFunction(() => window.told);
+}
+const leaveWindow = (page) => told(page, "close", () => page.keyboard.press("Escape"));
+const goBack = (page) => told(page, "hashchange", () => page.goBack());
 
 test("login rejects a missing token and displays authenticated summary", async (t) => {
   const page = await openPage(t);
@@ -546,7 +575,7 @@ test("an incident opens with its causes and what was done", async (t) => {
   assert.equal(readFileSync(await report.path(), "utf8"), "# Incident report db");
   // The focus goes back to where it was, although the row has changed meanwhile
   await page.locator("#data-result .badge", { hasText: "resuelto" }).waitFor();
-  await page.keyboard.press("Escape");
+  await leaveWindow(page);
   assert.equal(await dialog.isVisible(), false);
   assert.equal(await open.evaluate((button) => button === document.activeElement), true);
   // Its entity is one click away, and another page closes it
@@ -554,12 +583,11 @@ test("an incident opens with its causes and what was done", async (t) => {
   await dialog.getByRole("link", { name: "db" }).click();
   await page.locator("#detail-name").getByText("db").waitFor();
   assert.equal(await dialog.isVisible(), false);
-  await page.goBack();
   await open.click();
   await dialog.waitFor();
-  await page.goBack();
-  await page.locator("#detail-incidents").waitFor({ state: "hidden" });
-  assert.equal(await dialog.isVisible(), false);
+  await goBack(page);
+  assert.deepEqual([await page.locator("#detail-incidents").isVisible(), await dialog.isVisible()], [false, false]);
+  await open.waitFor();
 });
 
 test("what an entity says is silenced and valued from its detail", async (t) => {
@@ -678,7 +706,7 @@ test("the window of an incident is that of the one that was asked for", async (t
   await page.getByText("Conectado", { exact: true }).waitFor();
   assert.equal(await dialog.isVisible(), false);
   // Another one has been opened while the first one was changed
-  await page.goBack();
+  await goBack(page);
   await open("db");
   await dialog.waitFor();
   ({ answer } = slow(t, "/api/v1/incidents/db/acknowledge"));
@@ -836,9 +864,9 @@ test("the focus stays in the row that has changed, or in the list that no longer
   // Its window has the same button as the row, also once closed
   await open.click();
   await dialog.waitFor();
-  await page.keyboard.press("Escape");
+  await leaveWindow(page);
   await press(ongoing, "Reconocer el incidente «Check failed: db»");
-  await page.waitForFunction(() => document.activeElement !== document.body);
+  await settled(page);
   assert.deepEqual(await focused(), ["TR", "db"]);
   // From the window, what is over leaves the list
   await open.click();
@@ -846,8 +874,7 @@ test("the focus stays in the row that has changed, or in the list that no longer
   mock.overview = view([incident("web", "open")]);
   await press(dialog, /^Resolver/);
   await dialog.getByRole("button", { name: /^Cerrar/ }).waitFor();
-  await page.keyboard.press("Escape");
-  await page.waitForFunction(() => !document.activeElement.closest("dialog"));
+  await leaveWindow(page);
   await settled(page); // the list may still have it when the window is closed
   assert.deepEqual(await focused(), ["DIV", "ongoing"]);
   // And there it is after another query
@@ -867,8 +894,7 @@ test("the focus goes back to the page that is seen, not to another that has the 
   const open = page.locator("#data-result").getByRole("button", { name: /^Ver el incidente/ });
   await open.click();
   await page.getByRole("dialog").waitFor();
-  await page.keyboard.press("Escape");
-  await page.waitForFunction(() => document.activeElement.closest("#data-result"));
+  await leaveWindow(page);
   assert.equal(await open.evaluate((button) => button === document.activeElement), true);
 });
 
@@ -987,7 +1013,7 @@ test("the detail of an entity joins what is known of it", async (t) => {
   assert.equal(new URL(page.url()).hash, "#detail/web%2Fshop");
   assert.equal(await page.locator("#detail-snmp").isVisible(), false);
   assert.deepEqual((await cards(page, "detail-summary")).slice(1, 4), ["Disponibilidad | — | 0 de 0 checks", "Latencia p95 | — | Sin medidas", "Pérdida de paquetes | — | De los checks ICMP"]);
-  await page.goBack();
+  await goBack(page);
   await page.getByText("dispositivo · core-sw-1").waitFor();
   assert.equal(await page.locator("#detail-entity").inputValue(), "core-sw-1");
 });
@@ -1153,7 +1179,7 @@ test("only what is checked here can be checked now", async (t) => {
   await page.evaluate(() => { location.hash = "#detail/gateway-192.0.2.1"; });
   await page.getByText("gateway · gateway-192.0.2.1").waitFor();
   assert.equal(await button.isVisible(), false);
-  await page.goBack();
+  await goBack(page);
   await button.waitFor();
   // It is not known whether this one is
   mock.broken = "/api/v1/overview";
@@ -1506,14 +1532,14 @@ test("back returns to what was on the screen, with its query", async (t) => {
   await page.locator("#data-result a", { hasText: "router" }).click();
   await page.getByText("dispositivo · router").waitFor();
   const seen = async () => [await page.locator("#data-title").textContent(), await page.locator("#query").inputValue()];
-  await page.goBack();
+  await goBack(page);
   await page.locator("#data-result a", { hasText: "router" }).waitFor();
   assert.deepEqual(await seen(), ["Checks fallidos", "limit=20&success=false"]);
-  await page.goBack();
+  await goBack(page);
   assert.deepEqual(await seen(), ["Checks fallidos", "limit=50&offset=0&success=false"]);
-  await page.goBack();
+  await goBack(page);
   assert.deepEqual(await seen(), ["Checks", "limit=50&offset=0"]);
-  await page.goBack();
+  await goBack(page);
   assert.equal(await page.locator("#page-title").textContent(), "Resumen");
   // It can also be shared
   await page.goto(`${base}/${address}`);
