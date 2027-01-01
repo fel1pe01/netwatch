@@ -774,13 +774,14 @@ Lleva todo lo de esta sección. La rama de P.4 se fusionó en el PR 11 (`a5ef74c
 | OPS-011 | Diez tests de la página miraban antes de que hubiera terminado lo que comprueban, y fallaban de vez en cuando: la CI de `main` al fusionar el PR 11, y la primera publicación de la 0.2.0. La página estaba bien. En la CI solo se veía «exit code 1» | `08a6926` y `df886e1`: esperan a que la página haya terminado y a que el navegador le haya dicho lo que pasa. Con `LATE`, todo eso llega tarde a propósito, que es como se encuentran ([cómo](docs/TESTING.md#a-test-that-fails-only-in-the-ci)). Desde `29bacf3`, la CI dice qué test ha fallado |
 
 Sin verificar: actualizar a la 0.2.0 un stack de Compose que tenga datos. El `Dockerfile` y las imágenes de los demás
-servicios son los de la 0.1.1.
+servicios son los de la 0.1.1. De la 0.2.0 a la 0.2.1 sí se ha hecho (P.6).
 
 ### P.6 La versión 0.2.1 (2027-01-01)
 
-Rama `fix/for-0.2.1`, que sale de `main` (`e336403`). Corrige lo que apareció al usar la 0.2.0 entera en Docker, con un
-disco duro y una CPU por contenedor. La han revisado dos subagentes: lo que encontraron está corregido en ella, o dicho en
-los documentos. Lo que cambia para quien actualiza, en [OPERATIONS.md](docs/OPERATIONS.md#021-hard-drives-and-the-first-minute).
+Rama `fix/for-0.2.1`, que sale de `main` (`e336403`) y se fusionó en `b6e73b7`, que es el commit de la etiqueta. Corrige
+lo que apareció al usar la 0.2.0 entera en Docker, con un disco duro y una CPU por contenedor. La han revisado dos
+subagentes: lo que encontraron está corregido en ella, o dicho en los documentos. Lo que cambia para quien actualiza, en
+[OPERATIONS.md](docs/OPERATIONS.md#021-hard-drives-and-the-first-minute).
 
 | ID | Problema | Corrección |
 |----|----------|------------|
@@ -811,11 +812,22 @@ La misma configuración de 13 checks y sondeos, con una CPU, arrancada con cada 
 | Un Grafana 13.4 de verdad | dice «Up» y «OK», y cambia él solo el tablero que ya tenía, en 5 segundos |
 | Matar el proceso cuatro veces mientras escribe | no falta nada de lo que otra conexión había leído ya |
 | Cambiar de versión sobre la misma base | la 0.2.1 arranca con la de la 0.2.0 y ninguna tabla pierde filas; la 0.2.0 vuelve a arrancar con ella |
+| [Ensayo](https://github.com/fel1pe01/netwatch/actions/runs/53173182149) sobre `b6e73b7`, sin publicar | correcto: la CI en Linux, Windows y macOS, el stack, los binarios, la imagen y el E2E en Apple silicon |
+| [Publicación](https://github.com/fel1pe01/netwatch/actions/runs/53180469457) | correcta a la primera |
+| Lo publicado, desde fuera | las sumas y las firmas son correctas, y `cosign` rechaza un fichero cambiado y otra procedencia. Las etiquetas `0.2.1`, `0.2`, `latest` y `sha-b6e73b7` son la misma imagen, que cualquiera puede descargar, no se ejecuta como root y lleva los mismos binarios de Linux. El de Apple silicon es el mismo fichero que pasó el E2E en el ensayo |
+| El binario de Linux publicado | pasa el E2E (97) y el simulacro de backup. Con una base de la 0.2.0 que tiene 200.000 resultados no pierde ninguno, y la 0.2.0 vuelve a arrancar con ella |
+| El binario de Windows publicado, en un Windows 10 | arranca sobre la base que acaba de dejar la 0.2.0, conserva sus resultados y sigue con los checks. La página, la API y los comandos responden |
+| Un stack de Compose con cuatro horas de datos (un central, dos agentes, Prometheus, Alertmanager y Grafana), de la 0.2.0 a la 0.2.1 | los tres netwatch vuelven en 25 segundos, sin perder filas ni incidentes abiertos. Las primeras latencias son las de siempre (mediana, 0 ms más), y ninguna se anuncia como anomalía |
 
 Sin verificar: un corte de luz de verdad. Que la base queda entera y que solo pueden faltar los últimos segundos es lo que
-garantiza SQLite con WAL y `synchronous = NORMAL`. La imagen del `Dockerfile`, que no ha cambiado, tampoco se ha construido
-aquí: el stack se probó con el binario nuevo dentro de la imagen de la 0.2.0. La construirán la CI y el ensayo de la
-publicación, cuando se suba la rama, y pasarán los tests en Windows y en macOS.
+garantiza SQLite con WAL y `synchronous = NORMAL`.
+
+Después de la etiqueta se fusionaron en `main` los PR 13, 14 y 15 de Dependabot (`a92dd07`): Grafana 13.4.1, que corrige
+siete vulnerabilidades; los crates tokio, mio y uuid; y la acción que crea la release. Juntos pasaron
+`./scripts/check.sh --skip-docker`, las tres comprobaciones que necesitan Docker, los tests de Rust con las bases en
+memoria y con un disco lento, y un [ensayo](https://github.com/fel1pe01/netwatch/actions/runs/53182700092) al que solo le
+faltó el E2E en Apple silicon: GitHub no tenía un Mac libre y lo canceló sin empezarlo. La 0.2.1 no los lleva: quien use
+el stack recibe ese Grafana con `git pull`.
 
 ---
 
