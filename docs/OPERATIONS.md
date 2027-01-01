@@ -910,8 +910,9 @@ Not supported with SQLite (no WAL archiving). Use frequent backups.
 
 ## Upgrading
 
-Make a backup first, and read what changes. From 0.1.0 or 0.1.1 that is [0.2.0](#020-old-incidents-tokens-and-indexes)
-and, with Compose, also [Docker](#docker): the sections with a date are for copies of the code older than 0.1.0.
+Make a backup first, and read what changes. From 0.2.0 that is [0.2.1](#021-hard-drives-and-the-first-minute). From
+0.1.0 or 0.1.1, also [0.2.0](#020-old-incidents-tokens-and-indexes) and, with Compose, [Docker](#docker): the sections
+with a date are for copies of the code older than 0.1.0.
 
 ### From Source
 
@@ -1087,6 +1088,24 @@ What is different afterwards:
 - On a central, add its `site_id` to the token of each agent in `auth.tokens` (`site_id: "madrid"`, under
   `permissions`): without it the agent can say that it is of any site, and a warning at the start tells
   which ones can. `api_token.py create --role agent` now asks for `--site`.
+
+### 0.2.1: Hard Drives and the First Minute
+
+From 0.2.0 there is nothing to do before: it brings no migration and no option, and 0.2.0 opens the
+database again if you go back. What is different afterwards:
+
+- **After a power cut, or if the computer or its virtual machine stops at once, the last seconds may be
+  missing** ([WAL Mode](#wal-mode)). Until now each write waited for the disk: on a hard drive that other
+  programs use too, the rest gave up meanwhile with `database is locked`, and checks and polls were lost.
+  If only netwatch or its container is killed, nothing that was stored is lost, as before.
+- The checks and the SNMP polls begin one after another during the first ten seconds, and stay as far
+  apart. All at once, the first latency of each one was also the time that this computer took to do the
+  rest, and it was announced as an anomaly. To look for anomalies, what is measured in the first minute no
+  longer counts.
+- **Netwatch Overview**, the dashboard of Grafana, said «Down» of a Netwatch that was up and «Up» of one
+  that was down, and «No data» when no alert was firing. In Compose the dashboards come with the copy of
+  the code (`git pull`), not with the image, and Grafana reads them again on its own. If you imported it
+  into another Grafana, import it again.
 
 ### Rolling Upgrade (Zero Downtime)
 
