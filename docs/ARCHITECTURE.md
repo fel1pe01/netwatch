@@ -17,7 +17,7 @@ server (REST API, web UI, `/metrics`); with one it is a CLI (`config validate`,
 |------|---------|
 | Entry and config | `main.rs` (CLI, server wiring, job registration, SIGINT/SIGTERM drain), `config.rs` (YAML, `${VAR}` expansion, `NETWATCH_*`/`TELEGRAM_*` overrides), `logging.rs`, `reload.rs` (what `SIGHUP` changes while the server runs), `command.rs` (runs the commands of the system, and what the systems do not tell alike: the name of the host, the signals that are ignored), `lib.rs` |
 | API | `api.rs` (Axum router, `/api/v1/*`, web UI at `/` and `/ui/*`), `auth.rs` (Bearer tokens; roles administrator/operator/viewer, and agent, which can only send to the collector), `rate_limit.rs`, `tls.rs` (certificate, key, minimum version and mTLS of the API; fail-closed), `server.rs` (accept loop: HTTP/1.1 and HTTP/2, optional TLS, peer address for the rate limiter), `observability.rs` (Grafana/Prometheus links for the UI) |
-| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, embedded migrations, `CheckResultWriter`), `retention.rs` (what is deleted because it is old, and which tables do not grow), `storage_watch.rs` (tells when the database takes nothing), `json.rs` (JSON that is the same each time), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
+| Persistence | `storage.rs` (SQLite in WAL mode with foreign keys, without waiting for the disk after each write; embedded migrations, `CheckResultWriter`), `retention.rs` (what is deleted because it is old, and which tables do not grow), `storage_watch.rs` (tells when the database takes nothing), `json.rs` (JSON that is the same each time), `topology_store.rs`, `snmp_store.rs`, `neighbor_store.rs` |
 | Checks | `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP through the system `ping`, TCP, DNS, HTTP, TLS; HTTP/HTTPS checks drive the connection with hyper and rustls and measure DNS, connect, TLS and TTFB; `trust.rs` holds the trust store), `check_recorder.rs` (the one path of every result: metrics, hysteresis, `check_results`, event), `state_tracker.rs` (down after N failures, up after M successes), `certificates.rs` (an incident before the certificate of a `tls` check expires), `ssrf.rs` (every probe whose target comes from the configuration or the API; exempt: the gateway pings, whose address is the kernel's default-route next hop, and the local CLI `monitor` commands) |
 | Events and incidents | `events.rs` (broadcast `EventBus`), `event_recorder.rs`, `incidents.rs` (engine and store), `unwatched.rs` (what the server checks now; ends the alerts of what it no longer checks), `root_cause.rs` (probable causes, with what each one explains), `timeline.rs` (what happened, in one list), `incident_report.rs`, `incident_api.rs` (their endpoints) |
 | Alerts and notifications | `alerts.rs` (8 rule types), `silences.rs`, `slo.rs`, `notifications.rs` (queue with retries), `alertmanager.rs` (webhook) |
@@ -59,6 +59,11 @@ main()
 At most `scheduler.concurrency` runs execute at once. A job never overlaps with itself:
 while a run is queued or executing its next ticks are skipped
 (`netwatch_scheduler_skipped_total{job}`).
+
+The jobs begin at once, and half a second later the checks and the SNMP polls, one after another during ten
+seconds (during their interval, if it is shorter). They stay as far apart, also after a pause of the
+process. All at once, they competed for the processor and for the disk, and the latencies were more of this
+computer than of the network. A new job that measures is registered with `Scheduler::add_check`.
 
 `POST /api/v1/checks/run` asks for a run of the jobs that check an entity (`check_now.rs`,
 `scheduler::OnRequest`), and so does a link trap of an SNMP device. It begins at once, because the

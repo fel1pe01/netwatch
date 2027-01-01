@@ -590,6 +590,37 @@ async fn test_sqlite_busy_timeout_configured() {
     assert_eq!(busy_timeout, 3000);
 }
 
+/// If each write waited for the disk, on a hard drive the other writers would give up meanwhile with
+/// "database is locked".
+#[tokio::test]
+async fn no_connection_waits_for_the_disk_after_each_write() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("test.sqlite");
+    let storage = Storage::connect(db_path.to_str().unwrap()).await.unwrap();
+
+    // At once: each one is a different connection
+    let mut connections = Vec::new();
+    for _ in 0..3 {
+        connections.push(storage.pool.acquire().await.unwrap());
+    }
+    for connection in &mut connections {
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        let in_order: i64 = sqlx::query_scalar("PRAGMA checkpoint_fullfsync")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        // 1 is NORMAL: only with WAL a power cut cannot break the database
+        assert_eq!((journal.as_str(), synchronous, in_order), ("wal", 1, 1));
+    }
+}
+
 #[tokio::test]
 async fn test_default_config_ssrf_blocks_loopback() {
     let dir = tempdir().unwrap();
@@ -1004,7 +1035,7 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
     .unwrap();
     let scheduler_handle = tokio::spawn(async move { scheduler.run().await });
 
-    // One burst of 3 echo requests 0.2 s apart (the first tick fires immediately).
+    // One burst of 3 echo requests 0.2 s apart, half a second after the start
     let mut row = None;
     for _ in 0..600 {
         sleep(Duration::from_millis(100)).await;
@@ -1035,8 +1066,9 @@ async fn test_scheduled_icmp_check_persists_loss_and_jitter() {
         .is_some_and(|j| j >= 0.0));
 }
 
-/// The jobs of a configuration, and whether they say which ones the default gateways are.
-async fn scheduled_jobs(config: &Config) -> (Vec<String>, bool) {
+/// The jobs of a configuration, those that measure among them, and whether they say which ones the
+/// default gateways are.
+async fn scheduled_jobs(config: &Config) -> (Vec<String>, Vec<String>, bool) {
     let dir = tempdir().unwrap();
     let storage = Arc::new(
         Storage::connect(dir.path().join("test.sqlite").to_str().unwrap())
@@ -1057,8 +1089,33 @@ async fn scheduled_jobs(config: &Config) -> (Vec<String>, bool) {
     )
     .await
     .unwrap();
-    let jobs = scheduler.job_names().into_iter().map(str::to_string);
-    (jobs.collect(), gateways.is_some())
+    let names = |names: Vec<&str>| names.into_iter().map(str::to_string).collect();
+    (
+        names(scheduler.job_names()),
+        names(scheduler.check_names()),
+        gateways.is_some(),
+    )
+}
+
+/// They begin one after another, and not with the rest.
+#[tokio::test]
+async fn the_jobs_that_measure_are_known() {
+    let mut config = create_test_config_with_checks();
+    config.ssrf.allow_loopback = true;
+    config.synthetic_checks.checks.clear();
+    let (jobs, checks, _) = scheduled_jobs(&config).await;
+    assert_eq!(checks, ["gateway_checks", "health_check_icmp"]);
+    assert!(jobs.iter().any(|job| job == "discovery_persist"));
+
+    let web = SyntheticCheck {
+        id: "web".to_string(),
+        target: "127.0.0.1".to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    config.synthetic_checks.checks = vec![web];
+    let (_, checks, _) = scheduled_jobs(&config).await;
+    assert_eq!(checks, ["synthetic_check_web", "gateway_checks"]);
 }
 
 /// The rules and the objectives of a gateway are only judged while it is known to be one.
@@ -1067,7 +1124,7 @@ async fn whoever_pings_the_gateways_says_which_ones_they_are() {
     for pinged in [true, false] {
         let mut config = Config::default();
         config.discovery.monitor_gateways = pinged;
-        let (jobs, told) = scheduled_jobs(&config).await;
+        let (jobs, _, told) = scheduled_jobs(&config).await;
         assert_eq!(jobs.iter().any(|job| job == "gateway_checks"), pinged);
         assert_eq!(told, pinged);
     }
@@ -1079,11 +1136,11 @@ async fn the_loopback_self_check_runs_only_where_ssrf_allows_loopback() {
     // could only fail there and opened a false "local is down" incident.
     let config = Config::default();
     assert!(!config.ssrf.allow_loopback);
-    let (jobs, _) = scheduled_jobs(&config).await;
+    let (jobs, ..) = scheduled_jobs(&config).await;
     assert!(!jobs.iter().any(|j| j == "health_check_icmp"), "{jobs:?}");
 
     let mut relaxed = Config::default();
     relaxed.ssrf.allow_loopback = true;
-    let (jobs, _) = scheduled_jobs(&relaxed).await;
+    let (jobs, ..) = scheduled_jobs(&relaxed).await;
     assert!(jobs.iter().any(|j| j == "health_check_icmp"), "{jobs:?}");
 }

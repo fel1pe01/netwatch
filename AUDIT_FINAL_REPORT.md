@@ -776,6 +776,47 @@ Lleva todo lo de esta sección. La rama de P.4 se fusionó en el PR 11 (`a5ef74c
 Sin verificar: actualizar a la 0.2.0 un stack de Compose que tenga datos. El `Dockerfile` y las imágenes de los demás
 servicios son los de la 0.1.1.
 
+### P.6 La versión 0.2.1 (2027-01-01)
+
+Rama `fix/for-0.2.1`, que sale de `main` (`e336403`). Corrige lo que apareció al usar la 0.2.0 entera en Docker, con un
+disco duro y una CPU por contenedor. La han revisado dos subagentes: lo que encontraron está corregido en ella, o dicho en
+los documentos. Lo que cambia para quien actualiza, en [OPERATIONS.md](docs/OPERATIONS.md#021-hard-drives-and-the-first-minute).
+
+| ID | Problema | Corrección |
+|----|----------|------------|
+| CODE-050 | En un disco duro que usan más programas se perdían sondeos y checks con `database is locked`: cada escritura esperaba al disco con la base bloqueada, y las demás se cansaban de esperar | `ed2a892`: las escrituras ya no esperan al disco (`synchronous = NORMAL`). A cambio, tras un corte de luz la base queda entera pero pueden faltar los últimos segundos |
+| CODE-051 | Todos los checks empezaban a la vez que los demás trabajos, y volvían a coincidir cada minuto. La primera latencia de cada uno medía sobre todo lo ocupado que estaba el equipo, y se anunciaba como anomalía | `f85f40a`: empiezan por turnos, y siguen separados después de una pausa del proceso. `f230cae`: lo que se mide en el primer minuto no cuenta para las anomalías |
+| CODE-052 | Al primer check HTTPS o TLS se le apuntaban como latencia los 50 ms que la biblioteca criptográfica tarda en dar su primer número aleatorio | `7be3ac7`: se le pide antes de empezar |
+| OBS-017 | El tablero «Netwatch Overview» decía «Down» de un netwatch en marcha y «Up» de uno caído, y «No data» cuando no había alertas | `cafa5e2`, con un test que mira qué enseña cada panel |
+
+La misma configuración de 13 checks y sondeos, con una CPU, arrancada con cada versión:
+
+| Dónde estaba la base | Versión | Primera latencia frente a las siguientes (mediana) | Sentencias lentas | Resultados guardados en 40 s |
+|---|---|---|---|---|
+| En memoria | 0.2.0 | 34 ms más | 0 | 34 |
+| En memoria | 0.2.1 | 2 ms más | 0 | 34 |
+| Disco duro | 0.2.0 | 104 ms más | 15, y se perdieron los datos de un sondeo | 34 |
+| Disco duro | 0.2.1 | igual | 0 | 34 |
+| Disco duro que usa otro programa | 0.2.0 | no hubo segunda ronda con la que comparar | 4 | ninguno: el primero llegó a los 42 s |
+| Disco duro que usa otro programa | 0.2.1 | 2 ms más | 1 | 33 |
+
+| Comprobación | Resultado |
+|---|---|
+| `./scripts/check.sh --skip-docker` sobre `c2c2833` | apto para push: pasan 903 tests de Rust, 70 de la página y 73 de los scripts, y 97 comprobaciones del E2E; ninguno falla |
+| Los tests de Rust con las bases en memoria, y con 43 ms cada vez que SQLite espera al disco | 903 pasan y ninguno falla, en los dos casos |
+| Deshacer cada corrección | falla el test que la vigila. Lo que `main.rs` prepara al arrancar no tiene test: se ha visto en la medida de arriba |
+| `cargo clippy ... -D warnings` del código de Windows y del de macOS, desde Linux | correcto |
+| `./scripts/check_observability.sh`, `./scripts/check_workflows.sh` y `./scripts/check_secrets.sh` | correctos; `gitleaks`, ninguna clave en 356 commits |
+| `./scripts/compose_smoke.sh --no-build`, con el binario de esta rama dentro de la imagen | 27 comprobaciones correctas y ninguna fallida, con los datos en el disco duro. Grafana tarda allí más de once minutos en crear su base y el script le da dos: se ha usado una copia que espera más |
+| Un Grafana 13.4 de verdad | dice «Up» y «OK», y cambia él solo el tablero que ya tenía, en 5 segundos |
+| Matar el proceso cuatro veces mientras escribe | no falta nada de lo que otra conexión había leído ya |
+| Cambiar de versión sobre la misma base | la 0.2.1 arranca con la de la 0.2.0 y ninguna tabla pierde filas; la 0.2.0 vuelve a arrancar con ella |
+
+Sin verificar: un corte de luz de verdad. Que la base queda entera y que solo pueden faltar los últimos segundos es lo que
+garantiza SQLite con WAL y `synchronous = NORMAL`. La imagen del `Dockerfile`, que no ha cambiado, tampoco se ha construido
+aquí: el stack se probó con el binario nuevo dentro de la imagen de la 0.2.0. La construirán la CI y el ensayo de la
+publicación, cuando se suba la rama, y pasarán los tests en Windows y en macOS.
+
 ---
 
 **Fin del Informe**  

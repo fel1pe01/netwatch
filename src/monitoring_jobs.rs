@@ -116,7 +116,7 @@ pub async fn register_monitoring_jobs(
                     })
                 }),
             };
-            scheduler.add_job(job);
+            scheduler.add_check(job);
         }
     }
 
@@ -135,7 +135,7 @@ pub async fn register_monitoring_jobs(
             known: Mutex::default(),
             tell,
         });
-        scheduler.add_job(Job {
+        scheduler.add_check(Job {
             name: "gateway_checks".to_string(),
             interval,
             task: Arc::new(move || {
@@ -190,7 +190,7 @@ pub async fn register_monitoring_jobs(
                 })
             }),
         };
-        scheduler.add_job(job);
+        scheduler.add_check(job);
     }
 
     // Register discovery persistence job (runs on startup and then periodically)

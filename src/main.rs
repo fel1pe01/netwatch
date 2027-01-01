@@ -598,7 +598,8 @@ async fn main() -> Result<()> {
     // Initialize anomaly detector
     let anomaly_detector = Arc::new(
         AnomalyDetector::new(storage.clone(), config.anomaly.clone())
-            .with_labels(netwatch::silences::EntityLabels::from_config(&config)),
+            .with_labels(netwatch::silences::EntityLabels::from_config(&config))
+            .with_start(Utc::now()),
     );
 
     // Initialize event bus
@@ -677,6 +678,7 @@ async fn main() -> Result<()> {
     ));
 
     // Register health check jobs from config
+    netwatch::monitoring::trust::prepare();
     let gateways = register_monitoring_jobs(
         &mut scheduler,
         storage.clone(),

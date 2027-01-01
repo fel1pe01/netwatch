@@ -278,8 +278,8 @@ Start-ScheduledTask -TaskName Netwatch
 
 - Other services of Windows run as Local Service, and could read the `.env` too. To keep it from them, use a
   local account without administrator rights that is only for Netwatch.
-- `Stop-ScheduledTask -TaskName Netwatch` ends it at once, like a power cut: the database holds, and the
-  checks of that moment are lost. When the computer shuts down, Windows asks it to end, and it does so in
+- `Stop-ScheduledTask -TaskName Netwatch` ends it at once, without letting it finish: the database holds, and
+  the checks of that moment are lost. When the computer shuts down, Windows asks it to end, and it does so in
   order.
 - After a change in `config.yaml` or `.env`, stop it and start it: Windows has no `SIGHUP`.
 - `netwatch.log` grows for ever: with `logging.level: warn` much less. Delete it while Netwatch is stopped.
@@ -549,7 +549,7 @@ Provisioned from `grafana/dashboards/` (folder "Netwatch"):
 | Netwatch Overview (`netwatch-overview`) | Service status, uptime, check rate/failure rate, latency percentiles by protocol, active alerts |
 | Netwatch Operations (`netwatch-operations`) | Open/critical incidents, silences, monitored checks up/down, SLO burn status, SNMP targets and interfaces, synthetic check durations (total and per phase), scheduler runs and errors |
 
-`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export. `scripts/compose_smoke.sh` loads both into a real Grafana and a real Prometheus.
+`cargo test --test observability_assets_tests` fails if a dashboard panel or an alert rule references a `netwatch_*` metric that the binary does not export, or if a panel does not say of what is up that it is up. `scripts/compose_smoke.sh` loads both into a real Grafana and a real Prometheus.
 
 ### Prometheus Integration
 
@@ -576,7 +576,7 @@ Panels:
 - **Failure Rate**: `rate(failures)/rate(total)`
 - **Latency Percentiles**: p50/p95/p99 by protocol
 - **Rate by Protocol**: Total and failures per protocol
-- **Active Alerts**: Firing Alertmanager alerts
+- **Active Alerts**: how many alerts of the rules of Prometheus are firing, «OK» if there are none
 - **Scheduler Jobs**: `netwatch_scheduler_jobs_total`
 
 ### Alertmanager
@@ -708,6 +708,17 @@ The database uses WAL (Write-Ahead Logging) mode for better concurrency:
 - `-wal` and `-shm` files created alongside database
 - Do not delete these files while running
 
+Writes do not wait for the disk (`synchronous = NORMAL`). If netwatch or its container is killed, nothing that
+was stored is lost. After a power cut, or if the computer or its virtual machine (WSL, Docker Desktop) stops at
+once, the database is whole but the last seconds may be missing: on Linux, usually less than a minute. Of that time:
+
+- the chat may be told something again, or never told that it is over;
+- a central no longer has what it had already confirmed to its agents, which do not send it again: some results,
+  and the last change of a topology until the next one.
+
+Before 0.2.1 each write waited for the disk, and on a hard drive the others gave up meanwhile with
+`database is locked`.
+
 ## Troubleshooting
 
 ### Common Issues
@@ -777,6 +788,8 @@ curl http://prometheus:9090/api/v1/targets
 1. Multiple processes accessing same SQLite file
 2. WAL files not cleaned up
 3. Long-running transaction
+4. A disk that takes seconds to answer, usually a hard drive that other programs use too: the log says
+   `slow statement` as well ([Database](#database))
 
 **Fix:**
 ```bash
@@ -830,7 +843,7 @@ Cron example (hourly, 48 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup.
 
 | File | Component | How |
 |---|---|---|
-| `netwatch-<UTC>.tar.gz` | netwatch SQLite | the database and its WAL are copied out of the `netwatch-data` volume with the container paused (`docker pause`, the time of the copy); that copy is what a power cut would leave, which SQLite recovers. `scripts/backup.sh` then makes the usual verified archive (sha256, `integrity_check`, rows per table) |
+| `netwatch-<UTC>.tar.gz` | netwatch SQLite | the database and its WAL are copied out of the `netwatch-data` volume with the container paused (`docker pause`, the time of the copy); that copy is what killing netwatch would leave, which SQLite recovers. `scripts/backup.sh` then makes the usual verified archive (sha256, `integrity_check`, rows per table) |
 | `prometheus.tar.gz` | Prometheus TSDB | snapshot through the admin API (`--web.enable-admin-api`, on in `compose.yaml`), head included; Prometheus keeps running. The snapshot hard-links the persisted blocks and writes the head as a block, so it needs free space for the head only; it is deleted from the volume once copied |
 | `grafana.tar.gz` | Grafana | `/var/lib/grafana` with the container paused: `grafana.db` (users, folders, preferences, dashboards made in the UI) and plugins. The provisioned dashboards come from `grafana/` |
 | `alertmanager-silences.json` | Alertmanager | active and pending silences (API v2). The notification log is not kept: after a restore Alertmanager may repeat a notification |
@@ -854,7 +867,7 @@ Cron (hourly, 24 kept): `0 * * * * cd /opt/netwatch && ./scripts/backup_stack.sh
 
 | Component | RPO | RTO |
 |---|---|---|
-| netwatch SQLite | the interval between backups (hourly cron: ≤ 1 h); a crash loses no committed transaction | whole stack: 9.2, 9.5 and 11.8 s (the last with a cargo build beside it) from the start of `restore_stack.sh` until every check passed. SQLite alone, 342 MB: 9.9 s (above) |
+| netwatch SQLite | the interval between backups (hourly cron: ≤ 1 h). If netwatch is killed, none; after a power cut, the last seconds ([why](#wal-mode)) | whole stack: 9.2, 9.5 and 11.8 s (the last with a cargo build beside it) from the start of `restore_stack.sh` until every check passed. SQLite alone, 342 MB: 9.9 s (above) |
 | Prometheus | after a crash, what the WAL holds: the newest sample kept was 14 and 16 s older than the `kill -9` (two runs), one scrape. After losing the volume, the interval between backups plus the age of the newest snapshot sample (21-23 s when the backup ended). A ≤ 15 min RPO for that case needs `backup_stack.sh` every 15 min, which pauses netwatch and Grafana for the copy each time | same restore |
 | Grafana | the interval between backups; provisioned dashboards are never lost (they are in `grafana/`) | same restore |
 | Alertmanager | the interval between backups (silences); the notification log is not kept | same restore |
@@ -897,8 +910,9 @@ Not supported with SQLite (no WAL archiving). Use frequent backups.
 
 ## Upgrading
 
-Make a backup first, and read what changes. From 0.1.0 or 0.1.1 that is [0.2.0](#020-old-incidents-tokens-and-indexes)
-and, with Compose, also [Docker](#docker): the sections with a date are for copies of the code older than 0.1.0.
+Make a backup first, and read what changes. From 0.2.0 that is [0.2.1](#021-hard-drives-and-the-first-minute). From
+0.1.0 or 0.1.1, also [0.2.0](#020-old-incidents-tokens-and-indexes) and, with Compose, [Docker](#docker): the sections
+with a date are for copies of the code older than 0.1.0.
 
 ### From Source
 
@@ -1074,6 +1088,24 @@ What is different afterwards:
 - On a central, add its `site_id` to the token of each agent in `auth.tokens` (`site_id: "madrid"`, under
   `permissions`): without it the agent can say that it is of any site, and a warning at the start tells
   which ones can. `api_token.py create --role agent` now asks for `--site`.
+
+### 0.2.1: Hard Drives and the First Minute
+
+From 0.2.0 there is nothing to do before: it brings no migration and no option, and 0.2.0 opens the
+database again if you go back. What is different afterwards:
+
+- **After a power cut, or if the computer or its virtual machine stops at once, the last seconds may be
+  missing** ([WAL Mode](#wal-mode)). Until now each write waited for the disk: on a hard drive that other
+  programs use too, the rest gave up meanwhile with `database is locked`, and checks and polls were lost.
+  If only netwatch or its container is killed, nothing that was stored is lost, as before.
+- The checks and the SNMP polls begin one after another during the first ten seconds, and stay as far
+  apart. All at once, the first latency of each one was also the time that this computer took to do the
+  rest, and it was announced as an anomaly. To look for anomalies, what is measured in the first minute no
+  longer counts.
+- **Netwatch Overview**, the dashboard of Grafana, said «Down» of a Netwatch that was up and «Up» of one
+  that was down, and «No data» when no alert was firing. In Compose the dashboards come with the copy of
+  the code (`git pull`), not with the image, and Grafana reads them again on its own. If you imported it
+  into another Grafana, import it again.
 
 ### Rolling Upgrade (Zero Downtime)
 

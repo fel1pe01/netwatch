@@ -181,6 +181,8 @@ storage:
 
 **Environment override**: `NETWATCH_STORAGE_PATH`
 
+After a power cut the database is whole, but the last seconds may be missing ([why](OPERATIONS.md#wal-mode)).
+
 > **Note**: In Docker the database must live under `/data/` (persistent volume). `compose.yaml` sets `NETWATCH_STORAGE_PATH=/data/netwatch.sqlite`, and the image's working directory is `/data`, so the relative default of `config.example.yaml` also lands there. Outside a container, prefer a relative path or one your user can write to: a root-owned `/data` gives `attempt to write a readonly database`.
 
 ### Metrics Configuration
@@ -476,6 +478,10 @@ anomaly:
 | `pattern_mean_change`, `pattern_stddev_change` | Option<f64> | `Some(0.5)`, `Some(1.0)` | How much they have to change (0.5 = 50 %). Greater than 0 |
 | `anomaly_cooldown_seconds` | Option<i64> | `Some(300)` | An anomaly ends, and its incident is resolved, when the checks have been as usual for this long, and in two looks at least (0-604800) |
 | `rules[]` | list | `[]` | What is different for some entities: `entities` (ids) or `tags`, and `detectors` (`spike`, `drift`, `pattern_break`; empty for none), `sensitivity` and `min_absolute_change`. The first rule that names the entity counts |
+
+What is measured in the first minute after the start does not count, neither as an anomaly nor as the usual:
+the computer may be starting too, or the other containers, and everything takes longer. That of the starts
+before the last one does count.
 
 While an anomaly lasts, the checks are compared with what was usual when it began: with the previous
 hour, a latency that goes up and stays up would soon be the usual one. It ends when they are as they

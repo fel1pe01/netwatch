@@ -106,8 +106,8 @@ vol=$(volume "$NW" /data)
 [ -n "$vol" ] || { echo "netwatch no tiene un volumen en /data" >&2; exit 1; }
 PAUSED=$NW
 docker pause "$NW" >/dev/null
-# La base y su WAL, tal como están en disco (equivale a un corte de luz, que SQLite
-# recupera); el -shm no hace falta, SQLite lo reconstruye a partir del WAL
+# La base y su WAL, tal como están (equivale a matar el proceso, que SQLite recupera);
+# el -shm no hace falta, SQLite lo reconstruye a partir del WAL
 docker run --rm -v "$vol:/vol:ro" -v "$WORK:/out" "$HELPER" sh -c "
   set -e
   [ -f /vol/netwatch.sqlite ] || { echo 'No existe /data/netwatch.sqlite en el volumen' >&2; exit 1; }

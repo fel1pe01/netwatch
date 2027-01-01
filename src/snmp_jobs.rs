@@ -296,7 +296,7 @@ pub async fn register_snmp_jobs(
         poller.load_initial_state(&target.id).await?;
         let poller = poller.clone();
         let target = Arc::new(target.clone());
-        scheduler.add_job(Job {
+        scheduler.add_check(Job {
             name: poll_job(&target.id),
             interval: Duration::from_secs(config.snmp.interval),
             task: Arc::new({
