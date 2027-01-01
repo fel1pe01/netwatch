@@ -677,6 +677,7 @@ async fn main() -> Result<()> {
     ));
 
     // Register health check jobs from config
+    netwatch::monitoring::trust::prepare();
     let gateways = register_monitoring_jobs(
         &mut scheduler,
         storage.clone(),

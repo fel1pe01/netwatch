@@ -26,6 +26,15 @@ pub fn system_roots() -> Arc<RootCertStore> {
         .clone()
 }
 
+/// Does now what the first TLS connection of the process would wait for: it reads the system store, and
+/// asks for a random number, because before the first one the cryptographic library measures the
+/// processor for some 50 ms. The first HTTPS or TLS check told that as latency of its target.
+pub fn prepare() {
+    system_roots();
+    // Without random numbers every handshake fails, and says why
+    let _ = crate::tls::crypto().secure_random.fill(&mut [0; 32]);
+}
+
 fn store_from(certs: Vec<CertificateDer<'static>>) -> RootCertStore {
     let mut store = RootCertStore::empty();
     let (_, ignored) = store.add_parsable_certificates(certs);
