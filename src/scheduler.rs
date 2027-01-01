@@ -24,6 +24,14 @@ pub struct Job {
     pub task: Arc<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
 }
 
+/// The checks begin one after another during this time, or during their interval if it is shorter,
+/// and stay as far apart. All at once, at the start and whenever their intervals met again, they
+/// competed for the processor and for the disk, and the latencies that they measured were more of
+/// this computer than of the network.
+const SPREAD: Duration = Duration::from_secs(10);
+/// The first one begins this long after the other jobs, which are not spread.
+const PAUSE: Duration = Duration::from_millis(500);
+
 pub struct Scheduler {
     jobs: Vec<(Job, Arc<JobState>)>,
     max_workers: usize,
@@ -34,6 +42,8 @@ pub struct Scheduler {
 /// What is known about the runs of a job.
 #[derive(Default)]
 struct JobState {
+    /// It measures: it begins apart from the others ([`SPREAD`]).
+    check: bool,
     runs: watch::Sender<Runs>,
     /// Failed runs since the last one that ended well.
     failures: AtomicU32,
@@ -344,10 +354,25 @@ impl Scheduler {
         self.jobs.push((job, Arc::default()));
     }
 
+    /// Adds a job that measures something of the network.
+    pub fn add_check(&mut self, job: Job) {
+        let state = JobState {
+            check: true,
+            ..JobState::default()
+        };
+        self.jobs.push((job, Arc::new(state)));
+    }
+
     /// Names of the registered jobs, in registration order.
     pub fn job_names(&self) -> Vec<&str> {
         let names = self.jobs.iter().map(|(job, _)| job.name.as_str());
         names.collect()
+    }
+
+    /// Names of those that measure.
+    pub fn check_names(&self) -> Vec<&str> {
+        let checks = self.jobs.iter().filter(|(_, state)| state.check);
+        checks.map(|(job, _)| job.name.as_str()).collect()
     }
 
     /// To ask for runs of the jobs registered so far.
@@ -359,7 +384,8 @@ impl Scheduler {
         )
     }
 
-    /// Runs every job at its interval with at most `max_workers` runs at a time.
+    /// Runs every job at its interval with at most `max_workers` runs at a time. All begin at
+    /// once but the checks, which go one after another ([`SPREAD`]).
     ///
     /// A job never overlaps with itself: while one run is queued or executing, its
     /// next ticks are skipped (`netwatch_scheduler_skipped_total`). Without this a
@@ -377,7 +403,16 @@ impl Scheduler {
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Job, Arc<JobState>)>();
+        let start = time::Instant::now();
+        let checks = self.jobs.iter().filter(|(_, state)| state.check).count();
+        let mut turn = 0;
         for (job, state) in &self.jobs {
+            let mut first = start;
+            if state.check {
+                let share = f64::from(turn) / checks as f64;
+                first += PAUSE + job.interval.min(SPREAD).mul_f64(share);
+                turn += 1;
+            }
             // From zero, or the first round that it skips would not be an increase
             NETWATCH_SCHEDULER_SKIPPED_TOTAL.with_label_values(&[&job.name]);
             let tx = tx.clone();
@@ -390,8 +425,11 @@ impl Scheduler {
                 }
             }
             task::spawn(async move {
-                let mut ticker = time::interval(job.interval);
-                ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                let mut ticker = time::interval_at(first, job.interval);
+                // After a pause of the process (`docker pause`, a computer that sleeps) all those
+                // whose turn went by begin together. Then each one goes back to its own moment:
+                // with `Delay` they would have stayed together
+                ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
                 let mut runs = state.runs.subscribe();
                 loop {
                     tokio::select! {
@@ -554,6 +592,39 @@ mod tests {
 
     fn seconds(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_checks_begin_one_after_another_and_stay_apart() {
+        let work = |name, interval| Work::new(name, seconds(interval), Duration::ZERO);
+        let metrics = work("metrics", 60);
+        let checks = [("web", 60), ("dns", 60), ("snmp", 4), ("ping", 3600)];
+        let checks = checks.map(|(name, interval)| work(name, interval));
+        let mut scheduler = Scheduler::new(4);
+        for check in &checks {
+            scheduler.add_check(check.job.clone());
+        }
+        scheduler.add_job(metrics.job.clone());
+        let handle = tokio::spawn(async move { scheduler.run().await });
+        time::sleep(seconds(110)).await;
+        // The process is paused when the turn of all of them comes, and goes on later
+        time::advance(seconds(30)).await;
+        time::sleep(seconds(60)).await;
+        handle.abort();
+
+        let begun = |work: &Work| {
+            let begun = work.begun.lock().unwrap();
+            begun.iter().map(Duration::as_millis).collect::<Vec<_>>()
+        };
+        assert_eq!(begun(&metrics), [0, 60_000, 140_000, 180_000]);
+        // Half a second later, and from there each one a quarter of ten seconds after the one
+        // before, or of its interval
+        let [web, dns, snmp, ping] = checks.each_ref().map(begun);
+        assert_eq!(web, [500, 60_500, 140_000, 180_500]);
+        assert_eq!(dns, [3_000, 63_000, 140_000, 183_000]);
+        assert_eq!(snmp[..3], [2_500, 6_500, 10_500]);
+        assert_eq!(snmp.last(), Some(&198_500));
+        assert_eq!(ping, [8_000]);
     }
 
     #[tokio::test(start_paused = true)]

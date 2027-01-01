@@ -60,6 +60,11 @@ At most `scheduler.concurrency` runs execute at once. A job never overlaps with 
 while a run is queued or executing its next ticks are skipped
 (`netwatch_scheduler_skipped_total{job}`).
 
+The jobs begin at once, and half a second later the checks and the SNMP polls, one after another during ten
+seconds (during their interval, if it is shorter). They stay as far apart, also after a pause of the
+process. All at once, they competed for the processor and for the disk, and the latencies were more of this
+computer than of the network. A new job that measures is registered with `Scheduler::add_check`.
+
 `POST /api/v1/checks/run` asks for a run of the jobs that check an entity (`check_now.rs`,
 `scheduler::OnRequest`), and so does a link trap of an SNMP device. It begins at once, because the
 workers are all busy precisely when many checks fail; it takes the place of the run that was queued,

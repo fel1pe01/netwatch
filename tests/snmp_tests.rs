@@ -1304,6 +1304,7 @@ mod pipeline {
                 Arc::new(policy.unwrap()),
             );
             assert!(polls.await.unwrap());
+            assert_eq!(scheduler.check_names(), scheduler.job_names());
             let on_request = scheduler.on_request();
             tokio::spawn(async move { scheduler.run().await });
             Self {

@@ -114,7 +114,8 @@ El plugin `/claude-security` hace un análisis completo del repositorio. Tarda y
   test. `storage_watch.rs` avisa en el chat y en `/health` cuando la base no acepta nada: ninguna incidencia
   podría decirlo.
 - **Jobs:** `scheduler.rs` los ejecuta. Un job devuelve su error (no lo registra y sigue): tras
-  `scheduler.consecutive_failures_threshold` fallos seguidos se abre un incidente del job.
+  `scheduler.consecutive_failures_threshold` fallos seguidos se abre un incidente del job. El que mide algo de
+  la red se registra con `add_check`, que lo separa de los demás: a la vez, mediría sobre todo esta máquina.
 - **Checks:** el ciclo es `scheduler.rs` → `monitoring_jobs.rs` → `monitoring/` (ICMP, TCP, DNS, HTTP y
   TLS; HTTP/HTTPS y TLS miden además cada fase). Todo resultado, también el de SNMP, pasa por
   `check_recorder.rs`: lo cuenta en las métricas, guarda la fila y emite el evento cuando `state_tracker.rs`
